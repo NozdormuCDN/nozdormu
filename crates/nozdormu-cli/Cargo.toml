@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 clap.workspace = true
+mimalloc.workspace = true
 nozdormu-ctrl-api.workspace = true
 nozdormu-proto = { workspace = true, features = ["tls"] }
 reqwest.workspace = true

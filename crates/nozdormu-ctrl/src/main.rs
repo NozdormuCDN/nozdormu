@@ -6,12 +6,16 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use mimalloc::MiMalloc;
 use nozdormu_ctrl::{
     BootstrapTokenInput, CtrlConfig, CtrlDaemon, bootstrap_admin_token, wait_for_shutdown_signal,
 };
 use nozdormu_proto::SecretText;
 use serde::Serialize;
 use tracing::{error, info};
+
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
 
 #[derive(Debug, Parser)]
 #[command(
