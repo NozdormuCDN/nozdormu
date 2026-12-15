@@ -23,6 +23,10 @@ use hyper::body::Incoming;
 use hyper::client::conn::http2;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use mimalloc::MiMalloc;
+
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
 use hyper_util::server::conn::auto;
 use nozdormu_edge::{
     EdgeConfig, EdgeMode, EdgeRuntime, EdgeServerHandle, ListenersConfig, StandaloneCacheConfig,

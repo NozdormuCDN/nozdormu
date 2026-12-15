@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 clap.workspace = true
 http.workspace = true
+mimalloc.workspace = true
 nozdormu-edge-agent.workspace = true
 nozdormu-edge-cache.workspace = true
 nozdormu-edge-h3.workspace = true
