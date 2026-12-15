@@ -1,0 +1,15 @@
+[package]
+name = "nozdormu-dns-wire"
+description = "Pure-Rust zero-unsafe DNS wire codec with RFC 1035 compression, EDNS0/ECS, SVCB/HTTPS, and DNSSEC records."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,70 @@
+# cargo-deny configuration; run `cargo deny check` or `cargo xtask deny`.
+# Security baseline: aws-lc-rs is the only cryptography backend; OpenSSL, ring, rsa, protoc/prost
+# build crates, third-party/C GeoIP or DNS libraries, and any C/C++ `-sys` crates beyond
+# aws-lc-sys / linux-raw-sys are forbidden.
+
+[graph]
+all-features = true
+
+[advisories]
+unmaintained = "all"
+yanked = "deny"
+ignore = []
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.93
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    { crate = "openssl", reason = "OpenSSL must not be linked: aws-lc-rs is the only cryptography backend" },
+    { crate = "openssl-sys", reason = "OpenSSL must not be linked: aws-lc-rs is the only cryptography backend" },
+    { crate = "native-tls", reason = "TLS must go through rustls + aws-lc-rs" },
+    { crate = "rsa", reason = "RUSTSEC-2023-0071: Marvin timing side channel; aws-lc-rs provides RSA" },
+    { crate = "ring", reason = "aws-lc-rs is the only cryptography backend; a second implementation is not allowed" },
+    { crate = "rustls-pemfile", reason = "RUSTSEC-2025-0134: unmaintained; use PemObject from rustls-pki-types instead" },
+    { crate = "prost-build", reason = "protoc build dependencies are forbidden; use postcard + serde" },
+    { crate = "tonic-build", reason = "protoc build dependencies are forbidden; use postcard + serde" },
+    { crate = "libz-sys", reason = "C/C++ -sys crates beyond aws-lc-sys and linux-raw-sys are forbidden; use pure-Rust flate2 rust_backend" },
+    { crate = "libz-ng-sys", reason = "C/C++ -sys crates beyond aws-lc-sys and linux-raw-sys are forbidden; use pure-Rust flate2 rust_backend" },
+    { crate = "pq-sys", reason = "C/C++ -sys crates beyond aws-lc-sys and linux-raw-sys are forbidden; use pure-Rust tokio-postgres" },
+    { crate = "sqlite3-sys", reason = "C/C++ -sys crates beyond aws-lc-sys and linux-raw-sys are forbidden; use pure-Rust redb" },
+    { crate = "libsqlite3-sys", reason = "C/C++ -sys crates beyond aws-lc-sys and linux-raw-sys are forbidden; use pure-Rust redb" },
+    { crate = "zstd-sys", reason = "C/C++ -sys crates beyond aws-lc-sys and linux-raw-sys are forbidden" },
+    { crate = "bzip2-sys", reason = "C/C++ -sys crates beyond aws-lc-sys and linux-raw-sys are forbidden" },
+    { crate = "curl-sys", reason = "C/C++ -sys crates beyond aws-lc-sys and linux-raw-sys are forbidden" },
+    { crate = "libmaxminddb", reason = "C GeoIP libraries are forbidden; use pure-Rust nozdormu-dns-geo" },
+    { crate = "libmaxminddb-sys", reason = "C GeoIP libraries are forbidden; use pure-Rust nozdormu-dns-geo" },
+    { crate = "maxminddb", reason = "Third-party GeoIP crates are forbidden; use pure-Rust nozdormu-dns-geo" },
+    { crate = "maxminddb-sys", reason = "C GeoIP libraries are forbidden; use pure-Rust nozdormu-dns-geo" },
+    { crate = "hickory-proto", reason = "Third-party DNS crates are forbidden on production (normal+build) edges; dev-dependencies may transitively pull hickory-* via lers-dns for ACME DNS-01 E2E tests" },
+    { crate = "hickory-server", reason = "Third-party DNS crates are forbidden on production (normal+build) edges; use pure-Rust nozdormu-dns-server" },
+    { crate = "hickory-resolver", reason = "Third-party DNS crates are forbidden on production (normal+build) edges; dev-dependencies may transitively pull hickory-* via lers-dns for ACME DNS-01 E2E tests" },
+    { crate = "hickory-client", reason = "Third-party DNS crates are forbidden on production (normal+build) edges" },
+    { crate = "trust-dns-proto", reason = "Third-party DNS crates are forbidden on production (normal+build) edges; use pure-Rust nozdormu-dns-wire" },
+    { crate = "trust-dns-server", reason = "Third-party DNS crates are forbidden on production (normal+build) edges; use pure-Rust nozdormu-dns-server" },
+    { crate = "trust-dns-resolver", reason = "Third-party DNS crates are forbidden on production (normal+build) edges" },
+    { crate = "trust-dns-client", reason = "Third-party DNS crates are forbidden on production (normal+build) edges" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

@@ -1,0 +1,736 @@
+//! Workspace dependency, license, and manifest policy verification.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use crate::step::{Step, report, workspace_root};
+use crate::task_error::TaskError;
+
+const ALLOWED_SYS_CRATES: &[&str] = &["aws-lc-sys", "linux-raw-sys"];
+
+const ALWAYS_BANNED_CRATES: &[&str] = &[
+    "openssl",
+    "openssl-sys",
+    "ring",
+    "rsa",
+    "native-tls",
+    "rustls-pemfile",
+    "prost-build",
+    "tonic-build",
+    "protoc",
+    "protoc-bin-vendored",
+    "protoc-gen-prost",
+    "libz-sys",
+    "libz-ng-sys",
+    "pq-sys",
+    "sqlite3-sys",
+    "libsqlite3-sys",
+    "zstd-sys",
+    "bzip2-sys",
+    "curl-sys",
+    "libmaxminddb",
+    "libmaxminddb-sys",
+    "maxminddb",
+    "maxminddb-sys",
+];
+
+/// Third-party DNS crates forbidden on all production (`normal` + `build`) edges.
+/// Pure `[dev-dependencies]` (such as `lers-dns` in `nozdormu-dns` E2E ACME `DNS-01` tests)
+/// may transitively pull `hickory-*` for test harness resolution without violating production policy.
+const PROD_ONLY_BANNED_CRATES: &[&str] = &[
+    "hickory-net",
+    "hickory-proto",
+    "hickory-server",
+    "hickory-resolver",
+    "hickory-client",
+    "trust-dns-net",
+    "trust-dns-proto",
+    "trust-dns-server",
+    "trust-dns-resolver",
+    "trust-dns-client",
+];
+
+#[derive(Debug, Deserialize)]
+struct CargoMetadata {
+    packages: Vec<MetadataPackage>,
+    workspace_members: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MetadataPackage {
+    id: String,
+    name: String,
+    version: String,
+    edition: String,
+    rust_version: Option<String>,
+    license: Option<String>,
+    publish: Option<Vec<String>>,
+    manifest_path: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+struct DenyConfig {
+    licenses: DenyLicenses,
+    bans: DenyBans,
+}
+
+#[derive(Debug, Deserialize)]
+struct DenyLicenses {
+    allow: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DenyBans {
+    deny: Vec<DenyBanEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DenyBanEntry {
+    #[serde(rename = "crate")]
+    crate_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RootManifest {
+    workspace: Option<WorkspaceSection>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkspaceSection {
+    lints: Option<LintsTable>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MemberManifest {
+    lints: Option<MemberLints>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MemberLints {
+    workspace: Option<bool>,
+    rust: Option<HashMap<String, toml::Value>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LintsTable {
+    rust: Option<HashMap<String, toml::Value>>,
+}
+
+/// Runs `cargo metadata --format-version 1 --all-features --filter-platform <host_triple>` and
+/// verifies all workspace & target dependency policies.
+pub(crate) fn verify_workspace_and_deps() -> Result<(), TaskError> {
+    let host_triple = detect_host_triple()?;
+    report(format_args!(
+        "policy: checking target platform `{host_triple}`"
+    ));
+
+    let deny_cfg = load_deny_config(&workspace_root().join("deny.toml"))?;
+    let root_forbids_unsafe = check_root_unsafe_forbid(&workspace_root().join("Cargo.toml"))?;
+
+    let metadata_json = Step::cargo([
+        "metadata",
+        "--format-version",
+        "1",
+        "--all-features",
+        "--filter-platform",
+        &host_triple,
+    ])
+    .output_stdout()?;
+
+    let metadata: CargoMetadata =
+        serde_json::from_str(&metadata_json).map_err(|source| TaskError::Json {
+            context: "cargo metadata",
+            source,
+        })?;
+
+    let mut violations = Vec::new();
+    if !root_forbids_unsafe {
+        violations.push(
+            "root Cargo.toml must set `[workspace.lints.rust] unsafe_code = \"forbid\"`".to_owned(),
+        );
+    }
+
+    let packages_by_id: HashMap<&str, &MetadataPackage> = metadata
+        .packages
+        .iter()
+        .map(|pkg| (pkg.id.as_str(), pkg))
+        .collect();
+    let packages_by_name_ver: HashMap<(&str, &str), &MetadataPackage> = metadata
+        .packages
+        .iter()
+        .map(|pkg| ((pkg.name.as_str(), pkg.version.as_str()), pkg))
+        .collect();
+    let workspace_set: HashSet<&str> = metadata
+        .workspace_members
+        .iter()
+        .map(String::as_str)
+        .collect();
+
+    for member_id in &metadata.workspace_members {
+        let Some(pkg) = packages_by_id.get(member_id.as_str()) else {
+            violations.push(format!(
+                "workspace member `{member_id}` missing from cargo metadata packages"
+            ));
+            continue;
+        };
+        check_workspace_member(pkg, root_forbids_unsafe, &mut violations)?;
+    }
+
+    let allowed_licenses: HashSet<String> = deny_cfg.licenses.allow.into_iter().collect();
+    let (always_banned_crates, prod_banned_crates) = partition_banned_crates(&deny_cfg.bans.deny);
+
+    // 1. Strictly verify production dependency edges (`normal` + `build`, excluding `[dev-dependencies]`)
+    //    contain zero third-party DNS crates (`hickory-*`, `trust-dns-*`), GeoIP C crates, or disallowed crypto.
+    let prod_pkg_keys = collect_tree_packages(&host_triple, "normal,build")?;
+    if prod_pkg_keys.is_empty() {
+        violations
+            .push("cargo tree (normal,build) returned zero active production packages".to_owned());
+    }
+    for (name, version) in &prod_pkg_keys {
+        match packages_by_name_ver.get(&(name.as_str(), version.as_str())) {
+            Some(pkg) => check_production_package(pkg, &prod_banned_crates, &mut violations),
+            None => violations.push(format!(
+                "production package `{name}` v{version} missing from cargo metadata packages"
+            )),
+        }
+    }
+
+    // 2. Verify all active edges (including `dev`) against SPDX license allowlist, C crypto/MMDB bans,
+    //    and `-sys` crate allowlist.
+    let active_pkg_keys = collect_tree_packages(&host_triple, "normal,build,dev")?;
+    if active_pkg_keys.is_empty() {
+        violations.push("cargo tree returned zero active target packages".to_owned());
+    }
+    for (name, version) in &active_pkg_keys {
+        match packages_by_name_ver.get(&(name.as_str(), version.as_str())) {
+            Some(pkg) => check_active_package(
+                pkg,
+                workspace_set.contains(pkg.id.as_str()),
+                &always_banned_crates,
+                &allowed_licenses,
+                &mut violations,
+            ),
+            None => violations.push(format!(
+                "activated package `{name}` v{version} missing from cargo metadata packages"
+            )),
+        }
+    }
+
+    if violations.is_empty() {
+        report(format_args!(
+            "policy: verified {} workspace crate(s), {} production package(s), and {} active target package(s) (including dev)",
+            metadata.workspace_members.len(),
+            prod_pkg_keys.len(),
+            active_pkg_keys.len()
+        ));
+        Ok(())
+    } else {
+        Err(TaskError::PolicyViolation(violations))
+    }
+}
+
+fn partition_banned_crates(deny_entries: &[DenyBanEntry]) -> (HashSet<String>, HashSet<String>) {
+    let prod_only_set: HashSet<&str> = PROD_ONLY_BANNED_CRATES.iter().copied().collect();
+    let mut always_banned: HashSet<String> = ALWAYS_BANNED_CRATES
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    let mut prod_banned = always_banned.clone();
+    for &crate_name in PROD_ONLY_BANNED_CRATES {
+        prod_banned.insert(crate_name.to_owned());
+    }
+    for entry in deny_entries {
+        prod_banned.insert(entry.crate_name.clone());
+        if !prod_only_set.contains(entry.crate_name.as_str()) {
+            always_banned.insert(entry.crate_name.clone());
+        }
+    }
+    (always_banned, prod_banned)
+}
+
+fn collect_tree_packages(
+    host_triple: &str,
+    edges: &str,
+) -> Result<BTreeSet<(String, String)>, TaskError> {
+    let tree_out = Step::cargo([
+        "tree",
+        "--all-features",
+        "--target",
+        host_triple,
+        "--edges",
+        edges,
+        "--prefix",
+        "none",
+        "--format",
+        "{p}",
+    ])
+    .output_stdout()?;
+    Ok(parse_cargo_tree_packages(&tree_out))
+}
+
+/// Parses `(name, version)` pairs from `cargo tree --prefix none --format {p}` output.
+pub(crate) fn parse_cargo_tree_packages(tree_output: &str) -> BTreeSet<(String, String)> {
+    let mut packages = BTreeSet::new();
+    for line in tree_output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        let Some(raw_ver) = parts.next() else {
+            continue;
+        };
+        let version = raw_ver.strip_prefix('v').unwrap_or(raw_ver);
+        packages.insert((name.to_owned(), version.to_owned()));
+    }
+    packages
+}
+
+fn detect_host_triple() -> Result<String, TaskError> {
+    let out = Step::new("rustc", ["-vV"]).output_stdout()?;
+    for line in out.lines() {
+        if let Some(rest) = line.strip_prefix("host:") {
+            let triple = rest.trim();
+            if !triple.is_empty() {
+                return Ok(triple.to_owned());
+            }
+        }
+    }
+    Err(TaskError::HostTriple(
+        "`host:` line not found in `rustc -vV`".to_owned(),
+    ))
+}
+
+fn load_deny_config(path: &Path) -> Result<DenyConfig, TaskError> {
+    let content = fs::read_to_string(path).map_err(|source| TaskError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    toml::from_str(&content).map_err(|source| TaskError::Toml {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn check_root_unsafe_forbid(path: &Path) -> Result<bool, TaskError> {
+    let content = fs::read_to_string(path).map_err(|source| TaskError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let manifest: RootManifest = toml::from_str(&content).map_err(|source| TaskError::Toml {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let forbids = manifest
+        .workspace
+        .and_then(|ws| ws.lints)
+        .and_then(|lints| lints.rust)
+        .is_some_and(|rust| is_unsafe_forbid(&rust));
+    Ok(forbids)
+}
+
+fn is_unsafe_forbid(rust_lints: &HashMap<String, toml::Value>) -> bool {
+    match rust_lints.get("unsafe_code") {
+        Some(toml::Value::String(s)) => s == "forbid",
+        Some(toml::Value::Table(tbl)) => {
+            tbl.get("level").and_then(toml::Value::as_str) == Some("forbid")
+        }
+        _ => false,
+    }
+}
+
+fn check_workspace_member(
+    pkg: &MetadataPackage,
+    root_forbids_unsafe: bool,
+    violations: &mut Vec<String>,
+) -> Result<(), TaskError> {
+    if pkg.publish.as_deref() != Some(&[]) {
+        violations.push(format!(
+            "workspace crate `{}` must set `publish = false`",
+            pkg.name
+        ));
+    }
+    if pkg.edition != "2024" {
+        violations.push(format!(
+            "workspace crate `{}` must use edition = \"2024\" (found `{}`)",
+            pkg.name, pkg.edition
+        ));
+    }
+    if pkg.rust_version.as_deref() != Some("1.99.0") {
+        violations.push(format!(
+            "workspace crate `{}` must set rust-version = \"1.99.0\" (found `{:?}`)",
+            pkg.name, pkg.rust_version
+        ));
+    }
+
+    let manifest_raw = fs::read_to_string(&pkg.manifest_path).map_err(|source| TaskError::Io {
+        path: pkg.manifest_path.clone(),
+        source,
+    })?;
+    let member_manifest: MemberManifest =
+        toml::from_str(&manifest_raw).map_err(|source| TaskError::Toml {
+            path: pkg.manifest_path.clone(),
+            source,
+        })?;
+    let inherits_root = member_manifest
+        .lints
+        .as_ref()
+        .and_then(|l| l.workspace)
+        .unwrap_or(false)
+        && root_forbids_unsafe;
+    let sets_forbid = member_manifest
+        .lints
+        .as_ref()
+        .and_then(|l| l.rust.as_ref())
+        .is_some_and(is_unsafe_forbid);
+
+    if !inherits_root && !sets_forbid {
+        violations.push(format!(
+            "workspace crate `{}` must inherit `[lints] workspace = true` or set `unsafe_code = \"forbid\"`",
+            pkg.name
+        ));
+    }
+    Ok(())
+}
+
+fn check_production_package(
+    pkg: &MetadataPackage,
+    prod_banned_crates: &HashSet<String>,
+    violations: &mut Vec<String>,
+) {
+    if prod_banned_crates.contains(&pkg.name) {
+        violations.push(format!(
+            "banned crate `{}` v{} found in production (normal+build) dependency graph",
+            pkg.name, pkg.version
+        ));
+    }
+    if (pkg.name.ends_with("-sys") || pkg.name.ends_with("_sys"))
+        && !ALLOWED_SYS_CRATES.contains(&pkg.name.as_str())
+    {
+        violations.push(format!(
+            "disallowed native `-sys` crate `{}` v{} found in production dependency graph",
+            pkg.name, pkg.version
+        ));
+    }
+    if pkg.name == "protoc" || pkg.name.starts_with("protoc-") {
+        violations.push(format!(
+            "disallowed protoc crate `{}` v{} found in production dependency graph",
+            pkg.name, pkg.version
+        ));
+    }
+}
+
+fn check_active_package(
+    pkg: &MetadataPackage,
+    is_workspace_member: bool,
+    banned_crates: &HashSet<String>,
+    allowed_licenses: &HashSet<String>,
+    violations: &mut Vec<String>,
+) {
+    if banned_crates.contains(&pkg.name) {
+        violations.push(format!(
+            "banned crate `{}` v{} found in active dependency graph",
+            pkg.name, pkg.version
+        ));
+    }
+    if (pkg.name.ends_with("-sys") || pkg.name.ends_with("_sys"))
+        && !ALLOWED_SYS_CRATES.contains(&pkg.name.as_str())
+    {
+        violations.push(format!(
+            "disallowed native `-sys` crate `{}` v{} found in active dependency graph",
+            pkg.name, pkg.version
+        ));
+    }
+    if pkg.name == "protoc" || pkg.name.starts_with("protoc-") {
+        violations.push(format!(
+            "disallowed protoc crate `{}` v{} found in active dependency graph",
+            pkg.name, pkg.version
+        ));
+    }
+
+    if !is_workspace_member {
+        match pkg.license.as_deref() {
+            Some(expr) if is_spdx_allowed(expr, allowed_licenses) => {}
+            Some(expr) => {
+                violations.push(format!(
+                    "crate `{}` v{} has disallowed license expression `{expr}`",
+                    pkg.name, pkg.version
+                ));
+            }
+            None => {
+                violations.push(format!(
+                    "crate `{}` v{} has no SPDX license metadata",
+                    pkg.name, pkg.version
+                ));
+            }
+        }
+    }
+}
+
+/// Evaluates an SPDX license expression (`OR`, `AND`, `/`, parentheses, `WITH`) against `allowed`.
+pub(crate) fn is_spdx_allowed(expr: &str, allowed: &HashSet<String>) -> bool {
+    let tokens = tokenize_spdx(expr);
+    if tokens.is_empty() {
+        return false;
+    }
+    let mut pos = 0usize;
+    let ok = parse_or(&tokens, &mut pos, allowed);
+    ok && pos == tokens.len()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SpdxTok {
+    LParen,
+    RParen,
+    Or,
+    And,
+    Atom(String),
+}
+
+fn tokenize_spdx(expr: &str) -> Vec<SpdxTok> {
+    let mut raw = Vec::new();
+    let mut cur = String::new();
+    for ch in expr.chars() {
+        match ch {
+            '(' | ')' | '/' => {
+                if !cur.is_empty() {
+                    raw.push(std::mem::take(&mut cur));
+                }
+                raw.push(ch.to_string());
+            }
+            c if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    raw.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        raw.push(cur);
+    }
+
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    while idx < raw.len() {
+        match raw[idx].as_str() {
+            "(" => out.push(SpdxTok::LParen),
+            ")" => out.push(SpdxTok::RParen),
+            "/" | "OR" => out.push(SpdxTok::Or),
+            "AND" => out.push(SpdxTok::And),
+            atom => {
+                if idx + 2 < raw.len() && raw[idx + 1] == "WITH" {
+                    out.push(SpdxTok::Atom(format!("{atom} WITH {}", raw[idx + 2])));
+                    idx += 2;
+                } else {
+                    out.push(SpdxTok::Atom(atom.to_owned()));
+                }
+            }
+        }
+        idx += 1;
+    }
+    out
+}
+
+fn parse_or(tokens: &[SpdxTok], pos: &mut usize, allowed: &HashSet<String>) -> bool {
+    let mut result = parse_and(tokens, pos, allowed);
+    while *pos < tokens.len() && tokens[*pos] == SpdxTok::Or {
+        *pos += 1;
+        let rhs = parse_and(tokens, pos, allowed);
+        result = result || rhs;
+    }
+    result
+}
+
+fn parse_and(tokens: &[SpdxTok], pos: &mut usize, allowed: &HashSet<String>) -> bool {
+    let mut result = parse_atom(tokens, pos, allowed);
+    while *pos < tokens.len() && tokens[*pos] == SpdxTok::And {
+        *pos += 1;
+        let rhs = parse_atom(tokens, pos, allowed);
+        result = result && rhs;
+    }
+    result
+}
+
+fn parse_atom(tokens: &[SpdxTok], pos: &mut usize, allowed: &HashSet<String>) -> bool {
+    if *pos >= tokens.len() {
+        return false;
+    }
+    match &tokens[*pos] {
+        SpdxTok::LParen => {
+            *pos += 1;
+            let inner = parse_or(tokens, pos, allowed);
+            if *pos < tokens.len() && tokens[*pos] == SpdxTok::RParen {
+                *pos += 1;
+                inner
+            } else {
+                false
+            }
+        }
+        SpdxTok::Atom(id) => {
+            *pos += 1;
+            allowed.contains(id)
+        }
+        SpdxTok::RParen | SpdxTok::Or | SpdxTok::And => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeSet, HashSet};
+    use std::path::PathBuf;
+
+    use super::{
+        ALWAYS_BANNED_CRATES, MetadataPackage, PROD_ONLY_BANNED_CRATES, check_active_package,
+        check_production_package, is_spdx_allowed, parse_cargo_tree_packages,
+    };
+
+    fn allowed() -> HashSet<String> {
+        [
+            "MIT",
+            "Apache-2.0",
+            "Apache-2.0 WITH LLVM-exception",
+            "BSD-3-Clause",
+            "Unicode-3.0",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    }
+
+    #[test]
+    fn spdx_expressions_evaluate_correctly() {
+        let set = allowed();
+        assert!(is_spdx_allowed("MIT", &set));
+        assert!(is_spdx_allowed("MIT OR Apache-2.0", &set));
+        assert!(is_spdx_allowed("MIT OR GPL-3.0-only", &set));
+        assert!(is_spdx_allowed("MIT/Apache-2.0", &set));
+        assert!(is_spdx_allowed("(MIT OR Apache-2.0) AND Unicode-3.0", &set));
+        assert!(is_spdx_allowed("Apache-2.0 WITH LLVM-exception", &set));
+        assert!(!is_spdx_allowed("GPL-3.0-only", &set));
+        assert!(!is_spdx_allowed("MIT AND GPL-3.0-only", &set));
+        assert!(!is_spdx_allowed("", &set));
+    }
+
+    #[test]
+    fn parses_cargo_tree_package_lines() {
+        let sample = "\nnozdormu-dns-wire v0.1.0 (/tmp/ws/crates/nozdormu-dns-wire)\naws-lc-rs v1.20.0\naws-lc-sys v0.48.0 (*)\nzeroize_derive v1.5.0 (proc-macro)\nzeroize_derive v1.5.0 (proc-macro) (*)\n";
+        let parsed = parse_cargo_tree_packages(sample);
+        let expected = BTreeSet::from([
+            ("aws-lc-rs".to_owned(), "1.20.0".to_owned()),
+            ("aws-lc-sys".to_owned(), "0.48.0".to_owned()),
+            ("nozdormu-dns-wire".to_owned(), "0.1.0".to_owned()),
+            ("zeroize_derive".to_owned(), "1.5.0".to_owned()),
+        ]);
+        assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn rejects_banned_geoip_dns_and_disallowed_sys_packages() {
+        let always_banned: HashSet<String> = ALWAYS_BANNED_CRATES
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let mut prod_banned = always_banned.clone();
+        for &name in PROD_ONLY_BANNED_CRATES {
+            prod_banned.insert(name.to_owned());
+        }
+        let licenses = allowed();
+        let make_pkg = |name: &str| MetadataPackage {
+            id: format!("{name}@1.0.0"),
+            name: name.to_owned(),
+            version: "1.0.0".to_owned(),
+            edition: "2024".to_owned(),
+            rust_version: Some("1.99.0".to_owned()),
+            license: Some("MIT".to_owned()),
+            publish: None,
+            manifest_path: PathBuf::from("Cargo.toml"),
+        };
+
+        // 1. Always-banned crates must be rejected even on dev-inclusive active graph.
+        let mut all_edge_violations = Vec::new();
+        for forbidden in [
+            "ring",
+            "openssl",
+            "pq-sys",
+            "sqlite3-sys",
+            "libmaxminddb",
+            "maxminddb",
+            "libz-sys",
+        ] {
+            check_active_package(
+                &make_pkg(forbidden),
+                false,
+                &always_banned,
+                &licenses,
+                &mut all_edge_violations,
+            );
+            assert!(
+                all_edge_violations.iter().any(|v| v.contains(forbidden)),
+                "expected all-edge violation for {forbidden}"
+            );
+        }
+
+        // 2. Third-party DNS crates (`hickory-*`, `trust-dns-*`) are allowed on pure dev edges
+        //    (e.g. `lers-dns` in E2E tests) while `aws-lc-sys` is allowed everywhere.
+        let mut dev_only_violations = Vec::new();
+        for allowed_in_dev in [
+            "hickory-proto",
+            "hickory-resolver",
+            "trust-dns-proto",
+            "aws-lc-sys",
+        ] {
+            check_active_package(
+                &make_pkg(allowed_in_dev),
+                false,
+                &always_banned,
+                &licenses,
+                &mut dev_only_violations,
+            );
+        }
+        assert!(
+            dev_only_violations.is_empty(),
+            "unexpected dev-edge violations: {dev_only_violations:?}"
+        );
+
+        // 3. Production (`normal + build`) check must reject all third-party DNS crates & C crates,
+        //    while still allowing `aws-lc-sys` and `linux-raw-sys`.
+        let mut prod_violations = Vec::new();
+        for prod_forbidden in [
+            "hickory-proto",
+            "hickory-server",
+            "hickory-resolver",
+            "hickory-client",
+            "trust-dns-proto",
+            "trust-dns-server",
+            "libmaxminddb",
+            "maxminddb",
+            "ring",
+            "libz-sys",
+        ] {
+            check_production_package(
+                &make_pkg(prod_forbidden),
+                &prod_banned,
+                &mut prod_violations,
+            );
+            assert!(
+                prod_violations.iter().any(|v| v.contains(prod_forbidden)),
+                "expected production violation for {prod_forbidden}"
+            );
+        }
+        check_production_package(&make_pkg("aws-lc-sys"), &prod_banned, &mut prod_violations);
+        check_production_package(
+            &make_pkg("linux-raw-sys"),
+            &prod_banned,
+            &mut prod_violations,
+        );
+        assert!(!prod_violations.iter().any(|v| v.contains("aws-lc-sys")));
+        assert!(!prod_violations.iter().any(|v| v.contains("linux-raw-sys")));
+    }
+}

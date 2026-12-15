@@ -1,0 +1,88 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/xtask",
+    "crates/nozdormu-dns-wire",
+    "crates/nozdormu-dns-geo",
+    "crates/nozdormu-dns-dnssec",
+    "crates/nozdormu-dns-gslb",
+    "crates/nozdormu-dns-server",
+    "crates/nozdormu-dns-agent",
+    "crates/nozdormu-dns",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.0"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+# Shared protocol crate (unidirectional dependency on nozdormu-ctrl/crates/nozdormu-proto only)
+nozdormu-proto = { path = "../nozdormu-ctrl/crates/nozdormu-proto" }
+
+# Workspace crates
+nozdormu-dns-wire = { path = "crates/nozdormu-dns-wire" }
+nozdormu-dns-geo = { path = "crates/nozdormu-dns-geo" }
+nozdormu-dns-dnssec = { path = "crates/nozdormu-dns-dnssec" }
+nozdormu-dns-gslb = { path = "crates/nozdormu-dns-gslb" }
+nozdormu-dns-server = { path = "crates/nozdormu-dns-server" }
+nozdormu-dns-agent = { path = "crates/nozdormu-dns-agent" }
+
+# Cryptography & TLS (aws-lc-rs is the sole backend; versions locked to nozdormu-ctrl)
+aws-lc-rs = "1.19"
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem", "zeroize", "x509-parser"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-pki-types = { version = "1.16", features = ["std"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls12"] }
+webpki-roots = "1.0"
+x509-parser = "0.18.1"
+zeroize = { version = "1.9", features = ["derive"] }
+
+# Networking, HTTP, concurrency & async runtime
+arc-swap = "1.9"
+base64 = "0.22"
+bytes = "1.12"
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc", "std"] }
+http = "1.4"
+http-body-util = "0.1.5"
+hyper = { version = "1.13", default-features = false, features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["http1", "http2", "server", "server-auto", "server-graceful", "tokio"] }
+parking_lot = "0.12"
+rustc-hash = "2.1"
+socket2 = { version = "0.6", features = ["all"] }
+tokio = { version = "1.54", default-features = false, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+
+# Serialization, CLI, errors & logging
+clap = { version = "4.6", features = ["derive"] }
+postcard = { version = "1.1", features = ["use-std"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+toml = "1.2"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["ansi", "fmt", "std"] }
+
+# Testing
+tempfile = "3.27"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "warn"
+missing_docs = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

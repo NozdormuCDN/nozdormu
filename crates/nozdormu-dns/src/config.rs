@@ -1,0 +1,1304 @@
+//! Explicit `TOML` configuration schema and validation for `nozdormu-dns` (zero implicit
+//! environment variable reads).
+
+use std::fs;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use nozdormu_dns_agent::DnsAgentConfig;
+use nozdormu_dns_dnssec::{
+    DNSKEY_FLAGS_KSK, DNSKEY_FLAGS_ZSK, DNSSEC_ALG_ECDSAP256SHA256, DnssecKeyPair, compute_key_tag,
+    dnskey_wire_rdata,
+};
+use nozdormu_dns_gslb::ActiveVipProberConfig;
+use nozdormu_dns_server::{DnsServerConfig, RrlConfig, TlsIdentityConfig, TlsKeySource};
+use nozdormu_proto::{
+    DnsClusterSnapshot, DnsRecordConfig, DnsRecordData, DnsRecordId, DnsZoneConfig, DnsZoneId,
+    EdgeDnssecKeyMaterial, GeoOverrideRule, GslbEndpoint, GslbPoolConfig, GslbPoolId,
+    HealthCheckConfig, NodeId, Revision, SecretBytes, SecretText, TenantId,
+};
+use rustls::pki_types::PrivateKeyDer;
+use rustls::pki_types::pem::PemObject as _;
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::error::DnsError;
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_drain_timeout_secs() -> u64 {
+    5
+}
+
+const fn default_udp_workers() -> usize {
+    1
+}
+
+const fn default_idle_timeout_secs() -> u64 {
+    10
+}
+
+const fn default_max_connections() -> usize {
+    4096
+}
+
+const fn default_doh_max_body_bytes() -> usize {
+    65_536
+}
+
+const fn default_rrl_responses_per_sec() -> u32 {
+    100
+}
+
+const fn default_rrl_burst() -> u32 {
+    200
+}
+
+const fn default_rrl_slip_ratio() -> u32 {
+    2
+}
+
+const fn default_rrl_ipv4_prefix() -> u8 {
+    24
+}
+
+const fn default_rrl_ipv6_prefix() -> u8 {
+    56
+}
+
+const fn default_rrl_max_entries() -> usize {
+    4096
+}
+
+const fn default_soa_serial() -> u32 {
+    1
+}
+
+const fn default_soa_refresh_secs() -> u32 {
+    3600
+}
+
+const fn default_soa_retry_secs() -> u32 {
+    600
+}
+
+const fn default_soa_expire_secs() -> u32 {
+    86_400
+}
+
+const fn default_soa_min_ttl_secs() -> u32 {
+    60
+}
+
+const fn default_record_ttl() -> u32 {
+    60
+}
+
+const fn default_weight() -> u32 {
+    100
+}
+
+const fn default_gslb_max_answers() -> usize {
+    2
+}
+
+const fn default_gslb_ttl_secs() -> u32 {
+    30
+}
+
+const fn default_gslb_overload_bps() -> u32 {
+    9000
+}
+
+const fn default_gslb_error_5xx_bps() -> u32 {
+    1000
+}
+
+const fn default_hc_interval_secs() -> u64 {
+    10
+}
+
+const fn default_hc_timeout_secs() -> u64 {
+    3
+}
+
+const fn default_hc_unhealthy() -> u32 {
+    3
+}
+
+const fn default_hc_healthy() -> u32 {
+    2
+}
+
+const fn default_heartbeat_interval_ms() -> u64 {
+    10_000
+}
+
+const fn default_reconnect_base_delay_ms() -> u64 {
+    500
+}
+
+const fn default_reconnect_max_delay_ms() -> u64 {
+    30_000
+}
+
+fn default_log_level() -> String {
+    "info".to_owned()
+}
+
+fn default_tenant_id() -> String {
+    "standalone".to_owned()
+}
+
+fn default_hc_path() -> String {
+    "/healthz".to_owned()
+}
+
+fn default_https_target() -> String {
+    ".".to_owned()
+}
+
+/// Execution mode for the `nozdormu-dns` daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DnsMode {
+    /// Self-contained authoritative `DNS` node driven by local `TOML` zones, `GSLB` pools,
+    /// `DNSSEC` `PKCS#8` keys, and `MMDB` / override rules.
+    #[default]
+    Standalone,
+    /// Control-plane-connected cluster node syncing via `nozdormu-dns-agent` with `NOZDNSS1`
+    /// offline autonomous snapshot recovery.
+    Cluster,
+}
+
+/// Top-level `TOML` configuration for `nozdormu-dns`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DnsConfig {
+    /// Operating mode (`standalone` or `cluster`).
+    #[serde(default)]
+    pub mode: DnsMode,
+    /// Tokio worker thread count (`None` defaults to host available parallelism).
+    #[serde(default)]
+    pub workers: Option<usize>,
+    /// Graceful drain timeout in seconds after shutdown signal.
+    #[serde(default = "default_drain_timeout_secs")]
+    pub drain_timeout_secs: u64,
+    /// Tracing log filter level (`info`, `debug`, `warn`, `error`).
+    #[serde(default = "default_log_level")]
+    pub log_level: String,
+    /// Multi-protocol network listeners (`UDP`, `TCP`, `DoT`, `DoH`, `Admin`).
+    #[serde(default)]
+    pub listeners: DnsListenersConfig,
+    /// Server `TLS` configuration for `DoT` and `DoH`.
+    #[serde(default)]
+    pub tls: DnsTlsConfig,
+    /// `UDP` Response Rate Limiting (`RRL`) settings.
+    #[serde(default)]
+    pub rrl: DnsRrlConfig,
+    /// Connection concurrency and idle timeout limits.
+    #[serde(default)]
+    pub limits: DnsLimitsConfig,
+    /// `GeoIP` `.mmdb` database and custom `CIDR`/`ASN` overrides.
+    #[serde(default)]
+    pub geo: DnsGeoConfig,
+    /// Active `VIP` prober settings.
+    #[serde(default)]
+    pub prober: DnsProberConfig,
+    /// Cluster control-plane synchronization settings (`[cluster]`, required in `cluster` mode).
+    #[serde(default)]
+    pub cluster: Option<DnsClusterConfig>,
+    /// Standalone authoritative zones (`[[zones]]`).
+    #[serde(default)]
+    pub zones: Vec<StandaloneZoneConfig>,
+    /// Standalone `GSLB` routing pools (`[[gslb_pools]]`).
+    #[serde(default)]
+    pub gslb_pools: Vec<StandaloneGslbPoolConfig>,
+}
+
+impl Default for DnsConfig {
+    fn default() -> Self {
+        Self {
+            mode: DnsMode::Standalone,
+            workers: None,
+            drain_timeout_secs: default_drain_timeout_secs(),
+            log_level: default_log_level(),
+            listeners: DnsListenersConfig::default(),
+            tls: DnsTlsConfig::default(),
+            rrl: DnsRrlConfig::default(),
+            limits: DnsLimitsConfig::default(),
+            geo: DnsGeoConfig::default(),
+            prober: DnsProberConfig::default(),
+            cluster: None,
+            zones: Vec::new(),
+            gslb_pools: Vec::new(),
+        }
+    }
+}
+
+/// Network listener bind addresses for `nozdormu-dns`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsListenersConfig {
+    /// `UDP` listener socket addresses (e.g. `["0.0.0.0:53"]`).
+    #[serde(default)]
+    pub udp: Vec<SocketAddr>,
+    /// Number of `SO_REUSEPORT` `UDP` worker tasks per configured address.
+    #[serde(default = "default_udp_workers")]
+    pub udp_workers: usize,
+    /// `TCP` listener socket addresses (e.g. `["0.0.0.0:53"]`).
+    #[serde(default)]
+    pub tcp: Vec<SocketAddr>,
+    /// `DoT` (`TLS`) listener socket addresses (e.g. `["0.0.0.0:853"]`).
+    #[serde(default)]
+    pub dot: Vec<SocketAddr>,
+    /// `DoH` (`HTTPS` `/dns-query`) listener socket addresses (e.g. `["0.0.0.0:443"]`).
+    #[serde(default)]
+    pub doh: Vec<SocketAddr>,
+    /// Optional plaintext `HTTP` admin listener (`/metrics` and `/healthz`).
+    #[serde(default)]
+    pub admin: Option<SocketAddr>,
+}
+
+impl Default for DnsListenersConfig {
+    fn default() -> Self {
+        Self {
+            udp: Vec::new(),
+            udp_workers: default_udp_workers(),
+            tcp: Vec::new(),
+            dot: Vec::new(),
+            doh: Vec::new(),
+            admin: None,
+        }
+    }
+}
+
+/// Server `TLS` configuration for `DoT` and `DoH`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DnsTlsConfig {
+    /// When `true`, restrict `DoT` and `DoH` `TLS 1.3` key exchange strictly to `ML-KEM` groups.
+    #[serde(default)]
+    pub pqc_strict: bool,
+    /// Configured `TLS` server identities (certificate chains + private keys).
+    #[serde(default)]
+    pub identities: Vec<DnsTlsIdentityEntry>,
+}
+
+/// Single `TLS` identity entry for `DoT` / `DoH` listeners.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DnsTlsIdentityEntry {
+    /// Path to `PEM` certificate chain file.
+    #[serde(default)]
+    pub cert_path: Option<PathBuf>,
+    /// Path to `PEM` private key file.
+    #[serde(default)]
+    pub key_path: Option<PathBuf>,
+    /// Inline `PEM` certificate chain.
+    #[serde(default)]
+    pub cert_pem: Option<String>,
+    /// Inline `PEM` private key.
+    #[serde(default)]
+    pub key_pem: Option<String>,
+    /// Optional `SNI` hostnames, wildcards, or `IP` addresses covered by this identity.
+    #[serde(default)]
+    pub subjects: Vec<String>,
+    /// Whether this identity populates the fallback slot when `SNI` does not match.
+    #[serde(default = "default_true")]
+    pub is_fallback: bool,
+}
+
+impl DnsTlsIdentityEntry {
+    /// Converts this config entry into a [`TlsIdentityConfig`], validating its fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DnsError::Config`] if the cert/key source is missing or mixed inconsistently.
+    pub fn to_tls_identity(&self) -> Result<TlsIdentityConfig, DnsError> {
+        let source = match (
+            &self.cert_path,
+            &self.key_path,
+            &self.cert_pem,
+            &self.key_pem,
+        ) {
+            (Some(cert_path), Some(key_path), None, None) => {
+                if !cert_path.is_file() {
+                    return Err(DnsError::Config(format!(
+                        "TLS cert_path `{}` does not exist",
+                        cert_path.display()
+                    )));
+                }
+                if !key_path.is_file() {
+                    return Err(DnsError::Config(format!(
+                        "TLS key_path `{}` does not exist",
+                        key_path.display()
+                    )));
+                }
+                TlsKeySource::Files {
+                    cert_path: cert_path.clone(),
+                    key_path: key_path.clone(),
+                }
+            }
+            (None, None, Some(cert_pem), Some(key_pem)) => TlsKeySource::Pem {
+                cert_chain_pem: cert_pem.clone(),
+                key_pem: SecretText::new(key_pem.as_str()),
+            },
+            _ => {
+                return Err(DnsError::Config(
+                    "each tls.identities entry must set either (cert_path, key_path) or (cert_pem, key_pem)"
+                        .to_owned(),
+                ));
+            }
+        };
+
+        Ok(TlsIdentityConfig {
+            source,
+            subjects: self.subjects.clone(),
+            is_fallback: self.is_fallback,
+        })
+    }
+}
+
+/// `UDP` Response Rate Limiting (`RRL`) settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsRrlConfig {
+    /// Enables or disables `RRL` on `UDP` responses.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Steady-state token refill rate per second per bucket.
+    #[serde(default = "default_rrl_responses_per_sec")]
+    pub responses_per_sec: u32,
+    /// Maximum token bucket burst capacity.
+    #[serde(default = "default_rrl_burst")]
+    pub burst: u32,
+    /// Slip ratio `N` (`1` out of `N` over-limit responses gets `TC=1` Slip; `0` drops all).
+    #[serde(default = "default_rrl_slip_ratio")]
+    pub slip_ratio: u32,
+    /// `IPv4` subnet prefix length for `RRL` bucketing.
+    #[serde(default = "default_rrl_ipv4_prefix")]
+    pub ipv4_prefix_len: u8,
+    /// `IPv6` subnet prefix length for `RRL` bucketing.
+    #[serde(default = "default_rrl_ipv6_prefix")]
+    pub ipv6_prefix_len: u8,
+    /// Maximum tracked buckets per shard before eviction.
+    #[serde(default = "default_rrl_max_entries")]
+    pub max_entries_per_shard: usize,
+}
+
+impl Default for DnsRrlConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            responses_per_sec: default_rrl_responses_per_sec(),
+            burst: default_rrl_burst(),
+            slip_ratio: default_rrl_slip_ratio(),
+            ipv4_prefix_len: default_rrl_ipv4_prefix(),
+            ipv6_prefix_len: default_rrl_ipv6_prefix(),
+            max_entries_per_shard: default_rrl_max_entries(),
+        }
+    }
+}
+
+impl From<DnsRrlConfig> for RrlConfig {
+    fn from(c: DnsRrlConfig) -> Self {
+        Self {
+            enabled: c.enabled,
+            responses_per_sec: c.responses_per_sec,
+            burst: c.burst,
+            slip_ratio: c.slip_ratio,
+            ipv4_prefix_len: c.ipv4_prefix_len,
+            ipv6_prefix_len: c.ipv6_prefix_len,
+            max_entries_per_shard: c.max_entries_per_shard,
+        }
+    }
+}
+
+/// Connection concurrency and idle timeout limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsLimitsConfig {
+    /// Idle read timeout in seconds for `TCP` connections.
+    #[serde(default = "default_idle_timeout_secs")]
+    pub tcp_idle_timeout_secs: u64,
+    /// Idle read timeout in seconds for `DoT` / `DoH` connections.
+    #[serde(default = "default_idle_timeout_secs")]
+    pub dot_idle_timeout_secs: u64,
+    /// Maximum concurrent `TCP` connections.
+    #[serde(default = "default_max_connections")]
+    pub max_tcp_connections: usize,
+    /// Maximum concurrent `DoT` connections.
+    #[serde(default = "default_max_connections")]
+    pub max_dot_connections: usize,
+    /// Maximum concurrent `DoH` connections.
+    #[serde(default = "default_max_connections")]
+    pub max_doh_connections: usize,
+    /// Maximum `DoH` body/query payload size in bytes (`1..=65536`).
+    #[serde(default = "default_doh_max_body_bytes")]
+    pub doh_max_body_bytes: usize,
+}
+
+impl Default for DnsLimitsConfig {
+    fn default() -> Self {
+        Self {
+            tcp_idle_timeout_secs: default_idle_timeout_secs(),
+            dot_idle_timeout_secs: default_idle_timeout_secs(),
+            max_tcp_connections: default_max_connections(),
+            max_dot_connections: default_max_connections(),
+            max_doh_connections: default_max_connections(),
+            doh_max_body_bytes: default_doh_max_body_bytes(),
+        }
+    }
+}
+
+/// `GeoIP` database and custom `CIDR`/`ASN` override configuration (`[geo]`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct DnsGeoConfig {
+    /// Optional path to a MaxMind `.mmdb` v2 database file.
+    #[serde(default)]
+    pub mmdb_path: Option<PathBuf>,
+    /// Standalone custom `CIDR` / `ASN` geo-routing overrides (`[[geo.overrides]]`).
+    #[serde(default)]
+    pub overrides: Vec<StandaloneGeoOverride>,
+}
+
+/// Custom `CIDR` / `ASN` override rule in standalone `TOML`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StandaloneGeoOverride {
+    /// Unique override rule identifier.
+    pub id: String,
+    /// `IPv4` or `IPv6` `CIDR` prefix (e.g. `"203.0.113.0/24"` or `"2001:db8::/32"`).
+    pub cidr: String,
+    /// Optional ISO 3166-1 alpha-2 country code.
+    #[serde(default)]
+    pub country: Option<String>,
+    /// Optional region/province code.
+    #[serde(default)]
+    pub region: Option<String>,
+    /// Optional Autonomous System Number.
+    #[serde(default)]
+    pub asn: Option<u32>,
+    /// Optional `ISP` / view tag.
+    #[serde(default)]
+    pub isp_tag: Option<String>,
+    /// Optional latitude in degrees.
+    #[serde(default)]
+    pub lat: Option<f64>,
+    /// Optional longitude in degrees.
+    #[serde(default)]
+    pub lon: Option<f64>,
+    /// Optional latitude scaled by `1e7` degrees.
+    #[serde(default)]
+    pub lat_e7: Option<i32>,
+    /// Optional longitude scaled by `1e7` degrees.
+    #[serde(default)]
+    pub lon_e7: Option<i32>,
+}
+
+impl StandaloneGeoOverride {
+    /// Converts this standalone override into a protocol [`GeoOverrideRule`].
+    #[must_use]
+    pub fn to_proto(&self) -> GeoOverrideRule {
+        let (lat_from_deg, lon_from_deg) = match (self.lat, self.lon) {
+            (Some(lat), Some(lon)) => {
+                let (la, lo) = GslbEndpoint::from_degrees(lat, lon);
+                (Some(la), Some(lo))
+            }
+            (Some(lat), None) => {
+                let (la, _) = GslbEndpoint::from_degrees(lat, 0.0);
+                (Some(la), None)
+            }
+            (None, Some(lon)) => {
+                let (_, lo) = GslbEndpoint::from_degrees(0.0, lon);
+                (None, Some(lo))
+            }
+            (None, None) => (None, None),
+        };
+        GeoOverrideRule {
+            id: self.id.clone(),
+            cidr: self.cidr.clone(),
+            country: self.country.clone(),
+            region: self.region.clone(),
+            asn: self.asn,
+            isp_tag: self.isp_tag.clone(),
+            lat_e7: self.lat_e7.or(lat_from_deg),
+            lon_e7: self.lon_e7.or(lon_from_deg),
+        }
+    }
+}
+
+/// Background active `VIP` prober configuration (`[prober]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsProberConfig {
+    /// Enables the background [`ActiveVipProber`](nozdormu_dns_gslb::ActiveVipProber).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Optional probe interval override in milliseconds.
+    #[serde(default)]
+    pub interval_ms: Option<u64>,
+    /// Optional per-probe `TCP` timeout override in milliseconds.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+impl Default for DnsProberConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_ms: None,
+            timeout_ms: None,
+        }
+    }
+}
+
+impl DnsProberConfig {
+    /// Converts to [`ActiveVipProberConfig`].
+    #[must_use]
+    pub fn to_prober_config(&self) -> ActiveVipProberConfig {
+        ActiveVipProberConfig {
+            interval_override: self.interval_ms.map(Duration::from_millis),
+            timeout_override: self.timeout_ms.map(Duration::from_millis),
+        }
+    }
+}
+
+/// Cluster-mode control-plane connection and identity configuration (`[cluster]`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DnsClusterConfig {
+    /// Unique `DNS` node identifier matching the enrolled certificate `SAN`.
+    pub node_id: String,
+    /// Persistent state directory storing `cluster_ca.pem`, `node_cert.pem`, `node_key.pem`,
+    /// `dns_snapshot.key`, and `dns_snapshot.enc`.
+    pub state_dir: PathBuf,
+    /// Control-plane enrollment endpoint `URL` (e.g. `"https://127.0.0.1:9443"`).
+    pub enroll_url: String,
+    /// Control-plane `mTLS` `WatchHub` endpoint `URL` (e.g. `"https://127.0.0.1:9444"`).
+    pub watch_url: String,
+    /// Optional single-use join token for cold enrollment.
+    #[serde(default)]
+    pub join_token: Option<String>,
+    /// Optional path to a file containing the single-use join token.
+    #[serde(default)]
+    pub join_token_path: Option<PathBuf>,
+    /// Optional inline `PEM` `CA` bundle used to verify `enroll_url`.
+    #[serde(default)]
+    pub ctrl_ca_pem: Option<String>,
+    /// Optional file path to a `PEM` `CA` bundle used to verify `enroll_url`.
+    #[serde(default)]
+    pub ctrl_ca_path: Option<PathBuf>,
+    /// Optional explicit path for `NOZKEMK1` `dns_snapshot.key`.
+    #[serde(default)]
+    pub snapshot_key_path: Option<PathBuf>,
+    /// Periodic `Heartbeat` interval in milliseconds.
+    #[serde(default = "default_heartbeat_interval_ms")]
+    pub heartbeat_interval_ms: u64,
+    /// Initial exponential backoff delay in milliseconds when reconnecting to `WatchHub`.
+    #[serde(default = "default_reconnect_base_delay_ms")]
+    pub reconnect_base_delay_ms: u64,
+    /// Maximum exponential backoff delay in milliseconds when reconnecting to `WatchHub`.
+    #[serde(default = "default_reconnect_max_delay_ms")]
+    pub reconnect_max_delay_ms: u64,
+}
+
+impl DnsClusterConfig {
+    /// Validates cluster settings and converts to [`DnsAgentConfig`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DnsError::Config`] if required fields are empty.
+    pub fn to_agent_config(&self) -> Result<DnsAgentConfig, DnsError> {
+        if self.node_id.trim().is_empty() {
+            return Err(DnsError::Config(
+                "`cluster.node_id` must not be empty".to_owned(),
+            ));
+        }
+        if self.state_dir.as_os_str().is_empty() {
+            return Err(DnsError::Config(
+                "`cluster.state_dir` must not be empty".to_owned(),
+            ));
+        }
+        if self.enroll_url.trim().is_empty() {
+            return Err(DnsError::Config(
+                "`cluster.enroll_url` must not be empty".to_owned(),
+            ));
+        }
+        if self.watch_url.trim().is_empty() {
+            return Err(DnsError::Config(
+                "`cluster.watch_url` must not be empty".to_owned(),
+            ));
+        }
+
+        let mut agent = DnsAgentConfig::new(
+            NodeId::new(self.node_id.trim()),
+            self.state_dir.clone(),
+            self.enroll_url.trim(),
+            self.watch_url.trim(),
+        );
+        agent.join_token.clone_from(&self.join_token);
+        agent.join_token_path.clone_from(&self.join_token_path);
+        agent.ctrl_ca_pem.clone_from(&self.ctrl_ca_pem);
+        agent.ctrl_ca_path.clone_from(&self.ctrl_ca_path);
+        agent.snapshot_key_path.clone_from(&self.snapshot_key_path);
+        agent.heartbeat_interval = Duration::from_millis(self.heartbeat_interval_ms.max(100));
+        agent.reconnect_base_delay = Duration::from_millis(self.reconnect_base_delay_ms.max(50));
+        agent.reconnect_max_delay = Duration::from_millis(self.reconnect_max_delay_ms.max(100));
+        Ok(agent)
+    }
+}
+
+/// Standalone authoritative zone configuration (`[[zones]]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StandaloneZoneConfig {
+    /// Optional unique zone identifier (defaults to `origin`).
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Authoritative zone origin (e.g. `"example.com"`).
+    pub origin: String,
+    /// Primary authoritative nameserver hostname for `SOA` `MNAME`.
+    pub primary_ns: String,
+    /// Administrator mailbox in `DNS` `RNAME` format for `SOA`.
+    pub admin_mbox: String,
+    /// `SOA` serial number.
+    #[serde(default = "default_soa_serial")]
+    pub soa_serial: u32,
+    /// `SOA` refresh interval in seconds.
+    #[serde(default = "default_soa_refresh_secs")]
+    pub refresh_secs: u32,
+    /// `SOA` retry interval in seconds.
+    #[serde(default = "default_soa_retry_secs")]
+    pub retry_secs: u32,
+    /// `SOA` expire limit in seconds.
+    #[serde(default = "default_soa_expire_secs")]
+    pub expire_secs: u32,
+    /// `SOA` minimum / negative caching `TTL` in seconds.
+    #[serde(default = "default_soa_min_ttl_secs")]
+    pub minimum_ttl_secs: u32,
+    /// Authoritative apex `NS` hostnames.
+    #[serde(default)]
+    pub ns_records: Vec<String>,
+    /// Enables online `ECDSAP256SHA256` `DNSSEC` signing for this zone.
+    #[serde(default)]
+    pub dnssec_enabled: bool,
+    /// Path to `ECDSAP256SHA256` `KSK` `PKCS#8` private key file (`DER` or `PEM`).
+    #[serde(default)]
+    pub ksk_key_path: Option<PathBuf>,
+    /// Path to `ECDSAP256SHA256` `ZSK` `PKCS#8` private key file (`DER` or `PEM`).
+    #[serde(default)]
+    pub zsk_key_path: Option<PathBuf>,
+    /// Whether this zone is active.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Authoritative records belonging to this zone.
+    #[serde(default)]
+    pub records: Vec<StandaloneRecordConfig>,
+}
+
+/// Standalone authoritative resource record (`[[zones.records]]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StandaloneRecordConfig {
+    /// Optional record identifier (auto-assigned if omitted).
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Owner name (`"@"`, `"*"`, `"www"`, or `FQDN`).
+    pub name: String,
+    /// Record `TTL` in seconds.
+    #[serde(default = "default_record_ttl")]
+    pub ttl: u32,
+    /// Optional geo-view tag.
+    #[serde(default)]
+    pub geo_view: Option<String>,
+    /// Optional `ASN` filter list.
+    #[serde(default)]
+    pub asn_filter: Vec<u32>,
+    /// Whether this record is enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Typed record payload.
+    #[serde(flatten)]
+    pub data: StandaloneRecordData,
+}
+
+/// Typed standalone `DNS` record payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum StandaloneRecordData {
+    /// `IPv4` address (`A`).
+    #[serde(rename = "a", alias = "A")]
+    A {
+        /// `IPv4` address.
+        ip: Ipv4Addr,
+    },
+    /// `IPv6` address (`AAAA`).
+    #[serde(rename = "aaaa", alias = "AAAA")]
+    Aaaa {
+        /// `IPv6` address.
+        ip: Ipv6Addr,
+    },
+    /// Canonical name alias (`CNAME`).
+    #[serde(rename = "cname", alias = "CNAME")]
+    Cname {
+        /// Target domain name.
+        target: String,
+    },
+    /// Text strings (`TXT`).
+    #[serde(rename = "txt", alias = "TXT")]
+    Txt {
+        /// `TXT` character strings.
+        values: Vec<String>,
+    },
+    /// Nameserver delegation (`NS`).
+    #[serde(rename = "ns", alias = "NS")]
+    Ns {
+        /// Nameserver hostname.
+        target: String,
+    },
+    /// Mail exchange (`MX`).
+    #[serde(rename = "mx", alias = "MX")]
+    Mx {
+        /// Preference value.
+        preference: u16,
+        /// Mail exchanger hostname.
+        exchange: String,
+    },
+    /// Service locator (`SRV`).
+    #[serde(rename = "srv", alias = "SRV")]
+    Srv {
+        /// Priority value.
+        priority: u16,
+        /// Weight value.
+        weight: u16,
+        /// Port number.
+        port: u16,
+        /// Target hostname.
+        target: String,
+    },
+    /// Certification Authority Authorization (`CAA`).
+    #[serde(rename = "caa", alias = "CAA")]
+    Caa {
+        /// Flags byte.
+        flags: u8,
+        /// Property tag.
+        tag: String,
+        /// Property value.
+        value: String,
+    },
+    /// `HTTPS` service binding (`RFC 9460`).
+    #[serde(rename = "https", alias = "HTTPS")]
+    Https {
+        /// Priority (`0` alias mode, `>= 1` service mode).
+        priority: u16,
+        /// Target hostname (defaults to `"."`).
+        #[serde(default = "default_https_target")]
+        target: String,
+        /// Advertised `ALPN` protocol list.
+        #[serde(default)]
+        alpn: Vec<String>,
+        /// Optional alternative port.
+        #[serde(default)]
+        port: Option<u16>,
+        /// Optional `IPv4` address hints.
+        #[serde(default)]
+        ipv4_hints: Vec<Ipv4Addr>,
+        /// Optional `IPv6` address hints.
+        #[serde(default)]
+        ipv6_hints: Vec<Ipv6Addr>,
+    },
+    /// Zone-apex flattening `ALIAS` record.
+    #[serde(rename = "alias", alias = "ALIAS")]
+    Alias {
+        /// Optional static target name flattened in-engine.
+        #[serde(default)]
+        target_name: Option<String>,
+        /// Optional `GSLB` pool identifier flattened to `A`/`AAAA`/`HTTPS`.
+        #[serde(default)]
+        gslb_pool_id: Option<String>,
+    },
+    /// Dynamic `GSLB` pool record.
+    #[serde(rename = "gslb_pool", alias = "GSLB_POOL")]
+    GslbPool {
+        /// Target `GSLB` pool identifier.
+        pool_id: String,
+        /// Synthesize `HTTPS` (`Type 65`) records from pool `VIP`s.
+        #[serde(default = "default_true")]
+        synthesize_https: bool,
+        /// `ALPN` list included in synthesized `HTTPS` records.
+        #[serde(default)]
+        https_alpn: Vec<String>,
+        /// Optional port included in synthesized `HTTPS` records.
+        #[serde(default)]
+        https_port: Option<u16>,
+    },
+}
+
+impl From<&StandaloneRecordData> for DnsRecordData {
+    fn from(data: &StandaloneRecordData) -> Self {
+        match data {
+            StandaloneRecordData::A { ip } => Self::A(*ip),
+            StandaloneRecordData::Aaaa { ip } => Self::AAAA(*ip),
+            StandaloneRecordData::Cname { target } => Self::CNAME(target.clone()),
+            StandaloneRecordData::Txt { values } => Self::TXT(values.clone()),
+            StandaloneRecordData::Ns { target } => Self::NS(target.clone()),
+            StandaloneRecordData::Mx {
+                preference,
+                exchange,
+            } => Self::MX {
+                preference: *preference,
+                exchange: exchange.clone(),
+            },
+            StandaloneRecordData::Srv {
+                priority,
+                weight,
+                port,
+                target,
+            } => Self::SRV {
+                priority: *priority,
+                weight: *weight,
+                port: *port,
+                target: target.clone(),
+            },
+            StandaloneRecordData::Caa { flags, tag, value } => Self::CAA {
+                flags: *flags,
+                tag: tag.clone(),
+                value: value.clone(),
+            },
+            StandaloneRecordData::Https {
+                priority,
+                target,
+                alpn,
+                port,
+                ipv4_hints,
+                ipv6_hints,
+            } => Self::HTTPS {
+                priority: *priority,
+                target: target.clone(),
+                alpn: alpn.clone(),
+                port: *port,
+                ipv4_hints: ipv4_hints.clone(),
+                ipv6_hints: ipv6_hints.clone(),
+            },
+            StandaloneRecordData::Alias {
+                target_name,
+                gslb_pool_id,
+            } => Self::Alias {
+                target_name: target_name.clone(),
+                gslb_pool_id: gslb_pool_id.as_deref().map(GslbPoolId::new),
+            },
+            StandaloneRecordData::GslbPool {
+                pool_id,
+                synthesize_https,
+                https_alpn,
+                https_port,
+            } => Self::GslbPool {
+                pool_id: GslbPoolId::new(pool_id),
+                synthesize_https: *synthesize_https,
+                https_alpn: https_alpn.clone(),
+                https_port: *https_port,
+            },
+        }
+    }
+}
+
+/// Standalone `GSLB` routing pool configuration (`[[gslb_pools]]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StandaloneGslbPoolConfig {
+    /// Unique `GSLB` pool identifier.
+    pub id: String,
+    /// Candidate `VIP` endpoints in this pool.
+    pub endpoints: Vec<StandaloneGslbEndpointConfig>,
+    /// Optional fallback pool identifier.
+    #[serde(default)]
+    pub backup_pool_id: Option<String>,
+    /// Maximum answers returned per query.
+    #[serde(default = "default_gslb_max_answers")]
+    pub max_answers: usize,
+    /// Healthy answer `TTL` in seconds.
+    #[serde(default = "default_gslb_ttl_secs")]
+    pub ttl_secs: u32,
+    /// Capacity overload threshold in basis points.
+    #[serde(default = "default_gslb_overload_bps")]
+    pub overload_threshold_bps: u32,
+    /// `5xx` error-rate circuit-breaker threshold in basis points.
+    #[serde(default = "default_gslb_error_5xx_bps")]
+    pub error_5xx_threshold_bps: u32,
+    /// Active `VIP` health check settings.
+    #[serde(default)]
+    pub health_check: StandaloneGslbHealthCheckConfig,
+    /// Fail open with enabled endpoints if primary and backup pools fail.
+    #[serde(default = "default_true")]
+    pub fail_open: bool,
+}
+
+/// Standalone `GSLB` endpoint configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StandaloneGslbEndpointConfig {
+    /// Endpoint identifier within the pool.
+    pub id: String,
+    /// Optional `IPv4` address.
+    #[serde(default)]
+    pub ipv4: Option<Ipv4Addr>,
+    /// Optional `IPv6` address.
+    #[serde(default)]
+    pub ipv6: Option<Ipv6Addr>,
+    /// Optional ISO 3166-1 alpha-2 country code.
+    #[serde(default)]
+    pub country: Option<String>,
+    /// Optional state/province code.
+    #[serde(default)]
+    pub region: Option<String>,
+    /// Latitude in degrees.
+    #[serde(default)]
+    pub lat: Option<f64>,
+    /// Longitude in degrees.
+    #[serde(default)]
+    pub lon: Option<f64>,
+    /// Latitude scaled by `1e7` degrees.
+    #[serde(default)]
+    pub lat_e7: Option<i32>,
+    /// Longitude scaled by `1e7` degrees.
+    #[serde(default)]
+    pub lon_e7: Option<i32>,
+    /// Preferred client `ASN`s.
+    #[serde(default)]
+    pub asns: Vec<u32>,
+    /// Preferred `ISP` / view tags.
+    #[serde(default)]
+    pub isp_tags: Vec<String>,
+    /// Scheduling weight (`>= 1`).
+    #[serde(default = "default_weight")]
+    pub weight: u32,
+    /// Maximum concurrent connection capacity.
+    #[serde(default)]
+    pub max_conns: u64,
+    /// Optional `TCP` probe port.
+    #[serde(default)]
+    pub probe_port: Option<u16>,
+    /// Whether active `VIP` probing uses `TLS`.
+    #[serde(default)]
+    pub probe_tls: bool,
+    /// Whether this endpoint is administratively enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl StandaloneGslbEndpointConfig {
+    /// Converts to a protocol [`GslbEndpoint`].
+    #[must_use]
+    pub fn to_proto(&self) -> GslbEndpoint {
+        let (deg_lat_e7, deg_lon_e7) =
+            GslbEndpoint::from_degrees(self.lat.unwrap_or(0.0), self.lon.unwrap_or(0.0));
+        GslbEndpoint {
+            id: self.id.clone(),
+            ipv4: self.ipv4,
+            ipv6: self.ipv6,
+            node_id: None,
+            country: self.country.clone(),
+            region: self.region.clone(),
+            lat_e7: self.lat_e7.unwrap_or(deg_lat_e7),
+            lon_e7: self.lon_e7.unwrap_or(deg_lon_e7),
+            asns: self.asns.clone(),
+            isp_tags: self.isp_tags.clone(),
+            weight: self.weight.max(1),
+            max_conns: self.max_conns,
+            probe_port: self.probe_port,
+            probe_tls: self.probe_tls,
+            enabled: self.enabled,
+        }
+    }
+}
+
+/// Standalone `GSLB` health check configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StandaloneGslbHealthCheckConfig {
+    /// Enables active `TCP` `VIP` probing.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Probe interval in seconds.
+    #[serde(default = "default_hc_interval_secs")]
+    pub interval_secs: u64,
+    /// Per-probe timeout in seconds.
+    #[serde(default = "default_hc_timeout_secs")]
+    pub timeout_secs: u64,
+    /// Consecutive failures before marking unhealthy.
+    #[serde(default = "default_hc_unhealthy")]
+    pub unhealthy_threshold: u32,
+    /// Consecutive successes before marking healthy.
+    #[serde(default = "default_hc_healthy")]
+    pub healthy_threshold: u32,
+}
+
+impl Default for StandaloneGslbHealthCheckConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_secs: default_hc_interval_secs(),
+            timeout_secs: default_hc_timeout_secs(),
+            unhealthy_threshold: default_hc_unhealthy(),
+            healthy_threshold: default_hc_healthy(),
+        }
+    }
+}
+
+impl DnsConfig {
+    /// Loads and parses a [`DnsConfig`] from a `TOML` file on disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DnsError::IoPath`] or [`DnsError::Toml`] if reading or parsing fails.
+    pub fn from_toml_file(path: &Path) -> Result<Self, DnsError> {
+        let raw = fs::read_to_string(path).map_err(|source| DnsError::IoPath {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::from_toml_str(&raw)
+    }
+
+    /// Parses a [`DnsConfig`] from a `TOML` string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DnsError::Toml`] on syntax errors.
+    pub fn from_toml_str(raw: &str) -> Result<Self, DnsError> {
+        Ok(toml::from_str(raw)?)
+    }
+
+    /// Builds the [`DnsServerConfig`] without binding sockets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DnsError`] if any `TLS` identity or server parameter is invalid.
+    pub fn to_server_config(&self) -> Result<DnsServerConfig, DnsError> {
+        let mut tls_identities = Vec::with_capacity(self.tls.identities.len());
+        for entry in &self.tls.identities {
+            tls_identities.push(entry.to_tls_identity()?);
+        }
+
+        let cfg = DnsServerConfig {
+            udp_addrs: self.listeners.udp.clone(),
+            udp_workers: self.listeners.udp_workers,
+            tcp_addrs: self.listeners.tcp.clone(),
+            dot_addrs: self.listeners.dot.clone(),
+            doh_addrs: self.listeners.doh.clone(),
+            admin_addr: self.listeners.admin,
+            tls_identities,
+            tls_resolver: None,
+            pqc_strict: self.tls.pqc_strict,
+            rrl: self.rrl.into(),
+            tcp_idle_timeout: Duration::from_secs(self.limits.tcp_idle_timeout_secs.max(1)),
+            dot_idle_timeout: Duration::from_secs(self.limits.dot_idle_timeout_secs.max(1)),
+            max_tcp_connections: self.limits.max_tcp_connections,
+            max_dot_connections: self.limits.max_dot_connections,
+            max_doh_connections: self.limits.max_doh_connections,
+            doh_max_body_bytes: self.limits.doh_max_body_bytes,
+            drain_timeout: Duration::from_secs(self.drain_timeout_secs.max(1)),
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Compiles standalone zones, records, `GSLB` pools, `DNSSEC` `PKCS#8` keys, and geo
+    /// overrides into a [`DnsClusterSnapshot`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DnsError`] if any `DNSSEC` key file is missing or malformed or if standalone
+    /// zone definitions are invalid.
+    pub fn build_standalone_snapshot(&self) -> Result<DnsClusterSnapshot, DnsError> {
+        let tenant_id = TenantId::new(default_tenant_id());
+        let mut zones = Vec::with_capacity(self.zones.len());
+        let mut records = Vec::new();
+        let mut dnssec_keys = Vec::new();
+
+        for z in &self.zones {
+            compile_standalone_zone(z, &tenant_id, &mut zones, &mut records, &mut dnssec_keys)?;
+        }
+
+        let gslb_pools = self
+            .gslb_pools
+            .iter()
+            .map(|pool| compile_standalone_pool(pool, &tenant_id))
+            .collect();
+
+        let geo_overrides = self
+            .geo
+            .overrides
+            .iter()
+            .map(StandaloneGeoOverride::to_proto)
+            .collect();
+
+        Ok(DnsClusterSnapshot {
+            revision: Revision::ZERO,
+            zones,
+            records,
+            gslb_pools,
+            dnssec_keys,
+            geo_overrides,
+            health: None,
+        })
+    }
+
+    /// Fully validates the configuration (including `--check-config`), verifying server listener
+    /// options, `MMDB` loading if configured, `Cluster` section or `Standalone` zone compilation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DnsError`] if any configuration field, key file, `.mmdb`, or zone is invalid.
+    pub fn validate_check(&self) -> Result<(), DnsError> {
+        let _ = self.to_server_config()?;
+        let geo = std::sync::Arc::new(if let Some(mmdb_path) = &self.geo.mmdb_path {
+            nozdormu_dns_geo::GeoEngine::open_mmdb(mmdb_path)?
+        } else {
+            nozdormu_dns_geo::GeoEngine::new()
+        });
+
+        match self.mode {
+            DnsMode::Standalone => {
+                let snapshot = self.build_standalone_snapshot()?;
+                let _ = nozdormu_dns_gslb::AuthoritativeEngine::from_snapshot(geo, snapshot)?;
+            }
+            DnsMode::Cluster => {
+                let cluster = self.cluster.as_ref().ok_or_else(|| {
+                    DnsError::Config("`[cluster]` section is required in cluster mode".to_owned())
+                })?;
+                let _ = cluster.to_agent_config()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn compile_standalone_zone(
+    z: &StandaloneZoneConfig,
+    tenant_id: &TenantId,
+    zones: &mut Vec<DnsZoneConfig>,
+    records: &mut Vec<DnsRecordConfig>,
+    dnssec_keys: &mut Vec<EdgeDnssecKeyMaterial>,
+) -> Result<(), DnsError> {
+    let zone_id = DnsZoneId::new(
+        z.id.as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&z.origin),
+    );
+    zones.push(DnsZoneConfig {
+        id: zone_id.clone(),
+        tenant_id: tenant_id.clone(),
+        origin: z.origin.clone(),
+        primary_ns: z.primary_ns.clone(),
+        admin_mbox: z.admin_mbox.clone(),
+        soa_serial: z.soa_serial,
+        refresh_secs: z.refresh_secs,
+        retry_secs: z.retry_secs,
+        expire_secs: z.expire_secs,
+        minimum_ttl_secs: z.minimum_ttl_secs,
+        ns_records: z.ns_records.clone(),
+        dnssec_enabled: z.dnssec_enabled,
+        enabled: z.enabled,
+    });
+
+    if z.dnssec_enabled {
+        let Some(ksk_path) = &z.ksk_key_path else {
+            return Err(DnsError::Config(format!(
+                "zone `{}` enables dnssec_enabled=true without ksk_key_path",
+                z.origin
+            )));
+        };
+        let Some(zsk_path) = &z.zsk_key_path else {
+            return Err(DnsError::Config(format!(
+                "zone `{}` enables dnssec_enabled=true without zsk_key_path",
+                z.origin
+            )));
+        };
+        dnssec_keys.push(load_pkcs8_dnssec_key(&zone_id, true, ksk_path)?);
+        dnssec_keys.push(load_pkcs8_dnssec_key(&zone_id, false, zsk_path)?);
+    }
+
+    for (idx, rec) in z.records.iter().enumerate() {
+        let rec_id = rec
+            .id
+            .clone()
+            .unwrap_or_else(|| format!("{}:rec:{idx}", zone_id.as_str()));
+        records.push(DnsRecordConfig {
+            id: DnsRecordId::new(rec_id),
+            zone_id: zone_id.clone(),
+            tenant_id: tenant_id.clone(),
+            name: rec.name.clone(),
+            ttl: rec.ttl,
+            geo_view: rec.geo_view.clone(),
+            asn_filter: rec.asn_filter.clone(),
+            enabled: rec.enabled,
+            data: DnsRecordData::from(&rec.data),
+        });
+    }
+    Ok(())
+}
+
+fn compile_standalone_pool(
+    pool: &StandaloneGslbPoolConfig,
+    tenant_id: &TenantId,
+) -> GslbPoolConfig {
+    GslbPoolConfig {
+        id: GslbPoolId::new(&pool.id),
+        tenant_id: tenant_id.clone(),
+        endpoints: pool
+            .endpoints
+            .iter()
+            .map(StandaloneGslbEndpointConfig::to_proto)
+            .collect(),
+        backup_pool_id: pool.backup_pool_id.as_deref().map(GslbPoolId::new),
+        max_answers: pool.max_answers,
+        ttl_secs: pool.ttl_secs,
+        overload_threshold_bps: pool.overload_threshold_bps,
+        error_5xx_threshold_bps: pool.error_5xx_threshold_bps,
+        health_check: HealthCheckConfig {
+            enabled: pool.health_check.enabled,
+            path: default_hc_path(),
+            interval_secs: pool.health_check.interval_secs,
+            timeout_secs: pool.health_check.timeout_secs,
+            unhealthy_threshold: pool.health_check.unhealthy_threshold,
+            healthy_threshold: pool.health_check.healthy_threshold,
+            expected_statuses: vec![200],
+        },
+        fail_open: pool.fail_open,
+    }
+}
+
+fn load_pkcs8_dnssec_key(
+    zone_id: &DnsZoneId,
+    is_ksk: bool,
+    path: &Path,
+) -> Result<EdgeDnssecKeyMaterial, DnsError> {
+    let raw = Zeroizing::new(fs::read(path).map_err(|source| DnsError::IoPath {
+        path: path.to_path_buf(),
+        source,
+    })?);
+    let pkcs8_der: Zeroizing<Vec<u8>> = if raw.starts_with(b"-----BEGIN ") {
+        let key_der = PrivateKeyDer::from_pem_slice(&raw).map_err(|e| {
+            DnsError::Config(format!(
+                "invalid PEM private key in `{}`: {e}",
+                path.display()
+            ))
+        })?;
+        Zeroizing::new(key_der.secret_der().to_vec())
+    } else {
+        raw
+    };
+
+    let pair = DnssecKeyPair::from_pkcs8_der(&pkcs8_der)?;
+    let flags = if is_ksk {
+        DNSKEY_FLAGS_KSK
+    } else {
+        DNSKEY_FLAGS_ZSK
+    };
+    let dnskey = pair.to_dnskey(flags)?;
+    let dnskey_rdata = dnskey_wire_rdata(&dnskey);
+    let key_tag = compute_key_tag(&dnskey_rdata);
+    let key_id = nozdormu_proto::DnssecKeyMaterial::format_key_id(zone_id, is_ksk, key_tag);
+
+    Ok(EdgeDnssecKeyMaterial {
+        key_id,
+        zone_id: zone_id.clone(),
+        key_tag,
+        algorithm: DNSSEC_ALG_ECDSAP256SHA256,
+        is_ksk,
+        active: true,
+        dnskey_rdata,
+        private_key_pkcs8_der: SecretBytes::new(pkcs8_der.to_vec()),
+    })
+}
