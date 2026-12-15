@@ -1,0 +1,50 @@
+# Tests may use `expect` / `unwrap`; non-test code is covered by the deny rules in
+# `[workspace.lints.clippy]`.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+# Library crates must never read global environment variables implicitly: configuration has to be
+# passed in through explicit structs.
+disallowed-methods = [
+    { path = "std::env::var", reason = "library code must not read environment variables implicitly; pass values through an explicit config" },
+    { path = "std::env::var_os", reason = "library code must not read environment variables implicitly; pass values through an explicit config" },
+    { path = "std::env::vars", reason = "library code must not read environment variables implicitly; pass values through an explicit config" },
+    { path = "std::env::vars_os", reason = "library code must not read environment variables implicitly; pass values through an explicit config" },
+]
+
+doc-valid-idents = [
+    "..",
+    "ACME",
+    "AEAD",
+    "AES-256-GCM",
+    "ALPN",
+    "CIDR",
+    "CertID",
+    "ECDSA",
+    "EWMA",
+    "GCRA",
+    "H1",
+    "H2",
+    "H3",
+    "HTTP-01",
+    "KEK",
+    "Ketama",
+    "LIFO",
+    "NozdormuCDN",
+    "OCSF",
+    "P2C",
+    "SHA-256",
+    "SIE",
+    "SNI",
+    "SO_REUSEPORT",
+    "SWR",
+    "TCP",
+    "TLS",
+    "TLS-ALPN-01",
+    "TOML",
+    "UDP",
+    "WAF",
+    "WatchHub",
+    "WebSocket",
+    "mTLS",
+]

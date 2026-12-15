@@ -1,0 +1,34 @@
+[package]
+name = "nozdormu-edge-h3"
+description = "Native UDP HTTP/3 (QUIC + h3) ingress adapter for nozdormu-edge using aws-lc-rs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+nozdormu-edge-proxy.workspace = true
+nozdormu-edge-tls.workspace = true
+nozdormu-edge-upstream.workspace = true
+nozdormu-proto = { workspace = true, features = ["tls"] }
+parking_lot.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+rustls-pki-types.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

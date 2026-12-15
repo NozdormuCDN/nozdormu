@@ -1,0 +1,75 @@
+//! Pure-Rust `aws-lc-rs` QUIC TLS configuration backed by [`TlsIngressState`].
+
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use nozdormu_edge_tls::{SniCertRouter, TlsIngressState};
+use nozdormu_proto::tls::provider_for_pqc_strict;
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
+
+use crate::error::H3Error;
+
+#[derive(Debug)]
+struct H3CertResolver {
+    sni_router: Arc<SniCertRouter>,
+    local_ip: Option<IpAddr>,
+}
+
+impl ResolvesServerCert for H3CertResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        self.sni_router.resolve_with_local_ip_and_schemes(
+            client_hello.server_name(),
+            self.local_ip,
+            client_hello.signature_schemes(),
+        )
+    }
+}
+
+/// Builds a `quinn::ServerConfig` using `aws-lc-rs` (PQC-prioritized with classical fallback,
+/// `pqc_strict = false`), TLS 1.3, ALPN `["h3"]`, and the shared [`TlsIngressState`] certificate
+/// router so hot-reloaded certificates take effect immediately.
+///
+/// # Errors
+///
+/// Returns [`H3Error`] if constructing the underlying `rustls` or QUIC server configuration fails.
+pub fn build_quic_server_config(
+    tls_state: &TlsIngressState,
+    local_ip: Option<IpAddr>,
+) -> Result<quinn::ServerConfig, H3Error> {
+    build_quic_server_config_with_pqc(tls_state, local_ip, false)
+}
+
+/// Builds a `quinn::ServerConfig` using `aws-lc-rs` with configurable `pqc_strict` policy,
+/// TLS 1.3, ALPN `["h3"]`, and the shared [`TlsIngressState`] certificate router.
+///
+/// # Errors
+///
+/// Returns [`H3Error`] if constructing the underlying `rustls` or QUIC server configuration fails.
+pub fn build_quic_server_config_with_pqc(
+    tls_state: &TlsIngressState,
+    local_ip: Option<IpAddr>,
+    pqc_strict: bool,
+) -> Result<quinn::ServerConfig, H3Error> {
+    let resolver = Arc::new(H3CertResolver {
+        sni_router: Arc::clone(tls_state.sni_router()),
+        local_ip,
+    });
+
+    let mut tls_config =
+        rustls::ServerConfig::builder_with_provider(provider_for_pqc_strict(pqc_strict))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_no_client_auth()
+            .with_cert_resolver(resolver);
+    tls_config.alpn_protocols = vec![b"h3".to_vec()];
+    tls_config.max_early_data_size = 0;
+
+    let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls_config)?;
+    let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_concurrent_bidi_streams(256u32.into());
+    server_config.transport_config(Arc::new(transport));
+
+    Ok(server_config)
+}

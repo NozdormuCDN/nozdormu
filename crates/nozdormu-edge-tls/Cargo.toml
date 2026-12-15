@@ -1,0 +1,29 @@
+[package]
+name = "nozdormu-edge-tls"
+description = "SNI/wildcard/IP TLS certificate router and ACME HTTP-01/TLS-ALPN-01 ingress state for nozdormu-edge."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+lers-crypto.workspace = true
+lers-proto.workspace = true
+lers-solver.workspace = true
+nozdormu-proto = { workspace = true, features = ["tls"] }
+rustls.workspace = true
+rustls-pki-types.workspace = true
+secrecy.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "sync", "time"] }
+tokio-rustls.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

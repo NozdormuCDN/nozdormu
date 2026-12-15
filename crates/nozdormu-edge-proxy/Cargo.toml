@@ -1,0 +1,39 @@
+[package]
+name = "nozdormu-edge-proxy"
+description = "Protocol-agnostic HTTP/WebSocket proxy pipeline and TCP H1/H2 ingress server for nozdormu-edge."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+brotli.workspace = true
+bytes.workspace = true
+flate2.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+nozdormu-edge-cache.workspace = true
+nozdormu-edge-rules.workspace = true
+nozdormu-edge-tls.workspace = true
+nozdormu-edge-upstream.workspace = true
+nozdormu-edge-waf.workspace = true
+nozdormu-proto.workspace = true
+parking_lot.workspace = true
+lers-solver.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio-rustls.workspace = true
+
+[lints]
+workspace = true

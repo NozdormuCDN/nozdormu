@@ -1,0 +1,25 @@
+[package]
+name = "nozdormu-edge-rules"
+description = "IPv4/IPv6 CIDR radix ACL, 64-shard atomic GCRA rate limiter, HMAC-SHA256 URL Auth, dredge/dredge-chimera rule engine, and Accept-Encoding canonicalization for nozdormu-edge."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+aws-lc-rs.workspace = true
+base64.workspace = true
+dredge.workspace = true
+dredge-chimera.workspace = true
+http.workspace = true
+memchr.workspace = true
+nozdormu-proto.workspace = true
+parking_lot.workspace = true
+rustc-hash.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

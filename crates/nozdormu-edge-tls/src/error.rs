@@ -1,0 +1,34 @@
+//! Errors produced by `nozdormu-edge-tls`.
+
+use thiserror::Error;
+
+/// Error returned when loading certificates, building TLS configs, or managing ACME challenges.
+#[derive(Debug, Error)]
+pub enum TlsError {
+    /// Failed to parse or validate a PEM certificate chain or private key.
+    #[error("certificate or private key error: {0}")]
+    Crypto(#[from] lers_crypto::CryptoError),
+
+    /// Failed to build a `rustls` server configuration.
+    #[error("rustls configuration error: {0}")]
+    Rustls(#[from] rustls::Error),
+
+    /// An ACME protocol identifier, token, or key authorization was malformed.
+    #[error("invalid ACME challenge parameter: {0}")]
+    AcmeProto(#[from] lers_proto::ProtoError),
+
+    /// Key authorization did not match `<token>.<thumbprint>` for the supplied challenge token.
+    #[error("key authorization token mismatch for challenge `{challenge_id}`")]
+    ChallengeTokenMismatch {
+        /// Identifier of the rejected challenge.
+        challenge_id: String,
+    },
+
+    /// Failed to present or release an ACME challenge lease.
+    #[error("ACME solver error: {0}")]
+    Solver(#[from] lers_solver::SolverError),
+
+    /// TLS accept or I/O error.
+    #[error("TLS handshake I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}

@@ -1,0 +1,30 @@
+#![forbid(unsafe_code)]
+//! Protocol-agnostic HTTP proxy pipeline and TCP H1/H2 ingress server for `nozdormu-edge`.
+//!
+//! [`ProxyPipeline`] handles:
+//! 1. ACME HTTP-01 challenge responses (`/.well-known/acme-challenge/<token>`) with optional
+//!    control-plane fallback.
+//! 2. Site resolution (exact hostname and single-label wildcard).
+//! 3. Pluggable [`ProxyHooks`] extension stages (used by Milestones 2 & 3 for Caching, Rules,
+//!    Compression, and WAF without modifying Stage 1 interfaces).
+//! 4. Origin Shield routing with `x-nozdormu-shield-hop` loop prevention and self-endpoint bypass.
+//! 5. Hop-by-hop header cleanup, `Via` / `X-Forwarded-*` headers, and WebSocket `Upgrade`
+//!    bidirectional byte tunneling.
+//! 6. Streaming forwarding via [`UpstreamPoolManager`](nozdormu_edge_upstream::UpstreamPoolManager).
+
+mod cache_fsm;
+mod compression;
+mod headers;
+mod hooks;
+mod pipeline;
+mod server;
+mod site_table;
+mod waf_hook;
+
+pub use hooks::{
+    BoxFuture, HookDecision, Http01FallbackClient, NoopProxyHooks, PipelineContext, ProxyHooks,
+    ProxyTelemetry, RequestOutcomeKind, RequestTelemetryEvent,
+};
+pub use pipeline::{ConnContext, IngressProtocol, ProxyPipeline, SHIELD_HOP_HEADER};
+pub use server::{ServerDrainConfig, serve_http_listener, serve_https_listener};
+pub use site_table::SiteTable;

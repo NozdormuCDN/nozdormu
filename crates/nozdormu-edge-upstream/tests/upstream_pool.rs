@@ -1,0 +1,660 @@
+//! Integration tests for `nozdormu-edge-upstream`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
+
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::{Request, Response, StatusCode};
+use http_body_util::{BodyExt as _, Full};
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto;
+use nozdormu_edge_upstream::{
+    SendOptions, UpstreamError, UpstreamPool, UpstreamPoolManager, empty_body, spawn_health_prober,
+};
+use nozdormu_proto::{
+    EdgeOriginMtls, EdgeUpstreamPoolConfig, HealthCheckConfig, LbPolicy, SecretText,
+    UpstreamEndpoint, UpstreamPoolId,
+};
+use rcgen::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, DistinguishedName,
+    ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
+};
+use rustls::RootCertStore;
+use rustls::ServerConfig;
+use rustls::crypto::aws_lc_rs;
+use rustls::pki_types::pem::PemObject as _;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::WebPkiClientVerifier;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio_rustls::TlsAcceptor;
+
+async fn spawn_http_backend(
+    healthy: Arc<AtomicBool>,
+    req_count: Arc<AtomicUsize>,
+    conn_count: Arc<AtomicUsize>,
+    delay: Duration,
+    label: &'static str,
+) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    tokio::spawn(async move {
+        let server = auto::Builder::new(TokioExecutor::new());
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            conn_count.fetch_add(1, Ordering::Relaxed);
+            let healthy = Arc::clone(&healthy);
+            let req_count = Arc::clone(&req_count);
+            let server = server.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let healthy = Arc::clone(&healthy);
+                    let req_count = Arc::clone(&req_count);
+                    async move {
+                        req_count.fetch_add(1, Ordering::Relaxed);
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        if req.uri().path() == "/healthz" {
+                            let status = if healthy.load(Ordering::Relaxed) {
+                                StatusCode::OK
+                            } else {
+                                StatusCode::SERVICE_UNAVAILABLE
+                            };
+                            return Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(status)
+                                    .body(Full::new(Bytes::from_static(b"health")))
+                                    .expect("resp"),
+                            );
+                        }
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from(format!(
+                                    "{label}:{}",
+                                    req.uri().path()
+                                ))))
+                                .expect("resp"),
+                        )
+                    }
+                });
+                let _ = server.serve_connection(TokioIo::new(stream), svc).await;
+            });
+        }
+    });
+
+    addr
+}
+
+#[tokio::test]
+async fn h1_lifo_pool_reuses_connections_and_p2c_prefers_fast_origin() {
+    let healthy_a = Arc::new(AtomicBool::new(true));
+    let req_a = Arc::new(AtomicUsize::new(0));
+    let conn_a = Arc::new(AtomicUsize::new(0));
+    let addr_a = spawn_http_backend(
+        healthy_a,
+        req_a.clone(),
+        conn_a.clone(),
+        Duration::from_millis(60),
+        "slow",
+    )
+    .await;
+
+    let healthy_b = Arc::new(AtomicBool::new(true));
+    let req_b = Arc::new(AtomicUsize::new(0));
+    let conn_b = Arc::new(AtomicUsize::new(0));
+    let addr_b = spawn_http_backend(
+        healthy_b,
+        req_b.clone(),
+        conn_b.clone(),
+        Duration::from_millis(1),
+        "fast",
+    )
+    .await;
+
+    let cfg = EdgeUpstreamPoolConfig {
+        id: UpstreamPoolId::new("origin-p2c"),
+        endpoints: vec![
+            UpstreamEndpoint {
+                addr: addr_a.to_string(),
+                weight: 1,
+                tls: false,
+            },
+            UpstreamEndpoint {
+                addr: addr_b.to_string(),
+                weight: 1,
+                tls: false,
+            },
+        ],
+        lb_policy: LbPolicy::P2cEwma,
+        health_check: HealthCheckConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        origin_sni: None,
+        origin_mtls: None,
+        pqc_strict: false,
+    };
+
+    let mgr = UpstreamPoolManager::from_configs(&[cfg]).expect("manager");
+
+    for i in 0..20 {
+        let req = Request::builder()
+            .uri(format!("/item/{i}"))
+            .body(empty_body())
+            .expect("req");
+        let resp = mgr
+            .send_request(
+                &UpstreamPoolId::new("origin-p2c"),
+                "key",
+                req,
+                SendOptions::default(),
+            )
+            .await
+            .expect("upstream resp");
+        let _ = resp.response.into_body().collect().await.expect("body");
+    }
+
+    // Fast backend must get the majority of traffic and reuse a single H1 pooled connection.
+    assert!(req_b.load(Ordering::Relaxed) >= 12);
+    assert!(conn_b.load(Ordering::Relaxed) <= 2);
+}
+
+#[tokio::test]
+async fn ketama_consistent_hash_and_active_health_recovery() {
+    let healthy_a = Arc::new(AtomicBool::new(true));
+    let req_a = Arc::new(AtomicUsize::new(0));
+    let conn_a = Arc::new(AtomicUsize::new(0));
+    let addr_a =
+        spawn_http_backend(healthy_a.clone(), req_a, conn_a, Duration::ZERO, "node-a").await;
+
+    let healthy_b = Arc::new(AtomicBool::new(true));
+    let req_b = Arc::new(AtomicUsize::new(0));
+    let conn_b = Arc::new(AtomicUsize::new(0));
+    let addr_b =
+        spawn_http_backend(healthy_b.clone(), req_b, conn_b, Duration::ZERO, "node-b").await;
+
+    let cfg = EdgeUpstreamPoolConfig {
+        id: UpstreamPoolId::new("shield-ketama"),
+        endpoints: vec![
+            UpstreamEndpoint {
+                addr: addr_a.to_string(),
+                weight: 1,
+                tls: false,
+            },
+            UpstreamEndpoint {
+                addr: addr_b.to_string(),
+                weight: 1,
+                tls: false,
+            },
+        ],
+        lb_policy: LbPolicy::KetamaHash,
+        health_check: HealthCheckConfig {
+            enabled: true,
+            path: "/healthz".to_owned(),
+            interval_secs: 1,
+            timeout_secs: 1,
+            unhealthy_threshold: 1,
+            healthy_threshold: 1,
+            expected_statuses: vec![200],
+        },
+        origin_sni: None,
+        origin_mtls: None,
+        pqc_strict: false,
+    };
+
+    let mgr = Arc::new(UpstreamPoolManager::from_configs(&[cfg]).expect("mgr"));
+    let (tx, rx) = watch::channel(false);
+    let prober = spawn_health_prober(Arc::clone(&mgr), rx);
+
+    let mut chosen_addrs = Vec::new();
+    for _ in 0..4 {
+        let req = Request::builder()
+            .uri("/stable")
+            .body(empty_body())
+            .unwrap();
+        let res = mgr
+            .send_request(
+                &UpstreamPoolId::new("shield-ketama"),
+                "/stable",
+                req,
+                SendOptions::default(),
+            )
+            .await
+            .unwrap();
+        let _ = res.response.into_body().collect().await.unwrap();
+        chosen_addrs.push(res.endpoint_addr);
+    }
+    assert!(chosen_addrs.windows(2).all(|w| w[0] == w[1]));
+
+    // Fail whichever node was selected
+    let primary_addr = chosen_addrs[0].clone();
+    if primary_addr == addr_a.to_string() {
+        healthy_a.store(false, Ordering::Relaxed);
+    } else {
+        healthy_b.store(false, Ordering::Relaxed);
+    }
+
+    // Wait for prober to mark primary unhealthy
+    let pool = mgr.get(&UpstreamPoolId::new("shield-ketama")).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        if pool.endpoint_status(&primary_addr) == Some((false, true)) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "prober did not mark unhealthy"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let req = Request::builder()
+        .uri("/stable")
+        .body(empty_body())
+        .unwrap();
+    let failover = mgr
+        .send_request(
+            &UpstreamPoolId::new("shield-ketama"),
+            "/stable",
+            req,
+            SendOptions::default(),
+        )
+        .await
+        .unwrap();
+    let _ = failover.response.into_body().collect().await.unwrap();
+    assert_ne!(failover.endpoint_addr, primary_addr);
+
+    // Recover primary and wait for active prober to re-admit it
+    healthy_a.store(true, Ordering::Relaxed);
+    healthy_b.store(true, Ordering::Relaxed);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        if pool.endpoint_status(&primary_addr) == Some((true, false)) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "prober did not recover"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let _ = tx.send(true);
+    let _ = prober.await;
+}
+
+#[tokio::test]
+async fn passive_circuit_breaker_trips_and_recovers() {
+    // Bind a port and drop listener immediately so connections fail fast.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let cfg = EdgeUpstreamPoolConfig {
+        id: UpstreamPoolId::new("breaker-pool"),
+        endpoints: vec![UpstreamEndpoint {
+            addr: dead_addr.to_string(),
+            weight: 1,
+            tls: false,
+        }],
+        lb_policy: LbPolicy::P2cEwma,
+        health_check: HealthCheckConfig {
+            enabled: false,
+            unhealthy_threshold: 2,
+            healthy_threshold: 1,
+            ..Default::default()
+        },
+        origin_sni: None,
+        origin_mtls: None,
+        pqc_strict: false,
+    };
+
+    let pool = UpstreamPool::from_config_with_breaker_cooldown(&cfg, Duration::from_millis(250))
+        .expect("pool");
+
+    // 2 consecutive connection failures trip the circuit breaker.
+    for _ in 0..2 {
+        let req = Request::builder().uri("/").body(empty_body()).unwrap();
+        let err = pool
+            .send_request("k", req, SendOptions::default())
+            .await
+            .unwrap_err();
+        assert!(!matches!(err, UpstreamError::NoHealthyEndpoints(_)));
+    }
+
+    // Immediate 3rd request is short-circuited with NoHealthyEndpoints.
+    let req = Request::builder().uri("/").body(empty_body()).unwrap();
+    let err = pool
+        .send_request("k", req, SendOptions::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, UpstreamError::NoHealthyEndpoints(_)));
+
+    // After cooldown expires, half-open probe is permitted (still fails here because port is closed).
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = Request::builder().uri("/").body(empty_body()).unwrap();
+    let err = pool
+        .send_request("k", req, SendOptions::default())
+        .await
+        .unwrap_err();
+    assert!(!matches!(err, UpstreamError::NoHealthyEndpoints(_)));
+}
+
+#[tokio::test]
+async fn origin_sni_override_and_origin_mtls_h2() {
+    // Build a test CA, server cert for `origin.internal`, and client cert for mTLS.
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.distinguished_name = DistinguishedName::new();
+    let ca_key = KeyPair::generate().unwrap();
+    let ca_issuer = CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
+
+    let mut srv_params = CertificateParams::new(vec!["origin.internal".to_owned()]).unwrap();
+    srv_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let srv_key = KeyPair::generate().unwrap();
+    let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
+
+    let mut cli_params = CertificateParams::new(vec!["edge-client".to_owned()]).unwrap();
+    cli_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    cli_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let cli_key = KeyPair::generate().unwrap();
+    let cli_cert = cli_params.signed_by(&cli_key, &ca_issuer).unwrap();
+
+    let mut roots = RootCertStore::empty();
+    for c in CertificateDer::pem_slice_iter(ca_issuer.pem().as_bytes()) {
+        roots.add(c.unwrap()).unwrap();
+    }
+    let client_verifier = WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        Arc::new(aws_lc_rs::default_provider()),
+    )
+    .build()
+    .unwrap();
+
+    let srv_chain: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(srv_cert.pem().as_bytes())
+            .map(|r| r.unwrap())
+            .collect();
+    let srv_priv = PrivateKeyDer::from_pem_slice(srv_key.serialize_pem().as_bytes()).unwrap();
+
+    let mut tls_cfg = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_client_cert_verifier(client_verifier)
+        .with_single_cert(srv_chain, srv_priv)
+        .unwrap();
+    tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+    let observed_sni = Arc::new(std::sync::Mutex::new(None::<String>));
+    let observed_sni_srv = Arc::clone(&observed_sni);
+
+    tokio::spawn(async move {
+        let server = auto::Builder::new(TokioExecutor::new());
+        while let Ok((tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let server = server.clone();
+            let observed_sni_srv = Arc::clone(&observed_sni_srv);
+            tokio::spawn(async move {
+                let tls = acceptor.accept(tcp).await.unwrap();
+                *observed_sni_srv.lock().unwrap() =
+                    tls.get_ref().1.server_name().map(str::to_owned);
+                let svc = service_fn(|_req| async {
+                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"mtls-ok"))))
+                });
+                let _ = server.serve_connection(TokioIo::new(tls), svc).await;
+            });
+        }
+    });
+
+    let cfg = EdgeUpstreamPoolConfig {
+        id: UpstreamPoolId::new("origin-mtls"),
+        endpoints: vec![UpstreamEndpoint {
+            addr: addr.to_string(),
+            weight: 1,
+            tls: true,
+        }],
+        lb_policy: LbPolicy::P2cEwma,
+        health_check: HealthCheckConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        origin_sni: Some("origin.internal".to_owned()),
+        origin_mtls: Some(EdgeOriginMtls {
+            client_cert_pem: cli_cert.pem(),
+            client_key_pem: SecretText::new(cli_key.serialize_pem()),
+            ca_pem: Some(ca_issuer.pem()),
+        }),
+        pqc_strict: false,
+    };
+
+    let mgr = UpstreamPoolManager::from_configs(&[cfg]).expect("mgr");
+    let req = Request::builder()
+        .uri("/secure")
+        .body(empty_body())
+        .unwrap();
+    let resp = mgr
+        .send_request(
+            &UpstreamPoolId::new("origin-mtls"),
+            "/secure",
+            req,
+            SendOptions::default(),
+        )
+        .await
+        .expect("mtls request");
+    assert!(resp.is_h2);
+    let body = resp
+        .response
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    assert_eq!(body.as_ref(), b"mtls-ok");
+    assert_eq!(
+        observed_sni.lock().unwrap().as_deref(),
+        Some("origin.internal")
+    );
+}
+
+#[tokio::test]
+async fn upstream_pqc_strict_rejects_classical_only_origin_and_permissive_falls_back() {
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.distinguished_name = DistinguishedName::new();
+    let ca_key = KeyPair::generate().unwrap();
+    let ca_issuer = CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
+
+    let mut srv_params = CertificateParams::new(vec!["origin.internal".to_owned()]).unwrap();
+    srv_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let srv_key = KeyPair::generate().unwrap();
+    let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
+
+    let srv_chain: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(srv_cert.pem().as_bytes())
+            .map(|r| r.unwrap())
+            .collect();
+    let srv_priv = PrivateKeyDer::from_pem_slice(srv_key.serialize_pem().as_bytes()).unwrap();
+
+    let spawn_origin = |provider: Arc<rustls::crypto::CryptoProvider>| {
+        let srv_chain = srv_chain.clone();
+        let srv_priv = srv_priv.clone_key();
+        async move {
+            let mut tls_cfg = ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(srv_chain, srv_priv)
+                .unwrap();
+            tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+            let last_kx = Arc::new(std::sync::Mutex::new(None::<rustls::NamedGroup>));
+            let last_kx_srv = Arc::clone(&last_kx);
+            tokio::spawn(async move {
+                let server = auto::Builder::new(TokioExecutor::new());
+                while let Ok((tcp, _)) = listener.accept().await {
+                    let acceptor = acceptor.clone();
+                    let server = server.clone();
+                    let last_kx_srv = Arc::clone(&last_kx_srv);
+                    tokio::spawn(async move {
+                        if let Ok(tls) = acceptor.accept(tcp).await {
+                            *last_kx_srv.lock().unwrap() = tls
+                                .get_ref()
+                                .1
+                                .negotiated_key_exchange_group()
+                                .map(rustls::crypto::SupportedKxGroup::name);
+                            let svc = service_fn(|_req| async {
+                                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(
+                                    b"ok",
+                                ))))
+                            });
+                            let _ = server.serve_connection(TokioIo::new(tls), svc).await;
+                        }
+                    });
+                }
+            });
+            (addr, last_kx)
+        }
+    };
+
+    let (pqc_addr, pqc_kx) = spawn_origin(nozdormu_proto::tls::pqc_priority_provider()).await;
+    let mut cls_provider = aws_lc_rs::default_provider();
+    cls_provider.kx_groups = nozdormu_proto::tls::CLASSICAL_KX_GROUPS.to_vec();
+    let (cls_addr, cls_kx) = spawn_origin(Arc::new(cls_provider)).await;
+
+    let dummy_cli_cert = srv_cert.pem();
+    let dummy_cli_key = SecretText::new(srv_key.serialize_pem());
+    let ca_pem = Some(ca_issuer.pem());
+
+    let make_pool_cfg =
+        |id: &str, addr: std::net::SocketAddr, pqc_strict: bool| EdgeUpstreamPoolConfig {
+            id: UpstreamPoolId::new(id),
+            endpoints: vec![UpstreamEndpoint {
+                addr: addr.to_string(),
+                weight: 1,
+                tls: true,
+            }],
+            lb_policy: LbPolicy::P2cEwma,
+            health_check: HealthCheckConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            origin_sni: Some("origin.internal".to_owned()),
+            origin_mtls: Some(EdgeOriginMtls {
+                client_cert_pem: dummy_cli_cert.clone(),
+                client_key_pem: dummy_cli_key.clone(),
+                ca_pem: ca_pem.clone(),
+            }),
+            pqc_strict,
+        };
+
+    let mgr = UpstreamPoolManager::from_configs(&[
+        make_pool_cfg("pqc-origin-perm", pqc_addr, false),
+        make_pool_cfg("cls-origin-perm", cls_addr, false),
+        make_pool_cfg("pqc-origin-strict", pqc_addr, true),
+        make_pool_cfg("cls-origin-strict", cls_addr, true),
+    ])
+    .expect("mgr");
+
+    // 1. Permissive pool -> PQC origin negotiates X25519MLKEM768
+    let r = mgr
+        .send_request(
+            &UpstreamPoolId::new("pqc-origin-perm"),
+            "k",
+            Request::builder().uri("/").body(empty_body()).unwrap(),
+            SendOptions::default(),
+        )
+        .await
+        .expect("pqc perm");
+    let _ = r.response.into_body().collect().await.unwrap();
+    assert_eq!(
+        *pqc_kx.lock().unwrap(),
+        Some(rustls::NamedGroup::X25519MLKEM768)
+    );
+
+    // 2. Permissive pool -> Classical-only origin falls back to classical KX (secp384r1)
+    let r = mgr
+        .send_request(
+            &UpstreamPoolId::new("cls-origin-perm"),
+            "k",
+            Request::builder().uri("/").body(empty_body()).unwrap(),
+            SendOptions::default(),
+        )
+        .await
+        .expect("cls perm fallback");
+    let _ = r.response.into_body().collect().await.unwrap();
+    let negotiated = *cls_kx.lock().unwrap();
+    assert_eq!(negotiated, Some(rustls::NamedGroup::secp384r1));
+    assert!(!negotiated.unwrap().post_quantum_secure());
+
+    // 3. Strict pool -> PQC origin succeeds with X25519MLKEM768
+    let r = mgr
+        .send_request(
+            &UpstreamPoolId::new("pqc-origin-strict"),
+            "k",
+            Request::builder().uri("/").body(empty_body()).unwrap(),
+            SendOptions::default(),
+        )
+        .await
+        .expect("pqc strict");
+    let _ = r.response.into_body().collect().await.unwrap();
+
+    // 4. Strict pool -> Classical-only origin is rejected
+    let err = mgr
+        .send_request(
+            &UpstreamPoolId::new("cls-origin-strict"),
+            "k",
+            Request::builder().uri("/").body(empty_body()).unwrap(),
+            SendOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        !matches!(err, UpstreamError::NoHealthyEndpoints(_)),
+        "expected TLS handshake error, got {err:?}"
+    );
+
+    // 5. Reloading a pool from pqc_strict=false to pqc_strict=true immediately rejects classical origin
+    mgr.reload(&[make_pool_cfg("cls-origin", cls_addr, false)])
+        .expect("reload false");
+    let ok = mgr
+        .send_request(
+            &UpstreamPoolId::new("cls-origin"),
+            "k",
+            Request::builder().uri("/").body(empty_body()).unwrap(),
+            SendOptions::default(),
+        )
+        .await
+        .expect("perm before reload");
+    let _ = ok.response.into_body().collect().await.unwrap();
+
+    mgr.reload(&[make_pool_cfg("cls-origin", cls_addr, true)])
+        .expect("reload true");
+    let rejected = mgr
+        .send_request(
+            &UpstreamPoolId::new("cls-origin"),
+            "k",
+            Request::builder().uri("/").body(empty_body()).unwrap(),
+            SendOptions::default(),
+        )
+        .await;
+    assert!(
+        rejected.is_err(),
+        "reloaded strict pool must reject classical origin"
+    );
+}

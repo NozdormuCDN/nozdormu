@@ -1,0 +1,487 @@
+//! Edge runtime orchestrating standalone and cluster modes (`SO_REUSEPORT` listeners, TLS state,
+//! upstream pools, cache engine, WAF pool, `EdgeAgent`, Prometheus `/metrics`, access logs, and
+//! graceful drain).
+
+use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use nozdormu_edge_agent::{
+    AccessLogHandle, AccessLogWriter, AdminServerHandle, AgentStatus, EdgeAgent, EdgeAgentHandle,
+    EdgeTelemetrySink, HubHttp01FallbackClient, MetricsRegistry, spawn_admin_server,
+};
+use nozdormu_edge_cache::CacheEngine;
+use nozdormu_edge_h3::{bind_h3_endpoint_with_pqc, serve_h3_endpoint};
+use nozdormu_edge_proxy::{
+    Http01FallbackClient, ProxyPipeline, ProxyTelemetry, ServerDrainConfig, serve_http_listener,
+    serve_https_listener,
+};
+use nozdormu_edge_rules::SiteGovernanceTable;
+use nozdormu_edge_tls::{CertRoutingTable, SniCertRouter, TlsIngressState};
+use nozdormu_edge_upstream::{UpstreamPoolManager, spawn_health_prober};
+use nozdormu_edge_waf::{ChannelWafAuditSink, WafAuditSink, WafProfilePool, noop_audit_sink};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use crate::config::{EdgeConfig, EdgeMode};
+use crate::error::EdgeError;
+use crate::socket::{bind_tcp_listener, bind_udp_socket};
+
+/// Running edge server handle exposing bound addresses, subsystem accessors, and graceful drain.
+pub struct EdgeServerHandle {
+    http_addrs: Vec<SocketAddr>,
+    https_addrs: Vec<SocketAddr>,
+    h3_addrs: Vec<SocketAddr>,
+    admin_addr: Option<SocketAddr>,
+    pipeline: Arc<ProxyPipeline>,
+    cache: Arc<CacheEngine>,
+    waf_pool: Arc<WafProfilePool>,
+    tls_state: Arc<TlsIngressState>,
+    upstreams: Arc<UpstreamPoolManager>,
+    metrics: Arc<MetricsRegistry>,
+    agent: Option<EdgeAgentHandle>,
+    admin: Option<AdminServerHandle>,
+    access_log: Option<AccessLogHandle>,
+    shutdown_tx: watch::Sender<bool>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for EdgeServerHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EdgeServerHandle")
+            .field("http_addrs", &self.http_addrs)
+            .field("https_addrs", &self.https_addrs)
+            .field("h3_addrs", &self.h3_addrs)
+            .field("admin_addr", &self.admin_addr)
+            .finish_non_exhaustive()
+    }
+}
+
+impl EdgeServerHandle {
+    /// Returns the actual bound HTTP listener socket addresses.
+    #[must_use]
+    pub fn http_addrs(&self) -> &[SocketAddr] {
+        &self.http_addrs
+    }
+
+    /// Returns the actual bound HTTPS listener socket addresses.
+    #[must_use]
+    pub fn https_addrs(&self) -> &[SocketAddr] {
+        &self.https_addrs
+    }
+
+    /// Returns the actual bound HTTP/3 UDP listener socket addresses.
+    #[must_use]
+    pub fn h3_addrs(&self) -> &[SocketAddr] {
+        &self.h3_addrs
+    }
+
+    /// Returns the bound admin HTTP socket address (`/metrics` and `/healthz`), if enabled.
+    #[must_use]
+    pub const fn admin_addr(&self) -> Option<SocketAddr> {
+        self.admin_addr
+    }
+
+    /// Returns the active [`ProxyPipeline`].
+    #[must_use]
+    pub fn pipeline(&self) -> &Arc<ProxyPipeline> {
+        &self.pipeline
+    }
+
+    /// Returns the active multi-tier [`CacheEngine`].
+    #[must_use]
+    pub fn cache(&self) -> &Arc<CacheEngine> {
+        &self.cache
+    }
+
+    /// Returns the shared content-hashed [`WafProfilePool`].
+    #[must_use]
+    pub fn waf_pool(&self) -> &Arc<WafProfilePool> {
+        &self.waf_pool
+    }
+
+    /// Returns the active [`TlsIngressState`].
+    #[must_use]
+    pub fn tls_state(&self) -> &Arc<TlsIngressState> {
+        &self.tls_state
+    }
+
+    /// Returns the active [`UpstreamPoolManager`].
+    #[must_use]
+    pub fn upstreams(&self) -> &Arc<UpstreamPoolManager> {
+        &self.upstreams
+    }
+
+    /// Returns the lock-free Prometheus [`MetricsRegistry`].
+    #[must_use]
+    pub fn metrics(&self) -> &Arc<MetricsRegistry> {
+        &self.metrics
+    }
+
+    /// Returns the cluster [`EdgeAgentHandle`] when running in `--mode cluster`.
+    #[must_use]
+    pub const fn agent(&self) -> Option<&EdgeAgentHandle> {
+        self.agent.as_ref()
+    }
+
+    /// Triggers graceful drain across all listeners, shuts down `EdgeAgent` & admin server,
+    /// flushes queued access logs & L2 cache checkpoints, and releases ACME challenge leases.
+    pub async fn shutdown(mut self) {
+        let _ = self.shutdown_tx.send(true);
+        for task in self.tasks.drain(..) {
+            if let Err(err) = task.await {
+                tracing::warn!(error = %err, "edge runtime task terminated abnormally");
+            }
+        }
+        if let Some(admin) = self.admin.take() {
+            admin.shutdown().await;
+        }
+        if let Some(agent) = self.agent.take() {
+            agent.shutdown().await;
+        }
+        if let Some(access_log) = self.access_log.take() {
+            access_log.shutdown().await;
+        }
+        if let Err(err) = self.cache.flush_and_checkpoint() {
+            tracing::warn!(error = %err, "failed to flush L2 cache checkpoints on graceful drain");
+        }
+        self.tls_state.shutdown().await;
+    }
+}
+
+/// Builder and runner for standalone and cluster `nozdormu-edge` instances.
+#[derive(Debug)]
+pub struct EdgeRuntime;
+
+impl EdgeRuntime {
+    /// Starts a standalone `nozdormu-edge` instance inside the current Tokio runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EdgeError`] if config validation, TLS setup, or socket binding fails, or if
+    /// `config.mode` is [`EdgeMode::Cluster`] (use [`EdgeRuntime::start_async`] for cluster mode).
+    pub fn start(config: &EdgeConfig) -> Result<EdgeServerHandle, EdgeError> {
+        Self::start_with_waf_sink(config, noop_audit_sink())
+    }
+
+    /// Starts a standalone `nozdormu-edge` instance with an explicit [`WafAuditSink`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EdgeError`] if config validation, WAF compilation, TLS setup, or socket binding
+    /// fails.
+    pub fn start_with_waf_sink(
+        config: &EdgeConfig,
+        waf_audit_sink: Arc<dyn WafAuditSink>,
+    ) -> Result<EdgeServerHandle, EdgeError> {
+        let compiled = config.validate_and_compile()?;
+        let upstreams = Arc::new(UpstreamPoolManager::from_configs(
+            &compiled.upstream_configs,
+        )?);
+        let sni_router = Arc::new(SniCertRouter::with_table(compiled.cert_table));
+        let tls_state = Arc::new(TlsIngressState::new_with_pqc(
+            sni_router,
+            config.tls.pqc_strict,
+        )?);
+        let cache = Arc::new(CacheEngine::open(config.cache.to_cache_config())?);
+        let waf_pool = Arc::new(WafProfilePool::new());
+        waf_pool.reload_profiles_sync(&compiled.waf_profiles)?;
+
+        let metrics = Arc::new(MetricsRegistry::new());
+        let (access_log_writer, access_log_handle) =
+            match config.access_log.to_access_log_config()? {
+                Some(cfg) => {
+                    let (w, h) = AccessLogWriter::spawn(&cfg)?;
+                    (Some(w), Some(h))
+                }
+                None => (None, None),
+            };
+        let telemetry: Arc<dyn ProxyTelemetry> = Arc::new(EdgeTelemetrySink::new(
+            Arc::clone(&metrics),
+            access_log_writer,
+        ));
+
+        let pipeline = Arc::new(
+            ProxyPipeline::new(Arc::clone(&upstreams), tls_state.http01_responder().clone())
+                .with_cache(Arc::clone(&cache))
+                .with_governance(Arc::new(compiled.governance_table))
+                .with_waf_pool(Arc::clone(&waf_pool))
+                .with_waf_audit_sink(waf_audit_sink)
+                .with_telemetry(telemetry),
+        );
+        pipeline.reload_sites(compiled.site_table);
+
+        let (shutdown_tx, _shutdown_rx, plain_addrs, tls_addrs, h3_addrs, tasks) =
+            spawn_listeners_and_workers(config, &pipeline, &tls_state, &cache, &upstreams)?;
+
+        Ok(EdgeServerHandle {
+            http_addrs: plain_addrs,
+            https_addrs: tls_addrs,
+            h3_addrs,
+            admin_addr: None,
+            pipeline,
+            cache,
+            waf_pool,
+            tls_state,
+            upstreams,
+            metrics,
+            agent: None,
+            admin: None,
+            access_log: access_log_handle,
+            shutdown_tx,
+            tasks,
+        })
+    }
+
+    /// Starts `nozdormu-edge` asynchronously in either [`EdgeMode::Standalone`] or
+    /// [`EdgeMode::Cluster`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EdgeError`] if configuration, enrollment, encrypted snapshot recovery, TLS, or
+    /// listener setup fails.
+    pub async fn start_async(config: &EdgeConfig) -> Result<EdgeServerHandle, EdgeError> {
+        match config.mode {
+            EdgeMode::Standalone => {
+                let mut handle = Self::start(config)?;
+                if let Some(admin_cfg) = config.admin.to_admin_server_config() {
+                    let admin_handle = spawn_admin_server(
+                        admin_cfg,
+                        Arc::clone(&handle.metrics),
+                        Arc::new(AgentStatus::default()),
+                    )
+                    .await?;
+                    handle.admin_addr = Some(admin_handle.listen_addr());
+                    handle.admin = Some(admin_handle);
+                }
+                Ok(handle)
+            }
+            EdgeMode::Cluster => Self::start_cluster(config).await,
+        }
+    }
+
+    async fn start_cluster(config: &EdgeConfig) -> Result<EdgeServerHandle, EdgeError> {
+        let (agent_cfg, fallback_cert) = config.validate_cluster()?;
+        let cluster_cfg = config
+            .cluster
+            .as_ref()
+            .ok_or_else(|| EdgeError::Config("missing `[cluster]` section".to_owned()))?;
+
+        let upstreams = Arc::new(UpstreamPoolManager::new());
+        let mut cert_table = CertRoutingTable::new().with_fallback(fallback_cert);
+        for extra_fb in config.load_fallback_certs()? {
+            cert_table.insert_fallback(extra_fb);
+        }
+        let sni_router = Arc::new(SniCertRouter::with_table(cert_table));
+        let tls_state = Arc::new(TlsIngressState::new_with_pqc(
+            sni_router,
+            config.tls.pqc_strict,
+        )?);
+        let cache = Arc::new(CacheEngine::open(config.cache.to_cache_config())?);
+        let waf_pool = Arc::new(WafProfilePool::new());
+        let governance = Arc::new(SiteGovernanceTable::new());
+
+        let metrics = Arc::new(MetricsRegistry::new());
+        let (access_log_writer, access_log_handle) =
+            match config.access_log.to_access_log_config()? {
+                Some(cfg) => {
+                    let (w, h) = AccessLogWriter::spawn(&cfg)?;
+                    (Some(w), Some(h))
+                }
+                None => (None, None),
+            };
+        let telemetry: Arc<dyn ProxyTelemetry> = Arc::new(EdgeTelemetrySink::new(
+            Arc::clone(&metrics),
+            access_log_writer,
+        ));
+
+        let (waf_sink, waf_audit_rx) = ChannelWafAuditSink::bounded(4096);
+        let waf_audit_sink: Arc<dyn WafAuditSink> = Arc::new(waf_sink);
+
+        let mut pipeline_builder =
+            ProxyPipeline::new(Arc::clone(&upstreams), tls_state.http01_responder().clone())
+                .with_cache(Arc::clone(&cache))
+                .with_governance(governance)
+                .with_waf_pool(Arc::clone(&waf_pool))
+                .with_waf_audit_sink(waf_audit_sink)
+                .with_telemetry(telemetry);
+
+        if let Some(fallback_url) = &cluster_cfg.http01_fallback_url {
+            let ca_pem = cluster_cfg.resolve_ctrl_ca_pem()?;
+            let client: Arc<dyn Http01FallbackClient> = Arc::new(HubHttp01FallbackClient::new(
+                fallback_url,
+                ca_pem.as_deref(),
+            )?);
+            pipeline_builder = pipeline_builder.with_http01_fallback(client);
+        }
+
+        let pipeline = Arc::new(pipeline_builder);
+
+        let agent_handle = EdgeAgent::start(
+            agent_cfg,
+            Arc::clone(&tls_state),
+            Arc::clone(&upstreams),
+            Arc::clone(&pipeline),
+            Arc::clone(&waf_pool),
+            Arc::clone(&cache),
+            Arc::clone(&metrics),
+            waf_audit_rx,
+        )
+        .await?;
+
+        let (admin_addr, admin_handle) = match config.admin.to_admin_server_config() {
+            Some(admin_cfg) => {
+                let h = spawn_admin_server(
+                    admin_cfg,
+                    Arc::clone(&metrics),
+                    Arc::clone(agent_handle.status()),
+                )
+                .await?;
+                (Some(h.listen_addr()), Some(h))
+            }
+            None => (None, None),
+        };
+
+        let (shutdown_tx, _shutdown_rx, plain_addrs, tls_addrs, h3_addrs, tasks) =
+            spawn_listeners_and_workers(config, &pipeline, &tls_state, &cache, &upstreams)?;
+
+        Ok(EdgeServerHandle {
+            http_addrs: plain_addrs,
+            https_addrs: tls_addrs,
+            h3_addrs,
+            admin_addr,
+            pipeline,
+            cache,
+            waf_pool,
+            tls_state,
+            upstreams,
+            metrics,
+            agent: Some(agent_handle),
+            admin: admin_handle,
+            access_log: access_log_handle,
+            shutdown_tx,
+            tasks,
+        })
+    }
+}
+
+type ListenerSpawnTuple = (
+    watch::Sender<bool>,
+    watch::Receiver<bool>,
+    Vec<SocketAddr>,
+    Vec<SocketAddr>,
+    Vec<SocketAddr>,
+    Vec<JoinHandle<()>>,
+);
+
+fn spawn_listeners_and_workers(
+    config: &EdgeConfig,
+    pipeline: &Arc<ProxyPipeline>,
+    tls_state: &Arc<TlsIngressState>,
+    cache: &Arc<CacheEngine>,
+    upstreams: &Arc<UpstreamPoolManager>,
+) -> Result<ListenerSpawnTuple, EdgeError> {
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let drain = ServerDrainConfig {
+        drain_timeout: Duration::from_secs(config.drain_timeout_secs.max(1)),
+    };
+
+    let shards = config.listeners_per_addr.max(1);
+    let mut plain_addrs = Vec::new();
+    let mut tls_addrs = Vec::new();
+    let mut h3_addrs = Vec::new();
+    let mut self_endpoints = HashSet::new();
+    let mut tasks = Vec::new();
+
+    for &addr in &config.listeners.http {
+        let primary = bind_tcp_listener(addr, config.reuse_port)?;
+        let bound_addr = primary.local_addr()?;
+        plain_addrs.push(bound_addr);
+        self_endpoints.insert(bound_addr.to_string());
+
+        let mut listeners = Vec::with_capacity(shards);
+        listeners.push(primary);
+        if config.reuse_port && shards > 1 {
+            for _ in 1..shards {
+                listeners.push(bind_tcp_listener(bound_addr, true)?);
+            }
+        }
+
+        for listener in listeners {
+            let p = Arc::clone(pipeline);
+            let rx = shutdown_rx.clone();
+            tasks.push(tokio::spawn(async move {
+                serve_http_listener(listener, p, rx, drain).await;
+            }));
+        }
+    }
+
+    for &addr in &config.listeners.https {
+        let primary = bind_tcp_listener(addr, config.reuse_port)?;
+        let bound_addr = primary.local_addr()?;
+        tls_addrs.push(bound_addr);
+        self_endpoints.insert(bound_addr.to_string());
+
+        let mut listeners = Vec::with_capacity(shards);
+        listeners.push(primary);
+        if config.reuse_port && shards > 1 {
+            for _ in 1..shards {
+                listeners.push(bind_tcp_listener(bound_addr, true)?);
+            }
+        }
+
+        for listener in listeners {
+            let t = Arc::clone(tls_state);
+            let p = Arc::clone(pipeline);
+            let rx = shutdown_rx.clone();
+            tasks.push(tokio::spawn(async move {
+                serve_https_listener(listener, t, p, rx, drain).await;
+            }));
+        }
+    }
+
+    for &addr in &config.h3_listen_addrs {
+        let primary = bind_udp_socket(addr, config.reuse_port)?;
+        let bound_addr = primary.local_addr()?;
+        h3_addrs.push(bound_addr);
+
+        let mut sockets = Vec::with_capacity(shards);
+        sockets.push(primary);
+        if config.reuse_port && shards > 1 {
+            for _ in 1..shards {
+                sockets.push(bind_udp_socket(bound_addr, true)?);
+            }
+        }
+
+        for socket in sockets {
+            let endpoint = bind_h3_endpoint_with_pqc(socket, tls_state, config.h3_pqc_strict)?;
+            let p = Arc::clone(pipeline);
+            let rx = shutdown_rx.clone();
+            tasks.push(tokio::spawn(async move {
+                serve_h3_endpoint(endpoint, p, rx, drain).await;
+            }));
+        }
+    }
+
+    pipeline.set_h3_alt_svc_port(h3_addrs.first().map(SocketAddr::port));
+    pipeline.set_self_endpoints(self_endpoints);
+    if let Some(prefetch_handle) =
+        cache.start_prefetch_worker(pipeline.prefetch_fetcher(), shutdown_rx.clone())
+    {
+        tasks.push(prefetch_handle);
+    }
+    tasks.push(spawn_health_prober(
+        Arc::clone(upstreams),
+        shutdown_rx.clone(),
+    ));
+
+    Ok((
+        shutdown_tx,
+        shutdown_rx,
+        plain_addrs,
+        tls_addrs,
+        h3_addrs,
+        tasks,
+    ))
+}

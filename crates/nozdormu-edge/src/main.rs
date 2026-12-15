@@ -1,0 +1,130 @@
+//! CLI entrypoint for `nozdormu-edge`.
+
+use std::io::{self, Write as _};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::Parser;
+use nozdormu_edge::{EdgeConfig, EdgeError, EdgeMode, EdgeRuntime};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "nozdormu-edge",
+    version,
+    about = "NozdormuCDN high-performance edge data-plane proxy"
+)]
+struct Cli {
+    /// Path to the TOML configuration file.
+    #[arg(long, value_name = "PATH")]
+    config: PathBuf,
+
+    /// Operating mode override (`standalone` or `cluster`).
+    #[arg(long, value_parser = ["standalone", "cluster"])]
+    mode: Option<String>,
+
+    /// Optional single-use join token override for cold cluster enrollment.
+    #[arg(long, value_name = "TOKEN")]
+    join_token: Option<String>,
+
+    /// Validate the configuration file and exit without starting listeners.
+    #[arg(long)]
+    check: bool,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run_cli(&cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "nozdormu-edge error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_cli(cli: &Cli) -> Result<(), EdgeError> {
+    let mut cfg = EdgeConfig::from_toml_file(&cli.config)?;
+    if let Some(mode_str) = cli.mode.as_deref() {
+        cfg.mode = match mode_str {
+            "standalone" => EdgeMode::Standalone,
+            "cluster" => EdgeMode::Cluster,
+            other => {
+                return Err(EdgeError::Config(format!("unsupported mode `{other}`")));
+            }
+        };
+    }
+    if let Some(ref token) = cli.join_token {
+        let cluster = cfg.cluster.as_mut().ok_or_else(|| {
+            EdgeError::Config("`--join-token` requires a `[cluster]` section in config".to_owned())
+        })?;
+        cluster.join_token = Some(token.clone());
+    }
+
+    if cli.check {
+        cfg.validate_check()?;
+        let _ = writeln!(io::stdout(), "configuration OK: {}", cli.config.display());
+        return Ok(());
+    }
+
+    init_tracing(&cfg.log_level);
+
+    let workers = cfg.workers.unwrap_or_else(|| {
+        std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get)
+    });
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers.max(1))
+        .thread_name("nozdormu-edge-worker")
+        .enable_all()
+        .build()?;
+
+    runtime.block_on(async move {
+        let handle = EdgeRuntime::start_async(&cfg).await?;
+        tracing::info!(
+            mode = ?cfg.mode,
+            http = ?handle.http_addrs(),
+            https = ?handle.https_addrs(),
+            h3 = ?handle.h3_addrs(),
+            admin = ?handle.admin_addr(),
+            workers,
+            "nozdormu-edge started"
+        );
+        wait_for_shutdown_signal().await;
+        tracing::info!("shutdown signal received, draining active connections");
+        handle.shutdown().await;
+        Ok(())
+    })
+}
+
+fn init_tracing(level: &str) {
+    let max_level = level
+        .trim()
+        .parse::<tracing::Level>()
+        .unwrap_or(tracing::Level::INFO);
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(max_level)
+        .with_target(false)
+        .try_init();
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            () = async {
+                if let Some(ref mut s) = sigterm {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
