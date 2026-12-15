@@ -23,6 +23,10 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use clap::Parser;
+use mimalloc::MiMalloc;
+
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
 use futures_util::future::poll_fn;
 use http::header::CONTENT_TYPE;
 use http::{Method, Request, StatusCode};
@@ -170,16 +174,16 @@ fn run_bench(cli: &BenchCli) -> BenchResult<()> {
         let udp_addr = *handle.udp_addrs().first().ok_or("missing UDP listener")?;
         let doh_addr = *handle.doh_addrs().first().ok_or("missing DoH listener")?;
 
-        let mut scenarios = Vec::with_capacity(5);
+        let mut scenarios = Vec::with_capacity(6);
 
-        // 1. UDP static A
+        // 1. UDP static A (single-flight per client socket)
         let static_wire = Arc::new(build_wire_query(
             "static.bench.test.",
             RecordType::A,
             false,
             None,
         )?);
-        let static_wires = vec![static_wire];
+        let static_wires = vec![Arc::clone(&static_wire)];
         scenarios.push(
             bench_udp_scenario(
                 "udp_static_a",
@@ -188,6 +192,20 @@ fn run_bench(cli: &BenchCli) -> BenchResult<()> {
                 requests,
                 concurrency,
                 warmup,
+            )
+            .await?,
+        );
+
+        // 1B. UDP static A pipelined burst (`dnsperf -q`-style 8 in-flight window per client socket,
+        // bounded below default Linux `net.core.rmem_max = 212992` skb queue depth across 4 sockets)
+        scenarios.push(
+            bench_udp_pipelined_scenario(
+                "udp_static_a_pipelined",
+                udp_addr,
+                &static_wire,
+                requests,
+                concurrency,
+                8,
             )
             .await?,
         );
@@ -415,7 +433,7 @@ async fn start_standalone_bench_dns(
         log_level: "error".to_owned(),
         listeners: DnsListenersConfig {
             udp: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
-            udp_workers: workers.min(4),
+            udp_workers: workers.min(8),
             tcp: Vec::new(),
             dot: Vec::new(),
             doh: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
@@ -600,6 +618,88 @@ async fn bench_udp_scenario(
                 }
                 total_bytes = total_bytes.saturating_add(n as u64);
                 latencies_us.push(elapsed_us);
+            }
+            Ok((latencies_us, total_bytes))
+        }));
+    }
+
+    let mut all_latencies = Vec::with_capacity(total_requests);
+    let mut total_bytes = 0u64;
+    for task in worker_tasks {
+        let (lats, bytes) = task.await??;
+        all_latencies.extend(lats);
+        total_bytes = total_bytes.saturating_add(bytes);
+    }
+    let elapsed = bench_start.elapsed();
+
+    Ok(summarize_report(
+        scenario,
+        total_requests,
+        concurrency,
+        total_bytes,
+        elapsed,
+        all_latencies,
+    ))
+}
+
+async fn bench_udp_pipelined_scenario(
+    scenario: &'static str,
+    addr: SocketAddr,
+    base_wire: &[u8],
+    total_requests: usize,
+    concurrency: usize,
+    window: usize,
+) -> BenchResult<ScenarioReport> {
+    let win = window.clamp(1, 64);
+    let counter = Arc::new(AtomicUsize::new(0));
+    let template = Arc::new(base_wire.to_vec());
+    let mut sockets = Vec::with_capacity(concurrency);
+    for _ in 0..concurrency {
+        let sock = UdpSocket::bind("127.0.0.1:0").await?;
+        sock.connect(addr).await?;
+        sockets.push(sock);
+    }
+
+    let bench_start = Instant::now();
+    let mut worker_tasks = Vec::with_capacity(concurrency);
+    for sock in sockets {
+        let counter = Arc::clone(&counter);
+        let tmpl = Arc::clone(&template);
+        worker_tasks.push(tokio::spawn(async move {
+            let mut latencies_us = Vec::with_capacity(total_requests / concurrency + win);
+            let mut total_bytes = 0u64;
+            let mut pkt = (*tmpl).clone();
+            let mut recv_buf = [0u8; 2048];
+            let mut send_times = [Instant::now(); 64];
+
+            loop {
+                let first_idx = counter.fetch_add(win, Ordering::Relaxed);
+                if first_idx >= total_requests {
+                    break;
+                }
+                let batch_n = (total_requests - first_idx).min(win);
+                for (slot, send_time) in send_times.iter_mut().enumerate().take(batch_n) {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let tx_id = slot as u16;
+                    pkt[0..2].copy_from_slice(&tx_id.to_be_bytes());
+                    *send_time = Instant::now();
+                    sock.send(&pkt).await?;
+                }
+                for _ in 0..batch_n {
+                    let n = tokio::time::timeout(Duration::from_secs(3), sock.recv(&mut recv_buf))
+                        .await
+                        .map_err(|_| format!("{scenario} pipelined UDP recv timeout"))??;
+                    if n < 12 || (recv_buf[3] & 0x0F) != 0 {
+                        return Err::<_, Box<dyn std::error::Error + Send + Sync>>(
+                            format!("{scenario} pipelined invalid reply len={n}").into(),
+                        );
+                    }
+                    let rx_id = usize::from(u16::from_be_bytes([recv_buf[0], recv_buf[1]]));
+                    let t0 = send_times[rx_id.min(win - 1)];
+                    let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    total_bytes = total_bytes.saturating_add(n as u64);
+                    latencies_us.push(elapsed_us);
+                }
             }
             Ok((latencies_us, total_bytes))
         }));

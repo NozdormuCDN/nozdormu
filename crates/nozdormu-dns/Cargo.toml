@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 clap.workspace = true
+mimalloc.workspace = true
 nozdormu-dns-agent.workspace = true
 nozdormu-dns-dnssec.workspace = true
 nozdormu-dns-geo.workspace = true

@@ -8,4 +8,4 @@ pub(crate) mod types;
 
 pub use builder::MmdbBuilder;
 pub use reader::MmdbReader;
-pub use types::{GeoLocation, MmdbEntry, MmdbMetadata, MmdbValue};
+pub use types::{GeoLocation, GeoLocationRef, MmdbEntry, MmdbMetadata, MmdbValue};

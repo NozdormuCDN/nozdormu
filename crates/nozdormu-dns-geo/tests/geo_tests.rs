@@ -377,3 +377,37 @@ fn haversine_distance_accuracy_and_antipodal_stability() {
     assert!(anti.is_finite());
     assert!((anti - std::f64::consts::PI * 6371.0).abs() < 1e-6);
 }
+
+#[test]
+fn geo_lookup_ref_zero_copy_matches_owned_lookup_with_overrides() {
+    let mut builder = MmdbBuilder::new().with_database_type("Nozdormu-ZeroCopy");
+    builder
+        .add_cidr(
+            "198.51.100.0/24",
+            MmdbEntry::new()
+                .with_country("CN")
+                .with_region("GD")
+                .with_city("Shenzhen")
+                .with_asn(4134)
+                .with_coords(22.5431, 114.0579),
+        )
+        .expect("add cidr");
+    let mmdb_bytes = Arc::<[u8]>::from(builder.build().expect("build"));
+    let engine = GeoEngine::from_mmdb_bytes(mmdb_bytes).expect("engine");
+    engine
+        .reload_override_entries(&[GeoOverrideEntry::new("ovr-ct", "198.51.100.0/25")
+            .with_isp_tag("ct")
+            .with_region("SZ")])
+        .expect("override");
+
+    let ip: IpAddr = "198.51.100.10".parse().expect("ip");
+    let owned = engine.lookup(ip);
+    let guard = engine.load_state();
+    let borrowed = guard.lookup_ref(ip);
+    assert_eq!(borrowed.country, Some("CN"));
+    assert_eq!(borrowed.region, Some("SZ"));
+    assert_eq!(borrowed.city, Some("Shenzhen"));
+    assert_eq!(borrowed.isp_tag, Some("ct"));
+    assert_eq!(borrowed.asn, Some(4134));
+    assert_eq!(borrowed.to_owned_result(), owned);
+}

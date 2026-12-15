@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use crate::error::GeoError;
 use crate::mmdb::types::{
-    DATA_SEPARATOR_SIZE, DataType, GeoLocation, MAX_CONTAINER_DEPTH, MAX_METADATA_SCAN_BYTES,
-    MAX_POINTER_DEPTH, METADATA_MAGIC, MmdbMetadata, MmdbValue,
+    DATA_SEPARATOR_SIZE, DataType, GeoLocation, GeoLocationRef, MAX_CONTAINER_DEPTH,
+    MAX_METADATA_SCAN_BYTES, MAX_POINTER_DEPTH, METADATA_MAGIC, MmdbMetadata, MmdbValue,
 };
 
 /// Pure-Rust reader for MaxMind `.mmdb` v2 binary databases.
@@ -102,6 +102,24 @@ impl MmdbReader {
         &self.metadata
     }
 
+    /// Looks up structured geo-location and `ASN` attributes for `ip` with `0` heap allocations,
+    /// borrowing strings directly from the `MMDB` byte buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GeoError`] if the database contains corrupted records, truncated values,
+    /// or cyclic pointers exceeding the 16-hop limit.
+    pub fn lookup_ref(&self, ip: IpAddr) -> Result<Option<GeoLocationRef<'_>>, GeoError> {
+        let Some(abs_offset) = self.lookup_data_offset(ip)? else {
+            return Ok(None);
+        };
+        let decoder =
+            SectionDecoder::new(&self.data, self.data_section_start, self.data_section_end);
+        let mut pos = abs_offset;
+        let loc = decoder.decode_geo_location(&mut pos, 0, 0)?;
+        Ok(Some(loc))
+    }
+
     /// Looks up structured geo-location and `ASN` attributes for `ip`.
     ///
     /// Returns `Ok(None)` when the IP address is not present in the database (or when
@@ -112,14 +130,7 @@ impl MmdbReader {
     /// Returns [`GeoError`] if the database contains corrupted records, truncated values,
     /// or cyclic pointers exceeding the 16-hop limit.
     pub fn lookup(&self, ip: IpAddr) -> Result<Option<GeoLocation>, GeoError> {
-        let Some(abs_offset) = self.lookup_data_offset(ip)? else {
-            return Ok(None);
-        };
-        let decoder =
-            SectionDecoder::new(&self.data, self.data_section_start, self.data_section_end);
-        let mut pos = abs_offset;
-        let loc = decoder.decode_geo_location(&mut pos, 0, 0)?;
-        Ok(Some(loc))
+        Ok(self.lookup_ref(ip)?.map(GeoLocationRef::to_owned_location))
     }
 
     /// Looks up the raw [`MmdbValue`] stored for `ip`.
@@ -544,12 +555,12 @@ impl<'a> SectionDecoder<'a> {
         }
     }
 
-    fn decode_opt_str(
+    fn decode_opt_str_ref(
         &self,
         pos: &mut usize,
         pointer_depth: usize,
         container_depth: usize,
-    ) -> Result<Option<String>, GeoError> {
+    ) -> Result<Option<&'a str>, GeoError> {
         if container_depth >= MAX_CONTAINER_DEPTH {
             return Err(GeoError::PointerDepthExceeded);
         }
@@ -559,14 +570,14 @@ impl<'a> SectionDecoder<'a> {
                     return Err(GeoError::PointerDepthExceeded);
                 }
                 let mut target_pos = target_abs;
-                self.decode_opt_str(&mut target_pos, pointer_depth + 1, container_depth + 1)
+                self.decode_opt_str_ref(&mut target_pos, pointer_depth + 1, container_depth + 1)
             }
             DecodedHeader::Value {
                 data_type: DataType::Utf8String,
                 size,
             } => {
                 let bytes = self.read_slice(pos, size)?;
-                Ok(Some(std::str::from_utf8(bytes)?.to_owned()))
+                Ok(Some(std::str::from_utf8(bytes)?))
             }
             DecodedHeader::Value { data_type, size } => {
                 self.skip_inline_payload(pos, data_type, size, container_depth + 1)?;
@@ -757,7 +768,7 @@ impl<'a> SectionDecoder<'a> {
         pos: &mut usize,
         pointer_depth: usize,
         container_depth: usize,
-    ) -> Result<GeoLocation, GeoError> {
+    ) -> Result<GeoLocationRef<'a>, GeoError> {
         if container_depth >= MAX_CONTAINER_DEPTH {
             return Err(GeoError::PointerDepthExceeded);
         }
@@ -777,7 +788,7 @@ impl<'a> SectionDecoder<'a> {
                 if size.saturating_mul(2) > remaining {
                     return Err(GeoError::TruncatedData { offset: *pos });
                 }
-                let mut loc = GeoLocation::default();
+                let mut loc = GeoLocationRef::default();
                 for _ in 0..size {
                     let key = self.decode_str(pos, 0, container_depth + 1)?;
                     match key {
@@ -805,7 +816,7 @@ impl<'a> SectionDecoder<'a> {
                             loc.asn = self.decode_opt_u32(pos, 0, container_depth + 1)?;
                         }
                         "autonomous_system_organization" => {
-                            loc.as_org = self.decode_opt_str(pos, 0, container_depth + 1)?;
+                            loc.as_org = self.decode_opt_str_ref(pos, 0, container_depth + 1)?;
                         }
                         _ => {
                             self.skip_value(pos, container_depth + 1)?;
@@ -816,7 +827,7 @@ impl<'a> SectionDecoder<'a> {
             }
             DecodedHeader::Value { data_type, size } => {
                 self.skip_inline_payload(pos, data_type, size, container_depth + 1)?;
-                Ok(GeoLocation::default())
+                Ok(GeoLocationRef::default())
             }
         }
     }
@@ -826,7 +837,7 @@ impl<'a> SectionDecoder<'a> {
         pos: &mut usize,
         pointer_depth: usize,
         container_depth: usize,
-    ) -> Result<Option<String>, GeoError> {
+    ) -> Result<Option<&'a str>, GeoError> {
         if container_depth >= MAX_CONTAINER_DEPTH {
             return Err(GeoError::PointerDepthExceeded);
         }
@@ -850,7 +861,7 @@ impl<'a> SectionDecoder<'a> {
                 for _ in 0..size {
                     let key = self.decode_str(pos, 0, container_depth + 1)?;
                     if key == "iso_code" {
-                        iso = self.decode_opt_str(pos, 0, container_depth + 1)?;
+                        iso = self.decode_opt_str_ref(pos, 0, container_depth + 1)?;
                     } else {
                         self.skip_value(pos, container_depth + 1)?;
                     }
@@ -869,7 +880,7 @@ impl<'a> SectionDecoder<'a> {
         pos: &mut usize,
         pointer_depth: usize,
         container_depth: usize,
-    ) -> Result<Option<String>, GeoError> {
+    ) -> Result<Option<&'a str>, GeoError> {
         if container_depth >= MAX_CONTAINER_DEPTH {
             return Err(GeoError::PointerDepthExceeded);
         }
@@ -915,7 +926,7 @@ impl<'a> SectionDecoder<'a> {
         pos: &mut usize,
         pointer_depth: usize,
         container_depth: usize,
-    ) -> Result<Option<String>, GeoError> {
+    ) -> Result<Option<&'a str>, GeoError> {
         if container_depth >= MAX_CONTAINER_DEPTH {
             return Err(GeoError::PointerDepthExceeded);
         }
@@ -958,7 +969,7 @@ impl<'a> SectionDecoder<'a> {
         pos: &mut usize,
         pointer_depth: usize,
         container_depth: usize,
-    ) -> Result<Option<String>, GeoError> {
+    ) -> Result<Option<&'a str>, GeoError> {
         if container_depth >= MAX_CONTAINER_DEPTH {
             return Err(GeoError::PointerDepthExceeded);
         }
@@ -982,7 +993,7 @@ impl<'a> SectionDecoder<'a> {
                 for _ in 0..size {
                     let key = self.decode_str(pos, 0, container_depth + 1)?;
                     if key == "en" {
-                        en = self.decode_opt_str(pos, 0, container_depth + 1)?;
+                        en = self.decode_opt_str_ref(pos, 0, container_depth + 1)?;
                     } else {
                         self.skip_value(pos, container_depth + 1)?;
                     }

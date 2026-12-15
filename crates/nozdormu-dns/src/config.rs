@@ -1088,6 +1088,7 @@ impl DnsConfig {
             max_doh_connections: self.limits.max_doh_connections,
             doh_max_body_bytes: self.limits.doh_max_body_bytes,
             drain_timeout: Duration::from_secs(self.drain_timeout_secs.max(1)),
+            ..DnsServerConfig::default()
         };
         cfg.validate()?;
         Ok(cfg)

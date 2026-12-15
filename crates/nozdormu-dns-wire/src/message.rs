@@ -86,6 +86,12 @@ impl DnsMessage {
         self.edns.as_ref().and_then(Edns0Opt::client_subnet)
     }
 
+    /// Returns the first `EDNS0` `DNS` Cookie option from [`Self::edns`], if any.
+    #[must_use]
+    pub fn cookie(&self) -> Option<&crate::edns::DnsCookie> {
+        self.edns.as_ref().and_then(Edns0Opt::cookie)
+    }
+
     /// Returns the advertised `UDP` payload size (`512` if no `EDNS0` `OPT` is present).
     #[must_use]
     pub fn udp_payload_size(&self) -> u16 {
@@ -110,29 +116,30 @@ pub fn decode_message(bytes: &[u8]) -> Result<DnsMessage, WireError> {
     let answer_count = usize::from(header.an_count);
     let authority_count = usize::from(header.ns_count);
     let additional_count = usize::from(header.ar_count);
+    let body_bytes = bytes.len() - DNS_HEADER_LEN;
 
-    let mut questions = Vec::with_capacity(question_count.min(16));
+    let mut questions = Vec::with_capacity(question_count.min(body_bytes / 5).min(16));
     for _ in 0..question_count {
         let (q, next) = DnsQuestion::decode(bytes, cursor)?;
         questions.push(q);
         cursor = next;
     }
 
-    let mut answers = Vec::with_capacity(answer_count.min(64));
+    let mut answers = Vec::with_capacity(answer_count.min(body_bytes / 11).min(64));
     for _ in 0..answer_count {
         let (rr, next) = decode_standard_record(bytes, cursor)?;
         answers.push(rr);
         cursor = next;
     }
 
-    let mut authorities = Vec::with_capacity(authority_count.min(64));
+    let mut authorities = Vec::with_capacity(authority_count.min(body_bytes / 11).min(64));
     for _ in 0..authority_count {
         let (rr, next) = decode_standard_record(bytes, cursor)?;
         authorities.push(rr);
         cursor = next;
     }
 
-    let mut additionals = Vec::with_capacity(additional_count.min(64));
+    let mut additionals = Vec::with_capacity(additional_count.min(body_bytes / 11).min(64));
     let mut edns: Option<Edns0Opt> = None;
 
     for _ in 0..additional_count {
@@ -217,6 +224,24 @@ fn decode_standard_record(bytes: &[u8], offset: usize) -> Result<(DnsRecord, usi
 /// Returns [`WireError::MessageTooLarge`] if even the header + `questions` cannot fit within
 /// `max_bytes`, or [`WireError`] if any record fails validation/encoding.
 pub fn encode_message(msg: &DnsMessage, max_bytes: usize) -> Result<Vec<u8>, WireError> {
+    let mut out = Vec::with_capacity(512);
+    encode_message_into(msg, max_bytes, &mut out)?;
+    Ok(out)
+}
+
+/// Encodes a [`DnsMessage`] with `RFC 1035` domain name compression and `max_bytes` enforcement
+/// into caller-supplied buffer `out` (clearing `out` first and reusing its heap capacity).
+///
+/// # Errors
+///
+/// Returns [`WireError::MessageTooLarge`] if even the header + `questions` cannot fit within
+/// `max_bytes`, or [`WireError`] if any record fails validation/encoding.
+pub fn encode_message_into(
+    msg: &DnsMessage,
+    max_bytes: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), WireError> {
+    out.clear();
     if max_bytes < DNS_HEADER_LEN {
         return Err(WireError::MessageTooLarge {
             size: DNS_HEADER_LEN,
@@ -224,7 +249,7 @@ pub fn encode_message(msg: &DnsMessage, max_bytes: usize) -> Result<Vec<u8>, Wir
         });
     }
 
-    let full = encode_sections(
+    encode_sections_into(
         &msg.header,
         msg.header.tc,
         &msg.questions,
@@ -232,14 +257,15 @@ pub fn encode_message(msg: &DnsMessage, max_bytes: usize) -> Result<Vec<u8>, Wir
         &msg.authorities,
         &msg.additionals,
         msg.edns.as_ref(),
+        out,
     )?;
-    if full.len() <= max_bytes {
-        return Ok(full);
+    if out.len() <= max_bytes {
+        return Ok(());
     }
 
     // Step 1: trim non-OPT additionals while preserving OPT (RFC 2181 §9: no TC=1 needed for optional glue).
     for add_keep in (0..msg.additionals.len()).rev() {
-        let candidate = encode_sections(
+        encode_sections_into(
             &msg.header,
             msg.header.tc,
             &msg.questions,
@@ -247,15 +273,16 @@ pub fn encode_message(msg: &DnsMessage, max_bytes: usize) -> Result<Vec<u8>, Wir
             &msg.authorities,
             &msg.additionals[..add_keep],
             msg.edns.as_ref(),
+            out,
         )?;
-        if candidate.len() <= max_bytes {
-            return Ok(candidate);
+        if out.len() <= max_bytes {
+            return Ok(());
         }
     }
 
     // Step 2: trim authorities with TC = 1.
     for auth_keep in (0..msg.authorities.len()).rev() {
-        let candidate = encode_sections(
+        encode_sections_into(
             &msg.header,
             true,
             &msg.questions,
@@ -263,15 +290,16 @@ pub fn encode_message(msg: &DnsMessage, max_bytes: usize) -> Result<Vec<u8>, Wir
             &msg.authorities[..auth_keep],
             &[],
             msg.edns.as_ref(),
+            out,
         )?;
-        if candidate.len() <= max_bytes {
-            return Ok(candidate);
+        if out.len() <= max_bytes {
+            return Ok(());
         }
     }
 
     // Step 3: trim answers with TC = 1.
     for ans_keep in (0..msg.answers.len()).rev() {
-        let candidate = encode_sections(
+        encode_sections_into(
             &msg.header,
             true,
             &msg.questions,
@@ -279,25 +307,26 @@ pub fn encode_message(msg: &DnsMessage, max_bytes: usize) -> Result<Vec<u8>, Wir
             &[],
             &[],
             msg.edns.as_ref(),
+            out,
         )?;
-        if candidate.len() <= max_bytes {
-            return Ok(candidate);
+        if out.len() <= max_bytes {
+            return Ok(());
         }
     }
 
     // Step 4: drop OPT if questions + OPT still exceed max_bytes.
-    let minimal = encode_sections(&msg.header, true, &msg.questions, &[], &[], &[], None)?;
-    if minimal.len() <= max_bytes {
-        return Ok(minimal);
+    encode_sections_into(&msg.header, true, &msg.questions, &[], &[], &[], None, out)?;
+    if out.len() <= max_bytes {
+        return Ok(());
     }
 
-    Err(WireError::MessageTooLarge {
-        size: minimal.len(),
-        max_bytes,
-    })
+    let size = out.len();
+    out.clear();
+    Err(WireError::MessageTooLarge { size, max_bytes })
 }
 
-fn encode_sections(
+#[allow(clippy::too_many_arguments)]
+fn encode_sections_into(
     base_header: &DnsHeader,
     tc: bool,
     questions: &[DnsQuestion],
@@ -305,7 +334,9 @@ fn encode_sections(
     authorities: &[DnsRecord],
     additionals: &[DnsRecord],
     edns: Option<&Edns0Opt>,
-) -> Result<Vec<u8>, WireError> {
+    out: &mut Vec<u8>,
+) -> Result<(), WireError> {
+    out.clear();
     let ar_total = additionals.len() + usize::from(edns.is_some());
     let mut header = *base_header;
     header.tc = tc;
@@ -326,21 +357,20 @@ fn encode_sections(
         reason: "additional count exceeds u16::MAX".to_owned(),
     })?;
 
-    let mut out = Vec::with_capacity(512);
-    header.encode_into(&mut out);
+    header.encode_into(out);
 
     let mut comp = CompressionTable::default();
     for q in questions {
-        q.encode_into(&mut out, &mut comp);
+        q.encode_into(out, &mut comp);
     }
     for rr in answers {
-        rr.encode_into(&mut out, &mut comp)?;
+        rr.encode_into(out, &mut comp)?;
     }
     for rr in authorities {
-        rr.encode_into(&mut out, &mut comp)?;
+        rr.encode_into(out, &mut comp)?;
     }
     for rr in additionals {
-        rr.encode_into(&mut out, &mut comp)?;
+        rr.encode_into(out, &mut comp)?;
     }
     if let Some(opt) = edns {
         let ext_rcode = if base_header.rcode.to_u16() > 15 {
@@ -350,10 +380,10 @@ fn encode_sections(
         } else {
             None
         };
-        opt.encode_record_into(&mut out, ext_rcode)?;
+        opt.encode_record_into(out, ext_rcode)?;
     }
 
-    Ok(out)
+    Ok(())
 }
 
 /// Wraps an encoded DNS wire message in a 2-byte big-endian `TCP` length prefix (`RFC 1035` §4.2.2).

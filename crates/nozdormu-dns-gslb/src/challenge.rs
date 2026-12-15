@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nozdormu_dns_wire::DnsName;
@@ -36,6 +37,7 @@ impl ActiveChallengeEntry {
 /// Thread-safe overlay storing active `_acme-challenge` `TXT` leases keyed by canonical [`DnsName`].
 #[derive(Debug, Default)]
 pub struct ChallengeOverlay {
+    has_entries: AtomicBool,
     entries: RwLock<HashMap<DnsName, Vec<ActiveChallengeEntry>>>,
 }
 
@@ -44,8 +46,16 @@ impl ChallengeOverlay {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            has_entries: AtomicBool::new(false),
             entries: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Lock-free check returning `false` when the overlay holds zero stored entries.
+    #[must_use]
+    #[inline]
+    pub fn may_have_entries(&self) -> bool {
+        self.has_entries.load(Ordering::Relaxed)
     }
 
     /// Inserts or refreshes an `ACME` `DNS-01` lease using the current system Unix timestamp.
@@ -74,12 +84,12 @@ impl ChallengeOverlay {
         };
 
         let mut guard = self.entries.write();
-        // Remove any prior instance of this `challenge_id` (even if FQDN changed).
         guard.retain(|_, list| {
             list.retain(|e| e.challenge_id != entry.challenge_id && !e.is_expired_at(now_unix));
             !list.is_empty()
         });
         guard.entry(fqdn).or_default().push(entry);
+        self.has_entries.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -97,6 +107,7 @@ impl ChallengeOverlay {
             }
             !list.is_empty()
         });
+        self.has_entries.store(!guard.is_empty(), Ordering::Release);
         removed
     }
 
@@ -110,6 +121,7 @@ impl ChallengeOverlay {
             purged += before - list.len();
             !list.is_empty()
         });
+        self.has_entries.store(!guard.is_empty(), Ordering::Release);
         purged
     }
 
@@ -118,9 +130,10 @@ impl ChallengeOverlay {
     /// Automatically purges expired entries when detected.
     #[must_use]
     pub fn lookup_active(&self, qname: &DnsName, now_unix: u64) -> Vec<ActiveChallengeEntry> {
-        let canonical = qname.to_canonical();
+        if !self.may_have_entries() {
+            return Vec::new();
+        }
 
-        // Fast-path read check: avoid acquiring a write lock when the overlay is empty or clean.
         let (active, needs_cleanup) = {
             let guard = self.entries.read();
             if guard.is_empty() {
@@ -130,7 +143,7 @@ impl ChallengeOverlay {
                 .values()
                 .any(|list| list.iter().any(|e| e.is_expired_at(now_unix)));
             let active = guard
-                .get(&canonical)
+                .get(qname)
                 .map(|list| {
                     list.iter()
                         .filter(|e| !e.is_expired_at(now_unix))
@@ -150,13 +163,16 @@ impl ChallengeOverlay {
     /// Returns the total number of currently stored challenge entries (including unpurged expired ones).
     #[must_use]
     pub fn len(&self) -> usize {
+        if !self.may_have_entries() {
+            return 0;
+        }
         self.entries.read().values().map(Vec::len).sum()
     }
 
     /// Returns `true` if no challenge entries are currently stored.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries.read().is_empty()
+        !self.may_have_entries() || self.entries.read().is_empty()
     }
 }
 

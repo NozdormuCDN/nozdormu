@@ -20,9 +20,9 @@ pub use prober::{
 };
 pub use scheduler::{
     GslbQueryKind, ScheduleOutcome, compute_ecs_scope_prefix_len, query_kind_from_rtype,
-    schedule_gslb_pool,
+    schedule_gslb_pool, schedule_gslb_pool_ref,
 };
 pub use snapshot::{
-    GslbHealthIndex, OwnerRecordSet, StoredRecord, StoredRecordPayload, ZoneEntry, ZoneSnapshot,
-    geo_override_entry_from_rule,
+    GslbHealthIndex, OwnerRecordSet, PrecompiledRrset, StoredRecord, StoredRecordPayload,
+    ZoneEntry, ZoneSnapshot, geo_override_entry_from_rule,
 };

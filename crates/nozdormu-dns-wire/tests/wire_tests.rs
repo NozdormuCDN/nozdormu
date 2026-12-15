@@ -717,3 +717,105 @@ fn record_class_and_record_type_helpers() {
         Ok(RecordType::Other(65000))
     );
 }
+
+#[test]
+fn fast_query_parser_precompiled_0xc00c_parity_and_dns_cookies() {
+    use nozdormu_dns_wire::{
+        DnsCookie, FastPacketDisposition, encode_precompiled_fast_response,
+        encode_simple_fast_response, inspect_fast_query, precompile_static_rrset_wire,
+    };
+
+    // 1. Mixed-case 0x20 query with ECS + RFC 9018 DNS Cookie
+    let mixed_name = DnsName::from_str("WwW.ExAmPlE.CoM.").expect("mixed name");
+    let canonical_name = mixed_name.to_canonical();
+    let ecs = ClientSubnet::new("203.0.113.0".parse().expect("ip"), 24, 0).expect("ecs");
+    let client_cookie = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let server_cookie = [0xAAu8; 16];
+    let cookie = DnsCookie::with_rfc9018_server(client_cookie, server_cookie);
+
+    let mut q_msg =
+        DnsMessage::new_query(0x7A7B, DnsQuestion::new(mixed_name.clone(), RecordType::A));
+    q_msg.edns = Some(Edns0Opt {
+        udp_payload_size: 1232,
+        extended_rcode: 0,
+        version: 0,
+        do_bit: false,
+        options: vec![EdnsOption::ClientSubnet(ecs), EdnsOption::Cookie(cookie)],
+    });
+    let q_wire = encode_message(&q_msg, 1232).expect("encode query");
+
+    let FastPacketDisposition::Fast(fast) = inspect_fast_query(&q_wire) else {
+        panic!("expected FastPacketDisposition::Fast");
+    };
+    assert_eq!(fast.header.id, 0x7A7B);
+    assert_eq!(fast.canonical_qname, canonical_name);
+    assert_eq!(fast.raw_qname_wire, mixed_name.as_wire());
+    assert_eq!(fast.qtype, RecordType::A);
+    let fast_edns = fast.edns.expect("edns");
+    assert_eq!(fast_edns.ecs, Some(ecs));
+    assert_eq!(fast_edns.cookie, Some(cookie));
+
+    // 2. Exact precompiled 0xC00C response is byte-for-byte identical to full encode_message
+    let rrset = vec![
+        DnsRecord::new(
+            canonical_name.clone(),
+            300,
+            RData::A("192.0.2.10".parse().expect("ip1")),
+        ),
+        DnsRecord::new(
+            canonical_name.clone(),
+            300,
+            RData::A("192.0.2.11".parse().expect("ip2")),
+        ),
+    ];
+    let pre = precompile_static_rrset_wire(&canonical_name, false, RecordType::A, &rrset)
+        .expect("precompile")
+        .expect("eligible");
+
+    let mut fast_out = [0u8; 1232];
+    let fast_len = encode_precompiled_fast_response(
+        &fast,
+        &pre,
+        2,
+        1232,
+        Some(ecs),
+        Some(cookie),
+        1232,
+        &mut fast_out,
+    )
+    .expect("fast encode");
+
+    let mut full_resp = DnsMessage::new_response(&q_msg, RCode::NoError);
+    full_resp.header.aa = true;
+    full_resp.answers = rrset;
+    full_resp.edns = Some(Edns0Opt {
+        udp_payload_size: 1232,
+        extended_rcode: 0,
+        version: 0,
+        do_bit: false,
+        options: vec![EdnsOption::ClientSubnet(ecs), EdnsOption::Cookie(cookie)],
+    });
+    let full_wire = encode_message(&full_resp, 1232).expect("full encode");
+    assert_eq!(&fast_out[..fast_len], full_wire.as_slice());
+
+    // 3. Extended RCode::BadCookie (23) roundtrip on fast simple response
+    let bad_len = encode_simple_fast_response(
+        &fast,
+        RCode::BadCookie,
+        false,
+        1232,
+        None,
+        Some(cookie),
+        1232,
+        &mut fast_out,
+    )
+    .expect("encode badcookie");
+    let decoded_bad = decode_message(&fast_out[..bad_len]).expect("decode badcookie");
+    assert_eq!(decoded_bad.header.rcode, RCode::BadCookie);
+    assert_eq!(decoded_bad.cookie(), Some(&cookie));
+
+    // 4. Malformed Cookie lengths (< 8, 9..=15, > 40) are rejected
+    assert!(DnsCookie::decode(&[0u8; 7]).is_err());
+    assert!(DnsCookie::decode(&[0u8; 12]).is_err());
+    assert!(DnsCookie::decode(&[0u8; 41]).is_err());
+}

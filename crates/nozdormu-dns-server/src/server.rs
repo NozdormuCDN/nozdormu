@@ -12,6 +12,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::admin::{HealthzProtocols, spawn_admin_listener};
 use crate::config::DnsServerConfig;
+use crate::cookie::DnsCookieEngine;
 use crate::doh::spawn_doh_listener;
 use crate::dot::spawn_dot_listener;
 use crate::drain::DrainTracker;
@@ -62,6 +63,7 @@ impl DnsServer {
 
         let metrics = Arc::new(ServerMetrics::new());
         let rrl = Arc::new(ShardedRrlLimiter::new(self.config.rrl));
+        let cookies = Arc::new(DnsCookieEngine::new(self.config.cookies));
         let drain = DrainTracker::new();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -112,6 +114,8 @@ impl DnsServer {
             Some(bind_udp_workers(
                 &self.config.udp_addrs,
                 self.config.udp_workers,
+                self.config.udp_recv_buffer_bytes,
+                self.config.udp_send_buffer_bytes,
             )?)
         };
 
@@ -167,13 +171,13 @@ impl DnsServer {
 
         let mut tasks: Vec<JoinHandle<()>> = Vec::new();
         let udp_addrs = if let Some(group) = udp_group {
-            for socket in group.sockets {
+            for worker in group.workers {
                 tasks.push(spawn_udp_worker(
-                    socket,
+                    worker,
                     Arc::clone(&self.engine),
                     Arc::clone(&rrl),
+                    Arc::clone(&cookies),
                     Arc::clone(&metrics),
-                    Arc::clone(&drain),
                     shutdown_rx.clone(),
                 ));
             }

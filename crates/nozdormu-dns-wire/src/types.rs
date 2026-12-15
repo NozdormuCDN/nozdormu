@@ -69,6 +69,8 @@ pub enum RCode {
     Refused,
     /// Bad `EDNS` version (`16`, `RFC 6891`).
     BadVers,
+    /// Bad or missing `DNS` Server Cookie (`23`, `RFC 7873` / `RFC 9018`).
+    BadCookie,
     /// Any other 12-bit response code.
     Other(u16),
 }
@@ -85,6 +87,7 @@ impl RCode {
             4 => Self::NotImp,
             5 => Self::Refused,
             16 => Self::BadVers,
+            23 => Self::BadCookie,
             other => Self::Other(other),
         }
     }
@@ -100,6 +103,7 @@ impl RCode {
             Self::NotImp => 4,
             Self::Refused => 5,
             Self::BadVers => 16,
+            Self::BadCookie => 23,
             Self::Other(val) => val & 0x0FFF,
         }
     }

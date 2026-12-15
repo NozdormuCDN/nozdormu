@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use nozdormu_dns_geo::{GeoLookupResult, haversine_km};
+use nozdormu_dns_geo::{GeoLookupRef, GeoLookupResult, haversine_km};
 use nozdormu_dns_wire::{DnsName, DnsRecord, RData, RecordType, SvcbData};
 use nozdormu_proto::{GslbEndpoint, GslbPoolConfig, GslbPoolId};
 use rustc_hash::FxHasher;
@@ -70,6 +70,38 @@ pub fn schedule_gslb_pool(
     owner: &DnsName,
     kind: GslbQueryKind,
     geo: &GeoLookupResult,
+    target_ip: IpAddr,
+    synthesize_https: bool,
+    https_alpn: &[String],
+    https_port: Option<u16>,
+) -> ScheduleOutcome {
+    schedule_gslb_pool_ref(
+        snapshot,
+        health_index,
+        prober_health,
+        metrics,
+        pool_id,
+        owner,
+        kind,
+        &geo.as_ref(),
+        target_ip,
+        synthesize_https,
+        https_alpn,
+        https_port,
+    )
+}
+
+/// Schedules a `GSLB` pool for `owner` and `kind` using a zero-allocation [`GeoLookupRef`].
+#[allow(clippy::too_many_arguments)]
+pub fn schedule_gslb_pool_ref(
+    snapshot: &ZoneSnapshot,
+    health_index: &GslbHealthIndex,
+    prober_health: &ProberHealthMap,
+    metrics: &EngineMetrics,
+    pool_id: &GslbPoolId,
+    owner: &DnsName,
+    kind: GslbQueryKind,
+    geo: &GeoLookupRef<'_>,
     target_ip: IpAddr,
     synthesize_https: bool,
     https_alpn: &[String],
@@ -199,7 +231,7 @@ fn filter_healthy_candidates<'a>(
     supporting: &[&'a GslbEndpoint],
     health_index: &GslbHealthIndex,
     prober_health: &ProberHealthMap,
-    geo: &GeoLookupResult,
+    geo: &GeoLookupRef<'_>,
     target_ip: IpAddr,
 ) -> Vec<Candidate<'a>> {
     let mut out = Vec::with_capacity(supporting.len());
@@ -241,29 +273,28 @@ fn build_candidate<'a>(
     pool: &GslbPoolConfig,
     ep: &'a GslbEndpoint,
     health_index: &GslbHealthIndex,
-    geo: &GeoLookupResult,
+    geo: &GeoLookupRef<'_>,
     target_ip: IpAddr,
 ) -> Candidate<'a> {
     let asn_match = geo.asn.is_some_and(|asn| ep.asns.contains(&asn));
     let isp_match = geo
         .isp_tag
-        .as_ref()
         .is_some_and(|tag| ep.isp_tags.iter().any(|t| t.eq_ignore_ascii_case(tag)));
     let tier1 = u8::from(asn_match) + u8::from(isp_match);
 
-    let same_country_or_unset = match (&geo.country, &ep.country) {
+    let same_country_or_unset = match (geo.country, ep.country.as_deref()) {
         (Some(gc), Some(ec)) => gc.eq_ignore_ascii_case(ec),
         _ => true,
     };
     let region_match = same_country_or_unset
-        && geo.region.as_ref().is_some_and(|r| {
+        && geo.region.is_some_and(|r| {
             ep.region
-                .as_ref()
+                .as_deref()
                 .is_some_and(|er| er.eq_ignore_ascii_case(r))
         });
-    let country_match = geo.country.as_ref().is_some_and(|c| {
+    let country_match = geo.country.is_some_and(|c| {
         ep.country
-            .as_ref()
+            .as_deref()
             .is_some_and(|ec| ec.eq_ignore_ascii_case(c))
     });
     let tier2 = if region_match {
@@ -342,7 +373,7 @@ fn compare_candidates(a: &Candidate<'_>, b: &Candidate<'_>) -> Ordering {
         .then_with(|| a.endpoint.id.cmp(&b.endpoint.id))
 }
 
-fn did_geo_participate(pool: &GslbPoolConfig, geo: &GeoLookupResult) -> bool {
+fn did_geo_participate(pool: &GslbPoolConfig, geo: &GeoLookupRef<'_>) -> bool {
     if geo.is_empty() {
         return false;
     }

@@ -292,6 +292,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "cfg_aliases"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
+
+[[package]]
 name = "chacha20"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1235,6 +1241,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libmimalloc-sys"
+version = "0.1.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1272,6 +1287,15 @@ name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
+
+[[package]]
+name = "mimalloc"
+version = "0.1.52"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
+dependencies = [
+ "libmimalloc-sys",
+]
 
 [[package]]
 name = "mime"
@@ -1346,6 +1370,7 @@ name = "nozdormu-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "mimalloc",
  "nozdormu-ctrl-api",
  "nozdormu-proto",
  "reqwest",
@@ -1502,6 +1527,7 @@ dependencies = [
  "lers-dns",
  "lers-proto",
  "lers-solver",
+ "mimalloc",
  "nozdormu-cli",
  "nozdormu-ctrl-acme",
  "nozdormu-ctrl-api",
@@ -1608,6 +1634,7 @@ name = "nozdormu-dns-server"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "aws-lc-rs",
  "base64 0.22.1",
  "bytes",
  "http",
@@ -1620,12 +1647,15 @@ dependencies = [
  "nozdormu-dns-wire",
  "nozdormu-proto",
  "parking_lot",
+ "quinn-udp",
  "rcgen",
  "rustc-hash",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "smallvec",
  "socket2",
  "tempfile",
  "thiserror",
@@ -1639,6 +1669,7 @@ name = "nozdormu-dns-wire"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "smallvec",
  "thiserror",
 ]
 
@@ -1833,6 +1864,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "quinn-udp"
+version = "0.5.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "af66907df18639dcf4db56ca65490cabc4b27a97dbadd96f2926cca73298f016"
+dependencies = [
+ "cfg_aliases",
+ "libc",
+ "once_cell",
+ "socket2",
+ "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

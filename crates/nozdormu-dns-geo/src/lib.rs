@@ -8,7 +8,9 @@ pub mod error;
 pub mod mmdb;
 pub mod radix;
 
-pub use engine::{GeoEngine, GeoLookupResult, GeoState, haversine_km};
+pub use engine::{GeoEngine, GeoLookupRef, GeoLookupResult, GeoState, haversine_km};
 pub use error::GeoError;
-pub use mmdb::{GeoLocation, MmdbBuilder, MmdbEntry, MmdbMetadata, MmdbReader, MmdbValue};
+pub use mmdb::{
+    GeoLocation, GeoLocationRef, MmdbBuilder, MmdbEntry, MmdbMetadata, MmdbReader, MmdbValue,
+};
 pub use radix::{GeoOverrideEntry, OverrideRadixTrie};

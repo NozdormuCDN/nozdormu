@@ -167,6 +167,41 @@ impl MmdbValue {
     }
 }
 
+/// Zero-allocation borrowed geo-location and `ASN` attributes decoded directly from an `MMDB` buffer.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct GeoLocationRef<'a> {
+    /// ISO 3166-1 alpha-2 country code (`country.iso_code`).
+    pub country: Option<&'a str>,
+    /// First subdivision ISO code (`subdivisions[0].iso_code`).
+    pub region: Option<&'a str>,
+    /// English city name (`city.names.en`).
+    pub city: Option<&'a str>,
+    /// Latitude in WGS84 degrees (`location.latitude`).
+    pub latitude: Option<f64>,
+    /// Longitude in WGS84 degrees (`location.longitude`).
+    pub longitude: Option<f64>,
+    /// Autonomous System Number (`autonomous_system_number`).
+    pub asn: Option<u32>,
+    /// Autonomous System organization (`autonomous_system_organization`).
+    pub as_org: Option<&'a str>,
+}
+
+impl GeoLocationRef<'_> {
+    /// Converts this borrowed view into an owned [`GeoLocation`].
+    #[must_use]
+    pub fn to_owned_location(self) -> GeoLocation {
+        GeoLocation {
+            country: self.country.map(ToOwned::to_owned),
+            region: self.region.map(ToOwned::to_owned),
+            city: self.city.map(ToOwned::to_owned),
+            latitude: self.latitude,
+            longitude: self.longitude,
+            asn: self.asn,
+            as_org: self.as_org.map(ToOwned::to_owned),
+        }
+    }
+}
+
 /// Structured geo-location and `ASN` attributes extracted from an `MMDB` lookup.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GeoLocation {

@@ -4,15 +4,113 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, Guard};
 use parking_lot::Mutex;
 
 use crate::error::GeoError;
-use crate::mmdb::{GeoLocation, MmdbReader};
+use crate::mmdb::{GeoLocation, GeoLocationRef, MmdbReader};
 use crate::radix::{GeoOverrideEntry, OverrideRadixTrie};
 
 /// Mean volumetric Earth radius in kilometers (`IUGG` standard).
 const EARTH_RADIUS_KM: f64 = 6371.0;
+
+/// Zero-allocation borrowed geo-location and `ASN` view produced by [`GeoState::lookup_ref`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct GeoLookupRef<'a> {
+    /// ISO 3166-1 alpha-2 country code.
+    pub country: Option<&'a str>,
+    /// Subdivision / province / state code.
+    pub region: Option<&'a str>,
+    /// English city name.
+    pub city: Option<&'a str>,
+    /// WGS84 latitude in degrees.
+    pub latitude: Option<f64>,
+    /// WGS84 longitude in degrees.
+    pub longitude: Option<f64>,
+    /// Autonomous System Number.
+    pub asn: Option<u32>,
+    /// Autonomous System organization name.
+    pub as_org: Option<&'a str>,
+    /// Matched ISP / routing view tag (from `CIDR` or `ASN` override).
+    pub isp_tag: Option<&'a str>,
+    /// Identifier of the matching override rule, if any.
+    pub matched_override_id: Option<&'a str>,
+}
+
+impl<'a> GeoLookupRef<'a> {
+    /// Returns `true` if no geo, coordinate, `ASN`, or `ISP` tag fields are populated.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.country.is_none()
+            && self.region.is_none()
+            && self.city.is_none()
+            && self.latitude.is_none()
+            && self.longitude.is_none()
+            && self.asn.is_none()
+            && self.as_org.is_none()
+            && self.isp_tag.is_none()
+    }
+
+    fn apply_override(&mut self, entry: &'a GeoOverrideEntry) {
+        if let Some(country) = entry.country.as_deref() {
+            self.country = Some(country);
+        }
+        if let Some(region) = entry.region.as_deref() {
+            self.region = Some(region);
+        }
+        if let Some(city) = entry.city.as_deref() {
+            self.city = Some(city);
+        }
+        if let Some(asn) = entry.asn {
+            self.asn = Some(asn);
+        }
+        if let Some(as_org) = entry.as_org.as_deref() {
+            self.as_org = Some(as_org);
+        }
+        if let Some(isp_tag) = entry.isp_tag.as_deref() {
+            self.isp_tag = Some(isp_tag);
+        }
+        if let Some(lat) = entry.latitude {
+            self.latitude = Some(lat);
+        }
+        if let Some(lon) = entry.longitude {
+            self.longitude = Some(lon);
+        }
+        self.matched_override_id = Some(entry.id.as_str());
+    }
+
+    /// Converts this zero-copy view into an owned [`GeoLookupResult`].
+    #[must_use]
+    pub fn to_owned_result(self) -> GeoLookupResult {
+        GeoLookupResult {
+            country: self.country.map(ToOwned::to_owned),
+            region: self.region.map(ToOwned::to_owned),
+            city: self.city.map(ToOwned::to_owned),
+            latitude: self.latitude,
+            longitude: self.longitude,
+            asn: self.asn,
+            as_org: self.as_org.map(ToOwned::to_owned),
+            isp_tag: self.isp_tag.map(ToOwned::to_owned),
+            matched_override_id: self.matched_override_id.map(ToOwned::to_owned),
+        }
+    }
+}
+
+impl<'a> From<GeoLocationRef<'a>> for GeoLookupRef<'a> {
+    fn from(loc: GeoLocationRef<'a>) -> Self {
+        Self {
+            country: loc.country,
+            region: loc.region,
+            city: loc.city,
+            latitude: loc.latitude,
+            longitude: loc.longitude,
+            asn: loc.asn,
+            as_org: loc.as_org,
+            isp_tag: None,
+            matched_override_id: None,
+        }
+    }
+}
 
 /// Combined geo-location and `ASN` result produced by [`GeoEngine::lookup`].
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -51,32 +149,20 @@ impl GeoLookupResult {
             && self.isp_tag.is_none()
     }
 
-    fn apply_override(&mut self, entry: &GeoOverrideEntry) {
-        if let Some(country) = &entry.country {
-            self.country = Some(country.clone());
+    /// Borrows this owned result as a [`GeoLookupRef`].
+    #[must_use]
+    pub fn as_ref(&self) -> GeoLookupRef<'_> {
+        GeoLookupRef {
+            country: self.country.as_deref(),
+            region: self.region.as_deref(),
+            city: self.city.as_deref(),
+            latitude: self.latitude,
+            longitude: self.longitude,
+            asn: self.asn,
+            as_org: self.as_org.as_deref(),
+            isp_tag: self.isp_tag.as_deref(),
+            matched_override_id: self.matched_override_id.as_deref(),
         }
-        if let Some(region) = &entry.region {
-            self.region = Some(region.clone());
-        }
-        if let Some(city) = &entry.city {
-            self.city = Some(city.clone());
-        }
-        if let Some(asn) = entry.asn {
-            self.asn = Some(asn);
-        }
-        if let Some(as_org) = &entry.as_org {
-            self.as_org = Some(as_org.clone());
-        }
-        if let Some(isp_tag) = &entry.isp_tag {
-            self.isp_tag = Some(isp_tag.clone());
-        }
-        if let Some(lat) = entry.latitude {
-            self.latitude = Some(lat);
-        }
-        if let Some(lon) = entry.longitude {
-            self.longitude = Some(lon);
-        }
-        self.matched_override_id = Some(entry.id.clone());
     }
 }
 
@@ -105,11 +191,40 @@ pub struct GeoState {
     pub overrides: OverrideRadixTrie,
 }
 
+impl GeoState {
+    /// Performs a zero-allocation geo/ASN lookup borrowing directly from `self`.
+    #[must_use]
+    pub fn lookup_ref(&self, ip: IpAddr) -> GeoLookupRef<'_> {
+        let mut result = self
+            .mmdb
+            .as_ref()
+            .and_then(|reader| reader.lookup_ref(ip).ok().flatten())
+            .map(GeoLookupRef::from)
+            .unwrap_or_default();
+
+        let cidr_override = self.overrides.lookup(ip);
+        let effective_asn = cidr_override.and_then(|o| o.asn).or(result.asn);
+
+        if let Some(asn) = effective_asn
+            && let Some(asn_override) = self.overrides.lookup_asn(asn)
+        {
+            result.apply_override(asn_override);
+        }
+
+        if let Some(entry) = cidr_override {
+            result.apply_override(entry);
+        }
+
+        result
+    }
+}
+
 /// Lock-free geo-location and `ASN` lookup engine backed by `ArcSwap<GeoState>`.
 ///
-/// Hot-path [`GeoEngine::lookup`] performs a wait-free atomic pointer load with zero locks,
-/// while cold-path [`GeoEngine::reload_mmdb`] and [`GeoEngine::reload_overrides`] serialize
-/// writers to prevent lost updates across concurrent reloads.
+/// Hot-path [`GeoEngine::load_state`] + [`GeoState::lookup_ref`] performs a wait-free atomic
+/// pointer load with zero locks and zero heap allocations, while cold-path
+/// [`GeoEngine::reload_mmdb`] and [`GeoEngine::reload_overrides`] serialize writers to prevent
+/// lost updates across concurrent reloads.
 #[derive(Debug)]
 pub struct GeoEngine {
     state: ArcSwap<GeoState>,
@@ -158,6 +273,12 @@ impl GeoEngine {
         Ok(Self::with_state(Some(reader), OverrideRadixTrie::new()))
     }
 
+    /// Loads a lock-free guard to the active [`GeoState`] for zero-allocation [`GeoState::lookup_ref`].
+    #[must_use]
+    pub fn load_state(&self) -> Guard<Arc<GeoState>> {
+        self.state.load()
+    }
+
     /// Performs a lock-free geo/ASN lookup for `ip`.
     ///
     /// Resolution order (lowest to highest priority):
@@ -166,28 +287,7 @@ impl GeoEngine {
     /// 3. `CIDR` longest-prefix match override entry (partial `Some` fields overlay the base)
     #[must_use]
     pub fn lookup(&self, ip: IpAddr) -> GeoLookupResult {
-        let state = self.state.load();
-        let mut result = state
-            .mmdb
-            .as_ref()
-            .and_then(|reader| reader.lookup(ip).ok().flatten())
-            .map(GeoLookupResult::from)
-            .unwrap_or_default();
-
-        let cidr_override = state.overrides.lookup(ip);
-        let effective_asn = cidr_override.and_then(|o| o.asn).or(result.asn);
-
-        if let Some(asn) = effective_asn
-            && let Some(asn_override) = state.overrides.lookup_asn(asn)
-        {
-            result.apply_override(asn_override);
-        }
-
-        if let Some(entry) = cidr_override {
-            result.apply_override(entry);
-        }
-
-        result
+        self.state.load().lookup_ref(ip).to_owned_result()
     }
 
     /// Atomically replaces the active [`MmdbReader`] while preserving current overrides.

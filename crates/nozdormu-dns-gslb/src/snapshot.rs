@@ -9,7 +9,10 @@ use nozdormu_dns_dnssec::{
     DEFAULT_DNSKEY_TTL, DNSSEC_ALG_ECDSAP256SHA256, DnssecKeyPair, ZoneSigningState,
 };
 use nozdormu_dns_geo::GeoOverrideEntry;
-use nozdormu_dns_wire::{DnsKeyData, DnsName, RData, RecordType, SvcbData, SvcbParam};
+use nozdormu_dns_wire::{
+    DnsKeyData, DnsName, DnsRecord, RData, RecordType, SvcbData, SvcbParam,
+    next_parent_wire_offset, precompile_static_rrset_wire,
+};
 use nozdormu_proto::{
     DnsClusterSnapshot, DnsConfigDeltaOp, DnsRecordConfig, DnsRecordData, DnsRecordId,
     DnsRevisionEvent, DnsZoneConfig, DnsZoneId, EdgeDnssecKeyMaterial, GeoOverrideRule,
@@ -62,11 +65,24 @@ pub enum StoredRecordPayload {
     },
 }
 
+/// Precompiled wire Answer-section bytes for a pure-static `(owner, RRTYPE)` `RRset`
+/// (`0xC00C` owner pointer to Question `QNAME` at offset `12`).
+#[derive(Debug, Clone)]
+pub struct PrecompiledRrset {
+    /// Pre-encoded Answer section wire bytes.
+    pub wire: Box<[u8]>,
+    /// Number of resource records encoded in `wire`.
+    pub an_count: u16,
+}
+
 /// All active authoritative records owned by a single canonical [`DnsName`] inside a zone.
 #[derive(Debug, Clone, Default)]
 pub struct OwnerRecordSet {
     /// Enabled records attached directly to this owner name.
     pub records: Vec<StoredRecord>,
+    /// Precompiled `DO=0` Answer blocks when this owner contains exclusively unconditional
+    /// static non-`CNAME` records.
+    pub precompiled_static: Option<FxHashMap<RecordType, PrecompiledRrset>>,
 }
 
 /// Compiled authoritative zone ready for lock-free query execution.
@@ -84,13 +100,50 @@ pub struct ZoneEntry {
     pub ns_targets: Vec<DnsName>,
     /// Records indexed by canonical owner [`DnsName`].
     pub owners: FxHashMap<DnsName, OwnerRecordSet>,
+    /// Precompiled `DO=0` static Answer blocks for the zone apex (`SOA`, `NS`, and unconditional
+    /// static apex records).
+    pub apex_precompiled_static: Option<FxHashMap<RecordType, PrecompiledRrset>>,
     /// `RFC 4592` empty non-terminals (`ENT`s) strictly under `origin` that have descendants.
     pub empty_non_terminals: FxHashSet<DnsName>,
+    /// `true` if at least one wildcard owner (`*.…`) exists in `owners`.
+    pub has_wildcards: bool,
     /// Active `DNSSEC` signing state when `dnssec_enabled` and valid `KSK`/`ZSK` are present.
     pub signing_state: Option<Arc<ZoneSigningState>>,
 }
 
 impl ZoneEntry {
+    /// Returns `true` if `canonical_qname` is guaranteed to resolve to `NXDOMAIN` in this zone
+    /// (ignoring ephemeral `ACME` challenges).
+    #[must_use]
+    pub fn is_guaranteed_nxdomain(&self, canonical_qname: &DnsName) -> bool {
+        if self.name_exists(canonical_qname) {
+            return false;
+        }
+        if !self.has_wildcards {
+            return true;
+        }
+        let ce = self.find_closest_encloser(canonical_qname);
+        let Ok(wc) = ce.prepend_label(b"*") else {
+            return true;
+        };
+        !self.owners.contains_key(&wc)
+    }
+
+    /// Finds the `RFC 4592` closest encloser of `canonical_qname` within this zone.
+    #[must_use]
+    pub fn find_closest_encloser(&self, canonical_qname: &DnsName) -> DnsName {
+        let mut cursor = canonical_qname.parent();
+        while let Some(anc) = cursor {
+            if self.name_exists(&anc) {
+                return anc;
+            }
+            if anc == self.origin || !anc.is_subdomain_of(&self.origin) {
+                break;
+            }
+            cursor = anc.parent();
+        }
+        self.origin.clone()
+    }
     /// Returns `true` if `name` is the zone apex, has explicit records, or is an empty non-terminal.
     #[must_use]
     pub fn name_exists(&self, name: &DnsName) -> bool {
@@ -218,6 +271,8 @@ pub struct ZoneSnapshot {
     pub zones: FxHashMap<DnsZoneId, ZoneEntry>,
     /// Longest-suffix lookup index mapping canonical zone origin [`DnsName`] to [`DnsZoneId`].
     pub zones_by_origin: FxHashMap<DnsName, DnsZoneId>,
+    /// Zero-allocation wire-slice suffix index mapping canonical origin wire bytes to [`DnsZoneId`].
+    zones_by_origin_wire: FxHashMap<Box<[u8]>, DnsZoneId>,
     /// All configured `GSLB` routing pools keyed by [`GslbPoolId`].
     pub gslb_pools: FxHashMap<GslbPoolId, GslbPoolConfig>,
 }
@@ -226,14 +281,30 @@ impl ZoneSnapshot {
     /// Finds the enabled authoritative zone with the longest suffix match for `qname`.
     #[must_use]
     pub fn find_zone(&self, qname: &DnsName) -> Option<&ZoneEntry> {
-        let mut cursor = Some(qname.to_canonical());
-        while let Some(name) = cursor {
-            if let Some(zone_id) = self.zones_by_origin.get(&name)
+        if qname.is_canonical() {
+            self.find_zone_canonical_wire(qname.as_wire())
+        } else {
+            let canonical = qname.to_canonical();
+            self.find_zone_canonical_wire(canonical.as_wire())
+        }
+    }
+
+    /// Finds the enabled authoritative zone with the longest suffix match for an already
+    /// ASCII-lowercased uncompressed `DNS` wire slice (`0` heap allocations).
+    #[must_use]
+    pub fn find_zone_canonical_wire(&self, canonical_wire: &[u8]) -> Option<&ZoneEntry> {
+        let mut offset = 0usize;
+        loop {
+            let suffix = canonical_wire.get(offset..)?;
+            if let Some(zone_id) = self.zones_by_origin_wire.get(suffix)
                 && let Some(entry) = self.zones.get(zone_id)
             {
                 return Some(entry);
             }
-            cursor = name.parent();
+            let Some(next) = next_parent_wire_offset(canonical_wire, offset) else {
+                break;
+            };
+            offset = next;
         }
         None
     }
@@ -246,6 +317,8 @@ pub struct GslbHealthIndex {
     pub timestamp_ms: u64,
     /// Endpoint telemetry indexed by `(GslbPoolId, endpoint_id)`.
     pub by_endpoint: FxHashMap<(GslbPoolId, String), GslbEndpointHealth>,
+    /// Zero-allocation lookup index nested by `GslbPoolId` -> `endpoint_id`.
+    by_pool: FxHashMap<GslbPoolId, FxHashMap<String, GslbEndpointHealth>>,
 }
 
 impl GslbHealthIndex {
@@ -254,20 +327,29 @@ impl GslbHealthIndex {
     pub fn from_snapshot(snapshot: GslbHealthSnapshot) -> Self {
         let mut by_endpoint =
             FxHashMap::with_capacity_and_hasher(snapshot.endpoints.len(), FxBuildHasher);
+        let mut by_pool: FxHashMap<GslbPoolId, FxHashMap<String, GslbEndpointHealth>> =
+            FxHashMap::default();
         for ep in snapshot.endpoints {
+            by_pool
+                .entry(ep.pool_id.clone())
+                .or_default()
+                .insert(ep.endpoint_id.clone(), ep.clone());
             by_endpoint.insert((ep.pool_id.clone(), ep.endpoint_id.clone()), ep);
         }
         Self {
             timestamp_ms: snapshot.timestamp_ms,
             by_endpoint,
+            by_pool,
         }
     }
 
-    /// Returns health telemetry for `(pool_id, endpoint_id)`, if present in the snapshot.
+    /// Returns health telemetry for `(pool_id, endpoint_id)`, if present in the snapshot (`0` allocations).
     #[must_use]
+    #[inline]
     pub fn get(&self, pool_id: &GslbPoolId, endpoint_id: &str) -> Option<&GslbEndpointHealth> {
-        self.by_endpoint
-            .get(&(pool_id.clone(), endpoint_id.to_owned()))
+        self.by_pool
+            .get(pool_id)
+            .and_then(|pool_map| pool_map.get(endpoint_id))
     }
 }
 
@@ -392,6 +474,7 @@ impl ClusterState {
     pub(crate) fn compile_snapshot(&self) -> Result<ZoneSnapshot, GslbError> {
         let mut zones = FxHashMap::default();
         let mut zones_by_origin = FxHashMap::default();
+        let mut zones_by_origin_wire = FxHashMap::default();
         let now_unix = u32::try_from(current_unix_secs()).unwrap_or(u32::MAX);
 
         let mut records_by_zone: HashMap<&DnsZoneId, Vec<&DnsRecordConfig>> = HashMap::new();
@@ -423,6 +506,10 @@ impl ClusterState {
                     reason: "duplicate enabled zone origin".to_owned(),
                 });
             }
+            zones_by_origin_wire.insert(
+                entry.origin.as_wire().to_vec().into_boxed_slice(),
+                zone_cfg.id.clone(),
+            );
             zones_by_origin.insert(entry.origin.clone(), zone_cfg.id.clone());
             zones.insert(zone_cfg.id.clone(), entry);
         }
@@ -436,6 +523,7 @@ impl ClusterState {
             revision: self.revision,
             zones,
             zones_by_origin,
+            zones_by_origin_wire,
             gslb_pools,
         })
     }
@@ -513,11 +601,27 @@ fn compile_zone_entry(
 
     validate_cname_exclusivity(&origin, &owners)?;
     let empty_non_terminals = compute_empty_non_terminals(&origin, &owners);
+    let has_wildcards = owners.keys().any(DnsName::is_wildcard);
     let signing_state = if zone_cfg.dnssec_enabled {
         build_zone_signing_state(&origin, zone_keys, now_unix)?
     } else {
         None
     };
+
+    for (owner, owner_set) in &mut owners {
+        if *owner != origin {
+            owner_set.precompiled_static = precompile_non_apex_owner(owner, &owner_set.records)?;
+        }
+    }
+
+    let apex_precompiled_static = build_apex_precompiled_map(
+        zone_cfg,
+        &origin,
+        &primary_ns,
+        &admin_mbox,
+        &ns_targets,
+        &owners,
+    )?;
 
     Ok(ZoneEntry {
         config: zone_cfg.clone(),
@@ -526,9 +630,157 @@ fn compile_zone_entry(
         admin_mbox,
         ns_targets,
         owners,
+        apex_precompiled_static,
         empty_non_terminals,
+        has_wildcards,
         signing_state,
     })
+}
+
+fn build_apex_precompiled_map(
+    zone_cfg: &DnsZoneConfig,
+    origin: &DnsName,
+    primary_ns: &DnsName,
+    admin_mbox: &DnsName,
+    ns_targets: &[DnsName],
+    owners: &FxHashMap<DnsName, OwnerRecordSet>,
+) -> Result<Option<FxHashMap<RecordType, PrecompiledRrset>>, GslbError> {
+    let soa_ttl = zone_cfg.minimum_ttl_secs;
+    let ns_ttl = zone_cfg.minimum_ttl_secs.max(300);
+    let soa_rdata = RData::SOA {
+        mname: primary_ns.clone(),
+        rname: admin_mbox.clone(),
+        serial: zone_cfg.soa_serial,
+        refresh: zone_cfg.refresh_secs,
+        retry: zone_cfg.retry_secs,
+        expire: zone_cfg.expire_secs,
+        minimum: zone_cfg.minimum_ttl_secs,
+    };
+    let apex_records = owners
+        .get(origin)
+        .map_or(&[][..], |set| set.records.as_slice());
+    precompile_apex_owner(
+        origin,
+        &soa_rdata,
+        soa_ttl,
+        ns_targets,
+        ns_ttl,
+        apex_records,
+    )
+}
+
+fn precompile_non_apex_owner(
+    owner: &DnsName,
+    records: &[StoredRecord],
+) -> Result<Option<FxHashMap<RecordType, PrecompiledRrset>>, GslbError> {
+    if records.is_empty() {
+        return Ok(None);
+    }
+    let eligible = records.iter().all(|r| {
+        r.geo_view.is_none()
+            && r.asn_filter.is_empty()
+            && matches!(
+                &r.payload,
+                StoredRecordPayload::Static(rdata) if !matches!(rdata, RData::CNAME(_))
+            )
+    });
+    if !eligible {
+        return Ok(None);
+    }
+
+    let is_wildcard = owner.is_wildcard();
+    let mut grouped: FxHashMap<RecordType, Vec<DnsRecord>> = FxHashMap::default();
+    for rec in records {
+        if let StoredRecordPayload::Static(rdata) = &rec.payload {
+            grouped
+                .entry(rdata.record_type())
+                .or_default()
+                .push(DnsRecord::new(owner.clone(), rec.ttl, rdata.clone()));
+        }
+    }
+
+    build_precompiled_map(owner, is_wildcard, grouped)
+}
+
+fn precompile_apex_owner(
+    origin: &DnsName,
+    soa_rdata: &RData,
+    soa_ttl: u32,
+    ns_targets: &[DnsName],
+    ns_ttl: u32,
+    apex_records: &[StoredRecord],
+) -> Result<Option<FxHashMap<RecordType, PrecompiledRrset>>, GslbError> {
+    let has_conditional_or_dynamic = apex_records.iter().any(|r| {
+        r.geo_view.is_some()
+            || !r.asn_filter.is_empty()
+            || !matches!(r.payload, StoredRecordPayload::Static(_))
+    });
+
+    let mut grouped: FxHashMap<RecordType, Vec<DnsRecord>> = FxHashMap::default();
+    grouped
+        .entry(RecordType::SOA)
+        .or_default()
+        .push(DnsRecord::new(origin.clone(), soa_ttl, soa_rdata.clone()));
+    if !ns_targets.is_empty() {
+        let ns_group = grouped.entry(RecordType::NS).or_default();
+        for ns in ns_targets {
+            ns_group.push(DnsRecord::new(
+                origin.clone(),
+                ns_ttl,
+                RData::NS(ns.clone()),
+            ));
+        }
+    }
+
+    if !has_conditional_or_dynamic {
+        for rec in apex_records {
+            if let StoredRecordPayload::Static(rdata) = &rec.payload {
+                let rtype = rdata.record_type();
+                if rtype == RecordType::NS || rtype == RecordType::DS || rtype == RecordType::DNSKEY
+                {
+                    continue;
+                }
+                grouped.entry(rtype).or_default().push(DnsRecord::new(
+                    origin.clone(),
+                    rec.ttl,
+                    rdata.clone(),
+                ));
+            }
+        }
+    }
+
+    build_precompiled_map(origin, false, grouped)
+}
+
+fn build_precompiled_map(
+    owner: &DnsName,
+    is_wildcard: bool,
+    grouped: FxHashMap<RecordType, Vec<DnsRecord>>,
+) -> Result<Option<FxHashMap<RecordType, PrecompiledRrset>>, GslbError> {
+    let mut map = FxHashMap::default();
+    for (rtype, mut rrset) in grouped {
+        let min_ttl = rrset.iter().map(|r| r.ttl).min().unwrap_or(0);
+        for rr in &mut rrset {
+            rr.ttl = min_ttl;
+        }
+        let Ok(an_count) = u16::try_from(rrset.len()) else {
+            continue;
+        };
+        if let Some(wire) = precompile_static_rrset_wire(owner, is_wildcard, rtype, &rrset)? {
+            map.insert(
+                rtype,
+                PrecompiledRrset {
+                    wire: wire.into_boxed_slice(),
+                    an_count,
+                },
+            );
+        }
+    }
+    if map.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(map))
+    }
 }
 
 fn validate_cname_exclusivity(

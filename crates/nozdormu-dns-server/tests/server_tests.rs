@@ -845,3 +845,147 @@ async fn graceful_drain_completes_inflight_tcp_frame_and_refuses_new_connections
     assert!(report.clean);
     assert_eq!(report.remaining_connections, 0);
 }
+
+#[tokio::test]
+async fn udp_pipelined_batch_0x20_case_water_torture_rrl_and_rfc9018_cookies() {
+    use nozdormu_dns_server::DnsCookieConfig;
+    use nozdormu_dns_wire::{DnsCookie, EdnsOption};
+
+    let engine = build_test_engine();
+    let cfg = DnsServerConfig {
+        udp_addrs: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
+        udp_workers: 2,
+        rrl: RrlConfig {
+            enabled: true,
+            responses_per_sec: 0,
+            burst: 4,
+            slip_ratio: 2,
+            ipv4_prefix_len: 24,
+            ipv6_prefix_len: 56,
+            max_entries_per_shard: 128,
+        },
+        cookies: DnsCookieConfig {
+            enabled: true,
+            bypass_rrl_on_valid_cookie: true,
+            enforce_badcookie: false,
+            secret: Some([0x5Au8; 16]),
+            previous_secret: None,
+        },
+        ..DnsServerConfig::default()
+    };
+
+    let handle = DnsServer::new(Arc::clone(&engine), cfg)
+        .start()
+        .await
+        .expect("start server");
+    let udp_addr = handle.udp_addrs()[0];
+    let client = UdpSocket::bind("127.0.0.1:0").await.expect("bind client");
+
+    // 1. Handshake an RFC 9018 Server Cookie using 0x20 mixed-case QNAME.
+    let client_cookie_bytes = [0xCA, 0xFE, 0xBA, 0xBE, 0x01, 0x02, 0x03, 0x04];
+    let mut init_q = DnsMessage::new_query(
+        0x7001,
+        DnsQuestion::new(
+            DnsName::from_str("WwW.ExAmPlE.CoM.").expect("name"),
+            RecordType::A,
+        ),
+    );
+    init_q.edns = Some(Edns0Opt {
+        udp_payload_size: 1232,
+        extended_rcode: 0,
+        version: 0,
+        do_bit: false,
+        options: vec![EdnsOption::Cookie(DnsCookie::new_client(
+            client_cookie_bytes,
+        ))],
+    });
+    let init_resp_wire = udp_exchange(udp_addr, &encode_message(&init_q, 1232).expect("enc")).await;
+    let init_resp = decode_message(&init_resp_wire).expect("decode");
+    assert_eq!(init_resp.header.rcode, RCode::NoError);
+    assert_eq!(
+        init_resp.questions[0].name.as_wire(),
+        b"\x03WwW\x07ExAmPlE\x03CoM\x00"
+    );
+    let valid_cookie = *init_resp
+        .cookie()
+        .expect("server must echo RFC 9018 cookie");
+    assert_eq!(valid_cookie.server().map(<[u8]>::len), Some(16));
+
+    // 2. Pipelined burst of 48 queries WITH valid Server Cookie completely bypasses RRL (burst=4)!
+    for seq in 0..48u16 {
+        let mut q = DnsMessage::new_query(
+            0x7100 + seq,
+            DnsQuestion::new(
+                DnsName::from_str("wWw.eXaMpLe.cOm.").expect("name"),
+                RecordType::A,
+            ),
+        );
+        q.edns = Some(Edns0Opt {
+            udp_payload_size: 1232,
+            extended_rcode: 0,
+            version: 0,
+            do_bit: false,
+            options: vec![EdnsOption::Cookie(valid_cookie)],
+        });
+        client
+            .send_to(&encode_message(&q, 1232).expect("enc"), udp_addr)
+            .await
+            .expect("send");
+    }
+    let mut recv_buf = [0u8; 2048];
+    for _ in 0..48 {
+        let (len, _) =
+            tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut recv_buf))
+                .await
+                .expect("timeout")
+                .expect("recv");
+        let resp = decode_message(&recv_buf[..len]).expect("decode");
+        assert_eq!(resp.header.rcode, RCode::NoError);
+        assert!(!resp.header.tc, "verified DNS Cookie must bypass RRL Slip");
+        assert_eq!(resp.answers.len(), 1);
+        assert_eq!(
+            resp.questions[0].name.as_wire(),
+            b"\x03wWw\x07eXaMpLe\x03cOm\x00"
+        );
+    }
+
+    // 3. Random-subdomain NXDOMAIN water-torture WITHOUT cookie aggregates onto Zone-Origin bucket!
+    let mut nx_allowed = 0u32;
+    let mut nx_slipped = 0u32;
+    let mut nx_dropped = 0u32;
+    for seq in 0..10u16 {
+        let q = make_query(
+            0x7200 + seq,
+            &format!("rand-{seq}-torture.example.com."),
+            RecordType::A,
+            None,
+        );
+        client
+            .send_to(&encode_message(&q, 512).expect("enc"), udp_addr)
+            .await
+            .expect("send");
+        match tokio::time::timeout(Duration::from_millis(60), client.recv_from(&mut recv_buf)).await
+        {
+            Ok(Ok((len, _))) => {
+                let resp = decode_message(&recv_buf[..len]).expect("decode");
+                if resp.header.tc {
+                    nx_slipped += 1;
+                } else {
+                    assert_eq!(resp.header.rcode, RCode::NxDomain);
+                    nx_allowed += 1;
+                }
+            }
+            Ok(Err(e)) => panic!("recv err: {e}"),
+            Err(_) => nx_dropped += 1,
+        }
+    }
+    assert_eq!(
+        nx_allowed, 4,
+        "unique random subdomains must share the 4-token zone NXDOMAIN bucket"
+    );
+    assert_eq!(nx_slipped, 3);
+    assert_eq!(nx_dropped, 3);
+
+    let report = handle.shutdown_and_drain(Duration::from_secs(2)).await;
+    assert!(report.clean);
+}

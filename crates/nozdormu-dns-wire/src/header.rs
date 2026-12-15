@@ -81,13 +81,14 @@ impl DnsHeader {
         })
     }
 
-    /// Encodes this header into `out` (appending `12` bytes).
-    pub fn encode_into(&self, out: &mut Vec<u8>) {
+    /// Encodes this header directly into a 12-byte stack array (`0` allocations).
+    #[must_use]
+    pub const fn to_bytes(&self) -> [u8; DNS_HEADER_LEN] {
         let mut flags: u16 = 0;
         if self.qr {
             flags |= 0x8000;
         }
-        flags |= u16::from(self.opcode.to_u8() & 0x0F) << 11;
+        flags |= (self.opcode.to_u8() as u16 & 0x0F) << 11;
         if self.aa {
             flags |= 0x0400;
         }
@@ -111,11 +112,17 @@ impl DnsHeader {
         }
         flags |= self.rcode.to_u16() & 0x000F;
 
-        out.extend_from_slice(&self.id.to_be_bytes());
-        out.extend_from_slice(&flags.to_be_bytes());
-        out.extend_from_slice(&self.qd_count.to_be_bytes());
-        out.extend_from_slice(&self.an_count.to_be_bytes());
-        out.extend_from_slice(&self.ns_count.to_be_bytes());
-        out.extend_from_slice(&self.ar_count.to_be_bytes());
+        let [id0, id1] = self.id.to_be_bytes();
+        let [fl0, fl1] = flags.to_be_bytes();
+        let [qd0, qd1] = self.qd_count.to_be_bytes();
+        let [an0, an1] = self.an_count.to_be_bytes();
+        let [ns0, ns1] = self.ns_count.to_be_bytes();
+        let [ar0, ar1] = self.ar_count.to_be_bytes();
+        [id0, id1, fl0, fl1, qd0, qd1, an0, an1, ns0, ns1, ar0, ar1]
+    }
+
+    /// Encodes this header into `out` (appending `12` bytes).
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_bytes());
     }
 }

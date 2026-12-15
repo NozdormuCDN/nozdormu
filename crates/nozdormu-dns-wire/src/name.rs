@@ -1,10 +1,11 @@
 //! DNS domain name representation, wire compression/decompression, and `RFC 4034` §6.1 ordering.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::str::FromStr;
+
+use smallvec::{SmallVec, smallvec};
 
 use crate::error::WireError;
 
@@ -17,7 +18,13 @@ pub const MAX_LABEL_LEN: usize = 63;
 /// Maximum total uncompressed DNS domain name wire length in octets (`RFC 1035` §2.3.4).
 pub const MAX_NAME_WIRE_LEN: usize = 255;
 
-/// Validated DNS domain name stored in uncompressed wire octets.
+/// Inline stack capacity for [`DnsName`] wire bytes (`<= 64` octets require `0` heap allocations).
+const INLINE_NAME_CAP: usize = 64;
+
+/// Maximum tracked suffix slots in the stack-resident [`CompressionTable`].
+const MAX_COMPRESSION_SLOTS: usize = 32;
+
+/// Validated DNS domain name stored in uncompressed wire octets (`SmallVec<[u8; 64]>` inline).
 ///
 /// - Each non-root label is `1..=63` octets and may contain arbitrary octets (`0x00..=0xFF`),
 ///   which is required by `RFC 4470`/`RFC 9824` DNSSEC white-lie `NSEC` predecessor/successor names.
@@ -28,20 +35,27 @@ pub const MAX_NAME_WIRE_LEN: usize = 255;
 #[derive(Clone)]
 pub struct DnsName {
     /// Uncompressed DNS wire octets ending with `0x00`.
-    wire: Vec<u8>,
+    wire: SmallVec<[u8; INLINE_NAME_CAP]>,
 }
 
 impl DnsName {
     /// Returns the DNS root domain `"."`.
     #[must_use]
     pub fn root() -> Self {
-        Self { wire: vec![0] }
+        Self { wire: smallvec![0] }
     }
 
     /// Returns `true` if this name is the root domain `"."`.
     #[must_use]
     pub fn is_root(&self) -> bool {
         self.wire.len() == 1 && self.wire[0] == 0
+    }
+
+    /// Constructs a [`DnsName`] from an already-validated uncompressed wire slice ending with `0x00`.
+    pub(crate) fn from_validated_wire_slice(slice: &[u8]) -> Self {
+        Self {
+            wire: SmallVec::from_slice(slice),
+        }
     }
 
     /// Constructs a [`DnsName`] from an iterator of raw label byte slices.
@@ -55,7 +69,7 @@ impl DnsName {
     where
         I: IntoIterator<Item = &'a [u8]>,
     {
-        let mut wire = Vec::new();
+        let mut wire = SmallVec::<[u8; INLINE_NAME_CAP]>::new();
         for label in labels {
             if label.is_empty() {
                 return Err(WireError::EmptyLabel);
@@ -100,33 +114,40 @@ impl DnsName {
         &self.wire
     }
 
-    /// Returns the `RFC 4034` §6.2 canonical uncompressed wire representation with all ASCII
-    /// uppercase letters (`'A'..='Z'`) in labels converted to lowercase (`'a'..='z'`).
+    /// Returns `true` if all ASCII letters in label bytes are already lowercase.
     #[must_use]
-    pub fn canonical_wire(&self) -> Vec<u8> {
-        let mut out = self.wire.clone();
+    pub fn is_canonical(&self) -> bool {
         let mut idx = 0;
-        while idx < out.len() {
-            let len = usize::from(out[idx]);
+        while idx < self.wire.len() {
+            let len = usize::from(self.wire[idx]);
             if len == 0 {
                 break;
             }
             let start = idx + 1;
             let end = start + len;
-            for b in &mut out[start..end] {
-                *b = b.to_ascii_lowercase();
+            if self.wire[start..end].iter().any(u8::is_ascii_uppercase) {
+                return false;
             }
             idx = end;
         }
+        true
+    }
+
+    /// Returns the `RFC 4034` §6.2 canonical uncompressed wire representation with all ASCII
+    /// uppercase letters (`'A'..='Z'`) in labels converted to lowercase (`'a'..='z'`).
+    #[must_use]
+    pub fn canonical_wire(&self) -> Vec<u8> {
+        let mut out = self.wire.to_vec();
+        lowercase_wire_labels_in_place(&mut out);
         out
     }
 
-    /// Returns a canonical ASCII-lowercased copy of this [`DnsName`].
+    /// Returns a canonical ASCII-lowercased copy of this [`DnsName`] (inline for names `<= 64B`).
     #[must_use]
     pub fn to_canonical(&self) -> Self {
-        Self {
-            wire: self.canonical_wire(),
-        }
+        let mut wire = self.wire.clone();
+        lowercase_wire_labels_in_place(&mut wire);
+        Self { wire }
     }
 
     /// Iterates over the raw label byte slices from leftmost to rightmost (excluding root).
@@ -142,7 +163,6 @@ impl DnsName {
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub fn labels_count_without_root(&self) -> u8 {
-        // Max wire length is 255 bytes; each non-root label consumes at least 2 bytes, so count <= 127.
         self.labels().count() as u8
     }
 
@@ -159,7 +179,7 @@ impl DnsName {
             return None;
         }
         let first_len = usize::from(self.wire[0]);
-        let rest = self.wire[1 + first_len..].to_vec();
+        let rest = SmallVec::from_slice(&self.wire[1 + first_len..]);
         Some(Self { wire: rest })
     }
 
@@ -181,7 +201,7 @@ impl DnsName {
         }
         let len_byte =
             u8::try_from(label.len()).map_err(|_| WireError::LabelTooLong { len: label.len() })?;
-        let mut wire = Vec::with_capacity(new_len);
+        let mut wire = SmallVec::<[u8; INLINE_NAME_CAP]>::with_capacity(new_len);
         wire.push(len_byte);
         wire.extend_from_slice(label);
         wire.extend_from_slice(&self.wire);
@@ -189,19 +209,29 @@ impl DnsName {
     }
 
     /// Returns `true` if `self` is equal to `ancestor` or a strict subdomain of `ancestor`
-    /// (ASCII-case-insensitive).
+    /// (ASCII-case-insensitive, `0` heap allocations).
     #[must_use]
     pub fn is_subdomain_of(&self, ancestor: &Self) -> bool {
-        let self_labels: Vec<&[u8]> = self.labels().collect();
-        let anc_labels: Vec<&[u8]> = ancestor.labels().collect();
-        if self_labels.len() < anc_labels.len() {
+        if ancestor.is_root() {
+            return true;
+        }
+        if self.wire.len() < ancestor.wire.len() {
             return false;
         }
-        let offset = self_labels.len() - anc_labels.len();
-        self_labels[offset..]
-            .iter()
-            .zip(anc_labels.iter())
-            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        let tail_start = self.wire.len() - ancestor.wire.len();
+        // Verify `tail_start` lands cleanly on a label boundary in `self.wire`.
+        let mut cursor = 0usize;
+        while cursor < tail_start {
+            let len = usize::from(self.wire[cursor]);
+            if len == 0 {
+                return false;
+            }
+            cursor += 1 + len;
+        }
+        if cursor != tail_start {
+            return false;
+        }
+        wire_slices_eq_ignore_ascii_case(&self.wire[tail_start..], &ancestor.wire)
     }
 
     /// Formats the domain name as ASCII lowercase with a trailing dot (`"."` for root).
@@ -219,6 +249,58 @@ impl DnsName {
         let s = self.to_ascii_lowercase_string();
         s.strip_suffix('.').unwrap_or(&s).to_owned()
     }
+}
+
+fn lowercase_wire_labels_in_place(wire: &mut [u8]) {
+    let mut idx = 0;
+    while idx < wire.len() {
+        let len = usize::from(wire[idx]);
+        if len == 0 {
+            break;
+        }
+        let start = idx + 1;
+        let end = start + len;
+        for b in &mut wire[start..end] {
+            *b = b.to_ascii_lowercase();
+        }
+        idx = end;
+    }
+}
+
+fn wire_slices_eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut pos = 0usize;
+    while pos < a.len() {
+        let la = usize::from(a[pos]);
+        let lb = usize::from(b[pos]);
+        if la != lb {
+            return false;
+        }
+        if la == 0 {
+            return pos + 1 == a.len();
+        }
+        let start = pos + 1;
+        let end = start + la;
+        if !a[start..end].eq_ignore_ascii_case(&b[start..end]) {
+            return false;
+        }
+        pos = end;
+    }
+    false
+}
+
+/// Advances `offset` to the parent domain suffix inside a validated uncompressed DNS wire slice
+/// (`wire` ending with `0x00`), returning `None` once already at root (`0x00`).
+#[must_use]
+pub fn next_parent_wire_offset(wire: &[u8], offset: usize) -> Option<usize> {
+    let len = usize::from(*wire.get(offset)?);
+    if len == 0 {
+        return None;
+    }
+    let next = offset + 1 + len;
+    if next < wire.len() { Some(next) } else { None }
 }
 
 /// Iterator over non-root labels of a [`DnsName`].
@@ -246,22 +328,7 @@ impl<'a> Iterator for LabelIter<'a> {
 
 impl PartialEq for DnsName {
     fn eq(&self, other: &Self) -> bool {
-        if self.wire.len() != other.wire.len() {
-            return false;
-        }
-        let mut a = self.labels();
-        let mut b = other.labels();
-        loop {
-            match (a.next(), b.next()) {
-                (Some(la), Some(lb)) => {
-                    if !la.eq_ignore_ascii_case(lb) {
-                        return false;
-                    }
-                }
-                (None, None) => return true,
-                _ => return false,
-            }
-        }
+        wire_slices_eq_ignore_ascii_case(&self.wire, &other.wire)
     }
 }
 
@@ -286,22 +353,49 @@ impl PartialOrd for DnsName {
 }
 
 impl Ord for DnsName {
-    /// Compares two domain names in `RFC 4034` §6.1 canonical DNS name order.
+    /// Compares two domain names in `RFC 4034` §6.1 canonical DNS name order (`0` heap allocations).
     fn cmp(&self, other: &Self) -> Ordering {
-        let a_labels: Vec<&[u8]> = self.labels().collect();
-        let b_labels: Vec<&[u8]> = other.labels().collect();
+        // Max wire length is 255 bytes; each non-root label uses >= 2 bytes, so at most 127 labels.
+        let mut a_offsets = [0u8; 128];
+        let mut a_count = 0usize;
+        let mut cur = 0usize;
+        while cur < self.wire.len() && self.wire[cur] != 0 {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                a_offsets[a_count] = cur as u8;
+            }
+            a_count += 1;
+            cur += 1 + usize::from(self.wire[cur]);
+        }
 
-        let mut a_rev = a_labels.iter().rev();
-        let mut b_rev = b_labels.iter().rev();
+        let mut b_offsets = [0u8; 128];
+        let mut b_count = 0usize;
+        cur = 0;
+        while cur < other.wire.len() && other.wire[cur] != 0 {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                b_offsets[b_count] = cur as u8;
+            }
+            b_count += 1;
+            cur += 1 + usize::from(other.wire[cur]);
+        }
 
+        let mut ai = a_count;
+        let mut bi = b_count;
         loop {
-            match (a_rev.next(), b_rev.next()) {
-                (Some(la), Some(lb)) => {
+            match (ai > 0, bi > 0) {
+                (true, true) => {
+                    ai -= 1;
+                    bi -= 1;
+                    let ao = usize::from(a_offsets[ai]);
+                    let bo = usize::from(b_offsets[bi]);
+                    let alen = usize::from(self.wire[ao]);
+                    let blen = usize::from(other.wire[bo]);
+                    let la = &self.wire[ao + 1..ao + 1 + alen];
+                    let lb = &other.wire[bo + 1..bo + 1 + blen];
                     let min_len = la.len().min(lb.len());
                     for i in 0..min_len {
-                        let ca = la[i].to_ascii_lowercase();
-                        let cb = lb[i].to_ascii_lowercase();
-                        match ca.cmp(&cb) {
+                        match la[i].to_ascii_lowercase().cmp(&lb[i].to_ascii_lowercase()) {
                             Ordering::Equal => {}
                             non_eq => return non_eq,
                         }
@@ -311,9 +405,9 @@ impl Ord for DnsName {
                         non_eq => return non_eq,
                     }
                 }
-                (None, None) => return Ordering::Equal,
-                (None, Some(_)) => return Ordering::Less,
-                (Some(_), None) => return Ordering::Greater,
+                (false, false) => return Ordering::Equal,
+                (false, true) => return Ordering::Less,
+                (true, false) => return Ordering::Greater,
             }
         }
     }
@@ -355,22 +449,27 @@ impl FromStr for DnsName {
         }
 
         let bytes = trimmed.as_bytes();
-        let mut labels: Vec<Vec<u8>> = Vec::new();
-        let mut current = Vec::new();
+        let mut wire = SmallVec::<[u8; INLINE_NAME_CAP]>::with_capacity(bytes.len() + 2);
+        let mut label_buf = [0u8; MAX_LABEL_LEN];
+        let mut label_len = 0usize;
         let mut i = 0;
 
         while i < bytes.len() {
             match bytes[i] {
                 b'.' => {
-                    if current.is_empty() {
-                        // Trailing dot on root was handled above; consecutive dots or leading dot
-                        // are invalid.
+                    if label_len == 0 {
                         return Err(WireError::EmptyLabel);
                     }
-                    labels.push(current);
-                    current = Vec::new();
+                    let next_len = wire.len() + 1 + label_len + 1;
+                    if next_len > MAX_NAME_WIRE_LEN {
+                        return Err(WireError::NameTooLong { len: next_len });
+                    }
+                    let len_byte = u8::try_from(label_len)
+                        .map_err(|_| WireError::LabelTooLong { len: label_len })?;
+                    wire.push(len_byte);
+                    wire.extend_from_slice(&label_buf[..label_len]);
+                    label_len = 0;
                     i += 1;
-                    // If that dot was the trailing dot at end of input, stop cleanly.
                     if i == bytes.len() {
                         break;
                     }
@@ -380,7 +479,7 @@ impl FromStr for DnsName {
                     if i >= bytes.len() {
                         return Err(WireError::InvalidEscape);
                     }
-                    if i + 2 < bytes.len()
+                    let octet = if i + 2 < bytes.len()
                         && bytes[i].is_ascii_digit()
                         && bytes[i + 1].is_ascii_digit()
                         && bytes[i + 2].is_ascii_digit()
@@ -388,42 +487,48 @@ impl FromStr for DnsName {
                         let val = u16::from(bytes[i] - b'0') * 100
                             + u16::from(bytes[i + 1] - b'0') * 10
                             + u16::from(bytes[i + 2] - b'0');
-                        let octet = u8::try_from(val).map_err(|_| WireError::InvalidEscape)?;
-                        current.push(octet);
+                        let b = u8::try_from(val).map_err(|_| WireError::InvalidEscape)?;
                         i += 3;
+                        b
                     } else {
-                        current.push(bytes[i]);
+                        let b = bytes[i];
                         i += 1;
+                        b
+                    };
+                    if label_len >= MAX_LABEL_LEN {
+                        return Err(WireError::LabelTooLong { len: label_len + 1 });
                     }
+                    label_buf[label_len] = octet;
+                    label_len += 1;
                 }
                 ch => {
-                    current.push(ch);
+                    if label_len >= MAX_LABEL_LEN {
+                        return Err(WireError::LabelTooLong { len: label_len + 1 });
+                    }
+                    label_buf[label_len] = ch;
+                    label_len += 1;
                     i += 1;
                 }
             }
         }
 
-        if !current.is_empty() {
-            labels.push(current);
+        if label_len > 0 {
+            let next_len = wire.len() + 1 + label_len + 1;
+            if next_len > MAX_NAME_WIRE_LEN {
+                return Err(WireError::NameTooLong { len: next_len });
+            }
+            let len_byte =
+                u8::try_from(label_len).map_err(|_| WireError::LabelTooLong { len: label_len })?;
+            wire.push(len_byte);
+            wire.extend_from_slice(&label_buf[..label_len]);
         }
 
-        Self::from_labels(labels.iter().map(Vec::as_slice))
+        wire.push(0);
+        Ok(Self { wire })
     }
 }
 
 /// Decodes a possibly compressed DNS domain name starting at `offset` within `packet`.
-///
-/// Only backward compression pointers (`target < current_offset` and `target >= 12`) are
-/// accepted, and pointer indirection depth is bounded by [`MAX_COMPRESSION_JUMPS`].
-///
-/// Returns `(name, next_offset)` where `next_offset` is the byte offset immediately after the
-/// name in the main stream (right after the `0x00` root label or right after the first 2-byte
-/// compression pointer).
-///
-/// # Errors
-///
-/// Returns [`WireError`] on truncation, forward/header compression pointers, compression loops,
-/// invalid label types, or names exceeding `255` octets.
 pub(crate) fn decode_compressed_name(
     packet: &[u8],
     offset: usize,
@@ -442,7 +547,7 @@ pub(crate) fn decode_compressed_name_with_limit(
     let mut end_offset = 0;
     let mut jumped = false;
     let mut jumps = 0usize;
-    let mut wire = Vec::with_capacity(32);
+    let mut wire = SmallVec::<[u8; INLINE_NAME_CAP]>::new();
 
     loop {
         let bound = if jumped { packet.len() } else { stream_limit };
@@ -520,7 +625,7 @@ pub(crate) fn decode_compressed_name_with_limit(
 /// Decodes an uncompressed DNS domain name from `bytes`, rejecting any compression pointers.
 pub(crate) fn decode_uncompressed_name(bytes: &[u8]) -> Result<(DnsName, usize), WireError> {
     let mut cursor = 0usize;
-    let mut wire = Vec::with_capacity(32);
+    let mut wire = SmallVec::<[u8; INLINE_NAME_CAP]>::new();
 
     loop {
         let len_byte = *bytes.get(cursor).ok_or(WireError::UnexpectedEof)?;
@@ -563,56 +668,127 @@ pub(crate) fn decode_uncompressed_name(bytes: &[u8]) -> Result<(DnsName, usize),
     Ok((DnsName { wire }, cursor))
 }
 
-/// `RFC 1035` §4.1.4 name compression table used during message encoding.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy, Default)]
+struct CompressionSlot {
+    buf_offset: u16,
+    first_label_len: u8,
+}
+
+/// Zero-allocation stack-resident `RFC 1035` §4.1.4 name compression table.
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct CompressionTable {
-    offsets: HashMap<DnsName, u16>,
+    slots: [CompressionSlot; MAX_COMPRESSION_SLOTS],
+    len: usize,
+}
+
+impl Default for CompressionTable {
+    fn default() -> Self {
+        Self {
+            slots: [CompressionSlot::default(); MAX_COMPRESSION_SLOTS],
+            len: 0,
+        }
+    }
 }
 
 impl CompressionTable {
-    /// Encodes `name` into `buf` using `RFC 1035` suffix compression where possible.
+    /// Encodes `name` into `buf` using `RFC 1035` suffix compression with `0` heap allocations.
     pub(crate) fn write_compressed(&mut self, name: &DnsName, buf: &mut Vec<u8>) {
         if name.is_root() {
             buf.push(0);
             return;
         }
 
-        // Collect all label slices and suffix starting positions in `name.wire`.
         let raw = name.as_wire();
-        let mut label_offsets: Vec<(usize, &[u8])> = Vec::new();
-        let mut pos = 0usize;
-        while pos < raw.len() {
-            let len = usize::from(raw[pos]);
-            if len == 0 {
-                break;
-            }
-            let start = pos + 1;
-            let end = start + len;
-            label_offsets.push((pos, &raw[start..end]));
-            pos = end;
-        }
-
-        for (idx, (wire_pos, label)) in label_offsets.iter().enumerate() {
-            let suffix = DnsName {
-                wire: raw[*wire_pos..].to_vec(),
-            };
-            if let Some(&ptr) = self.offsets.get(&suffix) {
-                let word = 0xC000u16 | (ptr & 0x3FFF);
-                buf.extend_from_slice(&word.to_be_bytes());
+        let mut wire_pos = 0usize;
+        while wire_pos < raw.len() {
+            let label_len_byte = raw[wire_pos];
+            if label_len_byte == 0 {
+                buf.push(0);
                 return;
             }
+            let suffix = &raw[wire_pos..];
+
+            for i in 0..self.len {
+                let slot = self.slots[i];
+                if slot.first_label_len == label_len_byte
+                    && matches_suffix_in_buf(suffix, buf, usize::from(slot.buf_offset))
+                {
+                    let word = 0xC000u16 | (slot.buf_offset & 0x3FFF);
+                    buf.extend_from_slice(&word.to_be_bytes());
+                    return;
+                }
+            }
+
             let current_buf_offset = buf.len();
-            if current_buf_offset < 0x4000
+            if self.len < MAX_COMPRESSION_SLOTS
+                && current_buf_offset < 0x4000
                 && let Ok(ptr) = u16::try_from(current_buf_offset)
             {
-                self.offsets.insert(suffix, ptr);
+                self.slots[self.len] = CompressionSlot {
+                    buf_offset: ptr,
+                    first_label_len: label_len_byte,
+                };
+                self.len += 1;
             }
-            buf.push(raw[*wire_pos]);
-            buf.extend_from_slice(label);
 
-            if idx + 1 == label_offsets.len() {
-                buf.push(0);
+            let label_len = usize::from(label_len_byte);
+            let next_pos = wire_pos + 1 + label_len;
+            buf.extend_from_slice(&raw[wire_pos..next_pos]);
+            wire_pos = next_pos;
+        }
+    }
+}
+
+fn matches_suffix_in_buf(suffix: &[u8], buf: &[u8], start_offset: usize) -> bool {
+    let mut s_pos = 0usize;
+    let mut b_pos = start_offset;
+    let mut jumps = 0usize;
+
+    loop {
+        let Some(&s_len_byte) = suffix.get(s_pos) else {
+            return false;
+        };
+
+        loop {
+            let Some(&b_byte) = buf.get(b_pos) else {
+                return false;
+            };
+            if (b_byte & 0xC0) == 0xC0 {
+                let Some(&b2) = buf.get(b_pos + 1) else {
+                    return false;
+                };
+                let target = (usize::from(b_byte & 0x3F) << 8) | usize::from(b2);
+                jumps += 1;
+                if target >= b_pos || jumps > MAX_COMPRESSION_JUMPS {
+                    return false;
+                }
+                b_pos = target;
+            } else {
+                break;
             }
         }
+
+        let Some(&b_len_byte) = buf.get(b_pos) else {
+            return false;
+        };
+        if s_len_byte != b_len_byte {
+            return false;
+        }
+        if s_len_byte == 0 {
+            return true;
+        }
+
+        let label_len = usize::from(s_len_byte);
+        let Some(s_label) = suffix.get(s_pos + 1..s_pos + 1 + label_len) else {
+            return false;
+        };
+        let Some(b_label) = buf.get(b_pos + 1..b_pos + 1 + label_len) else {
+            return false;
+        };
+        if !s_label.eq_ignore_ascii_case(b_label) {
+            return false;
+        }
+        s_pos += 1 + label_len;
+        b_pos += 1 + label_len;
     }
 }

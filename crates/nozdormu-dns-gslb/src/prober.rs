@@ -2,12 +2,13 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use nozdormu_proto::{GslbEndpoint, GslbPoolConfig, GslbPoolId};
 use parking_lot::RwLock;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -43,7 +44,8 @@ impl Default for ProberEndpointStatus {
 /// Endpoints with no recorded probe results default to healthy (`true`).
 #[derive(Debug, Default)]
 pub struct ProberHealthMap {
-    statuses: RwLock<FxHashMap<(GslbPoolId, String), ProberEndpointStatus>>,
+    has_unhealthy: AtomicBool,
+    statuses: RwLock<FxHashMap<GslbPoolId, FxHashMap<String, ProberEndpointStatus>>>,
 }
 
 impl ProberHealthMap {
@@ -51,16 +53,22 @@ impl ProberHealthMap {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            has_unhealthy: AtomicBool::new(false),
             statuses: RwLock::new(FxHashMap::default()),
         }
     }
 
     /// Returns `true` if the endpoint has not been marked unhealthy by active probing.
     #[must_use]
+    #[inline]
     pub fn is_healthy(&self, pool_id: &GslbPoolId, endpoint_id: &str) -> bool {
+        if !self.has_unhealthy.load(Ordering::Relaxed) {
+            return true;
+        }
         let guard = self.statuses.read();
         guard
-            .get(&(pool_id.clone(), endpoint_id.to_owned()))
+            .get(pool_id)
+            .and_then(|pool_map| pool_map.get(endpoint_id))
             .is_none_or(|s| s.healthy)
     }
 
@@ -69,7 +77,8 @@ impl ProberHealthMap {
     pub fn get(&self, pool_id: &GslbPoolId, endpoint_id: &str) -> Option<ProberEndpointStatus> {
         self.statuses
             .read()
-            .get(&(pool_id.clone(), endpoint_id.to_owned()))
+            .get(pool_id)
+            .and_then(|pool_map| pool_map.get(endpoint_id))
             .copied()
     }
 
@@ -88,66 +97,94 @@ impl ProberHealthMap {
         let healthy_thresh = healthy_threshold.max(1);
 
         let mut guard = self.statuses.write();
-        let entry = guard
-            .entry((pool_id.clone(), endpoint_id.to_owned()))
-            .or_default();
+        let was_healthy;
+        let now_healthy;
+        {
+            let entry = guard
+                .entry(pool_id.clone())
+                .or_default()
+                .entry(endpoint_id.to_owned())
+                .or_default();
+            was_healthy = entry.healthy;
 
-        if ok {
-            entry.consecutive_failures = 0;
-            entry.consecutive_successes = entry.consecutive_successes.saturating_add(1);
-            entry.last_rtt_ms = rtt_ms;
-            if !entry.healthy && entry.consecutive_successes >= healthy_thresh {
-                entry.healthy = true;
+            if ok {
+                entry.consecutive_failures = 0;
+                entry.consecutive_successes = entry.consecutive_successes.saturating_add(1);
+                entry.last_rtt_ms = rtt_ms;
+                if !entry.healthy && entry.consecutive_successes >= healthy_thresh {
+                    entry.healthy = true;
+                }
+            } else {
+                entry.consecutive_successes = 0;
+                entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                if entry.healthy && entry.consecutive_failures >= unhealthy_thresh {
+                    entry.healthy = false;
+                }
             }
-        } else {
-            entry.consecutive_successes = 0;
-            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-            if entry.healthy && entry.consecutive_failures >= unhealthy_thresh {
-                entry.healthy = false;
-            }
+            now_healthy = entry.healthy;
         }
 
-        entry.healthy
+        if !now_healthy {
+            self.has_unhealthy.store(true, Ordering::Release);
+        } else if !was_healthy {
+            self.refresh_unhealthy_flag(&guard);
+        }
+        now_healthy
     }
 
     /// Explicitly marks an endpoint unhealthy (for example in tests or immediate circuit breaks).
     pub fn mark_unhealthy(&self, pool_id: &GslbPoolId, endpoint_id: &str) {
         let mut guard = self.statuses.write();
         let entry = guard
-            .entry((pool_id.clone(), endpoint_id.to_owned()))
+            .entry(pool_id.clone())
+            .or_default()
+            .entry(endpoint_id.to_owned())
             .or_default();
         entry.healthy = false;
         entry.consecutive_successes = 0;
+        self.has_unhealthy.store(true, Ordering::Release);
     }
 
     /// Explicitly marks an endpoint healthy.
     pub fn mark_healthy(&self, pool_id: &GslbPoolId, endpoint_id: &str) {
         let mut guard = self.statuses.write();
         let entry = guard
-            .entry((pool_id.clone(), endpoint_id.to_owned()))
+            .entry(pool_id.clone())
+            .or_default()
+            .entry(endpoint_id.to_owned())
             .or_default();
         entry.healthy = true;
         entry.consecutive_failures = 0;
+        self.refresh_unhealthy_flag(&guard);
     }
 
     /// Removes probe entries for pools or endpoints no longer present in `snapshot`.
     pub fn prune_stale(&self, snapshot: &ZoneSnapshot) {
-        let active_keys: FxHashSet<(GslbPoolId, String)> = snapshot
-            .gslb_pools
-            .values()
-            .flat_map(|pool| {
-                pool.endpoints
-                    .iter()
-                    .map(|ep| (pool.id.clone(), ep.id.clone()))
-            })
-            .collect();
         let mut guard = self.statuses.write();
-        guard.retain(|k, _| active_keys.contains(k));
+        guard.retain(|pool_id, pool_map| {
+            let Some(pool) = snapshot.gslb_pools.get(pool_id) else {
+                return false;
+            };
+            pool_map.retain(|ep_id, _| pool.endpoints.iter().any(|ep| &ep.id == ep_id));
+            !pool_map.is_empty()
+        });
+        self.refresh_unhealthy_flag(&guard);
     }
 
     /// Clears all recorded probe states.
     pub fn clear(&self) {
         self.statuses.write().clear();
+        self.has_unhealthy.store(false, Ordering::Release);
+    }
+
+    fn refresh_unhealthy_flag(
+        &self,
+        map: &FxHashMap<GslbPoolId, FxHashMap<String, ProberEndpointStatus>>,
+    ) {
+        let any_unhealthy = map
+            .values()
+            .any(|pool_map| pool_map.values().any(|s| !s.healthy));
+        self.has_unhealthy.store(any_unhealthy, Ordering::Release);
     }
 }
 

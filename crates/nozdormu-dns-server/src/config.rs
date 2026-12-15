@@ -4,12 +4,16 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::cookie::DnsCookieConfig;
 use crate::error::ServerError;
 use crate::rrl::RrlConfig;
 use crate::tls::{HotReloadableCertResolver, TlsIdentityConfig};
 
 /// Default maximum `DoH` (`RFC 8484`) request payload length (`64 KiB`).
 pub const DEFAULT_DOH_MAX_BODY_BYTES: usize = 65_536;
+
+/// Default `SO_RCVBUF` / `SO_SNDBUF` target size requested on `UDP` worker sockets (`4 MiB`).
+pub const DEFAULT_UDP_SOCKET_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
 /// Complete configuration for [`crate::DnsServer`].
 #[derive(Debug, Clone)]
@@ -18,6 +22,10 @@ pub struct DnsServerConfig {
     pub udp_addrs: Vec<SocketAddr>,
     /// Number of `SO_REUSEPORT` `UDP` worker tasks bound per configured `UDP` address.
     pub udp_workers: usize,
+    /// Target `SO_RCVBUF` kernel socket receive buffer size in bytes per `UDP` worker (`0` keeps OS default).
+    pub udp_recv_buffer_bytes: usize,
+    /// Target `SO_SNDBUF` kernel socket send buffer size in bytes per `UDP` worker (`0` keeps OS default).
+    pub udp_send_buffer_bytes: usize,
     /// `TCP` listener socket addresses (`SO_REUSEPORT`).
     pub tcp_addrs: Vec<SocketAddr>,
     /// `DNS` over `TLS` (`DoT`, port `853`) listener addresses.
@@ -36,6 +44,8 @@ pub struct DnsServerConfig {
     pub pqc_strict: bool,
     /// `UDP` Response Rate Limiting (`RRL`) settings.
     pub rrl: RrlConfig,
+    /// `RFC 7873` / `RFC 9018` `DNS` Server Cookie settings.
+    pub cookies: DnsCookieConfig,
     /// Idle read timeout for `TCP` DNS connections.
     pub tcp_idle_timeout: Duration,
     /// Idle read timeout for `DoT` connections.
@@ -57,6 +67,8 @@ impl Default for DnsServerConfig {
         Self {
             udp_addrs: Vec::new(),
             udp_workers: 1,
+            udp_recv_buffer_bytes: DEFAULT_UDP_SOCKET_BUFFER_BYTES,
+            udp_send_buffer_bytes: DEFAULT_UDP_SOCKET_BUFFER_BYTES,
             tcp_addrs: Vec::new(),
             dot_addrs: Vec::new(),
             doh_addrs: Vec::new(),
@@ -65,6 +77,7 @@ impl Default for DnsServerConfig {
             tls_resolver: None,
             pqc_strict: false,
             rrl: RrlConfig::default(),
+            cookies: DnsCookieConfig::default(),
             tcp_idle_timeout: Duration::from_secs(10),
             dot_idle_timeout: Duration::from_secs(10),
             max_tcp_connections: 4096,
