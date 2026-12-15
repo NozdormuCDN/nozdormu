@@ -1,0 +1,21 @@
+# Cargo build artifacts
+/target/
+debug/
+**/*.rs.bk
+*.pdb
+rustc-ice-*.txt
+*.profraw
+*.profdata
+
+# Runtime data, keys & encrypted snapshots
+*.key
+*.enc
+*.redb
+*.db
+/.tmp/
+
+# Editor & tooling directories
+.idea/
+.vscode/
+.tokensave/
+.DS_Store

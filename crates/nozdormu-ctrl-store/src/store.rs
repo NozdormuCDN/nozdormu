@@ -1,0 +1,585 @@
+//! Asynchronous [`CtrlStore`] trait and shared edge-plane projection helpers.
+
+use std::future::Future;
+use std::pin::Pin;
+
+use nozdormu_proto::{
+    ApiTokenDto, CertId, CertificateBundleDto, DnsClusterSnapshot, DnsConfigDeltaOp,
+    DnsRecordConfig, DnsRecordId, DnsRevisionEvent, DnsZoneConfig, DnsZoneId, DnssecKeyMaterial,
+    EdgeCertificateBundle, EdgeConfigDeltaOp, EdgeDnssecKeyMaterial, EdgeOriginMtls,
+    EdgeRevisionEvent, EdgeSiteConfig, EdgeUpstreamPoolConfig, EdgeUrlAuthConfig, GeoOverrideRule,
+    GslbPoolConfig, GslbPoolId, JoinTokenInfo, NodeId, NodeStatusDto, PrefetchRequest,
+    PurgeRequest, Revision, SecretBytes, SiteConfig, SiteId, TenantConfig, TenantId,
+    UpstreamPoolConfig, UpstreamPoolId, WafProfileConfig, WafProfileId,
+};
+use tokio::sync::broadcast;
+
+use crate::cipher::{EnvelopeCipher, SecretAad};
+use crate::error::StoreError;
+use crate::types::{
+    ClusterCaState, CreateJoinToken, CtrlDeltaOp, DEFAULT_LEADER_LEASE_NAME, DeltaResult,
+    DnsDeltaResult, StoredAcmeAccountRecord, StoredAcmeCertRecord, StoredDnsDeltaOp,
+    StoredDnsRevisionEvent, StoredRevisionEvent, now_unix_ms,
+};
+
+/// Boxed `Send` future returned by [`CtrlStore`] trait methods so callers can use
+/// `Arc<dyn CtrlStore>` as well as generic `S: CtrlStore`.
+pub type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, StoreError>> + Send + 'a>>;
+
+/// Asynchronous control-plane persistence contract with atomic revision tracking and
+/// AEAD secret projection.
+pub trait CtrlStore: Send + Sync {
+    // ── Tenants ──────────────────────────────────────────────────────────────
+
+    /// Inserts or updates a tenant record.
+    fn upsert_tenant(&self, tenant: TenantConfig) -> StoreFuture<'_, ()>;
+
+    /// Fetches a tenant by identifier.
+    fn get_tenant(&self, id: &TenantId) -> StoreFuture<'_, Option<TenantConfig>>;
+
+    /// Lists all tenants ordered by identifier.
+    fn list_tenants(&self) -> StoreFuture<'_, Vec<TenantConfig>>;
+
+    /// Deletes a tenant by identifier, returning `true` if a record was removed.
+    fn delete_tenant(&self, id: &TenantId) -> StoreFuture<'_, bool>;
+
+    // ── RBAC API Tokens ──────────────────────────────────────────────────────
+
+    /// Persists a new API token whose bearer secret is already SHA-256 hashed.
+    fn create_token(
+        &self,
+        dto: ApiTokenDto,
+        token_sha256: [u8; 32],
+    ) -> StoreFuture<'_, ApiTokenDto>;
+
+    /// Verifies a raw bearer token against stored SHA-256 hashes, rejecting revoked or
+    /// expired tokens relative to `now_ms`.
+    fn verify_token(&self, raw_token: &str, now_ms: u64) -> StoreFuture<'_, Option<ApiTokenDto>>;
+
+    /// Lists API tokens, optionally filtered by `tenant_id`.
+    fn list_tokens(&self, tenant_id: Option<&TenantId>) -> StoreFuture<'_, Vec<ApiTokenDto>>;
+
+    /// Marks an API token as revoked by token identifier, returning `true` if found.
+    fn revoke_token(&self, token_id: &str) -> StoreFuture<'_, bool>;
+
+    /// Returns `true` if at least one non-revoked, non-expired `Admin` token exists at `now_ms`.
+    fn has_any_admin_token(&self, now_ms: u64) -> StoreFuture<'_, bool>;
+
+    /// Atomically inserts an initial bootstrap `Admin` token only if no active `Admin` token
+    /// exists at `now_ms`. Returns `true` if the bootstrap token was inserted.
+    fn ensure_bootstrap_admin_token(
+        &self,
+        dto: ApiTokenDto,
+        token_sha256: [u8; 32],
+        now_ms: u64,
+    ) -> StoreFuture<'_, bool>;
+
+    // ── Sites ────────────────────────────────────────────────────────────────
+
+    /// Atomically upserts a site and appends an `UpsertSite` changelog entry.
+    fn upsert_site(&self, site: SiteConfig) -> StoreFuture<'_, Revision>;
+
+    /// Fetches a site configuration by identifier.
+    fn get_site(&self, id: &SiteId) -> StoreFuture<'_, Option<SiteConfig>>;
+
+    /// Lists sites, optionally filtered by `tenant_id`.
+    fn list_sites(&self, tenant_id: Option<&TenantId>) -> StoreFuture<'_, Vec<SiteConfig>>;
+
+    /// Atomically deletes a site and appends a `DeleteSite` changelog entry if it existed.
+    fn delete_site(&self, id: &SiteId) -> StoreFuture<'_, Option<Revision>>;
+
+    // ── Upstream Pools ───────────────────────────────────────────────────────
+
+    /// Atomically upserts an upstream pool and appends an `UpsertUpstream` changelog entry.
+    fn upsert_upstream_pool(&self, pool: UpstreamPoolConfig) -> StoreFuture<'_, Revision>;
+
+    /// Fetches an upstream pool by identifier.
+    fn get_upstream_pool(&self, id: &UpstreamPoolId)
+    -> StoreFuture<'_, Option<UpstreamPoolConfig>>;
+
+    /// Lists upstream pools, optionally filtered by `tenant_id`.
+    fn list_upstream_pools(
+        &self,
+        tenant_id: Option<&TenantId>,
+    ) -> StoreFuture<'_, Vec<UpstreamPoolConfig>>;
+
+    /// Atomically deletes an upstream pool and appends `DeleteUpstream` if it existed.
+    fn delete_upstream_pool(&self, id: &UpstreamPoolId) -> StoreFuture<'_, Option<Revision>>;
+
+    // ── WAF Profiles ─────────────────────────────────────────────────────────
+
+    /// Atomically upserts a WAF profile and appends `UpsertWafProfile`.
+    fn upsert_waf_profile(&self, profile: WafProfileConfig) -> StoreFuture<'_, Revision>;
+
+    /// Fetches a WAF profile by identifier.
+    fn get_waf_profile(&self, id: &WafProfileId) -> StoreFuture<'_, Option<WafProfileConfig>>;
+
+    /// Lists WAF profiles, optionally filtered by `tenant_id`.
+    fn list_waf_profiles(
+        &self,
+        tenant_id: Option<&TenantId>,
+    ) -> StoreFuture<'_, Vec<WafProfileConfig>>;
+
+    /// Atomically deletes a WAF profile and appends `DeleteWafProfile` if it existed.
+    fn delete_waf_profile(&self, id: &WafProfileId) -> StoreFuture<'_, Option<Revision>>;
+
+    // ── Certificates ─────────────────────────────────────────────────────────
+
+    /// Atomically upserts a certificate bundle and appends `UpsertCert`.
+    fn upsert_certificate(&self, cert: CertificateBundleDto) -> StoreFuture<'_, Revision>;
+
+    /// Fetches a certificate bundle by identifier.
+    fn get_certificate(&self, id: &CertId) -> StoreFuture<'_, Option<CertificateBundleDto>>;
+
+    /// Lists certificate bundles, optionally filtered by `tenant_id`.
+    fn list_certificates(
+        &self,
+        tenant_id: Option<&TenantId>,
+    ) -> StoreFuture<'_, Vec<CertificateBundleDto>>;
+
+    /// Atomically deletes a certificate bundle and appends `DeleteCert` if it existed.
+    fn delete_certificate(&self, id: &CertId) -> StoreFuture<'_, Option<Revision>>;
+
+    // ── Purge & Prefetch History ─────────────────────────────────────────────
+
+    /// Atomically records a cache purge request and appends `Purge` to the revision changelog.
+    fn record_purge(&self, purge: PurgeRequest) -> StoreFuture<'_, Revision>;
+
+    /// Lists recent purge requests, optionally filtered by `site_id`, up to `limit` entries.
+    fn list_purges(
+        &self,
+        site_id: Option<&SiteId>,
+        limit: usize,
+    ) -> StoreFuture<'_, Vec<PurgeRequest>>;
+
+    /// Atomically records a cache prefetch request and appends `Prefetch` to the changelog.
+    fn record_prefetch(&self, prefetch: PrefetchRequest) -> StoreFuture<'_, Revision>;
+
+    /// Lists recent prefetch requests, optionally filtered by `site_id`, up to `limit` entries.
+    fn list_prefetches(
+        &self,
+        site_id: Option<&SiteId>,
+        limit: usize,
+    ) -> StoreFuture<'_, Vec<PrefetchRequest>>;
+
+    // ── Node Enrollments & Single-Use Join Tokens ────────────────────────────
+
+    /// Stores a new single-use time-limited join token (hashed via SHA-256).
+    fn create_join_token(&self, token: CreateJoinToken) -> StoreFuture<'_, JoinTokenInfo>;
+
+    /// Lists all join tokens (metadata only; never exposes raw secrets or hashes).
+    fn list_join_tokens(&self) -> StoreFuture<'_, Vec<JoinTokenInfo>>;
+
+    /// Atomically validates and consumes a single-use unexpired join token, enrolling `node_id`
+    /// in the node registry inside the same transaction.
+    fn consume_join_token_and_enroll(
+        &self,
+        raw_join_token: &str,
+        node_id: &NodeId,
+        now_ms: u64,
+    ) -> StoreFuture<'_, JoinTokenInfo>;
+
+    /// Inserts or updates a node's runtime status and certificate expiry metadata.
+    fn upsert_node_status(&self, status: NodeStatusDto) -> StoreFuture<'_, ()>;
+
+    /// Fetches an enrolled node's status by `node_id`.
+    fn get_node(&self, node_id: &NodeId) -> StoreFuture<'_, Option<NodeStatusDto>>;
+
+    /// Lists all enrolled edge nodes ordered by `node_id`.
+    fn list_nodes(&self) -> StoreFuture<'_, Vec<NodeStatusDto>>;
+
+    // ── ACME Accounts / Certs / Renewal State ────────────────────────────────
+
+    /// Loads an encrypted ACME account record by account identifier.
+    fn load_acme_account(
+        &self,
+        account_id: &str,
+    ) -> StoreFuture<'_, Option<StoredAcmeAccountRecord>>;
+
+    /// Saves or overwrites an encrypted ACME account record.
+    fn save_acme_account(&self, record: StoredAcmeAccountRecord) -> StoreFuture<'_, ()>;
+
+    /// Loads an encrypted ACME certificate bundle record by logical cert name.
+    fn load_acme_cert(&self, cert_name: &str) -> StoreFuture<'_, Option<StoredAcmeCertRecord>>;
+
+    /// Saves or overwrites an encrypted ACME certificate bundle record.
+    fn save_acme_cert(&self, record: StoredAcmeCertRecord) -> StoreFuture<'_, ()>;
+
+    /// Lists saved ACME certificate names sorted lexicographically.
+    fn list_acme_certs(&self) -> StoreFuture<'_, Vec<String>>;
+
+    /// Loads serialized `lers_storage::RenewalState` JSON by certificate name.
+    fn load_acme_renewal_state(&self, cert_name: &str) -> StoreFuture<'_, Option<String>>;
+
+    /// Saves serialized `lers_storage::RenewalState` JSON by certificate name.
+    fn save_acme_renewal_state(&self, cert_name: &str, state_json: &str) -> StoreFuture<'_, ()>;
+
+    // ── Cluster CA Secret State ──────────────────────────────────────────────
+
+    /// Fetches the persisted internal cluster CA state if initialized.
+    fn get_cluster_ca(&self) -> StoreFuture<'_, Option<ClusterCaState>>;
+
+    /// Atomically persists `state` if no cluster CA has been initialized yet, returning the
+    /// canonical persisted [`ClusterCaState`] (either `state` or the pre-existing winner).
+    fn save_cluster_ca_if_absent(&self, state: ClusterCaState) -> StoreFuture<'_, ClusterCaState>;
+
+    /// Overwrites the persisted internal cluster CA state.
+    fn set_cluster_ca(&self, state: ClusterCaState) -> StoreFuture<'_, ()>;
+
+    // ── Revision Changelog & Edge Snapshot ───────────────────────────────────
+
+    /// Returns the latest committed configuration [`Revision`].
+    fn current_revision(&self) -> StoreFuture<'_, Revision>;
+
+    /// Lists incremental events strictly after `since`, decrypting secret fields with `cipher`,
+    /// or returns [`DeltaResult::SnapshotRequired`] when a compacted gap or rewind exists.
+    fn list_events_since<'a>(
+        &'a self,
+        since: Revision,
+        cipher: &'a EnvelopeCipher,
+    ) -> StoreFuture<'a, DeltaResult>;
+
+    /// Builds a consistent [`EdgeClusterSnapshot`](nozdormu_proto::EdgeClusterSnapshot)
+    /// decrypting all at-rest secrets with `cipher`.
+    fn build_edge_snapshot<'a>(
+        &'a self,
+        cipher: &'a EnvelopeCipher,
+    ) -> StoreFuture<'a, nozdormu_proto::EdgeClusterSnapshot>;
+
+    /// Compacts changelog entries strictly older than `keep_from_rev`, returning the count of
+    /// entries pruned.
+    fn compact_changelog_before(&self, keep_from_rev: Revision) -> StoreFuture<'_, u64>;
+
+    /// Returns an optional broadcast receiver notified when new revisions commit.
+    fn subscribe_revisions(&self) -> Option<broadcast::Receiver<Revision>> {
+        None
+    }
+
+    // ── Authoritative DNS Zones ──────────────────────────────────────────────
+
+    /// Atomically upserts an authoritative DNS zone and appends an `UpsertZone` DNS changelog entry.
+    fn upsert_dns_zone(&self, zone: DnsZoneConfig) -> StoreFuture<'_, Revision>;
+
+    /// Fetches an authoritative DNS zone by identifier.
+    fn get_dns_zone(&self, id: &DnsZoneId) -> StoreFuture<'_, Option<DnsZoneConfig>>;
+
+    /// Lists authoritative DNS zones, optionally filtered by `tenant_id`.
+    fn list_dns_zones(&self, tenant_id: Option<&TenantId>) -> StoreFuture<'_, Vec<DnsZoneConfig>>;
+
+    /// Atomically deletes an authoritative DNS zone along with all associated `dns_records` and
+    /// `dnssec_keys`, appending a `DeleteZone` DNS changelog entry if the zone existed.
+    fn delete_dns_zone(&self, id: &DnsZoneId) -> StoreFuture<'_, Option<Revision>>;
+
+    // ── Authoritative DNS Records ────────────────────────────────────────────
+
+    /// Atomically upserts an authoritative DNS record and appends `UpsertRecord` to the DNS changelog.
+    fn upsert_dns_record(&self, record: DnsRecordConfig) -> StoreFuture<'_, Revision>;
+
+    /// Fetches an authoritative DNS record by identifier.
+    fn get_dns_record(&self, id: &DnsRecordId) -> StoreFuture<'_, Option<DnsRecordConfig>>;
+
+    /// Lists authoritative DNS records, optionally filtered by `zone_id` and/or `tenant_id`.
+    fn list_dns_records(
+        &self,
+        zone_id: Option<&DnsZoneId>,
+        tenant_id: Option<&TenantId>,
+    ) -> StoreFuture<'_, Vec<DnsRecordConfig>>;
+
+    /// Atomically deletes an authoritative DNS record and appends `DeleteRecord` if it existed.
+    fn delete_dns_record(&self, id: &DnsRecordId) -> StoreFuture<'_, Option<Revision>>;
+
+    // ── GSLB Pools ───────────────────────────────────────────────────────────
+
+    /// Atomically upserts a `GSLB` pool and appends `UpsertGslbPool` to the DNS changelog.
+    fn upsert_gslb_pool(&self, pool: GslbPoolConfig) -> StoreFuture<'_, Revision>;
+
+    /// Fetches a `GSLB` pool by identifier.
+    fn get_gslb_pool(&self, id: &GslbPoolId) -> StoreFuture<'_, Option<GslbPoolConfig>>;
+
+    /// Lists `GSLB` pools, optionally filtered by `tenant_id`.
+    fn list_gslb_pools(&self, tenant_id: Option<&TenantId>)
+    -> StoreFuture<'_, Vec<GslbPoolConfig>>;
+
+    /// Atomically deletes a `GSLB` pool and appends `DeleteGslbPool` if it existed.
+    fn delete_gslb_pool(&self, id: &GslbPoolId) -> StoreFuture<'_, Option<Revision>>;
+
+    // ── DNSSEC Keys ──────────────────────────────────────────────────────────
+
+    /// Atomically upserts a sealed `DNSSEC` key material record and appends `UpsertDnssecKey`
+    /// (unsealed at projection time) to the DNS changelog.
+    fn upsert_dnssec_key(&self, key: DnssecKeyMaterial) -> StoreFuture<'_, Revision>;
+
+    /// Fetches a `DNSSEC` key material record by canonical `key_id` (`"{zone_id}:{ksk|zsk}:{key_tag}"`).
+    fn get_dnssec_key(&self, key_id: &str) -> StoreFuture<'_, Option<DnssecKeyMaterial>>;
+
+    /// Lists `DNSSEC` key material records, optionally filtered by `zone_id`.
+    fn list_dnssec_keys(
+        &self,
+        zone_id: Option<&DnsZoneId>,
+    ) -> StoreFuture<'_, Vec<DnssecKeyMaterial>>;
+
+    /// Atomically deletes a `DNSSEC` key by `key_id` and appends `DeleteDnssecKey` if it existed.
+    fn delete_dnssec_key(&self, key_id: &str) -> StoreFuture<'_, Option<Revision>>;
+
+    /// Atomically deletes all `DNSSEC` keys for `zone_id` and appends `DeleteDnssecKeysForZone`
+    /// if any existed.
+    fn delete_dnssec_keys_for_zone(&self, zone_id: &DnsZoneId)
+    -> StoreFuture<'_, Option<Revision>>;
+
+    // ── Geo Overrides ────────────────────────────────────────────────────────
+
+    /// Atomically upserts a CIDR/ASN geo-override rule and appends `UpsertGeoOverride`.
+    fn upsert_geo_override(&self, rule: GeoOverrideRule) -> StoreFuture<'_, Revision>;
+
+    /// Fetches a geo-override rule by identifier.
+    fn get_geo_override(&self, id: &str) -> StoreFuture<'_, Option<GeoOverrideRule>>;
+
+    /// Lists all geo-override rules ordered by identifier.
+    fn list_geo_overrides(&self) -> StoreFuture<'_, Vec<GeoOverrideRule>>;
+
+    /// Atomically deletes a geo-override rule and appends `DeleteGeoOverride` if it existed.
+    fn delete_geo_override(&self, id: &str) -> StoreFuture<'_, Option<Revision>>;
+
+    // ── DNS Revision Changelog & Snapshot ────────────────────────────────────
+
+    /// Returns the latest committed DNS configuration [`Revision`].
+    fn current_dns_revision(&self) -> StoreFuture<'_, Revision>;
+
+    /// Lists incremental DNS events strictly after `since`, decrypting `DNSSEC` keys with `cipher`,
+    /// or returns [`DnsDeltaResult::SnapshotRequired`] when a compacted gap or rewind exists.
+    fn list_dns_events_since<'a>(
+        &'a self,
+        since: Revision,
+        cipher: &'a EnvelopeCipher,
+    ) -> StoreFuture<'a, DnsDeltaResult>;
+
+    /// Builds a consistent [`DnsClusterSnapshot`] decrypting all at-rest `DNSSEC` private keys
+    /// with `cipher`.
+    fn build_dns_snapshot<'a>(
+        &'a self,
+        cipher: &'a EnvelopeCipher,
+    ) -> StoreFuture<'a, DnsClusterSnapshot>;
+
+    /// Compacts DNS changelog entries strictly older than `keep_from_rev`, returning the count of
+    /// entries pruned.
+    fn compact_dns_changelog_before(&self, keep_from_rev: Revision) -> StoreFuture<'_, u64>;
+
+    /// Returns an optional broadcast receiver notified when new DNS revisions commit.
+    fn subscribe_dns_revisions(&self) -> Option<broadcast::Receiver<Revision>> {
+        None
+    }
+
+    // ── Leader Lease ─────────────────────────────────────────────────────────
+
+    /// Attempts to acquire or renew the default control-plane leader lease (`"ctrl-leader"`) for
+    /// `ttl_secs` seconds.
+    fn try_acquire_lease(&self, holder: &str, ttl_secs: u64) -> StoreFuture<'_, bool> {
+        let holder = holder.to_owned();
+        Box::pin(async move {
+            self.try_acquire_named_lease(
+                DEFAULT_LEADER_LEASE_NAME,
+                &holder,
+                ttl_secs,
+                now_unix_ms(),
+            )
+            .await
+        })
+    }
+
+    /// Attempts to acquire or renew a named lease with an explicit `now_ms` timestamp.
+    fn try_acquire_named_lease(
+        &self,
+        lease_name: &str,
+        holder: &str,
+        ttl_secs: u64,
+        now_ms: u64,
+    ) -> StoreFuture<'_, bool>;
+
+    /// Releases a named lease if currently held by `holder`, returning `true` if released.
+    fn release_lease(&self, lease_name: &str, holder: &str) -> StoreFuture<'_, bool>;
+}
+
+/// Projects a control-plane [`SiteConfig`] into an edge-ready [`EdgeSiteConfig`] by decrypting
+/// any sealed URL Auth HMAC secret with `cipher`.
+///
+/// # Errors
+///
+/// Returns [`StoreError`] if decrypting `url_auth.encrypted_secret` fails.
+pub fn project_site(
+    site: &SiteConfig,
+    cipher: &EnvelopeCipher,
+) -> Result<EdgeSiteConfig, StoreError> {
+    let url_auth = match &site.url_auth {
+        Some(cfg) => {
+            let aad = SecretAad::site_url_auth(site.tenant_id.as_str(), site.id.as_str());
+            let secret = cipher.open_text(aad, &cfg.encrypted_secret)?;
+            Some(EdgeUrlAuthConfig {
+                secret_id: cfg.secret_id.clone(),
+                secret,
+                ttl_secs: cfg.ttl_secs,
+                param_name: cfg.param_name.clone(),
+                sign_mode: cfg.sign_mode,
+            })
+        }
+        None => None,
+    };
+    Ok(EdgeSiteConfig {
+        id: site.id.clone(),
+        tenant_id: site.tenant_id.clone(),
+        hosts: site.hosts.clone(),
+        upstream_pool: site.upstream_pool.clone(),
+        origin_shield: site.origin_shield.clone(),
+        cache_policy: site.cache_policy.clone(),
+        rules: site.rules.clone(),
+        acl: site.acl.clone(),
+        rate_limit: site.rate_limit.clone(),
+        url_auth,
+        compression: site.compression.clone(),
+        waf: site.waf.clone(),
+        h3_alt_svc: site.h3_alt_svc,
+    })
+}
+
+/// Projects a control-plane [`UpstreamPoolConfig`] into an edge-ready
+/// [`EdgeUpstreamPoolConfig`] by decrypting any sealed origin client mTLS key with `cipher`.
+///
+/// # Errors
+///
+/// Returns [`StoreError`] if decrypting `origin_mtls.encrypted_client_key` fails.
+pub fn project_upstream(
+    pool: &UpstreamPoolConfig,
+    cipher: &EnvelopeCipher,
+) -> Result<EdgeUpstreamPoolConfig, StoreError> {
+    let origin_mtls = match &pool.origin_mtls {
+        Some(mtls) => {
+            let aad = SecretAad::upstream_origin_mtls(pool.tenant_id.as_str(), pool.id.as_str());
+            let client_key_pem = cipher.open_text(aad, &mtls.encrypted_client_key)?;
+            Some(EdgeOriginMtls {
+                client_cert_pem: mtls.client_cert_pem.clone(),
+                client_key_pem,
+                ca_pem: mtls.ca_pem.clone(),
+            })
+        }
+        None => None,
+    };
+    Ok(EdgeUpstreamPoolConfig {
+        id: pool.id.clone(),
+        endpoints: pool.endpoints.clone(),
+        lb_policy: pool.lb_policy,
+        health_check: pool.health_check.clone(),
+        origin_sni: pool.origin_sni.clone(),
+        origin_mtls,
+        pqc_strict: pool.pqc_strict,
+    })
+}
+
+/// Projects a control-plane [`CertificateBundleDto`] into an edge-ready
+/// [`EdgeCertificateBundle`] by decrypting its sealed private key with `cipher`.
+///
+/// # Errors
+///
+/// Returns [`StoreError`] if decrypting `cert.encrypted_key` fails.
+pub fn project_certificate(
+    cert: &CertificateBundleDto,
+    cipher: &EnvelopeCipher,
+) -> Result<EdgeCertificateBundle, StoreError> {
+    let aad = SecretAad::certificate_key(cert.tenant_id.as_str(), cert.id.as_str());
+    let key_pem = cipher.open_text(aad, &cert.encrypted_key)?;
+    Ok(EdgeCertificateBundle {
+        id: cert.id.clone(),
+        tenant_id: cert.tenant_id.clone(),
+        subjects: cert.subjects.clone(),
+        chain_pem: cert.chain_pem.clone(),
+        key_pem,
+        not_after_unix: cert.not_after_unix,
+        source: cert.source,
+    })
+}
+
+pub(crate) fn project_revision_event(
+    event: &StoredRevisionEvent,
+    cipher: &EnvelopeCipher,
+) -> Result<EdgeRevisionEvent, StoreError> {
+    let op = match &event.op {
+        CtrlDeltaOp::UpsertSite(site) => {
+            EdgeConfigDeltaOp::UpsertSite(Box::new(project_site(site, cipher)?))
+        }
+        CtrlDeltaOp::DeleteSite(id) => EdgeConfigDeltaOp::DeleteSite(id.clone()),
+        CtrlDeltaOp::UpsertUpstream(pool) => {
+            EdgeConfigDeltaOp::UpsertUpstream(Box::new(project_upstream(pool, cipher)?))
+        }
+        CtrlDeltaOp::DeleteUpstream(id) => EdgeConfigDeltaOp::DeleteUpstream(id.clone()),
+        CtrlDeltaOp::UpsertWafProfile(profile) => {
+            EdgeConfigDeltaOp::UpsertWafProfile(profile.clone())
+        }
+        CtrlDeltaOp::DeleteWafProfile(id) => EdgeConfigDeltaOp::DeleteWafProfile(id.clone()),
+        CtrlDeltaOp::UpsertCert(cert) => {
+            EdgeConfigDeltaOp::UpsertCert(Box::new(project_certificate(cert, cipher)?))
+        }
+        CtrlDeltaOp::DeleteCert(id) => EdgeConfigDeltaOp::DeleteCert(id.clone()),
+        CtrlDeltaOp::Purge(purge) => EdgeConfigDeltaOp::Purge(purge.clone()),
+        CtrlDeltaOp::Prefetch(prefetch) => EdgeConfigDeltaOp::Prefetch(prefetch.clone()),
+    };
+    Ok(EdgeRevisionEvent {
+        revision: event.revision,
+        timestamp_ms: event.timestamp_ms,
+        op,
+    })
+}
+
+/// Projects a control-plane [`DnssecKeyMaterial`] into an edge/DNS-ready
+/// [`EdgeDnssecKeyMaterial`] by unsealing `encrypted_private_key` with `cipher`.
+///
+/// # Errors
+///
+/// Returns [`StoreError`] if decrypting `key.encrypted_private_key` fails.
+pub fn project_dnssec_key(
+    key: &DnssecKeyMaterial,
+    cipher: &EnvelopeCipher,
+) -> Result<EdgeDnssecKeyMaterial, StoreError> {
+    let aad = SecretAad::dnssec_key(key.tenant_id.as_str(), &key.key_id);
+    let mut raw = cipher.open(aad, &key.encrypted_private_key)?;
+    let owned = std::mem::take(&mut *raw);
+    Ok(EdgeDnssecKeyMaterial {
+        key_id: key.key_id.clone(),
+        zone_id: key.zone_id.clone(),
+        key_tag: key.key_tag,
+        algorithm: key.algorithm,
+        is_ksk: key.is_ksk,
+        active: key.active,
+        dnskey_rdata: key.dnskey_rdata.clone(),
+        private_key_pkcs8_der: SecretBytes::new(owned),
+    })
+}
+
+pub(crate) fn project_dns_revision_event(
+    event: &StoredDnsRevisionEvent,
+    cipher: &EnvelopeCipher,
+) -> Result<DnsRevisionEvent, StoreError> {
+    let op = match &event.op {
+        StoredDnsDeltaOp::UpsertZone(zone) => DnsConfigDeltaOp::UpsertZone(zone.clone()),
+        StoredDnsDeltaOp::DeleteZone(id) => DnsConfigDeltaOp::DeleteZone(id.clone()),
+        StoredDnsDeltaOp::UpsertRecord(rec) => DnsConfigDeltaOp::UpsertRecord(rec.clone()),
+        StoredDnsDeltaOp::DeleteRecord(id) => DnsConfigDeltaOp::DeleteRecord(id.clone()),
+        StoredDnsDeltaOp::UpsertGslbPool(pool) => DnsConfigDeltaOp::UpsertGslbPool(pool.clone()),
+        StoredDnsDeltaOp::DeleteGslbPool(id) => DnsConfigDeltaOp::DeleteGslbPool(id.clone()),
+        StoredDnsDeltaOp::UpsertDnssecKey(key) => {
+            DnsConfigDeltaOp::UpsertDnssecKey(Box::new(project_dnssec_key(key, cipher)?))
+        }
+        StoredDnsDeltaOp::DeleteDnssecKey(key_id) => {
+            DnsConfigDeltaOp::DeleteDnssecKey(key_id.clone())
+        }
+        StoredDnsDeltaOp::DeleteDnssecKeysForZone(zone_id) => {
+            DnsConfigDeltaOp::DeleteDnssecKeysForZone(zone_id.clone())
+        }
+        StoredDnsDeltaOp::UpsertGeoOverride(rule) => {
+            DnsConfigDeltaOp::UpsertGeoOverride(rule.clone())
+        }
+        StoredDnsDeltaOp::DeleteGeoOverride(id) => DnsConfigDeltaOp::DeleteGeoOverride(id.clone()),
+    };
+    Ok(DnsRevisionEvent {
+        revision: event.revision,
+        timestamp_ms: event.timestamp_ms,
+        op,
+    })
+}

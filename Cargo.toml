@@ -1,0 +1,108 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/xtask",
+    "crates/nozdormu-proto",
+    "crates/nozdormu-ctrl-store",
+    "crates/nozdormu-ctrl-pki",
+    "crates/nozdormu-ctrl-hub",
+    "crates/nozdormu-ctrl-acme",
+    "crates/nozdormu-ctrl-api",
+    "crates/nozdormu-ctrl",
+    "crates/nozdormu-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.0"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+nozdormu-proto = { path = "crates/nozdormu-proto" }
+nozdormu-ctrl-store = { path = "crates/nozdormu-ctrl-store" }
+nozdormu-ctrl-pki = { path = "crates/nozdormu-ctrl-pki" }
+nozdormu-ctrl-hub = { path = "crates/nozdormu-ctrl-hub" }
+nozdormu-ctrl-acme = { path = "crates/nozdormu-ctrl-acme" }
+nozdormu-ctrl-api = { path = "crates/nozdormu-ctrl-api" }
+
+# Optional embedded authoritative DNS / GSLB crates (activated by `embedded-dns` feature)
+nozdormu-dns-wire = { path = "../nozdormu-dns/crates/nozdormu-dns-wire" }
+nozdormu-dns-geo = { path = "../nozdormu-dns/crates/nozdormu-dns-geo" }
+nozdormu-dns-dnssec = { path = "../nozdormu-dns/crates/nozdormu-dns-dnssec" }
+nozdormu-dns-gslb = { path = "../nozdormu-dns/crates/nozdormu-dns-gslb" }
+nozdormu-dns-server = { path = "../nozdormu-dns/crates/nozdormu-dns-server" }
+
+# LERS ACME foundation crates
+lers-proto = { path = "../lers/crates/lers-proto" }
+lers-crypto = { path = "../lers/crates/lers-crypto", features = ["ml-dsa"] }
+lers-dns = { path = "../lers/crates/lers-dns", default-features = false }
+lers-solver = { path = "../lers/crates/lers-solver" }
+lers-http = { path = "../lers/crates/lers-http" }
+lers-storage = { path = "../lers/crates/lers-storage" }
+lers-core = { path = "../lers/crates/lers-core" }
+
+# Cryptography (aws-lc-rs is the sole backend)
+aws-lc-rs = "1.19"
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem", "zeroize", "x509-parser"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-pki-types = { version = "1.16", features = ["std"] }
+secrecy = { version = "0.10.3", features = ["serde"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls12"] }
+x509-parser = "0.18.1"
+
+# Storage
+redb = "4.4"
+tokio-postgres = "0.7"
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["aws-lc-rs"] }
+
+# Async runtime, HTTP, serialization & binary framing
+axum = { version = "0.8", default-features = false, features = ["json", "http1", "http2", "query", "tokio"] }
+bytes = "1.12"
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc", "std"] }
+http = "1.4"
+http-body-util = "0.1.5"
+hyper = { version = "1.13", default-features = false, features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["http1", "http2", "server", "server-auto", "server-graceful", "tokio"] }
+postcard = { version = "1.1", features = ["use-std"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2", "json"] }
+rustls-platform-verifier = "0.7"
+serde = { version = "1.0.229", features = ["derive"] }
+serde-saphyr = { version = "3.1", default-features = false, features = ["serialize", "deserialize"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+time = { version = "0.3.55", features = ["serde", "formatting", "parsing"] }
+tokio = { version = "1.54", default-features = false, features = ["sync", "time", "rt", "macros"] }
+toml = "1.2"
+tower-service = "0.3"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["ansi", "fmt", "std"] }
+url = { version = "2.5.9", features = ["serde"] }
+zeroize = { version = "1.9", features = ["derive"] }
+
+# Testing
+tempfile = "3.27"
+
+# CLI
+clap = { version = "4.6", features = ["derive"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "warn"
+missing_docs = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

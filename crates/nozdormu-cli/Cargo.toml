@@ -1,0 +1,36 @@
+[package]
+name = "nozdormu-cli"
+description = "Administrative and CI/CD CLI (`apply`, `nodes`, `purge`, `prefetch`, `certs`, `waf`, `status`) for NozdormuCDN."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+nozdormu-ctrl-api.workspace = true
+nozdormu-proto = { workspace = true, features = ["tls"] }
+reqwest.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+rustls-platform-verifier.workspace = true
+serde.workspace = true
+serde-saphyr.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+toml.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+nozdormu-ctrl-acme.workspace = true
+nozdormu-ctrl-hub.workspace = true
+nozdormu-ctrl-pki.workspace = true
+nozdormu-ctrl-store.workspace = true
+rcgen.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

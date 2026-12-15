@@ -1,0 +1,68 @@
+# Tests may use `expect` / `unwrap`; non-test code is covered by the deny rules in
+# `[workspace.lints.clippy]`.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+# Library crates must never read global environment variables implicitly: configuration has to be
+# passed in through explicit structs.
+disallowed-methods = [
+    { path = "std::env::var", reason = "library code must not read environment variables implicitly; pass values through an explicit config" },
+    { path = "std::env::var_os", reason = "library code must not read environment variables implicitly; pass values through an explicit config" },
+    { path = "std::env::vars", reason = "library code must not read environment variables implicitly; pass values through an explicit config" },
+    { path = "std::env::vars_os", reason = "library code must not read environment variables implicitly; pass values through an explicit config" },
+]
+
+doc-valid-idents = [
+    "..",
+    "ACME",
+    "AEAD",
+    "AES-256-GCM",
+    "ASN",
+    "CAA",
+    "CIDR",
+    "CNAME",
+    "CertID",
+    "DNS",
+    "DNS-01",
+    "DNSSEC",
+    "DoH",
+    "DoT",
+    "ECDSA",
+    "ECDSAP256SHA256",
+    "EDNS0",
+    "EWMA",
+    "FQDN",
+    "GCRA",
+    "GSLB",
+    "HTTP-01",
+    "KEK",
+    "KSK",
+    "ML-DSA",
+    "ML-KEM",
+    "MMDB",
+    "NSEC",
+    "NozdormuCDN",
+    "OCSF",
+    "PKCS",
+    "PostgreSQL",
+    "RBAC",
+    "RFC",
+    "RRSIG",
+    "RRset",
+    "Redb",
+    "SHA-256",
+    "SIE",
+    "SNI",
+    "SOA",
+    "SRV",
+    "SVCB",
+    "SWR",
+    "TLS-ALPN-01",
+    "TXT",
+    "VIP",
+    "WAF",
+    "WatchHub",
+    "ZSK",
+    "ZoneLocator",
+    "mTLS",
+]
