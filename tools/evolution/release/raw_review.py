@@ -151,12 +151,38 @@ def _archive(directory):
         require(archive.read(tail + 1) == bytes(tail))
 
 
-def review_builds(root, pins, *, locks, trees, capture=None, cargo_locks=None):
+def _read_regular_bytes(path):
+    require(path.resolve(strict=True) == path and path.is_file() and not path.is_symlink())
+    require(path.lstat().st_nlink == 1)
+    return path.read_bytes()
+
+
+def _load_cargo_locks(cargo_locks, root):
+    if isinstance(cargo_locks, dict):
+        return cargo_locks
+    locks_root = cargo_locks if cargo_locks is not None else (root / 'cargo_locks' if (root / 'cargo_locks').is_dir() else None)
+    if locks_root is None:
+        return None
+    bp._absolute(locks_root)
+    repos = sorted(set(bp.BINS.values()))
+    return {
+        side: {repo: _read_regular_bytes(locks_root / side / repo / 'Cargo.lock') for repo in repos}
+        for side in SIDES
+    }
+
+
+def review_builds(root, pins, *, locks, trees, capture=None, cargo_locks=None, pair_sha256=None):
     bp._absolute(root)
     fields(pins, 'inputs_sha256 result_sha256')
     inputs = _json(root, 'inputs.json', pins['inputs_sha256'])
     result = _json(root, 'result.json', pins['result_sha256'])
-    fields(result, 'mode frozen recommend_release blockers inputs_sha256 runs differences byte_identical')
+    expected_fields = 'mode frozen recommend_release blockers inputs_sha256 runs differences byte_identical'
+    if 'pair_sha256' in result:
+        expected_fields += ' pair_sha256'
+        bp._pin(result['pair_sha256'])
+        if pair_sha256 is not None:
+            require(result['pair_sha256'] == pair_sha256)
+    fields(result, expected_fields)
     require(digest(inputs) == result['inputs_sha256'] == pins['inputs_sha256'])
     require(inputs['mode'] == result['mode'] == 'prefreeze' and inputs['scope']['origin'] == 'owner-reviewed-offline')
     fields(inputs['scope'], 'origin ' + bp.SCOPE)
@@ -580,7 +606,8 @@ def review_compat_27(root, pins, *, pair_sha256, component_binaries=None):
 
 
 def review_v3(root, *, a, b, contract_freeze_bytes, manifest_sha256=None, pg_listed=None,
-              capture=None, cargo_locks=None, limited_auth_pin=None):
+              capture=None, cargo_locks=None, limited_auth_pin=None,
+              expected_approved_inputs_sha256=None, expected_capture_binding_sha256=None):
     """v3 sidecar verification bound to contract_freeze.json and optional G3.3 limited authorization."""
     report = dict(status='blocked', recommend_release=False, release_lock=False,
                   manual_review_only=True, blockers=[])
@@ -597,7 +624,7 @@ def review_v3(root, *, a, b, contract_freeze_bytes, manifest_sha256=None, pg_lis
         manifest = _json(root, 'manifest.json', manifest_sha256)
         allowed = ('version', 'origin', 'pair_sha256', 'contract_freeze_sha256',
                    'runs', 'trees', 'builds', 'pg_live', 'ci', 'stores', 'compat_27',
-                   'limited_auth_sha256')
+                   'limited_auth_sha256', 'capture_binding_sha256', 'prefreeze_spec_sha256')
         require(set(manifest) <= set(allowed))
         for req_k in ('version', 'origin', 'pair_sha256', 'contract_freeze_sha256', 'runs', 'trees', 'builds', 'pg_live'):
             require(req_k in manifest)
@@ -606,6 +633,14 @@ def review_v3(root, *, a, b, contract_freeze_bytes, manifest_sha256=None, pg_lis
         require(sha256(contract_freeze_bytes) == manifest['contract_freeze_sha256'])
         contract_freeze = json.loads(contract_freeze_bytes, object_pairs_hook=unique_object)
         require(pair == manifest['pair_sha256'] == contract_freeze['pair_sha256'] and count(contract_freeze['frozen_ns']) > 0)
+        if 'capture_binding_sha256' in manifest:
+            bp._pin(manifest['capture_binding_sha256'])
+            if expected_capture_binding_sha256 is not None:
+                require(manifest['capture_binding_sha256'] == expected_capture_binding_sha256)
+        if 'prefreeze_spec_sha256' in manifest:
+            require(bp._pin(manifest['prefreeze_spec_sha256']) == bp._pin(contract_freeze['prefreeze_spec_sha256']))
+        if expected_approved_inputs_sha256 is not None:
+            require(manifest['builds']['inputs_sha256'] == expected_approved_inputs_sha256)
         if limited_auth_pin is not None:
             require(manifest.get('limited_auth_sha256') == limited_auth_pin)
         require(all(re.fullmatch('run-[A-Za-z0-9-]+', r) for r in manifest['runs'].values()))
@@ -615,8 +650,10 @@ def review_v3(root, *, a, b, contract_freeze_bytes, manifest_sha256=None, pg_lis
         fields(trees, 'A B')
         require(trees['A'] != trees['B'])
         require(any(a['repositories'][r]['head'] != b['repositories'][r]['head'] for r in REPOSITORIES))
+        capture_dir = capture if capture is not None else (root / 'capture' if (root / 'capture').is_dir() else None)
+        locks_dict = _load_cargo_locks(cargo_locks, root)
         builds = review_builds(root / 'builds', manifest['builds'], locks=locks, trees=trees,
-                               capture=capture, cargo_locks=cargo_locks)
+                               capture=capture_dir, cargo_locks=locks_dict, pair_sha256=pair)
         report.update(pair_sha256=pair, builds=builds)
         if 'ci' in manifest:
             pins = manifest['ci']

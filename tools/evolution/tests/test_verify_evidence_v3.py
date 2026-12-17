@@ -2,19 +2,31 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import shutil
 import subprocess as sp
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import calibrate
 from collect import digest
-from release import build_pair as bp, capture_review as cr, ci_inventory as ci, verify_evidence as ve
+import performance_matrix
+from release import build_pair as bp, capture_review as cr, ci_inventory as ci, compat, verify_evidence as ve
 from runner import CTRL, REPOSITORIES, encode, sha256
 try:
+    import test_build_capture as bcap_fix
     import test_capture_pair as cap_fix
+    import test_metrics_review as mr_fix
+    import test_performance_matrix as pm_fix
     import test_raw_review as raw_fix
 except ModuleNotFoundError:
-    from tests import test_capture_pair as cap_fix, test_raw_review as raw_fix
+    from tests import (
+        test_build_capture as bcap_fix,
+        test_capture_pair as cap_fix,
+        test_metrics_review as mr_fix,
+        test_performance_matrix as pm_fix,
+        test_raw_review as raw_fix,
+    )
 
 
 def _put(path: Path, obj) -> str:
@@ -54,6 +66,63 @@ def _ledger_chain(run_ids, *, freeze_run='P2.5'):
     return rows, {'version': 1, 'genesis_sha256': genesis_pin, 'pins': pins}, freeze_head
 
 
+def _vendored_pair_with_pg_source(root: Path):
+    builds = root / 'builds'
+    vendor = root / 'vendor'
+    vendor.mkdir()
+    sources, trees, locks, lockfiles = {}, {}, {}, {}
+    for side in raw_fix.rr.SIDES:
+        (root / 'src' / side).mkdir(parents=True)
+        sources[side], trees[side], repos, lockfiles[side] = {}, {}, {}, {}
+        locks[side] = dict(repositories=repos)
+        for repo in REPOSITORIES:
+            names = [b for b in bp.BINS if bp.BINS[b] == repo]
+            external = {f'{k}@{v}': digest(k) for k, v in cap_fix.VERSIONS.items()} if names else {}
+            text = 'version = 4\n' + ''.join(f'[[package]]\nname="{b}"\nversion="0.1.0"\n' for b in names)
+            if names:
+                text += ''.join(f'[[package]]\nname="{k}"\nversion="{v}"\nsource="{bp.REGISTRY}"\n'
+                                f'checksum="{digest(k)}"\n' for k, v in cap_fix.VERSIONS.items())
+                lockfiles[side][repo] = text.encode()
+            lock_pin = sha256(text.encode())
+            root_manifest = digest([side, repo])
+            tree = trees[side][repo] = {'Cargo.lock': ['100644', lock_pin], 'Cargo.toml': ['100644', root_manifest]}
+            if repo == CTRL:
+                tree[raw_fix.rr.PG_SOURCE] = ['100644', digest([side, raw_fix.rr.PG_SOURCE])]
+            manifests = {'Cargo.toml': root_manifest}
+            for name in names:
+                path = f'crates/{name}/Cargo.toml'
+                manifests[path] = digest(name)
+                tree[path] = ['100644', manifests[path]]
+            common = dict(head=digest([side, repo])[:40], lock_sha256=lock_pin)
+            repos[repo] = dict(**common, clean=True, manifest_sha256=root_manifest, source_sha256=digest(tree))
+            sources[side][repo] = dict(**common, files_sha256=digest(tree), external_packages=external,
+                                       manifests=manifests)
+    recipe = dict(target=bp.TARGET, profile='release', features='defaults+nozdormu-ctrl/postgres',
+                  archive='ustar-sorted-0755', logical_root=bp.LOGICAL_ROOT, environment=bp._environment(bp.LOGICAL_ROOT),
+                  commands={r: bp._cargo(r, True) for r in bcap_fix.REPOS}, vendor_sha256=digest({}),
+                  implementation_sha256=bp._hash(Path(bp.__file__)), feature_source='cargo:compiler-artifact')
+    scope = dict(origin='owner-reviewed-offline', **{k: digest(k) for k in bp.SCOPE.split()})
+    tools = dict(versions={k: v + '\nhost: ' + bp.TARGET for k, v in raw_fix.VERSIONS.items()},
+                 files={k: digest(k) for k in raw_fix.VERSIONS})
+    inputs = dict(mode='prefreeze', recipe=recipe, sources=sources, scope=scope, tools=tools)
+
+    def fake_run(argv, timeout):
+        work = Path(argv[argv.index('--bind') + 1])
+        repo = Path(argv[argv.index('--chdir') + 1]).name
+        events = bcap_fix.fixture(work / 'target' / bp.TARGET / 'release', repo)
+        for event in events:
+            if not event['executable']:
+                event['fresh'] = repo != CTRL
+        return b''.join(bcap_fix.line(e) for e in events + [dict(reason='build-finished', success=True)])
+
+    with (patch.object(bp, 'prepare', return_value=inputs), patch.object(bp, '_verify_copy'),
+          patch.object(bp, '_run', side_effect=fake_run)):
+        bp.build_pair(root / 'src', builds, scope, approved_sha256=digest(inputs), vendor=vendor,
+                      vendor_sha256=digest({}), capture=root / 'capture')
+    pins = dict(inputs_sha256=digest(inputs), result_sha256=bp._hash(builds / 'result.json'))
+    return dict(pins=pins, locks=locks, trees=trees, cargo_locks=lockfiles)
+
+
 class VerifyEvidenceV3Tests(unittest.TestCase):
     def _build_v3_fixture(self, base: Path, *, soak_incomplete=False):
         sidecar_fix = raw_fix.RawReview()
@@ -63,17 +132,84 @@ class VerifyEvidenceV3Tests(unittest.TestCase):
 
         cap_root = base / 'cap_work'
         cap_root.mkdir(mode=0o700)
-        cap_info = cap_fix.pair_fixture(cap_root)
+        cap_info = _vendored_pair_with_pg_source(cap_root)
 
-        # Build capture binding manifest from the 12 capture stages
+        # Align sidecar_fix builds, capture, cargo_locks, trees, locks, and CI binary features to vendored cap_info
+        sidecar = sidecar_fix.root
+        for slot in ('A-1', 'A-2', 'B-1', 'B-2'):
+            src_slot = cap_root / 'builds' / slot
+            dst_slot = sidecar / 'builds' / slot
+            if dst_slot.exists():
+                for p in dst_slot.iterdir():
+                    p.unlink()
+            else:
+                dst_slot.mkdir(parents=True)
+            for p in src_slot.iterdir():
+                (dst_slot / p.name).write_bytes(p.read_bytes())
+        (sidecar / 'builds' / 'inputs.json').write_bytes((cap_root / 'builds' / 'inputs.json').read_bytes())
+        res_doc = json.loads((cap_root / 'builds' / 'result.json').read_text(encoding='utf-8'))
+        pair_sha = digest([cap_info['locks']['A'], cap_info['locks']['B']])
+        res_doc['pair_sha256'] = pair_sha
+        res_sha = _put(sidecar / 'builds' / 'result.json', res_doc)
+        sidecar_fix.manifest['builds'] = {
+            'inputs_sha256': cap_info['pins']['inputs_sha256'],
+            'result_sha256': res_sha,
+        }
+        sidecar_fix.locks = cap_info['locks']
+        sidecar_fix.manifest['trees'] = cap_info['trees']
+        sidecar_fix.manifest['pair_sha256'] = pair_sha
+        for side in ('A', 'B'):
+            ci_pin = sidecar_fix.manifest['ci'][side]
+            ci_dir = sidecar / 'ci' / ci_pin['run_id']
+            ci_inputs = json.loads((ci_dir / 'inputs.json').read_text(encoding='utf-8'))
+            ci_raw = {r: json.loads((ci_dir / f'raw/{r}.json').read_text(encoding='utf-8')) for r in REPOSITORIES}
+            for repo in REPOSITORIES:
+                snap = {p: v[1] for p, v in cap_info['trees'][side][repo].items()}
+                manifests = {p: h for p, h in snap.items() if not p.endswith('.rs')}
+                ci_inputs['repositories'][repo]['head'] = cap_info['locks'][side]['repositories'][repo]['head']
+                ci_inputs['repositories'][repo]['manifests'] = manifests
+                ci_inputs['repositories'][repo]['source_sha256'] = digest(snap)
+                ci_pin['inventory'][repo]['snapshot'] = snap
+            for r in (CTRL, 'nozdormu-dns', 'nozdormu-edge'):
+                cell_name = 'postgres' if r == CTRL else 'default'
+                for b, owner in bp.BINS.items():
+                    if owner == r:
+                        ci_raw[r]['cells'][cell_name]['members'][b]['features'] = (
+                            ['default', 'postgres'] if b == CTRL else []
+                        )
+            for data in ci_raw.values():
+                data['inputs_sha256'] = digest(ci_inputs)
+            shutil.rmtree(ci_dir, ignore_errors=True)
+            ci_pin['index_sha256'] = ci.save(ci_dir, ci_inputs, ci_raw)
+            ci_inv = json.loads((ci_dir / 'inventory.json').read_text(encoding='utf-8'))
+            for r in (CTRL, 'nozdormu-dns', 'nozdormu-edge'):
+                cell_name = 'postgres' if r == CTRL else 'default'
+                ci_pin['inventory'][r]['cells'][cell_name] = raw_fix.rr._cell(
+                    r, cell_name, ci_raw[r]['cells'][cell_name], ci_inv[r][cell_name],
+                )
+        shutil.copytree(cap_root / 'capture', sidecar / 'capture')
+        for mode_dir in [sidecar / 'capture', *(sidecar / 'capture').iterdir(),
+                         *(p for s in (sidecar / 'capture').iterdir() for p in s.iterdir())]:
+            mode_dir.chmod(0o700)
+        for side in ('A', 'B'):
+            for repo, raw_lock in cap_info['cargo_locks'][side].items():
+                ldir = sidecar / 'cargo_locks' / side / repo
+                ldir.mkdir(parents=True)
+                (ldir / 'Cargo.lock').write_bytes(raw_lock)
+        sidecar_fix.pg_fixture()
+        sidecar_fix.manifest['stores'] = {
+            b: raw_fix.sample_store(sidecar, b, cap_info['locks'])
+            for b in raw_fix.rr.STORES
+        }
+
         cap_binding_path = base / 'capture_binding_manifest.json'
         cap_meta = cr.emit_capture_binding_manifest(
-            cap_root / 'capture',
-            cap_root / 'builds',
+            sidecar / 'capture',
+            sidecar / 'builds',
             output_path=cap_binding_path,
             g33_build_run_id='run-g33-build-1',
             approved_inputs_sha256=cap_info['pins']['inputs_sha256'],
-            pair_sha256=sidecar_fix.manifest['pair_sha256'],
+            pair_sha256=pair_sha,
         )
         self.assertEqual(cap_meta['manifest']['stage_count'], 12)
 
@@ -512,8 +648,203 @@ class VerifyEvidenceV3Tests(unittest.TestCase):
             a_cand = json.loads((cand_out / 'A_candidate.json').read_text(encoding='utf-8'))
             b_cand = json.loads((cand_out / 'B_candidate.json').read_text(encoding='utf-8'))
             self.assertEqual(ve.verify_pair(a_cand, b_cand), res['pair_sha256'])
-            for side in ('A', 'B'):
+            for side, cand in (('A', a_cand), ('B', b_cand)):
                 for repo in REPOSITORIES:
+                    self.assertEqual(
+                        cand['repositories'][repo]['manifest_sha256'],
+                        sha256((pair_root / side / repo / 'Cargo.toml').read_bytes()),
+                    )
                     st = sp.run(['git', 'status', '--porcelain'], cwd=pair_root / side / repo,
                                 check=True, capture_output=True, text=True).stdout
                     self.assertEqual(st, '')
+
+    def test_v3_comprehensive_vendored_e2e_all_modules(self):
+        """E2E v3 check: vendored builds + capture + pg_live + compat_27 + metrics 53-cell + BoundedSlotV2."""
+        with TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            ctx = self._build_v3_fixture(base)
+            sidecar = ctx['sidecar']
+            bundle = ctx['bundle']
+            a_lock = json.loads((bundle / 'A.json').read_text(encoding='utf-8'))
+            b_lock = json.loads((bundle / 'B.json').read_text(encoding='utf-8'))
+            pair_sha = ve.verify_pair(a_lock, b_lock)
+
+            # 1) Wire 27-cell G4.2 matrix into sidecar/compat
+            bins = {
+                'ctrl': {'A': digest('c'), 'B': digest('c'), 'binary_mode': 'same'},
+                'dns': {'A': digest('d'), 'B': digest('d'), 'binary_mode': 'same'},
+                'edge': {'A': digest('ea'), 'B': digest('eb'), 'binary_mode': 'distinct'},
+            }
+            c_plan = compat.matrix_plan('run-g42-v3', pair_sha, bins, outage_budget_ms=5000, recovery_budget_ms=10000)
+
+            def probe_runner(cell_spec, plan_sha, iso_root):
+                cid = cell_spec['cell_id']
+                return {
+                    'plan_sha256': plan_sha, 'pair_sha256': pair_sha, 'cell_id': cid,
+                    'object': cell_spec['object'], 'direction': cell_spec['direction'],
+                    'component': cell_spec['component'], 'component_binary': cell_spec['component_binary'],
+                    'execution_id': digest(f'e2e-exec:{cid}'), 'process_sha256': digest(f'e2e-proc:{cid}'),
+                    'instance_sha256': digest(f'e2e-inst:{cid}'), 'protection': 'write_barrier',
+                    'checks': {k: True for k in cell_spec['checks']},
+                    'counts': {k: 0 for k in compat.MATRIX_ZERO_COUNTS},
+                    'timeline': {'last_ack_ns': 100, 'stop_ns': 200, 'unavailable_ns': 150,
+                                 'restore_start_ns': 250, 'visible_ms': 10, 'outage_ms': 25, 'recovery_ms': 60},
+                    'isolated_copy_only': True, 'residuals': 0,
+                }
+
+            c_res = compat.run_coordinated_matrix(c_plan, probe_runner, sidecar / 'compat')
+            compat_pins = {
+                'inputs_sha256': c_res['plan_sha256'],
+                'result_sha256': sha256((sidecar / 'compat/result.json').read_bytes()),
+                'cells': {k: v['cell_sha256'] for k, v in c_res['cells'].items()},
+            }
+
+            # 2) Wire 54-item G5.2 calibration + 53-cell G5.3 matrix bound to exact a_lock / b_lock
+            d_raw = pm_fix.bundle()
+            old_a_d, old_b_d = digest(d_raw['a']), digest(d_raw['b'])
+            new_a_d, new_b_d = digest(a_lock), digest(b_lock)
+            d_raw['a'], d_raw['b'] = a_lock, b_lock
+
+            def rebind(obj):
+                if isinstance(obj, dict):
+                    return {k: (pair_sha if k == 'pair_sha256' else rebind(v)) for k, v in obj.items()}
+                if isinstance(obj, list):
+                    return [rebind(v) for v in obj]
+                if obj == old_a_d:
+                    return new_a_d
+                if obj == old_b_d:
+                    return new_b_d
+                return obj
+
+            cp_doc = rebind(json.loads(d_raw['calibration_plan_raw']))
+            d_raw['calibration_plan_raw'] = pm_fix.packed(cp_doc)
+            ce_doc = rebind(json.loads(d_raw['calibration_evidence_raw']))
+            ce_doc['plan_sha256'] = sha256(d_raw['calibration_plan_raw'])
+            d_raw['calibration_evidence_raw'] = json.dumps(ce_doc).encode()
+            for scope in list(d_raw['plans']):
+                pl = rebind(json.loads(d_raw['plans'][scope]))
+                pl['calibration_plan_sha256'] = sha256(d_raw['calibration_plan_raw'])
+                pl['calibration_evidence_sha256'] = sha256(d_raw['calibration_evidence_raw'])
+                d_raw['plans'][scope] = pm_fix.packed(pl)
+                ev = rebind(json.loads(d_raw['evidence'][scope]))
+                ev['plan_sha256'] = sha256(d_raw['plans'][scope])
+                d_raw['evidence'][scope] = json.dumps(ev).encode()
+            d_pin = pm_fix.pinned(d_raw)
+
+            metrics_dir = sidecar / 'metrics'
+            metrics_dir.mkdir(parents=True)
+            for key, name in [('raw', 'mixed'), ('registration_raw', 'registration'), ('seal_raw', 'seal'),
+                              ('calibration_plan_raw', 'calibration-plan'), ('calibration_evidence_raw', 'calibration-evidence')]:
+                (metrics_dir / f'{name}.json').write_bytes(d_pin[key])
+            (metrics_dir / 'inputs.json').write_bytes(pm_fix.packed(d_pin['inputs']))
+            for scope, plan_bytes in d_pin['plans'].items():
+                cdir = metrics_dir / 'cells' / scope
+                cdir.mkdir(parents=True)
+                (cdir / 'plan.json').write_bytes(plan_bytes)
+                (cdir / 'evidence.json').write_bytes(d_pin['evidence'][scope])
+
+            cal = calibrate.replay(d_pin['raw'], d_pin['inputs'], a_lock, b_lock,
+                                   d_pin['calibration_plan_raw'], d_pin['calibration_evidence_raw'],
+                                   plan_sha256=sha256(d_pin['calibration_plan_raw']),
+                                   evidence_sha256=sha256(d_pin['calibration_evidence_raw']))
+            mat = performance_matrix.replay(**d_pin)
+
+            # Update contract_freeze, raw/G5.2, raw/G5.3, run_ledger, manifest, index
+            cf = json.loads((bundle / 'contract_freeze.json').read_text(encoding='utf-8'))
+            cf['metrics'] = {
+                'mixed_sha256': sha256(d_pin['raw']),
+                'inputs_sha256': digest(d_pin['inputs']),
+                'matrix_sha256': mat['matrix_sha256'],
+            }
+            cf['runs']['G5.2'] = cal['run_id']
+            cf['runs']['G5.3'] = mat['run_id']
+            cf_pin = _put(bundle / 'contract_freeze.json', cf)
+
+            ledger_rows, pre_pins_doc, freeze_head = _ledger_chain(cf['runs'])
+            cf['run_ledger_head_sha256'] = freeze_head
+            cf_pin = _put(bundle / 'contract_freeze.json', cf)
+            ledger_text = ''.join(json.dumps(r, sort_keys=True, separators=(',', ':')) + '\n' for r in ledger_rows)
+            (bundle / 'run_ledger.jsonl').write_text(ledger_text, encoding='utf-8')
+            ledger_pin = sha256((bundle / 'run_ledger.jsonl').read_bytes())
+            _put(ctx['pre_pins_path'], pre_pins_doc)
+
+            idx = json.loads((bundle / 'index.json').read_text(encoding='utf-8'))
+            idx['contract_freeze_sha256'] = cf_pin
+            idx['files']['contract_freeze.json'] = cf_pin
+            idx['files']['run_ledger.jsonl'] = ledger_pin
+
+            cap_scopes = sorted(set(d_pin['inputs']) - {'2/steady-co', '6/direct', '6/shield'})
+            for task_name in ve.GATES:
+                raw_path = bundle / 'raw' / f'{task_name}.json'
+                row = json.loads(raw_path.read_text(encoding='utf-8'))
+                row['contract_freeze_sha256'] = cf_pin
+                row['run_id'] = cf['runs'][task_name]
+                if task_name == 'G5.2':
+                    row['gates'] = {'calibration': mr_fix.green(54, replay_sha256=digest(cal))}
+                elif task_name == 'G5.3':
+                    row['gates'] = {
+                        'noninferiority': mr_fix.green(53, replay_sha256=digest(mat), capacity_scopes=cap_scopes),
+                        'business': mr_fix.green(1272, replay_sha256=digest(mat)),
+                        'device': mr_fix.green(1),
+                        **{f'sop{i}': mr_fix.green(n) for i, n in enumerate((2, 2, 22, 10, 1, 2, 2, 5, 7), 1)},
+                    }
+                elif task_name in ('G1.2', 'G1.3'):
+                    for g in row['gates'].values():
+                        g['run_id'] = cf['runs'][task_name]
+                idx['files'][f'raw/{task_name}.json'] = _put(raw_path, row)
+            idx_pin = _put(bundle / 'index.json', idx)
+
+            manifest = json.loads((sidecar / 'manifest.json').read_text(encoding='utf-8'))
+            manifest['contract_freeze_sha256'] = cf_pin
+            manifest['compat_27'] = compat_pins
+            manifest['capture_binding_sha256'] = sha256(ctx['capture_binding_path'].read_bytes())
+            manifest['prefreeze_spec_sha256'] = cf['prefreeze_spec_sha256']
+            manifest_pin = _put(sidecar / 'manifest.json', manifest)
+
+            cal_pins = (sha256(d_pin['calibration_plan_raw']), sha256(d_pin['calibration_evidence_raw']))
+            mat_pins = (d_pin['registration_sha256'], d_pin['seal_sha256'])
+
+            # A) Canonical SPEC §3.3 CLI flags (auto-discovering sidecar/capture & sidecar/cargo_locks)
+            out_a, out_b = io.StringIO(), io.StringIO()
+            argv_canon = [
+                'verify_evidence', str(bundle),
+                '--index-sha256', idx_pin,
+                '--sidecar', str(sidecar),
+                '--manifest-sha256', manifest_pin,
+                '--capture-binding-manifest', str(ctx['capture_binding_path']),
+                '--contract-freeze-pin', cf_pin,
+                '--run-ledger-pin', ledger_pin,
+                '--pre-claim-pins', str(ctx['pre_pins_path']),
+                '--calibration-pins', cal_pins[0], cal_pins[1],
+                '--matrix-pins', mat_pins[0], mat_pins[1],
+            ]
+            with patch('sys.argv', argv_canon), patch('sys.stdout', new=out_a):
+                self.assertEqual(ve.main(), 3)
+            with patch('sys.argv', argv_canon), patch('sys.stdout', new=out_b):
+                self.assertEqual(ve.main(), 3)
+            self.assertEqual(out_a.getvalue(), out_b.getvalue())
+            parsed = json.loads(out_a.getvalue())
+            self.assertEqual(parsed['status'], 'blocked')
+            self.assertTrue(parsed['manual_review_only'])
+            self.assertFalse(parsed['release_lock'] or parsed['recommend_release'])
+            self.assertEqual(parsed['raw_review']['compat_27']['passed'], 27)
+            self.assertEqual(parsed['raw_review']['metrics']['matrix'], 'blocked_origin_unverified')
+            self.assertEqual(parsed['raw_review']['metrics']['calibration'], 'blocked_origin_unverified')
+            self.assertEqual(len(parsed['raw_review']['builds']['capture']), 4)
+
+            # B) Explicit --capture & --cargo-locks flags (moved outside sidecar) must match byte-for-byte
+            ext_cap = base / 'ext_capture'
+            ext_locks = base / 'ext_cargo_locks'
+            shutil.move(str(sidecar / 'capture'), str(ext_cap))
+            shutil.move(str(sidecar / 'cargo_locks'), str(ext_locks))
+            out_c = io.StringIO()
+            argv_explicit = argv_canon + ['--capture', str(ext_cap), '--cargo-locks', str(ext_locks)]
+            with patch('sys.argv', argv_explicit), patch('sys.stdout', new=out_c):
+                self.assertEqual(ve.main(), 3)
+            self.assertEqual(out_c.getvalue(), out_a.getvalue())
+
+            # C) Missing capture/cargo_locks when vendor_sha256 != None MUST fail with exit 2
+            out_bad = io.StringIO()
+            with patch('sys.argv', argv_canon), patch('sys.stdout', new=out_bad):
+                self.assertEqual(ve.main(), 2)
+            self.assertEqual(json.loads(out_bad.getvalue())['status'], 'invalid_evidence')

@@ -675,7 +675,7 @@ def emit_candidate_locks(root, out_dir):
                     'head': row['head'],
                     'lock_sha256': row['lock_sha256'],
                     'source_sha256': row['files_sha256'],
-                    'manifest_sha256': digest(row['manifests']),
+                    'manifest_sha256': row['manifests']['Cargo.toml'],
                 }
                 for name, row in inv.items()
             }

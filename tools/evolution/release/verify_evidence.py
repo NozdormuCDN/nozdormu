@@ -370,7 +370,8 @@ def verify_gate_v3(name, obs, *, run_id=None, recovery=None, connections=None,
 def final_review_v3(root, index, *, sidecar=None, manifest_sha256=None,
                     capture_binding_manifest=None, contract_freeze_pin=None,
                     run_ledger_pin=None, pre_claim_pins=None,
-                    calibration_pins=None, matrix_pins=None):
+                    calibration_pins=None, matrix_pins=None,
+                    capture=None, cargo_locks=None):
     fields(index, 'version task run_id pair_sha256 contract_freeze_sha256 files')
     require(count(index['version']) == 3 and index['task'] == 'G3.4')
     require(sidecar is not None and manifest_sha256 is not None)
@@ -470,6 +471,9 @@ def final_review_v3(root, index, *, sidecar=None, manifest_sha256=None,
         else:
             require(count(data['exit']) == 0)
     require(not sidecar.is_relative_to(root) and not root.is_relative_to(sidecar))
+    if capture is not None:
+        capture = capture.resolve()
+        require(not capture.is_relative_to(root) and not root.is_relative_to(capture))
     raw = raw_review.review_v3(
         sidecar,
         a=a,
@@ -477,8 +481,18 @@ def final_review_v3(root, index, *, sidecar=None, manifest_sha256=None,
         contract_freeze_bytes=cf_bytes,
         manifest_sha256=manifest_sha256,
         pg_listed=pg_listed,
+        capture=capture,
+        cargo_locks=cargo_locks,
         limited_auth_pin=limited_auth_pin,
+        expected_approved_inputs_sha256=cap_binding['approved_inputs_sha256'],
+        expected_capture_binding_sha256=cap_binding['capture_binding_sha256'],
     )
+    if 'capture' in raw.get('builds', {}):
+        capture_review.verify_capture_binding_manifest(
+            capture_binding_manifest,
+            pair_sha256=pair,
+            receipts=raw['builds']['capture'],
+        )
     raw['ci_gates'] = ci_gate_review.reconcile(
         ci_gates,
         raw,
@@ -495,9 +509,9 @@ def final_review_v3(root, index, *, sidecar=None, manifest_sha256=None,
         matrix_pins=matrix_pins,
     )
     if calibration_pins is not None:
-        require(raw['metrics']['calibration'] != 'blocked_missing_or_inconsistent_originals')
+        require(raw['metrics']['calibration'] == 'blocked_origin_unverified')
     if matrix_pins is not None:
-        require(raw['metrics']['matrix'] != 'blocked_missing_or_inconsistent_originals')
+        require(raw['metrics']['matrix'] == 'blocked_origin_unverified')
     return {
         'task': 'G3.4',
         'version': 3,
@@ -518,7 +532,8 @@ def final_review_v3(root, index, *, sidecar=None, manifest_sha256=None,
 def verify(directory, pin, *, sidecar=None, manifest_sha256=None,
            capture_binding_manifest=None, contract_freeze_pin=None,
            run_ledger_pin=None, pre_claim_pins=None,
-           calibration_pins=None, matrix_pins=None):
+           calibration_pins=None, matrix_pins=None,
+           capture=None, cargo_locks=None):
     root = directory.resolve()
     require(not directory.is_symlink())
     require(root.resolve() == root and root.is_dir())
@@ -528,7 +543,8 @@ def verify(directory, pin, *, sidecar=None, manifest_sha256=None,
     if index['task'] == 'G3.2':
         require(sidecar is None and manifest_sha256 is None and calibration_pins is None and matrix_pins is None)
         require(capture_binding_manifest is None and contract_freeze_pin is None and
-                run_ledger_pin is None and pre_claim_pins is None)
+                run_ledger_pin is None and pre_claim_pins is None and
+                capture is None and cargo_locks is None)
         return verify_development(root, index)
     if count(index.get('version', 2)) == 3:
         return final_review_v3(
@@ -542,9 +558,12 @@ def verify(directory, pin, *, sidecar=None, manifest_sha256=None,
             pre_claim_pins=pre_claim_pins,
             calibration_pins=calibration_pins,
             matrix_pins=matrix_pins,
+            capture=capture,
+            cargo_locks=cargo_locks,
         )
     require(capture_binding_manifest is None and contract_freeze_pin is None and
-            run_ledger_pin is None and pre_claim_pins is None)
+            run_ledger_pin is None and pre_claim_pins is None and
+            capture is None and cargo_locks is None)
     return final_review(root, index, sidecar=sidecar, manifest_sha256=manifest_sha256,
                         calibration_pins=calibration_pins, matrix_pins=matrix_pins)
 
@@ -559,6 +578,8 @@ def main():
     parser.add_argument('--contract-freeze-pin', help='G3.4 v3: external SHA-256 of contract_freeze.json')
     parser.add_argument('--run-ledger-pin', help='G3.4 v3: external SHA-256 of run_ledger.jsonl')
     parser.add_argument('--pre-claim-pins', type=Path, help='G3.4 v3: external PRE_CLAIM_PINS JSON path')
+    parser.add_argument('--capture', type=Path, help='G3.4 v3: private capture dir (defaults to <sidecar>/capture)')
+    parser.add_argument('--cargo-locks', type=Path, help='G3.4 v3: root containing {A,B}/<repo>/Cargo.lock (defaults to <sidecar>/cargo_locks)')
     parser.add_argument('--calibration-pins', nargs=2, metavar=('PLAN', 'EVIDENCE'), help='G5.2 external SHA-256s')
     parser.add_argument('--matrix-pins', nargs=2, metavar=('REGISTRATION', 'SEAL'), help='G5.3 external SHA-256s')
     args = parser.parse_args()
@@ -568,7 +589,8 @@ def main():
                         contract_freeze_pin=args.contract_freeze_pin,
                         run_ledger_pin=args.run_ledger_pin,
                         pre_claim_pins=args.pre_claim_pins,
-                        calibration_pins=args.calibration_pins, matrix_pins=args.matrix_pins)
+                        calibration_pins=args.calibration_pins, matrix_pins=args.matrix_pins,
+                        capture=args.capture, cargo_locks=args.cargo_locks)
         print(encode(result), end='')
         return 3
     except (ValueError, TypeError, KeyError, OSError, RecursionError, AttributeError):
