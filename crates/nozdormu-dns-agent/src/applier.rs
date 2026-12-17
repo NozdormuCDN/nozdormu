@@ -3,16 +3,17 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use nozdormu_dns_gslb::{AuthoritativeEngine, GslbError};
 use nozdormu_proto::{
-    Dns01ChallengeOp, DnsClusterSnapshot, DnsConfigDeltaOp, DnsRevisionEvent, GslbHealthSnapshot,
-    Revision,
+    Dns01ChallengeOp, DnsClusterSnapshot, DnsClusterSnapshotV2, DnsConfigDeltaOp, DnsRevisionEvent,
+    GslbHealthSnapshot, Revision,
 };
 use tokio::sync::Mutex;
 
 use crate::error::AgentError;
-use crate::snapshot::DnsSnapshotCipher;
+use crate::snapshot::{DnsSnapshotCipher, PersistCutpoint};
 
 #[cfg(test)]
 mod tests;
@@ -24,6 +25,9 @@ pub struct DnsStateApplier {
     snapshot_cipher: Arc<DnsSnapshotCipher>,
     snapshot_enc_path: PathBuf,
     current: Mutex<Option<DnsClusterSnapshot>>,
+    data_plane_ready: AtomicBool,
+    oversize_isolated: AtomicBool,
+    cache_epoch: AtomicU64,
 }
 
 impl std::fmt::Debug for DnsStateApplier {
@@ -47,7 +51,39 @@ impl DnsStateApplier {
             snapshot_cipher,
             snapshot_enc_path,
             current: Mutex::new(None),
+            data_plane_ready: AtomicBool::new(true),
+            oversize_isolated: AtomicBool::new(false),
+            cache_epoch: AtomicU64::new(0),
         }
+    }
+
+    /// Returns whether the DNS data plane is currently admitted (`!oversize_isolated`).
+    #[must_use]
+    pub fn is_data_plane_ready(&self) -> bool {
+        self.data_plane_ready.load(Ordering::Acquire)
+    }
+
+    /// Returns whether `D2` `oversize_isolated` mode is currently active.
+    #[must_use]
+    pub fn is_oversize_isolated(&self) -> bool {
+        self.oversize_isolated.load(Ordering::Acquire)
+    }
+
+    /// Returns the active cache/config epoch.
+    #[must_use]
+    pub fn current_epoch(&self) -> u64 {
+        self.cache_epoch.load(Ordering::Acquire)
+    }
+
+    /// Sets `D3` compatibility mode (`true` = `O`-compatible `NOZDNSS1`, `false` = `NOZDNSS2`).
+    pub fn set_compat_mode(&self, compat: bool) {
+        self.snapshot_cipher.set_compat_mode(compat);
+    }
+
+    /// Returns the backing [`DnsSnapshotCipher`].
+    #[must_use]
+    pub const fn snapshot_cipher(&self) -> &Arc<DnsSnapshotCipher> {
+        &self.snapshot_cipher
     }
 
     /// Loads and applies `dns_snapshot.enc` if present on disk, returning the recovered [`Revision`].
@@ -57,17 +93,58 @@ impl DnsStateApplier {
     /// Returns [`AgentError`] if decrypting `dns_snapshot.enc` fails (e.g. tampering, truncation,
     /// invalid magic header) or applying the snapshot to [`AuthoritativeEngine`] fails.
     pub async fn restore_from_disk(&self) -> Result<Option<Revision>, AgentError> {
-        let Some(snapshot) = self
+        let Some(v2) = self
             .snapshot_cipher
-            .load_snapshot(&self.snapshot_enc_path)?
+            .load_snapshot_v2(&self.snapshot_enc_path)?
         else {
             return Ok(None);
         };
-        let rev = snapshot.revision;
+        let rev = v2.snapshot.revision;
         let mut guard = self.current.lock().await;
-        self.engine.apply_cluster_snapshot(snapshot.clone())?;
-        *guard = Some(snapshot);
+        self.engine.apply_cluster_snapshot(v2.snapshot.clone())?;
+        if v2.cache_epoch > 0 {
+            self.cache_epoch.store(v2.cache_epoch, Ordering::Release);
+            self.snapshot_cipher.set_active_epoch(v2.cache_epoch);
+        }
+        self.oversize_isolated.store(false, Ordering::Release);
+        self.data_plane_ready.store(true, Ordering::Release);
+        *guard = Some(v2.snapshot);
         Ok(Some(rev))
+    }
+
+    /// Applies an epoch-aware [`DnsClusterSnapshotV2`] after `D3` `migration_committed`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError`] if snapshot validation, persistence, or memory publication fails.
+    pub async fn apply_full_snapshot_v2(
+        &self,
+        v2: DnsClusterSnapshotV2,
+    ) -> Result<Revision, AgentError> {
+        self.snapshot_cipher.set_compat_mode(false);
+        self.snapshot_cipher.set_active_epoch(v2.cache_epoch);
+        let rev = self.apply_full_snapshot(v2.snapshot).await?;
+        self.cache_epoch.store(v2.cache_epoch, Ordering::Release);
+        Ok(rev)
+    }
+
+    /// Applies an epoch-aware `DeltaBatchV2` after `D3` `migration_committed`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError`] if delta continuity, persistence, or memory publication fails.
+    pub async fn apply_delta_batch_v2(
+        &self,
+        from_rev: Revision,
+        to_rev: Revision,
+        events: Vec<DnsRevisionEvent>,
+        cache_epoch: u64,
+    ) -> Result<Revision, AgentError> {
+        self.snapshot_cipher.set_compat_mode(false);
+        self.snapshot_cipher.set_active_epoch(cache_epoch);
+        let rev = self.apply_delta_batch(from_rev, to_rev, events).await?;
+        self.cache_epoch.store(cache_epoch, Ordering::Release);
+        Ok(rev)
     }
 
     /// Validates a `WatchHub` snapshot and seals it into `dns_snapshot.enc` before publication.
@@ -90,15 +167,55 @@ impl DnsStateApplier {
             }
             .into());
         }
-        self.engine
+        let commit_res = self
+            .engine
             .apply_cluster_snapshot_with_commit(snapshot.clone(), || {
                 #[cfg(test)]
                 tests::pause_before_save();
                 self.snapshot_cipher
-                    .save_snapshot(&self.snapshot_enc_path, &snapshot)
-            })?;
-        *guard = Some(snapshot);
-        Ok(rev)
+                    .save_snapshot(&self.snapshot_enc_path, &snapshot)?;
+                self.snapshot_cipher
+                    .trigger_cutpoint(PersistCutpoint::AfterDirSyncBeforePublish)
+            });
+        match commit_res {
+            Ok(()) => {
+                // Verify readback after exiting oversize_isolated, and mark data plane ready.
+                if self.oversize_isolated.load(Ordering::Acquire) {
+                    let _ = self
+                        .snapshot_cipher
+                        .load_snapshot(&self.snapshot_enc_path)?;
+                    self.oversize_isolated.store(false, Ordering::Release);
+                }
+                self.data_plane_ready.store(true, Ordering::Release);
+                *guard = Some(snapshot);
+                Ok(rev)
+            }
+            Err(err) => {
+                // Cutpoint 3 recovery: if disk was committed and memory publish failed,
+                // withdraw readiness and reload authoritative disk state so memory == disk.
+                let err_str = err.to_string();
+                if err_str.contains("MAX_AGENT_ENC_FILE_BYTES") {
+                    self.oversize_isolated.store(true, Ordering::Release);
+                    self.data_plane_ready.store(false, Ordering::Release);
+                } else if let Ok(Some(disk_v2)) = self
+                    .snapshot_cipher
+                    .load_snapshot_v2(&self.snapshot_enc_path)
+                    && disk_v2.snapshot.revision
+                        > guard.as_ref().map_or(Revision::ZERO, |s| s.revision)
+                {
+                    self.data_plane_ready.store(false, Ordering::Release);
+                    if self
+                        .engine
+                        .apply_cluster_snapshot(disk_v2.snapshot.clone())
+                        .is_ok()
+                    {
+                        *guard = Some(disk_v2.snapshot);
+                        self.data_plane_ready.store(true, Ordering::Release);
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Validates revision continuity and atomically applies an ordered `DeltaBatch` onto the active

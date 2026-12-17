@@ -60,6 +60,14 @@ pub struct DnsAgentStatus {
     pub applied_rev: AtomicU64,
     /// Whether the outbound `WatchHub` `mTLS` stream is currently connected.
     pub connected: AtomicBool,
+    /// Whether the DNS data plane is ready to serve traffic (`false` during `oversize_isolated`).
+    pub data_plane_ready: AtomicBool,
+    /// Whether the agent entered `oversize_isolated` due to an oversize snapshot.
+    pub oversize_isolated: AtomicBool,
+    /// Active control-plane epoch.
+    pub cache_epoch: AtomicU64,
+    /// Whether `D3` `migration_committed` has been lifted.
+    pub migration_committed: AtomicBool,
 }
 
 /// Lifecycle handle for the running [`DnsAgent`] `WatchHub` client.
@@ -134,11 +142,17 @@ impl DnsAgent {
 
         let recovered_rev = applier.restore_from_disk().await?;
         let status = Arc::new(DnsAgentStatus::default());
+        status
+            .data_plane_ready
+            .store(applier.is_data_plane_ready(), Ordering::Relaxed);
+        status
+            .cache_epoch
+            .store(applier.current_epoch(), Ordering::Relaxed);
         if let Some(rev) = recovered_rev {
             status.applied_rev.store(rev.as_u64(), Ordering::Relaxed);
             info!(
                 rev = rev.as_u64(),
-                "restored offline encrypted NOZDNSS1 dns_snapshot.enc"
+                "restored offline encrypted NOZDNSS1/NOZDNSS2 dns_snapshot.enc"
             );
         }
 
@@ -390,6 +404,7 @@ async fn run_single_session(
                                     Ok(Some(ctrl_frame)) => {
                                         if let Err(control) = handle_ctrl_frame(
                                             ctrl_frame,
+                                            &config.node_id,
                                             applier,
                                             identity_store,
                                             status,
@@ -449,8 +464,10 @@ enum FrameControl {
     Disconnect(String),
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_ctrl_frame(
     frame: CtrlToDnsFrame,
+    node_id: &nozdormu_proto::NodeId,
     applier: &Arc<DnsStateApplier>,
     identity_store: &NodeIdentityStore,
     status: &Arc<DnsAgentStatus>,
@@ -458,13 +475,59 @@ async fn handle_ctrl_frame(
 ) -> Result<(), FrameControl> {
     match frame {
         CtrlToDnsFrame::FullSnapshot(snapshot) => {
-            let rev = applier
-                .apply_full_snapshot(snapshot)
-                .await
-                .map_err(|e| FrameControl::Disconnect(format!("FullSnapshot apply error: {e}")))?;
-            status.applied_rev.store(rev.as_u64(), Ordering::Relaxed);
-            info!(rev = rev.as_u64(), "applied DNS cluster FullSnapshot");
-            Ok(())
+            match applier.apply_full_snapshot(snapshot).await {
+                Ok(rev) => {
+                    status.applied_rev.store(rev.as_u64(), Ordering::Relaxed);
+                    status.oversize_isolated.store(false, Ordering::Relaxed);
+                    status.data_plane_ready.store(true, Ordering::Relaxed);
+                    info!(rev = rev.as_u64(), "applied DNS cluster FullSnapshot");
+                    Ok(())
+                }
+                Err(err) if err.to_string().contains("MAX_AGENT_ENC_FILE_BYTES") => {
+                    status.oversize_isolated.store(true, Ordering::Relaxed);
+                    status.data_plane_ready.store(false, Ordering::Relaxed);
+                    warn!(error = %err, "DNS agent entered oversize_isolated; keeping WatchHub sync alive");
+                    Ok(())
+                }
+                Err(err) => Err(FrameControl::Disconnect(format!(
+                    "FullSnapshot apply error: {err}"
+                ))),
+            }
+        }
+        CtrlToDnsFrame::FullSnapshotV2(v2) => {
+            let epoch = v2.cache_epoch;
+            status.migration_committed.store(true, Ordering::Relaxed);
+            match applier.apply_full_snapshot_v2(v2).await {
+                Ok(rev) => {
+                    status.applied_rev.store(rev.as_u64(), Ordering::Relaxed);
+                    status.cache_epoch.store(epoch, Ordering::Relaxed);
+                    status.oversize_isolated.store(false, Ordering::Relaxed);
+                    status.data_plane_ready.store(true, Ordering::Relaxed);
+                    let _ = send_dns_frame(
+                        raw_tx,
+                        &DnsToCtrlFrame::CacheEpochAck {
+                            node_id: node_id.clone(),
+                            cache_epoch: epoch,
+                            applied_rev: rev,
+                        },
+                    )
+                    .await;
+                    info!(
+                        rev = rev.as_u64(),
+                        epoch, "applied DNS cluster FullSnapshotV2"
+                    );
+                    Ok(())
+                }
+                Err(err) if err.to_string().contains("MAX_AGENT_ENC_FILE_BYTES") => {
+                    status.oversize_isolated.store(true, Ordering::Relaxed);
+                    status.data_plane_ready.store(false, Ordering::Relaxed);
+                    warn!(error = %err, "DNS agent entered oversize_isolated on V2; keeping WatchHub sync alive");
+                    Ok(())
+                }
+                Err(err) => Err(FrameControl::Disconnect(format!(
+                    "FullSnapshotV2 apply error: {err}"
+                ))),
+            }
         }
         CtrlToDnsFrame::DeltaBatch {
             from_rev,
@@ -473,6 +536,8 @@ async fn handle_ctrl_frame(
         } => match applier.apply_delta_batch(from_rev, to_rev, events).await {
             Ok(rev) => {
                 status.applied_rev.store(rev.as_u64(), Ordering::Relaxed);
+                status.oversize_isolated.store(false, Ordering::Relaxed);
+                status.data_plane_ready.store(true, Ordering::Relaxed);
                 debug!(
                     from = from_rev.as_u64(),
                     to = rev.as_u64(),
@@ -481,10 +546,76 @@ async fn handle_ctrl_frame(
                 Ok(())
             }
             Err(AgentError::DeltaContinuity(msg)) => Err(FrameControl::ResyncFull(msg)),
+            Err(err) if err.to_string().contains("MAX_AGENT_ENC_FILE_BYTES") => {
+                status.oversize_isolated.store(true, Ordering::Relaxed);
+                status.data_plane_ready.store(false, Ordering::Relaxed);
+                warn!(error = %err, "DNS agent entered oversize_isolated on DeltaBatch; keeping WatchHub sync alive");
+                Ok(())
+            }
             Err(err) => Err(FrameControl::Disconnect(format!(
                 "DeltaBatch apply error: {err}"
             ))),
         },
+        CtrlToDnsFrame::DeltaBatchV2 {
+            from_rev,
+            to_rev,
+            events,
+            cache_epoch,
+        } => {
+            status.migration_committed.store(true, Ordering::Relaxed);
+            match applier
+                .apply_delta_batch_v2(from_rev, to_rev, events, cache_epoch)
+                .await
+            {
+                Ok(rev) => {
+                    status.applied_rev.store(rev.as_u64(), Ordering::Relaxed);
+                    status.cache_epoch.store(cache_epoch, Ordering::Relaxed);
+                    status.oversize_isolated.store(false, Ordering::Relaxed);
+                    status.data_plane_ready.store(true, Ordering::Relaxed);
+                    let _ = send_dns_frame(
+                        raw_tx,
+                        &DnsToCtrlFrame::CacheEpochAck {
+                            node_id: node_id.clone(),
+                            cache_epoch,
+                            applied_rev: rev,
+                        },
+                    )
+                    .await;
+                    Ok(())
+                }
+                Err(AgentError::DeltaContinuity(msg)) => Err(FrameControl::ResyncFull(msg)),
+                Err(err) if err.to_string().contains("MAX_AGENT_ENC_FILE_BYTES") => {
+                    status.oversize_isolated.store(true, Ordering::Relaxed);
+                    status.data_plane_ready.store(false, Ordering::Relaxed);
+                    warn!(error = %err, "DNS agent entered oversize_isolated on DeltaBatchV2; keeping WatchHub sync alive");
+                    Ok(())
+                }
+                Err(err) => Err(FrameControl::Disconnect(format!(
+                    "DeltaBatchV2 apply error: {err}"
+                ))),
+            }
+        }
+        CtrlToDnsFrame::CacheEpochUpdate {
+            cache_epoch,
+            migration_committed,
+        } => {
+            if migration_committed {
+                status.migration_committed.store(true, Ordering::Relaxed);
+                applier.set_compat_mode(false);
+                status.cache_epoch.store(cache_epoch, Ordering::Relaxed);
+                let applied_rev = Revision::new(status.applied_rev.load(Ordering::Relaxed));
+                let _ = send_dns_frame(
+                    raw_tx,
+                    &DnsToCtrlFrame::CacheEpochAck {
+                        node_id: node_id.clone(),
+                        cache_epoch,
+                        applied_rev,
+                    },
+                )
+                .await;
+            }
+            Ok(())
+        }
         CtrlToDnsFrame::HealthSnapshot(health) => {
             applier.apply_health_snapshot(health).await;
             Ok(())
@@ -591,7 +722,8 @@ mod tests {
             path.clone(),
         ));
         let (tx, mut rx) = mpsc::channel(1);
-        let handle = |frame| handle_ctrl_frame(frame, &applier, &store, &status, &tx);
+        let test_node = nozdormu_proto::NodeId::new("dns-test");
+        let handle = |frame| handle_ctrl_frame(frame, &test_node, &applier, &store, &status, &tx);
         assert!(handle(full(5)).await.is_ok());
         let confirmed = fs::read(&path)?;
         assert!(handle(batch(5, 5, &[])).await.is_ok());

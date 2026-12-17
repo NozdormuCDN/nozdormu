@@ -506,6 +506,20 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8], mode_0600: bool) -> Result<
             source,
         });
     }
+    sync_parent_dir(parent)?;
+    Ok(())
+}
+
+/// Flushes directory metadata (`fsync`) for `dir` after an atomic `rename`.
+pub(crate) fn sync_parent_dir(dir: &Path) -> Result<(), AgentError> {
+    let dir_file = fs::File::open(dir).map_err(|source| AgentError::IoPath {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    dir_file.sync_all().map_err(|source| AgentError::IoPath {
+        path: dir.to_path_buf(),
+        source,
+    })?;
     Ok(())
 }
 
