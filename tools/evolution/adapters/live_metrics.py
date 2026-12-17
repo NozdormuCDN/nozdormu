@@ -8,7 +8,10 @@ from compare import LIMITS, RESAMPLES, SEED
 from runner import sha256, unique_object
 
 EXAMPLE = Path(__file__).resolve().parents[1] / 'scenarios/mixed.json'
+FORMAL_EXAMPLE = Path(__file__).resolve().parents[1] / 'scenarios/mixed_frozen.json'
 ROLES = ('ctrl', 'dns', 'edge303', 'edge304', 'shield', 'origin', 'client')
+SPLIT_303_ROLES = ('edge303_front', 'edge303_worker')
+DENOMINATOR_KEYS = ('requests', 'responses', 'correct', 'errors', 'timeouts', 'delivered_bytes', 'origin_bytes')
 GROUPS = {
     'http': ('h1', 'h2', 'h3', 'hot', 'cold', 'shield', *summaries.MATRIX[4]),
     'dns': summaries.DNS, 'large': ('full', 'range'), 'events': ('revision', 'rotation'),
@@ -31,8 +34,16 @@ def frozen(raw, expected):
     check(sha256(raw) == expected, 'freeze_digest')
     spec = json.loads(raw, object_pairs_hook=unique_object)
     template = read(EXAMPLE)
-    fields(spec, ' '.join(template))
-    require(spec['source'] in ('fixture', 'frozen'))
+    require(spec.get('source') in ('fixture', 'frozen'))
+    if spec['source'] == 'fixture':
+        fields(spec, ' '.join(template))
+    else:
+        allowed_extra = {'role_budgets', 'edge303_split', 'sop7_physical_io_required'}
+        require(set(template) <= set(spec) <= set(template) | allowed_extra)
+        if 'edge303_split' in spec:
+            require(type(spec['edge303_split']) is bool)
+        if 'sop7_physical_io_required' in spec:
+            require(type(spec['sop7_physical_io_required']) is bool)
     require(tuple(count(spec[k]) for k in ('version', 'interval_s', 'load_pct', 'drift_pct',
             'rss_review_pct')) == (1, 30, 60, 2, 10) and digest(spec['windows']) == digest(WINDOWS))
     for key in ('event_order', 'key_distribution', 'sop', 'range'):
@@ -47,6 +58,14 @@ def frozen(raw, expected):
     bounds = spec['histogram_us']
     require(isinstance(bounds, list) and bounds == sorted(set(bounds)) and
             all(count(v) > 0 for v in bounds) and spec['budget']['p99_us'] in bounds)
+    if 'role_budgets' in spec:
+        rb = spec['role_budgets']
+        require(isinstance(rb, dict) and set(ROLES) <= set(rb) <= set(ROLES) | set(SPLIT_303_ROLES))
+        for role_name, b in rb.items():
+            fields(b, BUDGET)
+            for value in b.values():
+                require(count(value) > 0)
+            require(b['p99_us'] in bounds)
     for key in ('weights', 'concurrency', 'ceiling_per_hour'):
         fields(spec[key], ' '.join(GROUPS))
     for group, names in GROUPS.items():
@@ -57,6 +76,48 @@ def frozen(raw, expected):
     require(spec['weights']['events'] == dict(revision=50, rotation=50))
     require(spec['concurrency']['http'] >= 64)
     return spec
+
+
+def role_budget(spec, role):
+    """Return per-role resource budget if configured, else shared default budget."""
+    rb = spec.get('role_budgets')
+    if rb and role in rb:
+        return rb[role]
+    return spec['budget']
+
+
+def verify_edge303_split(roles_dict, *, require_split=False):
+    """Enforce split edge303_front + edge303_worker resource attribution with single-counted edge303 denominators."""
+    has_front = 'edge303_front' in roles_dict
+    has_worker = 'edge303_worker' in roles_dict
+    if require_split and 'edge303' in roles_dict:
+        check(has_front and has_worker, 'edge303_split_missing')
+    if not (has_front or has_worker):
+        return False
+    check(has_front and has_worker and 'edge303' in roles_dict, 'edge303_split_incomplete')
+    edge_tot = roles_dict['edge303']['totals'] if 'totals' in roles_dict['edge303'] else roles_dict['edge303']
+    worker_tot = roles_dict['edge303_worker']['totals'] if 'totals' in roles_dict['edge303_worker'] else roles_dict['edge303_worker']
+    for k in DENOMINATOR_KEYS:
+        check(edge_tot[k] == worker_tot[k], 'edge303_double_counting')
+    return True
+
+
+def verify_candidate_forward_proof(proof, *, candidate_b_binary_sha256=None):
+    """D1.4 4-part forward-execution proof for B' on revision-bearing scenes."""
+    fields(proof, 'pid binary_sha256 holds_active_write_lock delta_batches_applied '
+                  'snapshot_persisted purge_watermarks_moved_count rev_range outcome')
+    require(count(proof['pid']) > 1 and proof['outcome'] == 'ok')
+    summaries.checksum(proof['binary_sha256'])
+    if candidate_b_binary_sha256 is not None:
+        check(proof['binary_sha256'] == candidate_b_binary_sha256, 'candidate_binary_mismatch')
+    check(proof['holds_active_write_lock'] is True, 'candidate_write_lock')
+    check(count(proof['delta_batches_applied']) >= 1, 'candidate_delta_batches')
+    check(proof['snapshot_persisted'] is True, 'candidate_snapshot_persisted')
+    check(count(proof['purge_watermarks_moved_count']) >= 1, 'candidate_purge_move')
+    rev_range = proof['rev_range']
+    require(isinstance(rev_range, list) and len(rev_range) == 2
+            and count(rev_range[0]) < count(rev_range[1]))
+    return proof
 
 
 def strata(spec):

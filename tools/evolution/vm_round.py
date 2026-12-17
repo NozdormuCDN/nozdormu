@@ -95,6 +95,37 @@ case $2 in
     features=$(curl -q -V); [[ $features == *HTTP2* && $features == *HTTP3* ]];;
 esac
 '''
+SNAP_303_FRONT_WORKER = '''
+[[ $(hostname -s) == nozdormu-edge-1 ]]
+date +%s.%N
+awk -v cpu="$(nproc)" '$1>=cpu {exit 1}' /proc/loadavg
+awk '/^MemAvailable:/ {ok=($2>262144)} END {exit !ok}' /proc/meminfo
+[[ $(df -Pm / | awk 'END{print $4}') -gt 256 ]]
+timedatectl show -p NTPSynchronized --value
+unit_cg() {
+    systemctl is-active --quiet "$1"
+    systemctl show -p InvocationID --value "$1" | grep -Ex '[a-f0-9]{32}'
+    local pid cg peak
+    pid=$(systemctl show -p MainPID --value "$1"); [[ $pid -gt 1 ]]
+    sha256sum "/proc/$pid/exe" | cut -d' ' -f1
+    cg=$(systemctl show -p ControlGroup --value "$1")
+    [[ -n $cg && -r "/sys/fs/cgroup${cg}/memory.peak" ]]
+    peak=$(cat "/sys/fs/cgroup${cg}/memory.peak"); [[ $peak =~ ^[0-9]+$ && $peak -gt 0 ]]
+    echo "$peak"
+}
+health() { curl -q --noproxy '*' -fsS --max-time 2 "$@"; }
+unit_cg nozdormu-edge-front
+active_worker=$(systemctl list-units --plain --no-legend --state=active 'nozdormu-edge-worker-gen*.service' 'nozdormu-edge.service' | awk 'NR==1{print $1}')
+[[ -n $active_worker ]]
+unit_cg "$active_worker"
+health http://127.0.0.1:9101/healthz
+health http://127.0.0.1:9100/healthz
+if drain_json=$(curl -q --noproxy '*' -fsS --max-time 1 http://127.0.0.1:9102/healthz 2>/dev/null); then
+    echo "$drain_json"
+else
+    echo '{"draining":"absent"}'
+fi
+'''
 # The registered object is exactly 69 bytes. Read that many before parsing curl's
 # separate write-out record. Only hashes and negotiated metadata leave the client.
 HTTP = '''
@@ -133,7 +164,29 @@ def check_dns(text, name, ips, server, transport):
             and sum(r[3:5] == ['RRSIG', 'A'] for r in rows) == 1, 'DNS answer')
 
 
-def snapshot(rows, i, rev, before, after):
+def check_front_worker_303(front_health, worker_health, front_cgroup_peak, worker_cgroup_peak,
+                           *, expected_rev, draining_health=None, expected_front_sha256=None):
+    """Validate 303 F + Worker split unit health and cgroup memory.peak observations."""
+    require(isinstance(front_health, dict) and front_health.get('status') == 'ok'
+            and front_health.get('role') == 'front', 'front health/role')
+    require(isinstance(worker_health, dict) and worker_health.get('status') == 'ok'
+            and worker_health.get('role') == 'worker', 'worker health/role')
+    require(worker_health.get('connected') is True and worker_health.get('applied_rev') == expected_rev,
+            'worker revision/connection')
+    require(not worker_health.get('draining_readonly', False) and not worker_health.get('oversize_isolated', False),
+            'worker isolated or draining')
+    require(type(front_cgroup_peak) is int and front_cgroup_peak > 0, 'front cgroup memory.peak')
+    require(type(worker_cgroup_peak) is int and worker_cgroup_peak > 0, 'worker cgroup memory.peak')
+    if draining_health is not None and draining_health != {'draining': 'absent'}:
+        require(isinstance(draining_health, dict) and draining_health.get('role') == 'worker'
+                and draining_health.get('draining_readonly') is True, 'draining worker state')
+    if expected_front_sha256 is not None:
+        require(re.fullmatch('[0-9a-f]{64}', expected_front_sha256) is not None, 'front sha256')
+    return dict(front_role='front', worker_role='worker', applied_rev=expected_rev,
+                front_cgroup_peak=front_cgroup_peak, worker_cgroup_peak=worker_cgroup_peak)
+
+
+def snapshot(rows, i, rev, before, after, *, front_worker=False):
     raw_clock = rows.pop(0)
     try:
         clock = float(raw_clock)
@@ -148,6 +201,24 @@ def snapshot(rows, i, rev, before, after):
             raise ValueError('clock observation window: probe_rtt_exceeded')
         raise ValueError('clock observation window: clock_drift')
     require(rows[0] in ('yes', 'no'), 'time synchronization flag')
+    if i == 2 and front_worker:
+        # 2 units (front + worker): each emits (inv32, sha64, cgroup_peak_int), then 3 JSON lines.
+        require(len(rows) == 10, 'missing front+worker service/health fields')
+        front_inv, front_sha, front_peak_s = rows[1], rows[2], rows[3]
+        worker_inv, worker_sha, worker_peak_s = rows[4], rows[5], rows[6]
+        for inv, sha_val in ((front_inv, front_sha), (worker_inv, worker_sha)):
+            require(re.fullmatch('[0-9a-f]{32}', inv) is not None, 'missing service/tool identity')
+            require(re.fullmatch('[0-9a-f]{64}', sha_val) is not None, 'missing service/tool identity')
+        require(re.fullmatch('[1-9][0-9]*', front_peak_s) and re.fullmatch('[1-9][0-9]*', worker_peak_s),
+                'cgroup memory.peak')
+        front_h = json.loads(rows[7])
+        worker_h = json.loads(rows[8])
+        drain_h = json.loads(rows[9])
+        check_front_worker_303(front_h, worker_h, int(front_peak_s), int(worker_peak_s),
+                               expected_rev=rev, draining_health=drain_h)
+        rows[1:] = [front_inv, front_sha, worker_inv, worker_sha, rev,
+                    worker_h.get('lease_epoch', 0), worker_h.get('worker_incarnation', 0)]
+        return rev
     fields = rows[1:-1] if i < 5 else rows[1:]
     sizes = (64, 64) if i == 6 else (32, 64) * (4 if i == 0 else 1)
     require(len(fields) == len(sizes) and all(re.fullmatch('[0-9a-f]{'+str(n)+'}', x)
@@ -332,7 +403,7 @@ def verify_wait_projection(data, run, generation, stable, transcript, before):
                 wait_exit=int(end[3]), release_accepted=False, status='consistent_terminal_receipt_only')
 
 
-def run(c, *, exclusive_logins=False, origin_counts=False):
+def run(c, *, exclusive_logins=False, origin_counts=False, front_worker=False):
     check_registration(c)
     require(hashlib.sha256(Path(__file__).with_name('coordinator.sh').read_bytes()).hexdigest() == COORD,
             'local coordinator digest')
@@ -372,7 +443,8 @@ def run(c, *, exclusive_logins=False, origin_counts=False):
         for n in range(3):
             stable = []; rev = None
             for i, host in enumerate(HOSTS):
-                cmd = remote(c['management'][i], (inventory if i == 6 else quiet) + SNAP,
+                snap_script = SNAP_303_FRONT_WORKER if (i == 2 and front_worker) else SNAP
+                cmd = remote(c['management'][i], (inventory if i == 6 else quiet) + snap_script,
                              '2' if i == 6 else '1', host, c['data'][0], c['api_ca'])
                 ack(phase, 'tick')
                 before = time.time()
@@ -382,7 +454,7 @@ def run(c, *, exclusive_logins=False, origin_counts=False):
                 clock = float(rows[0])
                 print(f'round={n} vm={301+i} clock=[{clock-after:.4f},{clock-before:.4f}] '
                       f'ntp={rows[1]}', flush=True)
-                rev = snapshot(rows, i, rev, before, after); stable.append(rows)
+                rev = snapshot(rows, i, rev, before, after, front_worker=front_worker); stable.append(rows)
             digest = hashlib.sha256(json.dumps(stable, separators=(',', ':')).encode()).hexdigest()
             print(f'round={n} revision={rev} dns_revision={stable[1][-2]} zones={stable[1][-1]}', flush=True)
             if n:

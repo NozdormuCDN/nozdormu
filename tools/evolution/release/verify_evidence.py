@@ -1,10 +1,11 @@
 """Offline G3.2 replay and G3.4 evidence review. index-sha256 must come from outside the bundle."""
 
+import json
 from pathlib import Path
 import re
 
 from collect import count, digest, fields, read, require
-from runner import Parser, REPOSITORIES, encode, sha256
+from runner import Parser, REPOSITORIES, encode, sha256, unique_object
 from release import ci_inventory as ci
 
 MAIN = REPOSITORIES[:3]
@@ -251,7 +252,272 @@ def final_review(root, index, *, sidecar=None, manifest_sha256=None,
             'recommend_release': False, 'release_lock': False, 'manual_review_only': True}
 
 
+_ALLOWED_LIMITED_AUTH_GATES = {
+    'ftw',
+    *(f'ci_{r}' for r in MAIN),
+    *(f'workspace_{r}' for r in REPOSITORIES),
+}
+_TERMINAL_LEDGER_STATES = {
+    'claim_aborted', 'aborted_pre_baseline', 'recovery_interrupted',
+    'failed+isolated', 'failed+released', 'passed+released',
+    'accepted', 'incomplete_window', 'stopped', 'blocked',
+}
+
+
+def _check_no_self_ref(obj, forbidden_pin):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            require(k not in ('contract_freeze_sha256', 'retry_run_ids'))
+            _check_no_self_ref(v, forbidden_pin)
+    elif isinstance(obj, list):
+        for v in obj:
+            _check_no_self_ref(v, forbidden_pin)
+    elif isinstance(obj, str):
+        require(obj != forbidden_pin)
+
+
+def verify_run_ledger(ledger_bytes, *, pre_claim_pins_path, freeze_head_pin, required_run_ids):
+    pre_claim_pins_path = Path(pre_claim_pins_path)
+    require(pre_claim_pins_path.is_file() and not pre_claim_pins_path.is_symlink())
+    pins_doc = json.loads(pre_claim_pins_path.read_bytes().decode('utf-8'), object_pairs_hook=unique_object)
+    fields(pins_doc, 'version genesis_sha256 pins')
+    require(count(pins_doc['version']) == 1)
+    genesis_pin = checksum(pins_doc['genesis_sha256'])
+    require(isinstance(pins_doc['pins'], dict))
+    lines = ledger_bytes.decode('utf-8').splitlines()
+    require(len(lines) >= 2)
+    prev = '0' * 64
+    seen_freeze_head = False
+    run_terminal = {}
+    for idx, line in enumerate(lines):
+        row = json.loads(line, object_pairs_hook=unique_object)
+        require(isinstance(row, dict))
+        for k in ('seq', 'event', 'run_id', 'phase', 'prev_sha256', 'entry_sha256'):
+            require(k in row)
+        require(count(row['seq']) == idx and row['prev_sha256'] == prev)
+        payload = {k: v for k, v in row.items() if k != 'entry_sha256'}
+        entry_pin = checksum(row['entry_sha256'])
+        require(digest(payload) == entry_pin)
+        if idx == 0:
+            require(row['event'] == 'genesis' and entry_pin == genesis_pin)
+        if row['event'] in ('pre_claim_pin', 'claim') or 'pre_claim_pin' in row:
+            rid = row['run_id']
+            require(rid in pins_doc['pins'])
+            require(row.get('pre_claim_pin') == row['prev_sha256'] == checksum(pins_doc['pins'][rid]))
+        if entry_pin == freeze_head_pin:
+            seen_freeze_head = True
+        if row.get('state') in _TERMINAL_LEDGER_STATES:
+            run_terminal[row['run_id']] = row['state']
+        prev = entry_pin
+    require(seen_freeze_head)
+    require(set(required_run_ids) <= set(run_terminal))
+    return {'entries': len(lines), 'genesis_sha256': genesis_pin, 'tail_sha256': prev, 'run_states': run_terminal}
+
+
+def verify_in_service_mapping(mapping, pair_sha256):
+    fields(mapping, 'version pair_sha256 coordinator nodes')
+    require(count(mapping['version']) == 1 and mapping['pair_sha256'] == pair_sha256)
+    require(isinstance(mapping['nodes'], dict))
+    for node_id in ('301', '302', '303', '304', '305', '307'):
+        require(node_id in mapping['nodes'])
+    cli_node = mapping['nodes']['307']
+    for binary in ('nozdormu-cli', 'nozctl'):
+        require(binary in cli_node)
+        checksum(cli_node[binary]['sha256'])
+    return mapping
+
+
+def verify_gate_v3(name, obs, *, run_id=None, recovery=None, connections=None,
+                   authorized_gates=None, limited_auth_pin=None):
+    if obs.get('status') == 'blocked' and obs.get('authorized_limited') is True:
+        require(authorized_gates is not None and name in authorized_gates and limited_auth_pin is not None)
+        require(obs.get('authorization_sha256') == limited_auth_pin)
+        for field_name in ('listed', 'passed', 'failed', 'skipped', 'unknown'):
+            require(count(obs[field_name]) == 0)
+        require(count(obs['exit']) == 3)
+        return 'authorized_limited_blocked'
+    if name in SOAK_WINDOWS and obs.get('status') == 'blocked' and obs.get('incomplete_window') is True:
+        require(isinstance(run_id, str) and re.fullmatch(r'run-[A-Za-z0-9-]+', run_id))
+        verify_recovery(recovery, (0, 0))
+        first, second = recovery['checks']
+        require(checksum(first['restored_sha256']) == second['restored_sha256'])
+        require(count(obs['exit']) == 3 and count(obs['failed']) == 0 and count(obs['unknown']) == 0)
+        completed = count(obs['listed'])
+        require(0 <= completed < SOAK_WINDOWS[name] and count(obs['passed']) == completed)
+        samples = obs['sample_ns']
+        start = count(obs['measurement']['start_ns'])
+        stop = count(obs['measurement']['stop_ns'])
+        require(isinstance(samples, list) and len(samples) == completed + 1)
+        for i, sample in enumerate(samples):
+            require(count(sample) == start + i * 30_000_000_000)
+        require(samples[-1] == stop)
+        return 'incomplete_window_blocked'
+    if name in SOAK_WINDOWS and count(obs.get('version', 1)) == 2:
+        require(isinstance(run_id, str) and re.fullmatch(r'run-[A-Za-z0-9-]+', run_id))
+        verify_recovery(recovery, (0, 0))
+        first, second = recovery['checks']
+        require(checksum(first['restored_sha256']) == second['restored_sha256'])
+        require(obs.get('clock') == 'CLOCK_MONOTONIC_RAW')
+        require(obs.get('run_id') == run_id and count(obs.get('generation')) == recovery['generation'])
+        require(count(obs['listed']) == count(obs['passed']) > 0)
+        for f in ('failed', 'skipped', 'unknown', 'exit'):
+            require(count(obs[f]) == 0)
+        verify_soak(name, obs, recovery)
+        return 'missing_independent_raw_review'
+    return verify_gate(name, obs, run_id=run_id, recovery=recovery, connections=connections)
+
+
+def final_review_v3(root, index, *, sidecar=None, manifest_sha256=None,
+                    capture_binding_manifest=None, contract_freeze_pin=None,
+                    run_ledger_pin=None, pre_claim_pins=None,
+                    calibration_pins=None, matrix_pins=None):
+    fields(index, 'version task run_id pair_sha256 contract_freeze_sha256 files')
+    require(count(index['version']) == 3 and index['task'] == 'G3.4')
+    require(sidecar is not None and manifest_sha256 is not None)
+    require(capture_binding_manifest is not None and contract_freeze_pin is not None)
+    require(run_ledger_pin is not None and pre_claim_pins is not None)
+    cf_pin = checksum(contract_freeze_pin)
+    rl_pin = checksum(run_ledger_pin)
+    required_files = {
+        'A.json', 'B.json', 'A_candidate.json', 'B_candidate.json',
+        'contract_freeze.json', 'in_service_mapping.json', 'run_ledger.jsonl',
+        *(f'raw/{t}.json' for t in GATES),
+    }
+    file_keys = set(index['files'])
+    require(required_files <= file_keys)
+    require(file_keys <= (required_files | {'limited_experimental_authorization.json'}))
+    for key in sorted(file_keys):
+        checked(root, key, index['files'][key])
+    require(index['contract_freeze_sha256'] == index['files']['contract_freeze.json'] == cf_pin)
+    a_bytes = checked(root, 'A.json', index['files']['A.json'])
+    b_bytes = checked(root, 'B.json', index['files']['B.json'])
+    require(a_bytes == checked(root, 'A_candidate.json', index['files']['A_candidate.json']))
+    require(b_bytes == checked(root, 'B_candidate.json', index['files']['B_candidate.json']))
+    a, b = read(root / 'A.json'), read(root / 'B.json')
+    pair = verify_pair(a, b)
+    require(index['pair_sha256'] == pair)
+    cf_bytes = checked(root, 'contract_freeze.json', cf_pin)
+    contract_freeze = json.loads(cf_bytes.decode('utf-8'), object_pairs_hook=unique_object)
+    _check_no_self_ref(contract_freeze, cf_pin)
+    fields(contract_freeze, 'version pair_sha256 g33_build_run_id capture_binding_sha256 '
+                            'prefreeze_spec_sha256 in_service_mapping_sha256 run_ledger_head_sha256 '
+                            'limited_auth_sha256 metrics runs frozen_ns')
+    require(count(contract_freeze['version']) == 3 and contract_freeze['pair_sha256'] == pair)
+    checksum(contract_freeze['prefreeze_spec_sha256'])
+    require(checksum(contract_freeze['in_service_mapping_sha256']) == index['files']['in_service_mapping.json'])
+    mapping = verify_in_service_mapping(read(root / 'in_service_mapping.json'), pair)
+    limited_auth_pin = contract_freeze['limited_auth_sha256']
+    authorized_gates = set()
+    if limited_auth_pin is not None:
+        limited_auth_pin = checksum(limited_auth_pin)
+        require('limited_experimental_authorization.json' in file_keys)
+        auth_bytes = checked(root, 'limited_experimental_authorization.json', limited_auth_pin)
+        auth_doc = json.loads(auth_bytes.decode('utf-8'), object_pairs_hook=unique_object)
+        fields(auth_doc, 'version pair_sha256 authorized_gates reason release_lock recommend_release')
+        require(count(auth_doc['version']) == 1 and auth_doc['pair_sha256'] == pair)
+        require(auth_doc['release_lock'] is False and auth_doc['recommend_release'] is False)
+        authorized_gates = set(auth_doc['authorized_gates'])
+        require(authorized_gates and authorized_gates <= _ALLOWED_LIMITED_AUTH_GATES)
+    else:
+        require('limited_experimental_authorization.json' not in file_keys)
+    from release import capture_review, ci_gate_review, metrics_review, raw_review
+    cap_binding = capture_review.verify_capture_binding_manifest(capture_binding_manifest, pair_sha256=pair)
+    require(contract_freeze['capture_binding_sha256'] == cap_binding['capture_binding_sha256'])
+    require(contract_freeze['g33_build_run_id'] == cap_binding['g33_build_run_id'])
+    require(set(contract_freeze['runs']) == set(GATES))
+    ledger_bytes = checked(root, 'run_ledger.jsonl', rl_pin)
+    ledger_summary = verify_run_ledger(
+        ledger_bytes,
+        pre_claim_pins_path=pre_claim_pins,
+        freeze_head_pin=checksum(contract_freeze['run_ledger_head_sha256']),
+        required_run_ids=contract_freeze['runs'].values(),
+    )
+    previous = (0, count(contract_freeze['frozen_ns']))
+    runs, blockers = set(), {}
+    pg_listed = None
+    ci_gates = {}
+    metrics_gates = {}
+    for task, names in GATES.items():
+        data = read(root / f'raw/{task}.json')
+        require(data['task'] == task and data['pair_sha256'] == pair)
+        require(data['contract_freeze_sha256'] == cf_pin)
+        run = data['run_id']
+        require(run == contract_freeze['runs'][task] and run not in runs and re.fullmatch(r'run-[A-Za-z0-9-]+', run))
+        runs.add(run)
+        require(data['source'] == ('vm307' if task in VM_TASKS else 'frozen-build'))
+        if task in VM_TASKS:
+            previous = verify_recovery(data['recovery'], previous)
+            require(all(c['restored_sha256'] == digest(a) for c in data['recovery']['checks']))
+        require(set(data['gates']) == set(names))
+        if task in ('G5.2', 'G5.3'):
+            metrics_gates[task] = data['gates']
+        if task == 'G3.3':
+            pg_listed = data['gates']['pg_live']['listed']
+            ci_gates = data['gates']
+        connections = set()
+        for name in names:
+            blockers[name] = verify_gate_v3(
+                name,
+                data['gates'][name],
+                run_id=run,
+                recovery=data.get('recovery'),
+                connections=connections,
+                authorized_gates=authorized_gates,
+                limited_auth_pin=limited_auth_pin,
+            )
+        if any(blockers[n] in ('authorized_limited_blocked', 'incomplete_window_blocked') for n in names):
+            require(count(data['exit']) in (0, 3))
+        else:
+            require(count(data['exit']) == 0)
+    require(not sidecar.is_relative_to(root) and not root.is_relative_to(sidecar))
+    raw = raw_review.review_v3(
+        sidecar,
+        a=a,
+        b=b,
+        contract_freeze_bytes=cf_bytes,
+        manifest_sha256=manifest_sha256,
+        pg_listed=pg_listed,
+        limited_auth_pin=limited_auth_pin,
+    )
+    raw['ci_gates'] = ci_gate_review.reconcile(
+        ci_gates,
+        raw,
+        authorized_gates=authorized_gates,
+        limited_auth_pin=limited_auth_pin,
+    )
+    raw['metrics'] = metrics_review.review(
+        sidecar,
+        a=a,
+        b=b,
+        freeze=contract_freeze,
+        gates=metrics_gates,
+        calibration_pins=calibration_pins,
+        matrix_pins=matrix_pins,
+    )
+    if calibration_pins is not None:
+        require(raw['metrics']['calibration'] != 'blocked_missing_or_inconsistent_originals')
+    if matrix_pins is not None:
+        require(raw['metrics']['matrix'] != 'blocked_missing_or_inconsistent_originals')
+    return {
+        'task': 'G3.4',
+        'version': 3,
+        'pair_sha256': pair,
+        'contract_freeze_sha256': cf_pin,
+        'capture_binding_sha256': cap_binding['capture_binding_sha256'],
+        'run_ledger_tail_sha256': ledger_summary['tail_sha256'],
+        'in_service_mapping_nodes': sorted(mapping['nodes']),
+        'status': 'blocked',
+        'blockers': blockers,
+        'raw_review': raw,
+        'recommend_release': False,
+        'release_lock': False,
+        'manual_review_only': True,
+    }
+
+
 def verify(directory, pin, *, sidecar=None, manifest_sha256=None,
+           capture_binding_manifest=None, contract_freeze_pin=None,
+           run_ledger_pin=None, pre_claim_pins=None,
            calibration_pins=None, matrix_pins=None):
     root = directory.resolve()
     require(not directory.is_symlink())
@@ -261,7 +527,24 @@ def verify(directory, pin, *, sidecar=None, manifest_sha256=None,
     require(index['run_id'] == root.name and re.fullmatch(r'run-[A-Za-z0-9-]+', root.name))
     if index['task'] == 'G3.2':
         require(sidecar is None and manifest_sha256 is None and calibration_pins is None and matrix_pins is None)
+        require(capture_binding_manifest is None and contract_freeze_pin is None and
+                run_ledger_pin is None and pre_claim_pins is None)
         return verify_development(root, index)
+    if count(index.get('version', 2)) == 3:
+        return final_review_v3(
+            root,
+            index,
+            sidecar=sidecar,
+            manifest_sha256=manifest_sha256,
+            capture_binding_manifest=capture_binding_manifest,
+            contract_freeze_pin=contract_freeze_pin,
+            run_ledger_pin=run_ledger_pin,
+            pre_claim_pins=pre_claim_pins,
+            calibration_pins=calibration_pins,
+            matrix_pins=matrix_pins,
+        )
+    require(capture_binding_manifest is None and contract_freeze_pin is None and
+            run_ledger_pin is None and pre_claim_pins is None)
     return final_review(root, index, sidecar=sidecar, manifest_sha256=manifest_sha256,
                         calibration_pins=calibration_pins, matrix_pins=matrix_pins)
 
@@ -272,11 +555,19 @@ def main():
     parser.add_argument('--index-sha256', required=True)
     parser.add_argument('--sidecar', type=Path, help='G3.4: independent absolute directory of raw records')
     parser.add_argument('--manifest-sha256', help='G3.4: externally approved SHA-256 of sidecar manifest.json')
+    parser.add_argument('--capture-binding-manifest', type=Path, help='G3.4 v3: capture_binding_manifest.json')
+    parser.add_argument('--contract-freeze-pin', help='G3.4 v3: external SHA-256 of contract_freeze.json')
+    parser.add_argument('--run-ledger-pin', help='G3.4 v3: external SHA-256 of run_ledger.jsonl')
+    parser.add_argument('--pre-claim-pins', type=Path, help='G3.4 v3: external PRE_CLAIM_PINS JSON path')
     parser.add_argument('--calibration-pins', nargs=2, metavar=('PLAN', 'EVIDENCE'), help='G5.2 external SHA-256s')
     parser.add_argument('--matrix-pins', nargs=2, metavar=('REGISTRATION', 'SEAL'), help='G5.3 external SHA-256s')
     args = parser.parse_args()
     try:
         result = verify(args.directory, args.index_sha256, sidecar=args.sidecar, manifest_sha256=args.manifest_sha256,
+                        capture_binding_manifest=args.capture_binding_manifest,
+                        contract_freeze_pin=args.contract_freeze_pin,
+                        run_ledger_pin=args.run_ledger_pin,
+                        pre_claim_pins=args.pre_claim_pins,
                         calibration_pins=args.calibration_pins, matrix_pins=args.matrix_pins)
         print(encode(result), end='')
         return 3

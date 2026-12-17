@@ -38,9 +38,17 @@ def _ladder(scope, steps, cell, spec):
         previous = target
 
 
-def _resources(rows, roles, budget, queues, limits, start_ms):
-    fields(rows, ' '.join(roles))
+def _resources(rows, roles, budget_or_spec, queues, limits, start_ms, *, require_edge303_split=False):
+    allowed = set(roles)
+    if 'edge303' in allowed:
+        if require_edge303_split:
+            allowed |= set(metrics.SPLIT_303_ROLES)
+        elif 'edge303_front' in rows or 'edge303_worker' in rows:
+            require('edge303_front' in rows and 'edge303_worker' in rows)
+            allowed |= set(metrics.SPLIT_303_ROLES)
+    fields(rows, ' '.join(sorted(allowed)))
     for role, row in rows.items():
+        budget = metrics.role_budget(budget_or_spec, role) if 'budget' in budget_or_spec else budget_or_spec
         fields(row, 'queue_start samples')
         start = count(row['queue_start'])
         check(start == queues.get(role, start), 'queue_gap')
@@ -160,7 +168,14 @@ def _isolated(scope, cell, rows, target, spec, i, limits):
 
 
 def _round(row, scope, cell, target, candidate, lock, spec, previous_end):
-    fields(row, 'scope candidate version_sha256 target warmup_start_ms windows')
+    base_keys = {'scope', 'candidate', 'version_sha256', 'target', 'warmup_start_ms', 'windows'}
+    require(isinstance(row, dict) and base_keys <= set(row) <= base_keys | {'forward_execution_proof'})
+    revision_bearing = (scope == MIX or scope.startswith('8/'))
+    if candidate == 'B' and revision_bearing and (spec['source'] == 'frozen' or 'forward_execution_proof' in row):
+        require('forward_execution_proof' in row)
+        metrics.verify_candidate_forward_proof(row['forward_execution_proof'])
+    elif 'forward_execution_proof' in row:
+        require(row['forward_execution_proof'] is None)
     check(row['scope'] == scope and row['candidate'] == candidate and
           row['version_sha256'] == lock, 'round_identity')
     check(digest(row['target']) == digest(target), 'round_target')
@@ -171,6 +186,7 @@ def _round(row, scope, cell, target, candidate, lock, spec, previous_end):
     windows = row['windows']
     require(isinstance(windows, list) and len(windows) == 3)
     queues, summary, issues = {}, [], []
+    require_split = bool(spec.get('edge303_split')) and (scope == MIX or 'edge303' in roles)
     for i, w in enumerate(windows):
         fields(w, 'start_ms end_ms rows roles client307_saturated_ms')
         start = count(w['start_ms'])
@@ -180,7 +196,7 @@ def _round(row, scope, cell, target, candidate, lock, spec, previous_end):
         require(count(w['client307_saturated_ms']) <= 300000)
         if w['client307_saturated_ms']:
             limits.add('client307_saturated')
-        _resources(w['roles'], roles, spec['budget'], queues, limits, start)
+        _resources(w['roles'], roles, spec, queues, limits, start, require_edge303_split=require_split)
         if scope == MIX:
             actual = _mixed(w['rows'], target, spec, i, limits)
         else:

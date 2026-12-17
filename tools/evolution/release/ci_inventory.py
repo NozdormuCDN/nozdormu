@@ -174,9 +174,9 @@ def save(out, inputs, raw):
     return digest(index)
 
 
-def package(work, run_id, records, raw):
+def package(work, run_id, records, raw, source_root=WORKSPACE):
     snap = cargo.sources(work / 'source')
-    live = cargo.sources(WORKSPACE)
+    live = cargo.sources(source_root)
     require(all(digest(files) == records[repo]['source_sha256'] for repo, files in snap.items()))
     versions = {}
     for cmd in ['rustc', 'cargo']:
@@ -189,6 +189,8 @@ def package(work, run_id, records, raw):
               'isolation': 'bwrap --unshare-all --clearenv; read-only source; private target and Cargo cache',
               'drift': {r: digest(live[r]) for r in snap if live[r] != snap[r]},
               'guards': [{'target': t, 'name': n, 'location': loc} for (t, n), loc in EARLY.items()]}
+    if source_root != WORKSPACE:
+        inputs['source_root'] = str(source_root)
     for repo, data in raw.items():
         data.update(repository=repo, inputs_sha256=digest(inputs))
         if repo in cargo.MAIN:
@@ -196,8 +198,8 @@ def package(work, run_id, records, raw):
     return inputs, raw
 
 
-def collect(work, run_id):
-    records = cargo.prepare(work)
+def collect(work, run_id, source_root=WORKSPACE):
+    records = cargo.prepare(work, source_root=source_root)
     raw = {}
     for repo, matrix in cargo.MATRIX.items():
         cells = {}
@@ -208,21 +210,28 @@ def collect(work, run_id):
                 execute(work, repo, key, artifact)
             cell['doc_list'] = cargo.list_docs(work, repo, flags)
         raw[repo] = dict(cells=cells, checks=cargo.checks(work, repo, cells['all']['members']))
-    return package(work, run_id, records, raw)
+    return package(work, run_id, records, raw, source_root=source_root)
 
 
 def main():
     parser = Parser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--run-id', required=True)
-    run_id = parser.parse_args().run_id
+    parser.add_argument('--source-root', type=Path, default=WORKSPACE)
+    parser.add_argument('--output-dir', type=Path, default=ROOT)
+    args = parser.parse_args()
+    run_id = args.run_id
     if not re.fullmatch(r'run-[A-Za-z0-9-]{1,64}', run_id):
         return 2
     try:
-        ROOT.mkdir(parents=True, exist_ok=True)
-        require(ROOT.resolve() == ROOT and not (ROOT / run_id).exists())
+        source_root = args.source_root.resolve(strict=True)
+        require(source_root == args.source_root and source_root.is_dir())
+        out_root = args.output_dir.resolve()
+        require(out_root == args.output_dir)
+        out_root.mkdir(parents=True, exist_ok=True)
+        require(out_root.resolve() == out_root and not (out_root / run_id).exists())
         with TemporaryDirectory(prefix='g32-') as directory:
-            inputs, raw = collect(Path(directory), run_id)
-            print('index_sha256:', save(ROOT / run_id, inputs, raw))
+            inputs, raw = collect(Path(directory), run_id, source_root=source_root)
+            print('index_sha256:', save(out_root / run_id, inputs, raw))
         return 3
     except (OSError, ValueError, TypeError, KeyError):
         print('inventory unavailable or incomplete; no release evidence')

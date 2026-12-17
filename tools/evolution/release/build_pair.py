@@ -579,7 +579,8 @@ def _equal(left, right):
                 return True
 
 
-def build_pair(root, output, scope, *, approved_sha256, vendor=None, vendor_sha256=None, capture=None):
+def build_pair(root, output, scope, *, approved_sha256, vendor=None, vendor_sha256=None,
+               capture=None, candidate_output=None):
     """Run four serial builds. Both positive and negative diagnostics remain blocked."""
     _absolute(output.parent)
     _absolute(root)
@@ -634,6 +635,9 @@ def build_pair(root, output, scope, *, approved_sha256, vendor=None, vendor_sha2
         result['byte_identical'] = not any(result['differences'].values())
         if not result['byte_identical']:
             result['blockers'].append('different-builds')
+        if candidate_output is not None and result['byte_identical']:
+            cands = emit_candidate_locks(root, candidate_output)
+            result['pair_sha256'] = cands['pair_sha256']
         return result
     except Exception as error:
         result['blockers'].append('incomplete-' + type(error).__name__)
@@ -642,6 +646,45 @@ def build_pair(root, output, scope, *, approved_sha256, vendor=None, vendor_sha2
         raise
     finally:
         (output / 'result.json').write_text(encode(result), encoding='utf-8')
+
+
+def emit_candidate_locks(root, out_dir):
+    """Emit A_candidate.json, B_candidate.json, and pair_sha256 without mutating frozen A/B."""
+    _absolute(root)
+    require({p.name for p in root.iterdir()} == {'A', 'B'})
+    out_dir = Path(out_dir)
+    _absolute(out_dir.parent)
+    require(out_dir.name not in ('', '..') and not out_dir.is_relative_to(root))
+    if out_dir.exists():
+        _absolute(out_dir)
+    else:
+        out_dir.mkdir(mode=0o700)
+    locks = {}
+    for side in ('A', 'B'):
+        inv = _inventory(root / side)
+        locks[side] = {
+            'repositories': {
+                name: {
+                    'clean': True,
+                    'head': row['head'],
+                    'lock_sha256': row['lock_sha256'],
+                    'source_sha256': row['files_sha256'],
+                    'manifest_sha256': digest(row['manifests']),
+                }
+                for name, row in inv.items()
+            }
+        }
+    require(locks['A'] != locks['B'])
+    pair_sha256 = digest([locks['A'], locks['B']])
+    (out_dir / 'A_candidate.json').write_text(encode(locks['A']), encoding='utf-8')
+    (out_dir / 'B_candidate.json').write_text(encode(locks['B']), encoding='utf-8')
+    return {
+        'A_candidate': str(out_dir / 'A_candidate.json'),
+        'B_candidate': str(out_dir / 'B_candidate.json'),
+        'A_candidate_sha256': digest(locks['A']),
+        'B_candidate_sha256': digest(locks['B']),
+        'pair_sha256': pair_sha256,
+    }
 
 
 ROLES = {'301': 'nozdormu-ctrl', '302': 'nozdormu-dns', '303': 'nozdormu-edge',

@@ -169,11 +169,43 @@ def _business(scope, cell, spec, row, hard):
     return {}
 
 
+def _verify_sop7_physical_io(scope, phys):
+    fields(phys, 'device block_device_read_sectors block_device_write_sectors sector_bytes '
+                 'page_cache_excluded exclusion_method')
+    require(isinstance(phys['device'], str) and bool(phys['device']) and '/' not in phys['device'])
+    read_sec = count(phys['block_device_read_sectors'])
+    write_sec = count(phys['block_device_write_sectors'])
+    sec_bytes = count(phys['sector_bytes'])
+    require(sec_bytes > 0)
+    if scope == '7/cold':
+        require(read_sec > 0)
+    else:
+        require(read_sec + write_sec > 0)
+    require(phys['page_cache_excluded'] is True)
+    require(phys['exclusion_method'] in ('direct_io', 'drop_caches_plus_reopen', 'o_direct'))
+    return dict(
+        device=phys['device'],
+        physical_read_bytes=read_sec * sec_bytes,
+        physical_write_bytes=write_sec * sec_bytes,
+        page_cache_excluded=True,
+        exclusion_method=phys['exclusion_method'],
+    )
+
+
 def _round(row, plan, cell, spec, target, previous_end):
     keys = ('run_id phase side candidate version_sha256 cell_sha256 input_sha256 service unit '
             'protocol cache concurrency warmup_start_ms start_ms end_ms roles client307_saturated_ms contention_ms '
             'latency_basis latency_us co_added origin_delta cold_keys codes details ' + BUSINESS)
-    fields(row, keys + ' ' + ' '.join(compare.HARD))
+    base_keys = set(keys.split()) | set(compare.HARD)
+    opt_keys = {'forward_execution_proof', 'sop7_physical_io'}
+    require(isinstance(row, dict) and base_keys <= set(row) <= base_keys | opt_keys)
+    scope = plan['scope']
+    if row['candidate'] == 'B' and scope.startswith('8/') and (
+            spec['source'] == 'frozen' or 'forward_execution_proof' in row):
+        require('forward_execution_proof' in row)
+        m.verify_candidate_forward_proof(row['forward_execution_proof'])
+    elif 'forward_execution_proof' in row:
+        require(row['forward_execution_proof'] is None)
     check(row['cell_sha256'] == digest(cell) and row['input_sha256'] == cell['input_sha256']
           and count(row['concurrency']) == cell['concurrency'] and row['service'] == plan['service']
           and all(row[k] == cell[k] for k in ('protocol', 'cache', 'unit')), 'round_cell')
@@ -186,14 +218,34 @@ def _round(row, plan, cell, spec, target, previous_end):
     for key in ('client307_saturated_ms', 'contention_ms'):
         if count(row[key]):
             excluded.add(key)
-    scope = plan['scope']
     extra = _business(scope, cell, spec, row, hard)
+    sop7_blocked = False
+    if scope in ('7/eviction', '7/cold'):
+        phys = row.get('sop7_physical_io')
+        if phys is not None:
+            try:
+                extra.update(_verify_sop7_physical_io(scope, phys))
+            except ValueError:
+                hard.add('sop7_physical_io_invalid')
+        elif spec['source'] == 'frozen' or spec.get('sop7_physical_io_required'):
+            sop7_blocked = True
     p99 = _latency(row, scope == '2/steady-co', excluded)
-    if p99 is not None and p99 > cell['budget']['p99_us']:
+    if p99 is not None and p99 > m.role_budget(spec, plan['service'])['p99_us']:
         hard.add('p99_budget')
-    fields(row['roles'], ' '.join(set(cell['roles']) | {'client'}))
-    roles = {role: _role(role, samples, start, end, cell['budget'], hard, excluded)
+    expected_roles = set(cell['roles']) | {'client'}
+    require_split = bool(spec.get('edge303_split')) and 'edge303' in expected_roles
+    if 'edge303' in expected_roles:
+        if require_split or 'edge303_front' in row['roles'] or 'edge303_worker' in row['roles']:
+            expected_roles |= set(m.SPLIT_303_ROLES)
+    fields(row['roles'], ' '.join(sorted(expected_roles)))
+    roles = {role: _role(role, samples, start, end, m.role_budget(spec, role), hard, excluded)
              for role, samples in row['roles'].items()}
+    if 'edge303_front' in roles or 'edge303_worker' in roles:
+        if roles.get('edge303') and roles.get('edge303_front') and roles.get('edge303_worker'):
+            try:
+                m.verify_edge303_split(roles, require_split=require_split)
+            except ValueError:
+                hard.add('edge303:double_counting')
     for role in ('client', plan['service']):
         if roles[role] and any(roles[role]['totals'][k] != row[k] for k in BUSINESS.split()):
             hard.add(role + ':denominator')
@@ -221,12 +273,15 @@ def _round(row, plan, cell, spec, target, previous_end):
     if not row['requests'] or not done:
         excluded.add('missing_denominator')
     label = {'peak': 'throughput', 'steady': 'completion_rate', 'fixed64': 'batch_rate'}[plan['mode']]
-    return dict(run_id=row['run_id'], candidate=row['candidate'], version_sha256=row['version_sha256'],
-                warmup_start_ms=warmup, start_ms=start, end_ms=end, roles=roles,
-                counts={k: row[k] for k in (BUSINESS + ' origin_delta').split()},
-                sent_rate=sent * 1000 / ms, p99_us=p99, completed_units=done, details=extra,
-                completion_fraction=row['correct'] / row['requests'] if row['requests'] else None,
-                hard_failures=sorted(hard), excluded=sorted(excluded), **{label: done * 1000 / ms})
+    out = dict(run_id=row['run_id'], candidate=row['candidate'], version_sha256=row['version_sha256'],
+               warmup_start_ms=warmup, start_ms=start, end_ms=end, roles=roles,
+               counts={k: row[k] for k in (BUSINESS + ' origin_delta').split()},
+               sent_rate=sent * 1000 / ms, p99_us=p99, completed_units=done, details=extra,
+               completion_fraction=row['correct'] / row['requests'] if row['requests'] else None,
+               hard_failures=sorted(hard), excluded=sorted(excluded), **{label: done * 1000 / ms})
+    if sop7_blocked:
+        out['sop7_blocked'] = True
+    return out
 
 
 def _pairs(plan, rows, cell, spec, locks, target, calibration_run):
@@ -318,9 +373,15 @@ def replay(raw, inputs, a, b, calibration_plan_raw, calibration_evidence_raw,
     # Only observed invalid conditions can be excluded without losing evidence.
     invalid = {'client307_saturated_ms', 'contention_ms', 'load_drift', 'ceiling'}
     missing = any(set(p['excluded']) - invalid for p in pairs)
+    sop7_blocked = any(
+        (p['a'] and p['a'].get('sop7_blocked')) or (p['b'] and p['b'].get('sop7_blocked'))
+        for p in pairs
+    )
     statuses = {v['status'] for v in stats.values()}
     if hard:
         status = 'failed'
+    elif sop7_blocked:
+        status = 'blocked'
     elif missing or any('aa_noise' in v['reasons'] for v in stats.values()):
         status = 'uncertain'
     elif 'failed' in statuses:

@@ -1,9 +1,11 @@
 """Offline receiver for all 12 stages of a versioned vendor_bridge build."""
 import json
+from pathlib import Path
+import re
 import tomllib
 
-from collect import count, fields, require
-from runner import sha256, unique_object
+from collect import count, digest, fields, read, require
+from runner import encode, sha256, unique_object
 from release import build_pair as bp, raw_review as rr
 
 # Same crate versions as ci_inventory.verify_allocator; not a metadata or CI replay.
@@ -79,3 +81,100 @@ def _review_bundle(capture, builds, inputs, result, cargo_locks):
                 active = features
                 receipts.setdefault(slot, {})[repo] = receipt
     return receipts
+
+
+def emit_capture_binding_manifest(capture, builds, *, output_path, g33_build_run_id,
+                                  approved_inputs_sha256, pair_sha256,
+                                  a_candidate=None, b_candidate=None):
+    """Seal capture_binding_manifest.json linking pair_sha256 to all 12 sealed capture stages."""
+    capture = Path(capture)
+    builds = Path(builds)
+    output_path = Path(output_path)
+    bp._absolute(capture)
+    bp._absolute(builds)
+    bp._absolute(output_path.parent)
+    require(output_path.name not in ('', '..'))
+    require(not output_path.is_relative_to(capture) and not output_path.is_relative_to(builds))
+    require(isinstance(g33_build_run_id, str) and re.fullmatch(r'run-[A-Za-z0-9-]+', g33_build_run_id))
+    approved_pin = bp._pin(approved_inputs_sha256)
+    pair_pin = bp._pin(pair_sha256)
+    inputs = read(builds / 'inputs.json')
+    result = read(builds / 'result.json')
+    require(digest(inputs) == approved_pin and result.get('inputs_sha256') == approved_pin)
+    require(result.get('byte_identical') is True)
+    if a_candidate is not None or b_candidate is not None:
+        require(a_candidate is not None and b_candidate is not None)
+        a_obj = read(Path(a_candidate)) if isinstance(a_candidate, (str, Path)) else a_candidate
+        b_obj = read(Path(b_candidate)) if isinstance(b_candidate, (str, Path)) else b_candidate
+        require(digest([a_obj, b_obj]) == pair_pin)
+    repos = sorted(set(bp.BINS.values()))
+    stages = {}
+    for side in rr.SIDES:
+        for i in (1, 2):
+            slot = f'{side}-{i}'
+            for repo in repos:
+                receipt, row, _ = rr._capture_stage(capture, inputs, result, slot, repo)
+                stages[f'{slot}/{repo}'] = {
+                    'slot': slot,
+                    'side': side,
+                    'repo': repo,
+                    'capture_sha256': receipt['capture_sha256'],
+                    'artifacts_sha256': row['artifacts_sha256'],
+                    'stdout_sha256': row['stdout_sha256'],
+                    'lock_sha256': row['lock_sha256'],
+                    'target_sha256': row['target_sha256'],
+                    'inputs_sha256': approved_pin,
+                }
+    require(len(stages) == 12)
+    manifest = {
+        'version': 1,
+        'g33_build_run_id': g33_build_run_id,
+        'approved_inputs_sha256': approved_pin,
+        'pair_sha256': pair_pin,
+        'stage_count': 12,
+        'stages': stages,
+    }
+    text = encode(manifest)
+    output_path.write_text(text, encoding='utf-8')
+    return {
+        'manifest': manifest,
+        'capture_binding_sha256': sha256(text.encode('utf-8')),
+        'path': str(output_path),
+    }
+
+
+def verify_capture_binding_manifest(manifest_path, *, pair_sha256, receipts=None):
+    """Verify capture_binding_manifest.json structure, pins, and optional raw build receipts."""
+    manifest_path = Path(manifest_path)
+    require(manifest_path.is_file() and not manifest_path.is_symlink())
+    raw_bytes = manifest_path.read_bytes()
+    manifest = json.loads(raw_bytes.decode('utf-8'), object_pairs_hook=unique_object)
+    fields(manifest, 'version g33_build_run_id approved_inputs_sha256 pair_sha256 stage_count stages')
+    require(count(manifest['version']) == 1 and count(manifest['stage_count']) == 12)
+    require(isinstance(manifest['g33_build_run_id'], str) and
+            re.fullmatch(r'run-[A-Za-z0-9-]+', manifest['g33_build_run_id']))
+    approved_pin = bp._pin(manifest['approved_inputs_sha256'])
+    pair_pin = bp._pin(manifest['pair_sha256'])
+    require(pair_pin == bp._pin(pair_sha256))
+    repos = sorted(set(bp.BINS.values()))
+    expected_keys = {f'{side}-{i}/{repo}' for side in rr.SIDES for i in (1, 2) for repo in repos}
+    stages = manifest['stages']
+    require(isinstance(stages, dict) and set(stages) == expected_keys and len(stages) == 12)
+    for key, row in stages.items():
+        slot, repo = key.split('/', 1)
+        side, _ = slot.split('-', 1)
+        fields(row, 'slot side repo capture_sha256 artifacts_sha256 stdout_sha256 lock_sha256 target_sha256 inputs_sha256')
+        require(row['slot'] == slot and row['side'] == side and row['repo'] == repo)
+        require(row['inputs_sha256'] == approved_pin)
+        for field_name in ('capture_sha256', 'artifacts_sha256', 'stdout_sha256', 'lock_sha256', 'target_sha256'):
+            bp._pin(row[field_name])
+        if receipts is not None:
+            rec = receipts[slot][repo]
+            require(rec['capture_sha256'] == row['capture_sha256'] and rec['artifacts_sha256'] == row['artifacts_sha256'])
+    return {
+        'manifest': manifest,
+        'capture_binding_sha256': sha256(raw_bytes),
+        'stage_count': 12,
+        'g33_build_run_id': manifest['g33_build_run_id'],
+        'approved_inputs_sha256': approved_pin,
+    }

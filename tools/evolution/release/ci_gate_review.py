@@ -41,11 +41,23 @@ def _compare_cells(claim, run, receipt):
     return issues
 
 
-def reconcile(gates, raw):
+def reconcile(gates, raw, *, authorized_gates=None, limited_auth_pin=None):
     result = {}
     for name, gate in gates.items():
         kind, _, repo = name.partition('_')
         if kind not in ('ci', 'workspace'):
+            continue
+        if (authorized_gates is not None and name in authorized_gates
+                and gate.get('status') == 'blocked' and gate.get('authorized_limited') is True
+                and gate.get('authorization_sha256') == limited_auth_pin):
+            result[name] = dict(
+                status='blocked',
+                authorized_limited=True,
+                authorization_sha256=limited_auth_pin,
+                totals='authorized_limited_blocked',
+                declared={k: gate[k] for k in ('listed', 'passed', 'failed', 'skipped', 'unknown', 'exit')},
+                sides={},
+            )
             continue
         sides = {}
         declaration = gate.get('ordinary_cells')

@@ -409,11 +409,12 @@ def _pg_matrix(cells):
         require((PG_NAME in names) == applicable)
 
 
-def _pg_live(root, manifest, grid, listed, bound_ci):
+def _pg_live(root, manifest, grid, listed, bound_ci, *, freeze_binding=None):
     require(count(listed) == len(SIDES) * len(PG_VARIANTS))
     pins = manifest['pg_live']
     require(isinstance(pins, dict) and pins.keys() <= set(SIDES))
     seen = set()
+    bind_key, bind_val = freeze_binding if freeze_binding is not None else ('freeze_sha256', manifest['freeze_sha256'])
     for side in SIDES:
         if side not in pins:
             continue
@@ -439,13 +440,14 @@ def _pg_live(root, manifest, grid, listed, bound_ci):
                 cell = cells[variant]
                 artifact = cell['artifacts'][PG_TARGET]
                 features = cell['members'][CTRL]['features']
-                expected = dict(pair_sha256=manifest['pair_sha256'], freeze_sha256=manifest['freeze_sha256'],
+                expected = dict(pair_sha256=manifest['pair_sha256'],
                                 run_id=manifest['runs']['G3.3'], side=side, ci_run_id=ci['run_id'],
                                 ci_index_sha256=ci['index_sha256'], source_sha256=digest(inventory['snapshot']),
                                 test_sha256=bp._pin(inventory['snapshot'][PG_SOURCE]), cell_sha256=inventory['cells'][variant],
                                 lock_sha256=bp._pin(inventory['snapshot']['Cargo.lock']),
                                 variant=variant, flags=cargo.MATRIX[CTRL][variant], features=features,
                                 target=PG_TARGET, name=PG_NAME, binary_sha256=bp._pin(artifact['sha256']))
+                expected[bind_key] = bind_val
                 _pg_cell(root / 'pg_live' / side / variant, pins[side][variant], expected, artifact, seen)
             except RAW_ERRORS:
                 grid[side][variant] = 'blocked_inconsistent'
@@ -525,4 +527,129 @@ def review(root, *, a=None, b=None, freeze_bytes=None, manifest_sha256=None, pg_
     report['blockers'].extend(['prefreeze_records_only', 'frozen_ci_execution_unverified',
                                'build_provenance_and_live_mapping_unverified', 'store_isolation_and_cleanup_unverified',
                                'store_probe_origin_and_mixed_versions_unverified'])
+    return report
+
+
+def review_compat_27(root, pins, *, pair_sha256, component_binaries=None):
+    """Review 27-cell G4.2 matrix (9 objects x 3 directions) with decoupled pair/binary/execution identity."""
+    bp._absolute(root)
+    fields(pins, 'inputs_sha256 result_sha256 cells')
+    plan_doc = _json(root, 'inputs.json', pins['inputs_sha256'])
+    result_doc = _json(root, 'result.json', pins['result_sha256'])
+    require(plan_doc['version'] == 3 and plan_doc['scope'] == 'G4.2-27-cell')
+    require(plan_doc['pair_sha256'] == pair_sha256 == result_doc['pair_sha256'])
+    require(result_doc['plan_sha256'] == pins['inputs_sha256'])
+    require(result_doc['task'] == 'G4.2' and result_doc['run_id'] == plan_doc['run_id'])
+    require(result_doc['release_lock'] is False and result_doc['recommend_release'] is False)
+    if component_binaries is not None:
+        require(plan_doc['component_binaries'] == component_binaries)
+    expected_plan = compat.matrix_plan(
+        plan_doc['run_id'],
+        plan_doc['pair_sha256'],
+        plan_doc['component_binaries'],
+        outage_budget_ms=plan_doc['outage_budget_ms'],
+        recovery_budget_ms=plan_doc['recovery_budget_ms'],
+        coverage_tags=plan_doc['coverage_tags'],
+    )
+    # Match canonical cell structure and budgets (allowing tool_sha256 to match current or recorded pin).
+    require(plan_doc['cells'] == expected_plan['cells'])
+    require(len(plan_doc['cells']) == 27 and count(result_doc['required']) == 27)
+    require(isinstance(pins['cells'], dict) and len(pins['cells']) == 27)
+    seen_identities = set()
+    passed_cells = 0
+    for cell in plan_doc['cells']:
+        cid = cell['cell_id']
+        require(cid in pins['cells'])
+        rel = f"cells/{cell['object']}__{cell['direction']}.json"
+        obs = _json(root, rel, pins['cells'][cid])
+        cell_spec = dict(cell, pair_sha256=plan_doc['pair_sha256'],
+                         outage_budget_ms=plan_doc['outage_budget_ms'],
+                         recovery_budget_ms=plan_doc['recovery_budget_ms'])
+        compat.verify_matrix_cell(cell_spec, obs, pins['inputs_sha256'], seen_identities)
+        passed_cells += 1
+    require(passed_cells == 27 and count(result_doc['passed']) == 27 and count(result_doc['failed']) == 0)
+    return dict(
+        status='blocked_origin_unverified',
+        observed=27,
+        passed=27,
+        pair_sha256=pair_sha256,
+        component_binaries=plan_doc['component_binaries'],
+        coverage_tags=plan_doc['coverage_tags'],
+        unique_identities=len(seen_identities),
+    )
+
+
+def review_v3(root, *, a, b, contract_freeze_bytes, manifest_sha256=None, pg_listed=None,
+              capture=None, cargo_locks=None, limited_auth_pin=None):
+    """v3 sidecar verification bound to contract_freeze.json and optional G3.3 limited authorization."""
+    report = dict(status='blocked', recommend_release=False, release_lock=False,
+                  manual_review_only=True, blockers=[])
+    report['pg_live'] = {side: dict.fromkeys(PG_VARIANTS, 'blocked_missing') for side in SIDES}
+    if not manifest_sha256:
+        report['blockers'].append('missing_external_manifest_pin')
+    if not a or not b or not contract_freeze_bytes:
+        report['blockers'].append('missing_frozen_pair_or_contract_freeze')
+    if report['blockers']:
+        return report
+    try:
+        require(isinstance(root, Path))
+        bp._absolute(root)
+        manifest = _json(root, 'manifest.json', manifest_sha256)
+        allowed = ('version', 'origin', 'pair_sha256', 'contract_freeze_sha256',
+                   'runs', 'trees', 'builds', 'pg_live', 'ci', 'stores', 'compat_27',
+                   'limited_auth_sha256')
+        require(set(manifest) <= set(allowed))
+        for req_k in ('version', 'origin', 'pair_sha256', 'contract_freeze_sha256', 'runs', 'trees', 'builds', 'pg_live'):
+            require(req_k in manifest)
+        require(count(manifest['version']) == 3 and manifest['origin'] == 'owner-reviewed-offline')
+        pair = evidence.verify_pair(a, b)
+        require(sha256(contract_freeze_bytes) == manifest['contract_freeze_sha256'])
+        contract_freeze = json.loads(contract_freeze_bytes, object_pairs_hook=unique_object)
+        require(pair == manifest['pair_sha256'] == contract_freeze['pair_sha256'] and count(contract_freeze['frozen_ns']) > 0)
+        if limited_auth_pin is not None:
+            require(manifest.get('limited_auth_sha256') == limited_auth_pin)
+        require(all(re.fullmatch('run-[A-Za-z0-9-]+', r) for r in manifest['runs'].values()))
+        require(manifest['runs'] == {k: contract_freeze['runs'][k] for k in ('G3.3', 'G4.2')})
+        locks = {'A': a, 'B': b}
+        trees = manifest['trees']
+        fields(trees, 'A B')
+        require(trees['A'] != trees['B'])
+        require(any(a['repositories'][r]['head'] != b['repositories'][r]['head'] for r in REPOSITORIES))
+        builds = review_builds(root / 'builds', manifest['builds'], locks=locks, trees=trees,
+                               capture=capture, cargo_locks=cargo_locks)
+        report.update(pair_sha256=pair, builds=builds)
+        if 'ci' in manifest:
+            pins = manifest['ci']
+            ci, errors = {}, {}
+            reserved = list(contract_freeze['runs'].values())
+            for side in SIDES:
+                if side not in pins:
+                    errors[side] = 'missing_ci_side'
+                    continue
+                pin = pins[side]
+                fields(pin, 'run_id index_sha256 inventory')
+                run = pin['run_id']
+                require(re.fullmatch('run-[A-Za-z0-9-]{1,64}', run) and run not in reserved)
+                ci[side] = review_ci(root / 'ci' / run, pin['index_sha256'], lock=locks[side],
+                                     trees=trees[side], inventory=pin['inventory'], build=builds['artifacts'][side])
+            report.update(ci=ci, ci_errors=errors)
+            require(not errors)
+        else:
+            report.update(ci={}, ci_errors={})
+            require(limited_auth_pin is not None)
+        if 'compat_27' in manifest:
+            report['compat_27'] = review_compat_27(root / 'compat', manifest['compat_27'], pair_sha256=pair)
+        if 'stores' in manifest:
+            report['stores'] = review_stores(root, manifest['stores'], locks=locks)
+        _pg_live(root, manifest, report['pg_live'], pg_listed, report.get('ci', {}),
+                 freeze_binding=('prefreeze_spec_sha256', bp._pin(contract_freeze['prefreeze_spec_sha256'])))
+        for side in SIDES:
+            for variant in PG_VARIANTS:
+                require(report['pg_live'][side][variant] == 'blocked_origin_unverified')
+    except RAW_ERRORS:
+        report['blockers'].append('missing_or_inconsistent_raw_evidence')
+        raise
+    report['blockers'].extend(['prefreeze_records_only', 'frozen_ci_execution_unverified',
+                               'build_provenance_and_live_mapping_unverified',
+                               'store_isolation_and_cleanup_unverified'])
     return report

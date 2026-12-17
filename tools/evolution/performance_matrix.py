@@ -69,21 +69,27 @@ def replay(raw, inputs, a, b, calibration_plan_raw, calibration_evidence_raw,
     intervals.sort()
     check(all(x[1] <= y[0] for x, y in zip(intervals, intervals[1:])), 'round_overlap')
     failed = [c['scope'] for c in cells if c['offline_status'] == 'failed']
+    blocked = [c['scope'] for c in cells if c['offline_status'] == 'blocked']
     uncertain = [c['scope'] for c in cells if c['offline_status'] == 'uncertain']
     aa_blockers = [c['scope'] for c in cells if any(reason.startswith('aa_')
                    for metric in c['metrics'].values() for reason in metric['reasons'])]
     if any(c['hard_failures'] for c in cells):
         status = 'failed'
+    elif blocked:
+        status = 'blocked'
     elif aa_blockers:
         status = 'uncertain'
     elif failed:
         status = 'failed'
     else:
         status = 'uncertain' if uncertain else 'passed'
-    return dict(offline_status=status, measurement='blocked', release_lock=False,
-                source=spec['source'], run_id=run, factor=reg['factor'],
-                registration_sha256=registration_sha256, seal_sha256=seal_sha256,
-                calibration_sha256=calibrations.pop(), comparison=grid['comparison'],
-                required_cells=len(scopes), observed_rounds=len(intervals), cells=cells,
-                failed=failed, uncertain=uncertain, aa_blockers=aa_blockers,
-                **{key: reg[key] for key in calibrate.BINDING.split()})
+    out = dict(offline_status=status, measurement='blocked', release_lock=False,
+               source=spec['source'], run_id=run, factor=reg['factor'],
+               registration_sha256=registration_sha256, seal_sha256=seal_sha256,
+               calibration_sha256=calibrations.pop(), comparison=grid['comparison'],
+               required_cells=len(scopes), observed_rounds=len(intervals), cells=cells,
+               failed=failed, uncertain=uncertain, aa_blockers=aa_blockers,
+               **{key: reg[key] for key in calibrate.BINDING.split()})
+    if blocked:
+        out['blocked'] = blocked
+    return out

@@ -53,14 +53,14 @@ def sources(root, dest=None):
     return records
 
 
-def prepare(work):
+def prepare(work, source_root=WORKSPACE):
     snapshot = work / 'source'
-    inputs = sources(WORKSPACE, snapshot)
-    if inputs != sources(snapshot) or inputs != sources(WORKSPACE):
+    inputs = sources(source_root, snapshot)
+    if inputs != sources(snapshot) or inputs != sources(source_root):
         raise ValueError('input drift during snapshot')
     records = {}
     for name, files in inputs.items():
-        records[name] = {'head': git(WORKSPACE / name, 'rev-parse', 'HEAD').strip().decode(),
+        records[name] = {'head': git(source_root / name, 'rev-parse', 'HEAD').strip().decode(),
                          'source_sha256': sha256(encode(files).encode()),
                          'manifests': {p: h for p, h in files.items() if not p.endswith(('.rs', '.pem', '.tmpl'))},
                          'toolchain': RUST, 'features': MATRIX[name]}
