@@ -1,0 +1,14 @@
+{
+  "version": 1, "mode": "simulation", "stable_req_s": 1000, "load_pct": 60,
+  "duration_s": 7200, "interval_s": 30,
+  "budget": {"rss_bytes": 150000000, "disk_bytes": 800000000, "queue": 8, "cpu_pct": 85},
+  "baseline": {"rss_bytes": 100000000, "disk_bytes": 450000000, "queue": 1, "cpu_pct": 40},
+  "end": {"rss_bytes": 105000000, "disk_bytes": 500000000, "queue": 1, "cpu_pct": 45},
+  "unexpected_failures": 0,
+  "faults": [
+    {"kind": "component_down", "duration_s": 60, "recovery_s": 30, "lost_revisions": 0, "residual": []},
+    {"kind": "snapshot_unreadable", "duration_s": 30, "recovery_s": 60, "lost_revisions": 0, "residual": []},
+    {"kind": "origin_timeout", "duration_s": 90, "recovery_s": 30, "lost_revisions": 0, "residual": []},
+    {"kind": "disk_exhausted", "duration_s": 30, "recovery_s": 30, "lost_revisions": 0, "residual": []}
+  ]
+}

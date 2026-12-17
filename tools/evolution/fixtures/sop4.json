@@ -1,0 +1,178 @@
+{
+  "version": 1,
+  "sop": 4,
+  "config_sha256": "7de1555df0c2700329e815b93b32c571c3ea54dc967b89e81ab73b9972b72d1d",
+  "tool_version": "1",
+  "runs": [
+    {
+      "key": "crs-default:json44",
+      "warmup_ms": 1000,
+      "window_ms": 10000,
+      "requests": 1000,
+      "responses": 1000,
+      "errors": 0,
+      "timeouts": 0,
+      "p99_us": 1200,
+      "metrics": {
+        "input_sha256": "f0f5d3be00ed3edc60cac9f44af97c57bd6e2402c32320d903b0bd589e3f9fb0",
+        "rules_sha256": "30bf7a99eed48d361a9e845db26b74282547ab3ef3cb08eb9b9d6eb429a1c764",
+        "fields": 44,
+        "files": 1,
+        "allowed": 1000
+      }
+    },
+    {
+      "key": "crs-default:form80",
+      "warmup_ms": 1000,
+      "window_ms": 10000,
+      "requests": 1000,
+      "responses": 1000,
+      "errors": 0,
+      "timeouts": 0,
+      "p99_us": 1200,
+      "metrics": {
+        "input_sha256": "46d1735d628ef39e85ccd66782885b4f34ddef5490f866c188e55b20ea6a363f",
+        "rules_sha256": "30bf7a99eed48d361a9e845db26b74282547ab3ef3cb08eb9b9d6eb429a1c764",
+        "fields": 80,
+        "files": 1,
+        "allowed": 1000
+      }
+    },
+    {
+      "key": "crs-default:nested203",
+      "warmup_ms": 1000,
+      "window_ms": 10000,
+      "requests": 1000,
+      "responses": 1000,
+      "errors": 0,
+      "timeouts": 0,
+      "p99_us": 1200,
+      "metrics": {
+        "input_sha256": "bd74c9713d54e1a1605f35b1bb78133e64051325ffd89c5819eaa92581d19ed9",
+        "rules_sha256": "30bf7a99eed48d361a9e845db26b74282547ab3ef3cb08eb9b9d6eb429a1c764",
+        "fields": 203,
+        "files": 1,
+        "allowed": 1000
+      }
+    },
+    {
+      "key": "crs-default:equal44",
+      "warmup_ms": 1000,
+      "window_ms": 10000,
+      "requests": 1000,
+      "responses": 1000,
+      "errors": 0,
+      "timeouts": 0,
+      "p99_us": 1200,
+      "metrics": {
+        "input_sha256": "332c3152e98e2b3143c55e85bad4dfe809a168442f8b7ec73b36dafe8715c0f6",
+        "rules_sha256": "30bf7a99eed48d361a9e845db26b74282547ab3ef3cb08eb9b9d6eb429a1c764",
+        "fields": 44,
+        "files": 1,
+        "allowed": 1000
+      }
+    },
+    {
+      "key": "crs-default:repeat203",
+      "warmup_ms": 1000,
+      "window_ms": 10000,
+      "requests": 1000,
+      "responses": 1000,
+      "errors": 0,
+      "timeouts": 0,
+      "p99_us": 1200,
+      "metrics": {
+        "input_sha256": "3d0456c80047e491285281d718cb71f3638ac6cd1ec5ab62459d3194b4a39bd1",
+        "rules_sha256": "30bf7a99eed48d361a9e845db26b74282547ab3ef3cb08eb9b9d6eb429a1c764",
+        "fields": 203,
+        "files": 1,
+        "allowed": 1000
+      }
+    },
+    {
+      "key": "crs-4.25.2:json44",
+      "warmup_ms": 1000,
+      "window_ms": 10000,
+      "requests": 1000,
+      "responses": 1000,
+      "errors": 0,
+      "timeouts": 0,
+      "p99_us": 1200,
+      "metrics": {
+        "input_sha256": "f0f5d3be00ed3edc60cac9f44af97c57bd6e2402c32320d903b0bd589e3f9fb0",
+        "rules_sha256": "9ad8c071f4fe0de38d583ac2e7b96cd75810bd77c3c06045a0f3074cca002cb8",
+        "fields": 44,
+        "files": 50,
+        "allowed": 1000
+      }
+    },
+    {
+      "key": "crs-4.25.2:form80",
+      "warmup_ms": 1000,
+      "window_ms": 10000,
+      "requests": 1000,
+      "responses": 1000,
+      "errors": 0,
+      "timeouts": 0,
+      "p99_us": 1200,
+      "metrics": {
+        "input_sha256": "46d1735d628ef39e85ccd66782885b4f34ddef5490f866c188e55b20ea6a363f",
+        "rules_sha256": "9ad8c071f4fe0de38d583ac2e7b96cd75810bd77c3c06045a0f3074cca002cb8",
+        "fields": 80,
+        "files": 50,
+        "allowed": 1000
+      }
+    },
+    {
+      "key": "crs-4.25.2:nested203",
+      "warmup_ms": 1000,
+      "window_ms": 10000,
+      "requests": 1000,
+      "responses": 1000,
+      "errors": 0,
+      "timeouts": 0,
+      "p99_us": 1200,
+      "metrics": {
+        "input_sha256": "bd74c9713d54e1a1605f35b1bb78133e64051325ffd89c5819eaa92581d19ed9",
+        "rules_sha256": "9ad8c071f4fe0de38d583ac2e7b96cd75810bd77c3c06045a0f3074cca002cb8",
+        "fields": 203,
+        "files": 50,
+        "allowed": 1000
+      }
+    },
+    {
+      "key": "crs-4.25.2:equal44",
+      "warmup_ms": 1000,
+      "window_ms": 10000,
+      "requests": 1000,
+      "responses": 1000,
+      "errors": 0,
+      "timeouts": 0,
+      "p99_us": 1200,
+      "metrics": {
+        "input_sha256": "332c3152e98e2b3143c55e85bad4dfe809a168442f8b7ec73b36dafe8715c0f6",
+        "rules_sha256": "9ad8c071f4fe0de38d583ac2e7b96cd75810bd77c3c06045a0f3074cca002cb8",
+        "fields": 44,
+        "files": 50,
+        "allowed": 1000
+      }
+    },
+    {
+      "key": "crs-4.25.2:repeat203",
+      "warmup_ms": 1000,
+      "window_ms": 10000,
+      "requests": 1000,
+      "responses": 1000,
+      "errors": 0,
+      "timeouts": 0,
+      "p99_us": 1200,
+      "metrics": {
+        "input_sha256": "3d0456c80047e491285281d718cb71f3638ac6cd1ec5ab62459d3194b4a39bd1",
+        "rules_sha256": "9ad8c071f4fe0de38d583ac2e7b96cd75810bd77c3c06045a0f3074cca002cb8",
+        "fields": 203,
+        "files": 50,
+        "allowed": 1000
+      }
+    }
+  ]
+}

@@ -1,0 +1,112 @@
+{
+  "version": 1,
+  "config_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "interval_ms": 1000,
+  "timing": {
+    "start_ms": 1,
+    "end_ms": 31,
+    "same_clock": false,
+    "skew_ms": null
+  },
+  "client": {
+    "requests": 100,
+    "responses": 100,
+    "errors": 0,
+    "timeouts": 0,
+    "warmup_ms": 100,
+    "target": 100,
+    "cpu_pct": 30,
+    "rss_bytes": null,
+    "p99_us": 320,
+    "cleanup": "clean"
+  },
+  "samples": [
+    {
+      "ms": 0,
+      "generation": 1,
+      "edge": {
+        "status": "ok",
+        "connected": true,
+        "applied_rev": 4
+      },
+      "dns": {
+        "status": "ok",
+        "revision": 2
+      },
+      "ctrl": {
+        "status": "ok",
+        "revision": 4
+      },
+      "edge_prom": "nozdormu_edge_requests_total 0",
+      "dns_prom": "nozdormu_dns_queries_total 0",
+      "sites": [
+        {
+          "requests_total": 0,
+          "status_2xx": 0,
+          "status_3xx": 0,
+          "status_4xx": 0,
+          "status_5xx": 0
+        }
+      ],
+      "origin": 4
+    },
+    {
+      "ms": 500,
+      "generation": 1,
+      "edge": {
+        "status": "ok",
+        "connected": true,
+        "applied_rev": 4
+      },
+      "dns": {
+        "status": "ok",
+        "revision": 2
+      },
+      "ctrl": {
+        "status": "ok",
+        "revision": 4
+      },
+      "edge_prom": "nozdormu_edge_requests_total 50",
+      "dns_prom": "nozdormu_dns_queries_total 1",
+      "sites": [
+        {
+          "requests_total": 50,
+          "status_2xx": 50,
+          "status_3xx": 0,
+          "status_4xx": 0,
+          "status_5xx": 0
+        }
+      ],
+      "origin": 4
+    },
+    {
+      "ms": 1000,
+      "generation": 1,
+      "edge": {
+        "status": "ok",
+        "connected": true,
+        "applied_rev": 4
+      },
+      "dns": {
+        "status": "ok",
+        "revision": 2
+      },
+      "ctrl": {
+        "status": "ok",
+        "revision": 4
+      },
+      "edge_prom": "nozdormu_edge_requests_total 100",
+      "dns_prom": "nozdormu_dns_queries_total 2",
+      "sites": [
+        {
+          "requests_total": 100,
+          "status_2xx": 100,
+          "status_3xx": 0,
+          "status_4xx": 0,
+          "status_5xx": 0
+        }
+      ],
+      "origin": 4
+    }
+  ]
+}

@@ -29,6 +29,18 @@ const ALWAYS_BANNED_CRATES: &[&str] = &[
 struct CargoMetadata {
     packages: Vec<MetadataPackage>,
     workspace_members: Vec<String>,
+    resolve: Option<MetadataResolve>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MetadataResolve {
+    nodes: Vec<MetadataNode>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MetadataNode {
+    id: String,
+    dependencies: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -36,6 +48,7 @@ struct MetadataPackage {
     id: String,
     name: String,
     version: String,
+    source: Option<String>,
     edition: String,
     rust_version: Option<String>,
     license: Option<String>,
@@ -102,23 +115,11 @@ pub(crate) fn verify_workspace_and_deps() -> Result<(), TaskError> {
     let deny_cfg = load_deny_config(&workspace_root().join("deny.toml"))?;
     let root_forbids_unsafe = check_root_unsafe_forbid(&workspace_root().join("Cargo.toml"))?;
 
-    let metadata_json = Step::cargo([
-        "metadata",
-        "--format-version",
-        "1",
-        "--all-features",
-        "--filter-platform",
-        &host_triple,
-    ])
-    .output_stdout()?;
-
-    let metadata: CargoMetadata =
-        serde_json::from_str(&metadata_json).map_err(|source| TaskError::Json {
-            context: "cargo metadata",
-            source,
-        })?;
-
+    let metadata = load_target_metadata(&host_triple)?;
     let mut violations = Vec::new();
+    if !approved_allocator_graph(&metadata) {
+        violations.push("expected only crates.io mimalloc 0.1.52 -> libmimalloc-sys 0.1.49; review allocator source, versions and incoming edges".to_owned());
+    }
     if !root_forbids_unsafe {
         violations.push(
             "root Cargo.toml must set `[workspace.lints.rust] unsafe_code = \"forbid\"`".to_owned(),
@@ -165,6 +166,7 @@ pub(crate) fn verify_workspace_and_deps() -> Result<(), TaskError> {
     // (such as `rustls-webpki`'s `ring?/alloc`), whereas `cargo tree` follows active edges only.
     let tree_out = Step::cargo([
         "tree",
+        "--locked",
         "--all-features",
         "--target",
         &host_triple,
@@ -229,6 +231,24 @@ pub(crate) fn parse_cargo_tree_packages(tree_output: &str) -> BTreeSet<(String, 
         packages.insert((name.to_owned(), version.to_owned()));
     }
     packages
+}
+
+fn load_target_metadata(host_triple: &str) -> Result<CargoMetadata, TaskError> {
+    let metadata_json = Step::cargo([
+        "metadata",
+        "--locked",
+        "--format-version",
+        "1",
+        "--all-features",
+        "--filter-platform",
+        host_triple,
+    ])
+    .output_stdout()?;
+
+    serde_json::from_str(&metadata_json).map_err(|source| TaskError::Json {
+        context: "cargo metadata",
+        source,
+    })
 }
 
 fn detect_host_triple() -> Result<String, TaskError> {
@@ -338,6 +358,40 @@ fn check_workspace_member(
     Ok(())
 }
 
+const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
+
+fn approved_allocator_sys(pkg: &MetadataPackage) -> bool {
+    pkg.name == "libmimalloc-sys"
+        && pkg.version == "0.1.49"
+        && pkg.source.as_deref() == Some(CRATES_IO)
+}
+
+// Tree output loses source identity. Check every matching package and every incoming
+// sys edge by Cargo package ID, including renamed dependencies and dev edges.
+fn approved_allocator_graph(metadata: &CargoMetadata) -> bool {
+    let mut wrappers = metadata.packages.iter().filter(|p| p.name == "mimalloc");
+    let mut bindings = metadata
+        .packages
+        .iter()
+        .filter(|p| p.name == "libmimalloc-sys");
+    let (Some(wrapper), Some(sys), Some(graph)) =
+        (wrappers.next(), bindings.next(), &metadata.resolve)
+    else {
+        return false;
+    };
+    wrapper.version == "0.1.52"
+        && wrapper.source.as_deref() == Some(CRATES_IO)
+        && approved_allocator_sys(sys)
+        && wrappers.next().is_none()
+        && bindings.next().is_none()
+        && graph
+            .nodes
+            .iter()
+            .filter(|n| n.dependencies.contains(&sys.id))
+            .map(|n| &n.id)
+            .eq([&wrapper.id])
+}
+
 fn check_active_package(
     pkg: &MetadataPackage,
     is_workspace_member: bool,
@@ -353,6 +407,7 @@ fn check_active_package(
     }
     if (pkg.name.ends_with("-sys") || pkg.name.ends_with("_sys"))
         && !ALLOWED_SYS_CRATES.contains(&pkg.name.as_str())
+        && !approved_allocator_sys(pkg)
     {
         violations.push(format!(
             "disallowed native `-sys` crate `{}` v{} found in active dependency graph",
@@ -502,6 +557,85 @@ mod tests {
         MetadataPackage, check_active_package, is_spdx_allowed, parse_cargo_tree_packages,
     };
 
+    #[test]
+    fn allocator_requires_exact_registry_pair_and_sole_parent() {
+        use super::{
+            CRATES_IO, CargoMetadata, MetadataNode, MetadataPackage, MetadataResolve,
+            approved_allocator_graph,
+        };
+        let package = |name: &str, version: &str| MetadataPackage {
+            id: format!("{name}@{version}"),
+            name: name.to_owned(),
+            version: version.to_owned(),
+            source: Some(CRATES_IO.to_owned()),
+            edition: "2024".to_owned(),
+            rust_version: None,
+            license: Some("MIT".to_owned()),
+            publish: None,
+            manifest_path: "Cargo.toml".into(),
+        };
+        let wrapper = package("mimalloc", "0.1.52");
+        let sys = package("libmimalloc-sys", "0.1.49");
+        let parent = || MetadataNode {
+            id: "mimalloc@0.1.52".to_owned(),
+            dependencies: vec!["libmimalloc-sys@0.1.49".to_owned()],
+        };
+        let mut metadata = CargoMetadata {
+            packages: vec![wrapper, sys],
+            workspace_members: vec![],
+            resolve: Some(MetadataResolve {
+                nodes: vec![parent()],
+            }),
+        };
+        assert!(approved_allocator_graph(&metadata));
+        for i in 0..2 {
+            let original =
+                std::mem::replace(&mut metadata.packages[i].version, "0.1.53".to_owned());
+            assert!(!approved_allocator_graph(&metadata));
+            metadata.packages[i].version = original;
+            for source in [
+                None,
+                Some("git+https://example.invalid".to_owned()),
+                Some("registry+https://example.invalid/index".to_owned()),
+            ] {
+                metadata.packages[i].source = source;
+                assert!(!approved_allocator_graph(&metadata));
+            }
+            metadata.packages[i].source = Some(CRATES_IO.to_owned());
+        }
+        metadata.resolve = Some(MetadataResolve {
+            nodes: vec![
+                parent(),
+                MetadataNode {
+                    id: "direct".to_owned(),
+                    ..parent()
+                },
+            ],
+        });
+        assert!(!approved_allocator_graph(&metadata));
+        metadata.resolve = Some(MetadataResolve { nodes: vec![] });
+        assert!(!approved_allocator_graph(&metadata));
+        metadata.resolve = Some(MetadataResolve {
+            nodes: vec![parent()],
+        });
+        for (name, version) in [("mimalloc", "0.1.52"), ("libmimalloc-sys", "0.1.49")] {
+            metadata.packages.push(package(name, version));
+            assert!(!approved_allocator_graph(&metadata));
+            metadata.packages.pop();
+        }
+        for name in ["other-sys", "other_sys", "libmimalloc-sys"] {
+            let mut violations = Vec::new();
+            super::check_active_package(
+                &package(name, "0.1.50"),
+                false,
+                &HashSet::new(),
+                &allowed(),
+                &mut violations,
+            );
+            assert_eq!(violations.len(), 1);
+        }
+    }
+
     fn allowed() -> HashSet<String> {
         [
             "MIT",
@@ -550,6 +684,7 @@ mod tests {
             id: format!("{name}@1.0.0"),
             name: name.to_owned(),
             version: "1.0.0".to_owned(),
+            source: None,
             edition: "2024".to_owned(),
             rust_version: Some("1.99.0".to_owned()),
             license: Some("MIT".to_owned()),

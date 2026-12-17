@@ -107,7 +107,7 @@ struct NodeSession {
     tx: mpsc::Sender<CtrlToEdgeFrame>,
     last_seen_ms: u64,
     applied_rev: Revision,
-    initial_sync_rev: Revision,
+    queued_rev: Revision,
     uptime_secs: u64,
     active_conns: u64,
     capabilities: Vec<String>,
@@ -119,7 +119,7 @@ struct DnsNodeSession {
     tx: mpsc::Sender<CtrlToDnsFrame>,
     last_seen_ms: u64,
     applied_rev: Revision,
-    initial_sync_rev: Revision,
+    queued_rev: Revision,
     uptime_secs: u64,
     queries_total: u64,
     capabilities: Vec<String>,
@@ -541,8 +541,10 @@ impl WatchHub {
     ///
     /// Returns [`HubError::Store`] if loading the initial DNS snapshot fails.
     pub async fn attach_dns_sync_sink(&self, sink: Arc<dyn DnsSyncSink>) -> Result<(), HubError> {
+        let mut baseline = self.last_pushed_dns_rev.lock().await;
         let mut snapshot = self.store.build_dns_snapshot(&self.cipher).await?;
         snapshot.health = Some(self.build_gslb_health_snapshot().await?);
+        baseline.get_or_insert(snapshot.revision);
         sink.apply_snapshot(snapshot);
         let mut sinks = self.dns_sinks.write().await;
         sinks.push(sink);
@@ -930,8 +932,9 @@ impl WatchHub {
         let _ = self.dns_frame_tx.send(frame.clone());
         let targets = self.snapshot_dns_session_senders().await;
         for (node_id, tx) in targets {
-            if tx.send(frame.clone()).await.is_err() {
-                debug!(%node_id, "skipping GSLB health push to closing DNS stream");
+            // Health is refreshed on each watcher tick; a full queue must not stall config.
+            if tx.try_send(frame.clone()).is_err() {
+                debug!(%node_id, "skipping GSLB health push to busy or closing DNS stream");
             }
         }
         Ok(snapshot)
@@ -946,101 +949,84 @@ impl WatchHub {
     pub async fn push_pending_dns_revisions(&self) -> Result<(), HubError> {
         let mut last_guard = self.last_pushed_dns_rev.lock().await;
         let current = self.store.current_dns_revision().await?;
-        let Some(since) = *last_guard else {
+        let Some(published) = *last_guard else {
             *last_guard = Some(current);
             return Ok(());
         };
 
+        // Re-read missed events from the store, even on a quiet poll. A full queue keeps
+        // its own cursor; it must neither block peers nor advance past an unsent frame.
+        let since = self
+            .dns_sessions
+            .read()
+            .await
+            .values()
+            .filter(|session| session.tx.capacity() > 0)
+            .fold(published, |rev, session| rev.min(session.queued_rev));
         if current <= since {
             return Ok(());
         }
 
-        let frame = match self
+        let (to_rev, frame) = match self
             .store
             .list_dns_events_since(since, &self.cipher)
             .await?
         {
             DnsDeltaResult::Deltas(events) => {
-                if events.is_empty() {
-                    *last_guard = Some(current);
+                let Some(to_rev) = events.last().map(|ev| ev.revision) else {
                     return Ok(());
-                }
-                let to_rev = events.last().map_or(current, |ev| ev.revision);
-                *last_guard = Some(to_rev);
-                CtrlToDnsFrame::DeltaBatch {
-                    from_rev: since,
+                };
+                (
                     to_rev,
-                    events,
-                }
+                    CtrlToDnsFrame::DeltaBatch {
+                        from_rev: since,
+                        to_rev,
+                        events,
+                    },
+                )
             }
             DnsDeltaResult::SnapshotRequired => {
                 let mut snapshot = self.store.build_dns_snapshot(&self.cipher).await?;
                 snapshot.health = self.build_gslb_health_snapshot().await.ok();
-                *last_guard = Some(snapshot.revision);
-                CtrlToDnsFrame::FullSnapshot(snapshot)
+                (snapshot.revision, CtrlToDnsFrame::FullSnapshot(snapshot))
             }
         };
-        drop(last_guard);
-
-        let _ = self.dns_frame_tx.send(frame.clone());
+        let after = |cursor: Revision| match &frame {
+            CtrlToDnsFrame::DeltaBatch { events, .. } => CtrlToDnsFrame::DeltaBatch {
+                from_rev: cursor,
+                to_rev,
+                events: events[events.partition_point(|ev| ev.revision <= cursor)..].to_vec(),
+            },
+            _ => frame.clone(),
+        };
         let sinks = self.snapshot_dns_sinks().await;
-        for sink in &sinks {
-            match &frame {
-                CtrlToDnsFrame::FullSnapshot(snap) => sink.apply_snapshot(snap.clone()),
-                CtrlToDnsFrame::DeltaBatch {
-                    from_rev,
-                    to_rev,
-                    events,
-                } => sink.apply_delta_batch(*from_rev, *to_rev, events.clone()),
-                _ => {}
+        let mut sessions = self.dns_sessions.write().await;
+        for session in sessions.values_mut() {
+            // A queue that became writable during the read may need an earlier base.
+            if (since..to_rev).contains(&session.queued_rev)
+                && let Ok(permit) = session.tx.try_reserve()
+            {
+                permit.send(after(session.queued_rev));
+                session.queued_rev = to_rev;
             }
         }
-
-        let targets: Vec<(NodeId, Revision, mpsc::Sender<CtrlToDnsFrame>)> = {
-            let guard = self.dns_sessions.read().await;
-            guard
-                .iter()
-                .map(|(id, sess)| (id.clone(), sess.initial_sync_rev, sess.tx.clone()))
-                .collect()
-        };
-
-        for (node_id, initial_sync_rev, tx) in targets {
-            let session_frame = match &frame {
-                CtrlToDnsFrame::DeltaBatch {
-                    from_rev,
-                    to_rev,
-                    events,
-                } => {
-                    if *to_rev <= initial_sync_rev {
-                        continue;
-                    }
-                    if *from_rev < initial_sync_rev {
-                        let filtered: Vec<_> = events
-                            .iter()
-                            .filter(|ev| ev.revision > initial_sync_rev)
-                            .cloned()
-                            .collect();
-                        if filtered.is_empty() {
-                            continue;
-                        }
-                        CtrlToDnsFrame::DeltaBatch {
-                            from_rev: initial_sync_rev,
-                            to_rev: *to_rev,
-                            events: filtered,
-                        }
-                    } else {
-                        frame.clone()
-                    }
+        drop(sessions);
+        if to_rev > published {
+            let fresh = after(published);
+            let _ = self.dns_frame_tx.send(fresh.clone());
+            for sink in sinks {
+                match &fresh {
+                    CtrlToDnsFrame::FullSnapshot(snap) => sink.apply_snapshot(snap.clone()),
+                    CtrlToDnsFrame::DeltaBatch {
+                        from_rev,
+                        to_rev,
+                        events,
+                    } => sink.apply_delta_batch(*from_rev, *to_rev, events.clone()),
+                    _ => {}
                 }
-                CtrlToDnsFrame::FullSnapshot(snap) if snap.revision <= initial_sync_rev => {
-                    continue;
-                }
-                _ => frame.clone(),
-            };
-            if tx.send(session_frame).await.is_err() {
-                debug!(%node_id, "skipping DNS revision push to closing DNS stream");
             }
         }
+        *last_guard = Some(published.max(to_rev));
         Ok(())
     }
 
@@ -1233,7 +1219,6 @@ impl WatchHub {
                 capabilities: capabilities.clone(),
             },
         };
-        self.store.upsert_node_status(status).await?;
 
         let health_snap = self.build_gslb_health_snapshot().await.ok();
 
@@ -1270,6 +1255,13 @@ impl WatchHub {
             }
         };
 
+        if sync_rev < last_seen_rev {
+            return Err(HubError::RevisionAhead {
+                last_seen_rev,
+                current: sync_rev,
+            });
+        }
+        self.store.upsert_node_status(status).await?;
         if rev_guard.is_none() {
             *rev_guard = Some(sync_rev);
         }
@@ -1292,7 +1284,7 @@ impl WatchHub {
                     tx,
                     last_seen_ms: now_ms,
                     applied_rev: last_seen_rev,
-                    initial_sync_rev: sync_rev,
+                    queued_rev: sync_rev,
                     uptime_secs: 0,
                     queries_total: 0,
                     capabilities,
@@ -1591,82 +1583,62 @@ impl WatchHub {
     pub async fn push_pending_revisions(&self) -> Result<(), HubError> {
         let mut last_guard = self.last_pushed_rev.lock().await;
         let current = self.store.current_revision().await?;
-        let Some(since) = *last_guard else {
+        let Some(published) = *last_guard else {
             *last_guard = Some(current);
             return Ok(());
         };
 
+        // Re-read missed events from the store, even on a quiet poll. A full queue keeps
+        // its own cursor; it must neither block peers nor advance past an unsent frame.
+        let since = self
+            .sessions
+            .read()
+            .await
+            .values()
+            .filter(|session| session.tx.capacity() > 0)
+            .fold(published, |rev, session| rev.min(session.queued_rev));
         if current <= since {
             return Ok(());
         }
 
-        let frame = match self.store.list_events_since(since, &self.cipher).await? {
+        let (to_rev, frame) = match self.store.list_events_since(since, &self.cipher).await? {
             DeltaResult::Deltas(events) => {
-                if events.is_empty() {
-                    *last_guard = Some(current);
+                let Some(to_rev) = events.last().map(|ev| ev.revision) else {
                     return Ok(());
-                }
-                let to_rev = events.last().map_or(current, |ev| ev.revision);
-                *last_guard = Some(to_rev);
-                CtrlToEdgeFrame::DeltaBatch {
-                    from_rev: since,
+                };
+                (
                     to_rev,
-                    events,
-                }
+                    CtrlToEdgeFrame::DeltaBatch {
+                        from_rev: since,
+                        to_rev,
+                        events,
+                    },
+                )
             }
             DeltaResult::SnapshotRequired => {
                 let snapshot = self.store.build_edge_snapshot(&self.cipher).await?;
-                *last_guard = Some(snapshot.revision);
-                CtrlToEdgeFrame::FullSnapshot(snapshot)
+                (snapshot.revision, CtrlToEdgeFrame::FullSnapshot(snapshot))
             }
         };
-        drop(last_guard);
-
-        let targets: Vec<(NodeId, Revision, mpsc::Sender<CtrlToEdgeFrame>)> = {
-            let guard = self.sessions.read().await;
-            guard
-                .iter()
-                .map(|(id, sess)| (id.clone(), sess.initial_sync_rev, sess.tx.clone()))
-                .collect()
+        let after = |cursor: Revision| match &frame {
+            CtrlToEdgeFrame::DeltaBatch { events, .. } => CtrlToEdgeFrame::DeltaBatch {
+                from_rev: cursor,
+                to_rev,
+                events: events[events.partition_point(|ev| ev.revision <= cursor)..].to_vec(),
+            },
+            _ => frame.clone(),
         };
-
-        for (node_id, initial_sync_rev, tx) in targets {
-            let session_frame = match &frame {
-                CtrlToEdgeFrame::DeltaBatch {
-                    from_rev,
-                    to_rev,
-                    events,
-                } => {
-                    if *to_rev <= initial_sync_rev {
-                        continue;
-                    }
-                    if *from_rev < initial_sync_rev {
-                        let filtered: Vec<_> = events
-                            .iter()
-                            .filter(|ev| ev.revision > initial_sync_rev)
-                            .cloned()
-                            .collect();
-                        if filtered.is_empty() {
-                            continue;
-                        }
-                        CtrlToEdgeFrame::DeltaBatch {
-                            from_rev: initial_sync_rev,
-                            to_rev: *to_rev,
-                            events: filtered,
-                        }
-                    } else {
-                        frame.clone()
-                    }
-                }
-                CtrlToEdgeFrame::FullSnapshot(snap) if snap.revision <= initial_sync_rev => {
-                    continue;
-                }
-                _ => frame.clone(),
-            };
-            if tx.send(session_frame).await.is_err() {
-                debug!(%node_id, "skipping revision push to closing edge stream");
+        let mut sessions = self.sessions.write().await;
+        for session in sessions.values_mut() {
+            // A queue that became writable during the read may need an earlier base.
+            if (since..to_rev).contains(&session.queued_rev)
+                && let Ok(permit) = session.tx.try_reserve()
+            {
+                permit.send(after(session.queued_rev));
+                session.queued_rev = to_rev;
             }
         }
+        *last_guard = Some(published.max(to_rev));
         Ok(())
     }
 
@@ -1786,7 +1758,6 @@ impl WatchHub {
                 capabilities: capabilities.clone(),
             },
         };
-        self.store.upsert_node_status(status).await?;
 
         // Serialize initial sync computation and FIFO queueing with `push_pending_revisions()`
         // and register the session only after `initial_frame` is queued on `tx`.
@@ -1820,6 +1791,13 @@ impl WatchHub {
             }
         };
 
+        if sync_rev < last_seen_rev {
+            return Err(HubError::RevisionAhead {
+                last_seen_rev,
+                current: sync_rev,
+            });
+        }
+        self.store.upsert_node_status(status).await?;
         if rev_guard.is_none() {
             *rev_guard = Some(sync_rev);
         }
@@ -1837,7 +1815,7 @@ impl WatchHub {
                     tx,
                     last_seen_ms: now_ms,
                     applied_rev: last_seen_rev,
-                    initial_sync_rev: sync_rev,
+                    queued_rev: sync_rev,
                     uptime_secs: 0,
                     active_conns: 0,
                     capabilities,

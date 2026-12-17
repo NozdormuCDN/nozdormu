@@ -2010,3 +2010,113 @@ impl CtrlStore for RedbCtrlStore {
         })
     }
 }
+
+#[cfg(test)]
+mod revision_write_tests {
+    use std::io;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use redb::{StorageBackend, backends::FileBackend};
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct FailWrites {
+        inner: FileBackend,
+        armed: Arc<AtomicBool>,
+    }
+
+    impl StorageBackend for FailWrites {
+        fn len(&self) -> io::Result<u64> {
+            self.inner.len()
+        }
+
+        fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+            self.inner.read(offset, out)
+        }
+
+        fn set_len(&self, len: u64) -> io::Result<()> {
+            self.inner.set_len(len)
+        }
+
+        fn sync_data(&self) -> io::Result<()> {
+            self.inner.sync_data()
+        }
+
+        fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+            if self.armed.load(Ordering::Relaxed) {
+                return Err(io::Error::other("injected revision write failure"));
+            }
+            self.inner.write(offset, data)
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_revision_write_neither_notifies_nor_survives_reopen()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for dns in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("failed-write.redb");
+            drop(RedbCtrlStore::open(&path).await?);
+            let armed = Arc::new(AtomicBool::new(false));
+            let backend = FailWrites {
+                inner: FileBackend::new(
+                    std::fs::File::options()
+                        .read(true)
+                        .write(true)
+                        .open(&path)?,
+                )?,
+                armed: Arc::clone(&armed),
+            };
+            let (rev_tx, mut edge_rx) = broadcast::channel(1);
+            let (dns_rev_tx, mut dns_rx) = broadcast::channel(1);
+            let store = RedbCtrlStore {
+                db: Arc::new(Database::builder().create_with_backend(backend)?),
+                rev_tx,
+                dns_rev_tx,
+            };
+            armed.store(true, Ordering::Relaxed);
+            let result = if dns {
+                store
+                    .upsert_geo_override(GeoOverrideRule {
+                        id: "fixture".into(),
+                        cidr: "192.0.2.0/24".into(),
+                        country: Some("US".into()),
+                        region: None,
+                        asn: None,
+                        isp_tag: None,
+                        lat_e7: None,
+                        lon_e7: None,
+                    })
+                    .await
+            } else {
+                store
+                    .record_prefetch(PrefetchRequest {
+                        id: 1,
+                        site_id: SiteId::new("fixture"),
+                        urls: vec!["https://example.test/".into()],
+                    })
+                    .await
+            };
+            assert!(
+                matches!(&result, Err(StoreError::Redb(message)) if message.contains("injected revision write failure")),
+                "{result:?}"
+            );
+            assert_eq!(
+                edge_rx.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            );
+            assert_eq!(
+                dns_rx.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            );
+            drop(store);
+            let reopened = RedbCtrlStore::open(&path).await?;
+            assert_eq!(reopened.current_revision().await?, Revision::ZERO);
+            assert_eq!(reopened.current_dns_revision().await?, Revision::ZERO);
+            assert_eq!(reopened.list_prefetches(None, 1).await?, []);
+            assert_eq!(reopened.list_geo_overrides().await?, []);
+        }
+        Ok(())
+    }
+}

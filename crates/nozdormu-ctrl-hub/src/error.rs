@@ -2,7 +2,7 @@
 
 use nozdormu_ctrl_pki::PkiError;
 use nozdormu_ctrl_store::StoreError;
-use nozdormu_proto::{NodeId, ProtoError};
+use nozdormu_proto::{NodeId, ProtoError, Revision};
 use thiserror::Error;
 
 /// Errors raised by [`WatchHub`](crate::WatchHub) and [`HubServer`](crate::HubServer).
@@ -64,6 +64,15 @@ pub enum HubError {
     /// Target edge node is not enrolled or not valid.
     #[error("invalid or unknown edge node `{0}`")]
     InvalidNode(NodeId),
+
+    /// Sending the initial snapshot would roll back the node's persisted configuration.
+    #[error("node revision {last_seen_rev} is ahead of the control plane ({current})")]
+    RevisionAhead {
+        /// Persisted revision in Hello.
+        last_seen_rev: Revision,
+        /// Current snapshot revision in the same domain.
+        current: Revision,
+    },
 
     /// Internal synchronization channel closed unexpectedly.
     #[error("internal WatchHub channel closed")]

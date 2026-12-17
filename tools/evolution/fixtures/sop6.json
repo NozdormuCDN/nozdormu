@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "sop": 6,
+  "config_sha256": "06e9d52c1720fca412803e3b07c4b228ff113e303f4c7ab94665319d832bbfb7",
+  "tool_version": "1",
+  "runs": [
+    {
+      "key": "direct",
+      "warmup_ms": 1000,
+      "window_ms": 10000,
+      "requests": 64,
+      "responses": 64,
+      "errors": 0,
+      "timeouts": 0,
+      "p99_us": 1200,
+      "metrics": {
+        "stub_ms": 50,
+        "jitter_ms": 10,
+        "concurrency": 64,
+        "cold_keys": 1,
+        "correct": 64,
+        "origin_delta": 64
+      }
+    },
+    {
+      "key": "shield",
+      "warmup_ms": 1000,
+      "window_ms": 10000,
+      "requests": 64,
+      "responses": 64,
+      "errors": 0,
+      "timeouts": 0,
+      "p99_us": 1200,
+      "metrics": {
+        "stub_ms": 50,
+        "jitter_ms": 10,
+        "concurrency": 64,
+        "cold_keys": 1,
+        "correct": 64,
+        "origin_delta": 1
+      }
+    }
+  ]
+}

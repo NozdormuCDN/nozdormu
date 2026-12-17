@@ -1,0 +1,120 @@
+{
+  "version": 1,
+  "sop": 9,
+  "config_sha256": "2e6d31a5983a91251bfae5aefa1c0a19d8ba3cf601d0e8a706b4cfa9661a6b8a",
+  "tool_version": "1",
+  "runs": [
+    {
+      "key": "udp-static",
+      "warmup_ms": 1000,
+      "window_ms": 10000,
+      "requests": 1000,
+      "responses": 1000,
+      "errors": 0,
+      "timeouts": 0,
+      "p99_us": 1200,
+      "metrics": {
+        "rate_limited": 0,
+        "wrong_answers": 0,
+        "invalid_signatures": 0,
+        "policy": "default"
+      }
+    },
+    {
+      "key": "udp-gslb",
+      "warmup_ms": 1000,
+      "window_ms": 10000,
+      "requests": 1000,
+      "responses": 1000,
+      "errors": 0,
+      "timeouts": 0,
+      "p99_us": 1200,
+      "metrics": {
+        "rate_limited": 0,
+        "wrong_answers": 0,
+        "invalid_signatures": 0,
+        "policy": "default"
+      }
+    },
+    {
+      "key": "udp-dnssec-cold",
+      "warmup_ms": 1000,
+      "window_ms": 10000,
+      "requests": 1000,
+      "responses": 1000,
+      "errors": 0,
+      "timeouts": 0,
+      "p99_us": 1200,
+      "metrics": {
+        "rate_limited": 0,
+        "wrong_answers": 0,
+        "invalid_signatures": 0,
+        "policy": "default"
+      }
+    },
+    {
+      "key": "udp-dnssec-hot",
+      "warmup_ms": 1000,
+      "window_ms": 10000,
+      "requests": 1000,
+      "responses": 1000,
+      "errors": 0,
+      "timeouts": 0,
+      "p99_us": 1200,
+      "metrics": {
+        "rate_limited": 0,
+        "wrong_answers": 0,
+        "invalid_signatures": 0,
+        "policy": "default"
+      }
+    },
+    {
+      "key": "tcp",
+      "warmup_ms": 1000,
+      "window_ms": 10000,
+      "requests": 1000,
+      "responses": 1000,
+      "errors": 0,
+      "timeouts": 0,
+      "p99_us": 1200,
+      "metrics": {
+        "rate_limited": 0,
+        "wrong_answers": 0,
+        "invalid_signatures": 0,
+        "policy": "default"
+      }
+    },
+    {
+      "key": "dot",
+      "warmup_ms": 1000,
+      "window_ms": 10000,
+      "requests": 1000,
+      "responses": 1000,
+      "errors": 0,
+      "timeouts": 0,
+      "p99_us": 1200,
+      "metrics": {
+        "rate_limited": 0,
+        "wrong_answers": 0,
+        "invalid_signatures": 0,
+        "policy": "default"
+      }
+    },
+    {
+      "key": "doh",
+      "warmup_ms": 1000,
+      "window_ms": 10000,
+      "requests": 1000,
+      "responses": 1000,
+      "errors": 0,
+      "timeouts": 0,
+      "p99_us": 1200,
+      "metrics": {
+        "rate_limited": 0,
+        "wrong_answers": 0,
+        "invalid_signatures": 0,
+        "policy": "default"
+      }
+    }
+  ]
+}

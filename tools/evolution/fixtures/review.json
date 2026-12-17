@@ -1,0 +1,321 @@
+{
+  "version": 1,
+  "mode": "offline_review",
+  "A": {
+    "repositories": {
+      "nozdormu-ctrl": {
+        "head": "54d095164ab27c315e5e37c6791cd3db1c8535d9",
+        "cargo_toml_sha256": "b849982d847b3d7c872dc6e34bb8d79aa803d85e5cadcdc8b083120581dac882",
+        "cargo_lock_sha256": "a3d6281a88803c76c2eee3670eaa664d715d4b6b8aa9a719e08e9b497f4ff193",
+        "clean": true
+      },
+      "nozdormu-edge": {
+        "head": "ee350a8ac44c08dfbd59d7eaaf39417f0d44b075",
+        "cargo_toml_sha256": "d91178e6dfda995310d9c1b35ac8d2c4e077865cd2d21d5e6e77bd9569dd135a",
+        "cargo_lock_sha256": "3b16c7908932fe09ce3a497e2a59ee6ea5597275fc3c195b16c06ef5b7269ef7",
+        "clean": true
+      },
+      "nozdormu-dns": {
+        "head": "f69e32f29927a8c13b403752650513fd30a45d5e",
+        "cargo_toml_sha256": "5e31ab254f6a6779b75a2299c30f37d263109179b8f04f4fb61c578fb5e16038",
+        "cargo_lock_sha256": "a923e1af604f2480998a8c8aaeae7eaeaa9d4c4b2e35cd54a4a742b6c72c2179",
+        "clean": true
+      },
+      "zephrys": {
+        "head": "371155de01b9921e46726bbf07c79b6331a0f722",
+        "cargo_toml_sha256": "b47d7b4ebd70e2c0cc174b5a8d16742e67760f3cb749496f1ff4f77773a619fd",
+        "cargo_lock_sha256": "9756919e62678869f50fcb49782f929991e585c44ca6657965d1761a9e0a899a",
+        "clean": true
+      },
+      "dredge": {
+        "head": "ce8506c24c35dd92d71d6749aea84466fd19dd44",
+        "cargo_toml_sha256": "68ce4ac0d50e82d6b1201105e75b491db6882710abffd58c1341602ebefb0f79",
+        "cargo_lock_sha256": "594f25c99cf4ba4ed9c13a137673c44bf58c21115a7678ac60f1f0d220bdafaa",
+        "clean": true
+      },
+      "lers": {
+        "head": "1fd4e5dbb8b85ca5e098b42fe64c3d0f48d05e9b",
+        "cargo_toml_sha256": "eb99a7b57b75afa62d99db8c1b1e7ab15f8a1606b89d487f493b2cf78917afe8",
+        "cargo_lock_sha256": "7b7bc747bb08bb44c986285473bd01e0e722e68e4d0bf861385258576dd82439",
+        "clean": true
+      }
+    },
+    "target": "x86_64-unknown-linux-gnu",
+    "toolchain": "1.99.0",
+    "features_sha256": "4474eeb320bc7caa85762de956697efaa734b77f1fae65831f2847a09ac2da42",
+    "defaults_sha256": "53e65a93a38462412afe5eae09964ee8301ff539b45e97323b70b0b445396264",
+    "artifacts": {
+      "nozdormu-ctrl": "de56c443ef1c1fc6f237c680295a5515c4c7ed35cbb90b829e4624c10e0cd8dc",
+      "nozdormu-edge": "ff5abe5ae0f38f3a5463d6482536fd06a43909aee4146693287a867b3802a9b5",
+      "nozdormu-dns": "9ce519fdd87d781e2c8731e89c8e279509b2ba9dfef0a26f5c562df73f87208a"
+    }
+  },
+  "B": {
+    "repositories": {
+      "nozdormu-ctrl": {
+        "head": "54d095164ab27c315e5e37c6791cd3db1c8535d9",
+        "cargo_toml_sha256": "b849982d847b3d7c872dc6e34bb8d79aa803d85e5cadcdc8b083120581dac882",
+        "cargo_lock_sha256": "a3d6281a88803c76c2eee3670eaa664d715d4b6b8aa9a719e08e9b497f4ff193",
+        "clean": true
+      },
+      "nozdormu-edge": {
+        "head": "98475a425124942d23f0a022f7aebd295b62a524",
+        "cargo_toml_sha256": "d91178e6dfda995310d9c1b35ac8d2c4e077865cd2d21d5e6e77bd9569dd135a",
+        "cargo_lock_sha256": "3b16c7908932fe09ce3a497e2a59ee6ea5597275fc3c195b16c06ef5b7269ef7",
+        "clean": true
+      },
+      "nozdormu-dns": {
+        "head": "f69e32f29927a8c13b403752650513fd30a45d5e",
+        "cargo_toml_sha256": "5e31ab254f6a6779b75a2299c30f37d263109179b8f04f4fb61c578fb5e16038",
+        "cargo_lock_sha256": "a923e1af604f2480998a8c8aaeae7eaeaa9d4c4b2e35cd54a4a742b6c72c2179",
+        "clean": true
+      },
+      "zephrys": {
+        "head": "371155de01b9921e46726bbf07c79b6331a0f722",
+        "cargo_toml_sha256": "b47d7b4ebd70e2c0cc174b5a8d16742e67760f3cb749496f1ff4f77773a619fd",
+        "cargo_lock_sha256": "9756919e62678869f50fcb49782f929991e585c44ca6657965d1761a9e0a899a",
+        "clean": true
+      },
+      "dredge": {
+        "head": "ce8506c24c35dd92d71d6749aea84466fd19dd44",
+        "cargo_toml_sha256": "68ce4ac0d50e82d6b1201105e75b491db6882710abffd58c1341602ebefb0f79",
+        "cargo_lock_sha256": "594f25c99cf4ba4ed9c13a137673c44bf58c21115a7678ac60f1f0d220bdafaa",
+        "clean": true
+      },
+      "lers": {
+        "head": "1fd4e5dbb8b85ca5e098b42fe64c3d0f48d05e9b",
+        "cargo_toml_sha256": "eb99a7b57b75afa62d99db8c1b1e7ab15f8a1606b89d487f493b2cf78917afe8",
+        "cargo_lock_sha256": "7b7bc747bb08bb44c986285473bd01e0e722e68e4d0bf861385258576dd82439",
+        "clean": true
+      }
+    },
+    "target": "x86_64-unknown-linux-gnu",
+    "toolchain": "1.99.0",
+    "features_sha256": "4474eeb320bc7caa85762de956697efaa734b77f1fae65831f2847a09ac2da42",
+    "defaults_sha256": "53e65a93a38462412afe5eae09964ee8301ff539b45e97323b70b0b445396264",
+    "artifacts": {
+      "nozdormu-ctrl": "a318a1ecf86cc59306986975becdc375ddbeec273d4ec331f62fdceb2b811177",
+      "nozdormu-edge": "c98d9b14dbc5ca43e6d9f51690745b5df938aa3dc97c3189e4c77048742f6b69",
+      "nozdormu-dns": "7a950189b59f75bd412c0f3a3e5988a53110f295fd26c435eefd660f1e64d22e"
+    }
+  },
+  "changes_sha256": "87ebf2e944ee267daa6d72290549a99290da4f0514b34b3fe02fbe5d49a62eac",
+  "h3": "fallback",
+  "compatibility": {
+    "old_reads_new": {
+      "protocol": false,
+      "storage": false,
+      "snapshot": false
+    },
+    "new_reads_old": {
+      "protocol": false,
+      "storage": false,
+      "snapshot": false
+    },
+    "mixed": {
+      "protocol": false,
+      "storage": false,
+      "snapshot": false
+    }
+  },
+  "gates": {
+    "xtask_ci:nozdormu-ctrl": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "xtask_ci:nozdormu-edge": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "xtask_ci:nozdormu-dns": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "features:nozdormu-ctrl": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "features:nozdormu-edge": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "features:nozdormu-dns": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "workspace:nozdormu-ctrl": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "workspace:nozdormu-edge": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "workspace:nozdormu-dns": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "workspace:zephrys": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "workspace:dredge": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "workspace:lers": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "redb": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "pg": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "ftw": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "soak": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "device": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "business": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "old_reads_new": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "new_reads_old": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "mixed": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "isolated_A_B_A": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "edge_recheck": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "sop1": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "sop2": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "sop3": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "sop4": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "sop5": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "sop6": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "sop7": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "sop8": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    },
+    "sop9": {
+      "status": "blocked",
+      "skipped": null,
+      "pair_sha256": null,
+      "evidence_sha256": null
+    }
+  },
+  "rollback": {
+    "reversible": false,
+    "readable_preimage": false,
+    "procedure_sha256": null,
+    "restore_A_sha256": null
+  }
+}
