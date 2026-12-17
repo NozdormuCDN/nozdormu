@@ -24,9 +24,11 @@ use nozdormu_edge_waf::{ChannelWafAuditSink, WafAuditSink, WafProfilePool, noop_
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::config::{EdgeConfig, EdgeMode};
+use crate::config::{EdgeConfig, EdgeMode, EdgeRole};
 use crate::error::EdgeError;
+use crate::front::{FrontHandle, FrontRuntime};
 use crate::socket::{bind_tcp_listener, bind_udp_socket};
+use crate::worker::{WorkerHandle, WorkerRuntime};
 
 /// Running edge server handle exposing bound addresses, subsystem accessors, and graceful drain.
 pub struct EdgeServerHandle {
@@ -34,17 +36,19 @@ pub struct EdgeServerHandle {
     https_addrs: Vec<SocketAddr>,
     h3_addrs: Vec<SocketAddr>,
     admin_addr: Option<SocketAddr>,
-    pipeline: Arc<ProxyPipeline>,
-    cache: Arc<CacheEngine>,
-    waf_pool: Arc<WafProfilePool>,
-    tls_state: Arc<TlsIngressState>,
-    upstreams: Arc<UpstreamPoolManager>,
+    pipeline: Option<Arc<ProxyPipeline>>,
+    cache: Option<Arc<CacheEngine>>,
+    waf_pool: Option<Arc<WafProfilePool>>,
+    tls_state: Option<Arc<TlsIngressState>>,
+    upstreams: Option<Arc<UpstreamPoolManager>>,
     metrics: Arc<MetricsRegistry>,
     agent: Option<EdgeAgentHandle>,
     admin: Option<AdminServerHandle>,
     access_log: Option<AccessLogHandle>,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
+    front: Option<FrontHandle>,
+    worker: Option<WorkerHandle>,
 }
 
 impl std::fmt::Debug for EdgeServerHandle {
@@ -83,34 +87,69 @@ impl EdgeServerHandle {
         self.admin_addr
     }
 
-    /// Returns the active [`ProxyPipeline`].
+    /// Returns the active [`ProxyPipeline`] (native or worker role).
+    ///
+    /// # Panics
+    ///
+    /// Panics only if called on a `--role front` handle that delegates traffic to workers.
     #[must_use]
+    #[allow(clippy::expect_used)]
     pub fn pipeline(&self) -> &Arc<ProxyPipeline> {
-        &self.pipeline
+        self.pipeline
+            .as_ref()
+            .expect("front role handle has no local ProxyPipeline")
     }
 
-    /// Returns the active multi-tier [`CacheEngine`].
+    /// Returns the active multi-tier [`CacheEngine`] (native or worker role).
+    ///
+    /// # Panics
+    ///
+    /// Panics only if called on a `--role front` handle.
     #[must_use]
+    #[allow(clippy::expect_used)]
     pub fn cache(&self) -> &Arc<CacheEngine> {
-        &self.cache
+        self.cache
+            .as_ref()
+            .expect("front role handle has no local CacheEngine")
     }
 
     /// Returns the shared content-hashed [`WafProfilePool`].
+    ///
+    /// # Panics
+    ///
+    /// Panics only if called on a `--role front` handle.
     #[must_use]
+    #[allow(clippy::expect_used)]
     pub fn waf_pool(&self) -> &Arc<WafProfilePool> {
-        &self.waf_pool
+        self.waf_pool
+            .as_ref()
+            .expect("front role handle has no local WafProfilePool")
     }
 
     /// Returns the active [`TlsIngressState`].
+    ///
+    /// # Panics
+    ///
+    /// Panics only if called on a `--role front` handle.
     #[must_use]
+    #[allow(clippy::expect_used)]
     pub fn tls_state(&self) -> &Arc<TlsIngressState> {
-        &self.tls_state
+        self.tls_state
+            .as_ref()
+            .expect("front role handle has no local TlsIngressState")
     }
 
     /// Returns the active [`UpstreamPoolManager`].
+    ///
+    /// # Panics
+    ///
+    /// Panics only if called on a `--role front` handle.
     #[must_use]
+    #[allow(clippy::expect_used)]
     pub fn upstreams(&self) -> &Arc<UpstreamPoolManager> {
-        &self.upstreams
+        self.upstreams
+            .as_ref()
+            .expect("front role handle has no local UpstreamPoolManager")
     }
 
     /// Returns the lock-free Prometheus [`MetricsRegistry`].
@@ -125,9 +164,26 @@ impl EdgeServerHandle {
         self.agent.as_ref()
     }
 
+    /// Resolves when a `--role worker` receives `Retire` from `Front` (pending forever otherwise).
+    pub async fn wait_retired(&self) {
+        if let Some(worker) = &self.worker {
+            worker.wait_retired().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    }
+
     /// Triggers graceful drain across all listeners, shuts down `EdgeAgent` & admin server,
     /// flushes queued access logs & L2 cache checkpoints, and releases ACME challenge leases.
     pub async fn shutdown(mut self) {
+        if let Some(front) = self.front.take() {
+            front.shutdown().await;
+            return;
+        }
+        if let Some(worker) = self.worker.take() {
+            worker.shutdown().await;
+            return;
+        }
         let _ = self.shutdown_tx.send(true);
         for task in self.tasks.drain(..) {
             if let Err(err) = task.await {
@@ -143,10 +199,14 @@ impl EdgeServerHandle {
         if let Some(access_log) = self.access_log.take() {
             access_log.shutdown().await;
         }
-        if let Err(err) = self.cache.flush_and_checkpoint() {
+        if let Some(cache) = &self.cache
+            && let Err(err) = cache.flush_and_checkpoint()
+        {
             tracing::warn!(error = %err, "failed to flush L2 cache checkpoints on graceful drain");
         }
-        self.tls_state.shutdown().await;
+        if let Some(tls_state) = &self.tls_state {
+            tls_state.shutdown().await;
+        }
     }
 }
 
@@ -184,7 +244,9 @@ impl EdgeRuntime {
             sni_router,
             config.tls.pqc_strict,
         )?);
-        let cache = Arc::new(CacheEngine::open(config.cache.to_cache_config())?);
+        let mut cache_cfg = config.cache.to_cache_config();
+        cache_cfg.enforce_l2_epoch_proof = true;
+        let cache = Arc::new(CacheEngine::open(cache_cfg)?);
         let waf_pool = Arc::new(WafProfilePool::new());
         waf_pool.reload_profiles_sync(&compiled.waf_profiles)?;
 
@@ -220,28 +282,80 @@ impl EdgeRuntime {
             https_addrs: tls_addrs,
             h3_addrs,
             admin_addr: None,
-            pipeline,
-            cache,
-            waf_pool,
-            tls_state,
-            upstreams,
+            pipeline: Some(pipeline),
+            cache: Some(cache),
+            waf_pool: Some(waf_pool),
+            tls_state: Some(tls_state),
+            upstreams: Some(upstreams),
             metrics,
             agent: None,
             admin: None,
             access_log: access_log_handle,
             shutdown_tx,
             tasks,
+            front: None,
+            worker: None,
         })
     }
 
     /// Starts `nozdormu-edge` asynchronously in either [`EdgeMode::Standalone`] or
-    /// [`EdgeMode::Cluster`].
+    /// [`EdgeMode::Cluster`], respecting [`EdgeRole`] (`Native`, `Front`, or `Worker`).
     ///
     /// # Errors
     ///
     /// Returns [`EdgeError`] if configuration, enrollment, encrypted snapshot recovery, TLS, or
     /// listener setup fails.
     pub async fn start_async(config: &EdgeConfig) -> Result<EdgeServerHandle, EdgeError> {
+        match config.role {
+            EdgeRole::Front => {
+                let front = FrontRuntime::start_async(config).await?;
+                let (shutdown_tx, _) = watch::channel(false);
+                return Ok(EdgeServerHandle {
+                    http_addrs: front.http_addrs().to_vec(),
+                    https_addrs: front.https_addrs().to_vec(),
+                    h3_addrs: front.h3_addrs().to_vec(),
+                    admin_addr: front.admin_addr(),
+                    pipeline: None,
+                    cache: None,
+                    waf_pool: None,
+                    tls_state: None,
+                    upstreams: None,
+                    metrics: Arc::new(MetricsRegistry::new()),
+                    agent: None,
+                    admin: None,
+                    access_log: None,
+                    shutdown_tx,
+                    tasks: Vec::new(),
+                    front: Some(front),
+                    worker: None,
+                });
+            }
+            EdgeRole::Worker => {
+                let worker = WorkerRuntime::start_async(config).await?;
+                let (shutdown_tx, _) = watch::channel(false);
+                return Ok(EdgeServerHandle {
+                    http_addrs: Vec::new(),
+                    https_addrs: Vec::new(),
+                    h3_addrs: Vec::new(),
+                    admin_addr: worker.admin_addr(),
+                    pipeline: None,
+                    cache: None,
+                    waf_pool: None,
+                    tls_state: None,
+                    upstreams: None,
+                    metrics: Arc::new(MetricsRegistry::new()),
+                    agent: None,
+                    admin: None,
+                    access_log: None,
+                    shutdown_tx,
+                    tasks: Vec::new(),
+                    front: None,
+                    worker: Some(worker),
+                });
+            }
+            EdgeRole::Native => {}
+        }
+
         match config.mode {
             EdgeMode::Standalone => {
                 let mut handle = Self::start(config)?;
@@ -278,7 +392,9 @@ impl EdgeRuntime {
             sni_router,
             config.tls.pqc_strict,
         )?);
-        let cache = Arc::new(CacheEngine::open(config.cache.to_cache_config())?);
+        let mut cache_cfg = config.cache.to_cache_config();
+        cache_cfg.enforce_l2_epoch_proof = true;
+        let cache = Arc::new(CacheEngine::open(cache_cfg)?);
         let waf_pool = Arc::new(WafProfilePool::new());
         let governance = Arc::new(SiteGovernanceTable::new());
 
@@ -351,17 +467,19 @@ impl EdgeRuntime {
             https_addrs: tls_addrs,
             h3_addrs,
             admin_addr,
-            pipeline,
-            cache,
-            waf_pool,
-            tls_state,
-            upstreams,
+            pipeline: Some(pipeline),
+            cache: Some(cache),
+            waf_pool: Some(waf_pool),
+            tls_state: Some(tls_state),
+            upstreams: Some(upstreams),
             metrics,
             agent: Some(agent_handle),
             admin: admin_handle,
             access_log: access_log_handle,
             shutdown_tx,
             tasks,
+            front: None,
+            worker: None,
         })
     }
 }

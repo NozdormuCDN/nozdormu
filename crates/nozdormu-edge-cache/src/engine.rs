@@ -4,11 +4,13 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
 use http::HeaderMap;
 use nozdormu_proto::{CachePolicyConfig, PrefetchRequest, PurgeRequest};
+use parking_lot::Mutex;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 
@@ -16,7 +18,7 @@ use crate::error::CacheError;
 use crate::key::{CacheKey, ChunkKey, PrimaryKey, VarianceKey, VaryIndex, VarySpec};
 use crate::l1_s3fifo::{L1Stats, L2AdmissionPolicy, ShardedS3Fifo};
 use crate::l2_nvme::{DEFAULT_REGION_SIZE_BYTES, NvmeConfig, NvmeRecoveryReport, NvmeRegionStore};
-use crate::lock::ChunkLockTable;
+use crate::lock::{ChunkLockTable, LockOutcome};
 use crate::meta::{DEFAULT_CHUNK_SIZE, ObjectMeta};
 use crate::predictor::UncacheablePredictor;
 use crate::purge::{InvalidationState, InvalidationWatermarks, PrefetchFetcher, PrefetchQueue};
@@ -51,6 +53,9 @@ pub struct CacheConfig {
     pub prefetch_queue_capacity: usize,
     /// Maximum concurrent background prefetch warmup fetches.
     pub prefetch_concurrency: usize,
+    /// When true, L2 `NVMe` reuse after restart requires explicit `cache_epoch` + `Ctrl`
+    /// range-proof verification via [`CacheEngine::verify_or_reset_l2_epoch`].
+    pub enforce_l2_epoch_proof: bool,
 }
 
 impl Default for CacheConfig {
@@ -69,6 +74,7 @@ impl Default for CacheConfig {
             uncacheable_ttl_secs: 30,
             prefetch_queue_capacity: 1024,
             prefetch_concurrency: 4,
+            enforce_l2_epoch_proof: false,
         }
     }
 }
@@ -84,6 +90,11 @@ pub struct CacheEngine {
     watermarks: InvalidationWatermarks,
     prefetch: PrefetchQueue,
     swr_sem: Arc<Semaphore>,
+    active_cache_epoch: AtomicU64,
+    earliest_valid_cache_epoch: AtomicU64,
+    l2_epoch_verified: AtomicBool,
+    draining_readonly: AtomicBool,
+    epoch_gate_lock: Mutex<()>,
 }
 
 impl std::fmt::Debug for CacheEngine {
@@ -127,6 +138,25 @@ impl CacheEngine {
             None
         };
 
+        let initial_epoch = if config.enforce_l2_epoch_proof {
+            0
+        } else {
+            l2.as_ref()
+                .and_then(|store| store.recovery_report().restored_cache_epoch)
+                .unwrap_or(0)
+        };
+        let initial_l2_verified = match &l2 {
+            None => true,
+            Some(store) => {
+                let rep = store.recovery_report();
+                if config.enforce_l2_epoch_proof {
+                    !rep.has_restored_checkpoints && !rep.mixed_cache_epochs
+                } else {
+                    !rep.mixed_cache_epochs
+                }
+            }
+        };
+
         Ok(Self {
             l1,
             l2,
@@ -140,8 +170,163 @@ impl CacheEngine {
             watermarks: InvalidationWatermarks::new(),
             prefetch: PrefetchQueue::new(config.prefetch_queue_capacity),
             swr_sem: Arc::new(Semaphore::new(64)),
+            active_cache_epoch: AtomicU64::new(initial_epoch),
+            earliest_valid_cache_epoch: AtomicU64::new(0),
+            l2_epoch_verified: AtomicBool::new(initial_l2_verified),
+            draining_readonly: AtomicBool::new(false),
+            epoch_gate_lock: Mutex::new(()),
             config,
         })
+    }
+
+    /// Returns the active `cache_epoch` enforced across all reads and writes.
+    #[must_use]
+    pub fn active_cache_epoch(&self) -> u64 {
+        self.active_cache_epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns the earliest valid `cache_epoch` reported by `Ctrl`.
+    #[must_use]
+    pub fn earliest_valid_cache_epoch(&self) -> u64 {
+        self.earliest_valid_cache_epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns whether persisted L2 state has passed `cache_epoch` + `Ctrl` verification.
+    #[must_use]
+    pub fn is_l2_epoch_verified(&self) -> bool {
+        self.l2_epoch_verified.load(Ordering::Acquire)
+    }
+
+    /// Returns whether this engine is fenced in `draining_readonly` mode (no new cache writes).
+    #[must_use]
+    pub fn is_draining_readonly(&self) -> bool {
+        self.draining_readonly.load(Ordering::Acquire)
+    }
+
+    /// Toggles `draining_readonly` fencing so retiring workers reject new cache fills/mutations.
+    pub fn set_draining_readonly(&self, readonly: bool) {
+        self.draining_readonly.store(readonly, Ordering::Release);
+    }
+
+    /// Captures the request `T1` consistency stamp `(cache_epoch, purge_seq_watermark)`.
+    #[must_use]
+    pub fn current_t1_stamp(&self) -> (u64, u64) {
+        (self.active_cache_epoch(), self.watermarks.current_seq())
+    }
+
+    /// Returns `true` if an existing inflight request started before the active `cache_epoch` or
+    /// before a matching `Purge` watermark was applied.
+    #[must_use]
+    pub fn is_flight_stale(
+        &self,
+        flight_epoch: u64,
+        flight_t1_seq: u64,
+        site_id: &str,
+        url_key: &str,
+    ) -> bool {
+        flight_epoch != self.active_cache_epoch()
+            || self
+                .watermarks
+                .has_purge_after_seq(site_id, url_key, flight_t1_seq)
+    }
+
+    /// Acquires a per-chunk singleflight lock scoped to `(t1_epoch, t1_purge_seq)` so new
+    /// requests never coalesce onto old-epoch or pre-purge `ReadWatcher` streams (`CE-02`, `CE-08`).
+    #[must_use]
+    pub fn acquire_chunk_lock(
+        &self,
+        key: ChunkKey,
+        t1_epoch: u64,
+        t1_purge_seq: u64,
+        site_id: &str,
+        url_key: &str,
+    ) -> LockOutcome {
+        self.locks
+            .acquire_epoch_scoped(key, t1_epoch, t1_purge_seq, |fe, fs| {
+                self.is_flight_stale(fe, fs, site_id, url_key)
+            })
+    }
+
+    /// Verifies offline L2 reuse against `snapshot_cache_epoch` and `Ctrl`'s valid-epoch proof,
+    /// sealing old L2 data into quarantine and starting a clean empty L2 if verification fails
+    /// (`CE-06`, `CE-07`, `CE-10`).
+    ///
+    /// Returns `Ok(true)` if existing L2 (or fresh empty L2) was accepted for `snapshot_cache_epoch`,
+    /// or `Ok(false)` if stale/unverified L2 was sealed and reset.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheError`] if sealing stale L2 regions/checkpoints fails.
+    pub fn verify_or_reset_l2_epoch(
+        &self,
+        snapshot_cache_epoch: u64,
+        earliest_valid_epoch: u64,
+        has_ctrl_range_proof: bool,
+    ) -> Result<bool, CacheError> {
+        let _gate = self.epoch_gate_lock.lock();
+        let prev_epoch = self
+            .active_cache_epoch
+            .swap(snapshot_cache_epoch, Ordering::AcqRel);
+        self.earliest_valid_cache_epoch
+            .store(earliest_valid_epoch, Ordering::Release);
+
+        if prev_epoch != snapshot_cache_epoch {
+            self.l1.clear();
+            self.vary_index.clear();
+        }
+
+        if let Some(l2) = &self.l2 {
+            let rep = l2.recovery_report();
+            if !rep.has_restored_checkpoints && !rep.mixed_cache_epochs && prev_epoch == 0 {
+                l2.set_cache_epoch(snapshot_cache_epoch);
+                self.l2_epoch_verified.store(true, Ordering::Release);
+                return Ok(true);
+            }
+            let proof_ok = !self.config.enforce_l2_epoch_proof || has_ctrl_range_proof;
+            let reusable = proof_ok
+                && !rep.mixed_cache_epochs
+                && l2.cache_epoch() == snapshot_cache_epoch
+                && snapshot_cache_epoch >= earliest_valid_epoch;
+            if reusable {
+                self.l2_epoch_verified.store(true, Ordering::Release);
+                return Ok(true);
+            }
+            self.l1.clear();
+            self.vary_index.clear();
+            l2.seal_and_reset(snapshot_cache_epoch)?;
+            self.l2_epoch_verified.store(true, Ordering::Release);
+            return Ok(false);
+        }
+
+        Ok(prev_epoch == snapshot_cache_epoch)
+    }
+
+    /// Advances the active `cache_epoch` at runtime (e.g. on `CacheEpochUpdate` or snapshot
+    /// epoch bump), clearing L1 and sealing old L2 generations immediately (`CE-07`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheError`] if L2 sealing fails.
+    pub fn advance_cache_epoch(
+        &self,
+        new_epoch: u64,
+        earliest_valid_epoch: u64,
+    ) -> Result<bool, CacheError> {
+        let _gate = self.epoch_gate_lock.lock();
+        self.earliest_valid_cache_epoch
+            .store(earliest_valid_epoch, Ordering::Release);
+        let prev = self.active_cache_epoch.load(Ordering::Acquire);
+        if new_epoch <= prev {
+            return Ok(false);
+        }
+        self.active_cache_epoch.store(new_epoch, Ordering::Release);
+        self.l1.clear();
+        self.vary_index.clear();
+        if let Some(l2) = &self.l2 {
+            l2.seal_and_reset(new_epoch)?;
+            self.l2_epoch_verified.store(true, Ordering::Release);
+        }
+        Ok(true)
     }
 
     /// Returns whether caching is globally enabled on this engine.
@@ -219,14 +404,21 @@ impl CacheEngine {
         }
     }
 
-    /// Looks up [`ObjectMeta`] in L1, falling back to L2 `NVMe` (and promoting back into L1).
+    /// Looks up [`ObjectMeta`] in L1, falling back to L2 `NVMe` (and promoting back into L1),
+    /// rejecting any metadata from a stale `cache_epoch` or unverified L2 volume.
     #[must_use]
     pub fn lookup_meta(&self, key: &CacheKey) -> Option<ObjectMeta> {
-        if let Some(meta) = self.l1.get_meta(key) {
+        let active_epoch = self.active_cache_epoch();
+        if let Some(meta) = self.l1.get_meta(key)
+            && meta.cache_epoch == active_epoch
+        {
             return Some(meta);
         }
         if let Some(l2) = &self.l2
+            && self.l2_epoch_verified.load(Ordering::Acquire)
+            && l2.cache_epoch() == active_epoch
             && let Some(meta) = l2.get_meta(key)
+            && meta.cache_epoch == active_epoch
         {
             self.l1.put_meta(meta.clone());
             return Some(meta);
@@ -241,7 +433,52 @@ impl CacheEngine {
     }
 
     /// Stores [`ObjectMeta`] in L1, L2 `NVMe` (if enabled), and updates [`VaryIndex`].
-    pub fn put_meta(&self, meta: ObjectMeta) {
+    pub fn put_meta(&self, mut meta: ObjectMeta) {
+        if self.draining_readonly.load(Ordering::Acquire) {
+            return;
+        }
+        let active = self.active_cache_epoch();
+        if meta.cache_epoch != 0 && meta.cache_epoch != active {
+            return;
+        }
+        meta.cache_epoch = active;
+        self.put_meta_inner(meta);
+    }
+
+    /// Atomically verifies `req_epoch` and active `Purge` watermarks at `T4` under the
+    /// watermark read lock before publishing `meta` (`CE-01`, `CE-02`, `CE-03`, `CE-04`).
+    #[must_use]
+    pub fn put_meta_for_epoch(&self, meta: ObjectMeta, req_epoch: u64) -> bool {
+        self.put_meta_for_t1(meta, req_epoch, None)
+    }
+
+    /// Atomically verifies `req_epoch` AND `t1_seq` watermark continuity at `T4` (`CE-01`..`CE-09`).
+    #[must_use]
+    pub fn put_meta_for_t1(
+        &self,
+        mut meta: ObjectMeta,
+        req_epoch: u64,
+        t1_seq: Option<u64>,
+    ) -> bool {
+        if self.draining_readonly.load(Ordering::Acquire) {
+            return false;
+        }
+        let check_meta = meta.clone();
+        self.watermarks
+            .verify_t1_and_commit_under_lock(&check_meta, t1_seq, || {
+                if req_epoch != self.active_cache_epoch()
+                    || self.draining_readonly.load(Ordering::Acquire)
+                {
+                    return false;
+                }
+                meta.cache_epoch = req_epoch;
+                self.put_meta_inner(meta);
+                true
+            })
+            == Some(true)
+    }
+
+    fn put_meta_inner(&self, meta: ObjectMeta) {
         if meta.vary_headers.is_empty() {
             self.vary_index
                 .put(meta.cache_key.primary, VarySpec::Headers(Vec::new()));
@@ -260,13 +497,15 @@ impl CacheEngine {
     }
 
     /// Reads a cached chunk from L1, falling back to lock-free L2 `NVMe` `read_at` and promoting
-    /// back into L1 on hit.
+    /// back into L1 on hit (only when L2 has passed `cache_epoch` verification).
     #[must_use]
     pub fn get_chunk(&self, key: &ChunkKey) -> Option<Bytes> {
         if let Some(bytes) = self.l1.get(key) {
             return Some(bytes);
         }
         if let Some(l2) = &self.l2
+            && self.l2_epoch_verified.load(Ordering::Acquire)
+            && l2.cache_epoch() == self.active_cache_epoch()
             && let Some(bytes) = l2.get_chunk(key)
         {
             let _ = self.l1.put(*key, bytes.clone());
@@ -278,6 +517,52 @@ impl CacheEngine {
     /// Stores a chunk into L1 `S3-FIFO` and writes any L2-admitted chunks into the L2 `NVMe`
     /// sequential volume.
     pub fn put_chunk(&self, key: ChunkKey, data: Bytes) {
+        if self.draining_readonly.load(Ordering::Acquire) {
+            return;
+        }
+        self.put_chunk_inner(key, data);
+    }
+
+    /// Atomically verifies `req_epoch` and active `Purge` watermarks at `T4` under the
+    /// watermark read lock before committing `data` for `meta` (`CE-01`..`CE-05`).
+    #[must_use]
+    pub fn put_chunk_for_epoch(
+        &self,
+        key: ChunkKey,
+        data: Bytes,
+        req_epoch: u64,
+        meta: &ObjectMeta,
+    ) -> bool {
+        self.put_chunk_for_t1(key, data, req_epoch, None, meta)
+    }
+
+    /// Atomically verifies `req_epoch` AND `t1_seq` watermark continuity at `T4` (`CE-01`..`CE-09`).
+    #[must_use]
+    pub fn put_chunk_for_t1(
+        &self,
+        key: ChunkKey,
+        data: Bytes,
+        req_epoch: u64,
+        t1_seq: Option<u64>,
+        meta: &ObjectMeta,
+    ) -> bool {
+        if self.draining_readonly.load(Ordering::Acquire) {
+            return false;
+        }
+        self.watermarks
+            .verify_t1_and_commit_under_lock(meta, t1_seq, || {
+                if req_epoch != self.active_cache_epoch()
+                    || self.draining_readonly.load(Ordering::Acquire)
+                {
+                    return false;
+                }
+                self.put_chunk_inner(key, data);
+                true
+            })
+            == Some(true)
+    }
+
+    fn put_chunk_inner(&self, key: ChunkKey, data: Bytes) {
         let admitted = self.l1.put(key, data);
         if let Some(l2) = &self.l2 {
             for (ak, adata) in admitted {

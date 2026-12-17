@@ -1,12 +1,13 @@
 //! CLI entrypoint for `nozdormu-edge`.
 
 use std::io::{self, Write as _};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
 use mimalloc::MiMalloc;
-use nozdormu_edge::{EdgeConfig, EdgeError, EdgeMode, EdgeRuntime};
+use nozdormu_edge::{EdgeConfig, EdgeError, EdgeMode, EdgeRole, EdgeRuntime};
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -25,6 +26,22 @@ struct Cli {
     /// Operating mode override (`standalone` or `cluster`).
     #[arg(long, value_parser = ["standalone", "cluster"])]
     mode: Option<String>,
+
+    /// Process role override (`native`, `front`, or `worker`).
+    #[arg(long, value_parser = ["native", "front", "worker"])]
+    role: Option<String>,
+
+    /// Override `[admin].listen_addr` (e.g. `127.0.0.1:9101` for `front` admin).
+    #[arg(long, value_name = "ADDR")]
+    admin_bind: Option<SocketAddr>,
+
+    /// IPC directory shared between `front` and `worker` processes.
+    #[arg(long, value_name = "PATH")]
+    front_ipc_dir: Option<PathBuf>,
+
+    /// Worker incarnation identifier when `--role worker`.
+    #[arg(long, value_name = "N")]
+    worker_incarnation: Option<u64>,
 
     /// Optional single-use join token override for cold cluster enrollment.
     #[arg(long, value_name = "TOKEN")]
@@ -57,6 +74,25 @@ fn run_cli(cli: &Cli) -> Result<(), EdgeError> {
             }
         };
     }
+    if let Some(role_str) = cli.role.as_deref() {
+        cfg.role = match role_str {
+            "native" => EdgeRole::Native,
+            "front" => EdgeRole::Front,
+            "worker" => EdgeRole::Worker,
+            other => {
+                return Err(EdgeError::Config(format!("unsupported role `{other}`")));
+            }
+        };
+    }
+    if let Some(addr) = cli.admin_bind {
+        cfg.admin.listen_addr = Some(addr);
+    }
+    if let Some(ref dir) = cli.front_ipc_dir {
+        cfg.front_ipc_dir = Some(dir.clone());
+    }
+    if let Some(inc) = cli.worker_incarnation {
+        cfg.worker_incarnation = Some(inc);
+    }
     if let Some(ref token) = cli.join_token {
         let cluster = cfg.cluster.as_mut().ok_or_else(|| {
             EdgeError::Config("`--join-token` requires a `[cluster]` section in config".to_owned())
@@ -86,6 +122,7 @@ fn run_cli(cli: &Cli) -> Result<(), EdgeError> {
         let handle = EdgeRuntime::start_async(&cfg).await?;
         tracing::info!(
             mode = ?cfg.mode,
+            role = ?cfg.role,
             http = ?handle.http_addrs(),
             https = ?handle.https_addrs(),
             h3 = ?handle.h3_addrs(),
@@ -93,8 +130,14 @@ fn run_cli(cli: &Cli) -> Result<(), EdgeError> {
             workers,
             "nozdormu-edge started"
         );
-        wait_for_shutdown_signal().await;
-        tracing::info!("shutdown signal received, draining active connections");
+        tokio::select! {
+            () = wait_for_shutdown_signal() => {
+                tracing::info!("shutdown signal received, draining active connections");
+            }
+            () = handle.wait_retired() => {
+                tracing::info!("worker retired cleanly by Front lease arbitrator");
+            }
+        }
         handle.shutdown().await;
         Ok(())
     })

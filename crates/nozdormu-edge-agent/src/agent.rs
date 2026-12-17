@@ -63,6 +63,7 @@ impl Body for ChannelBody {
 #[derive(Debug)]
 pub struct EdgeAgentHandle {
     status: Arc<AgentStatus>,
+    applier: Arc<ClusterStateApplier>,
     shutdown_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
@@ -84,6 +85,12 @@ impl EdgeAgentHandle {
     #[must_use]
     pub fn status(&self) -> &Arc<AgentStatus> {
         &self.status
+    }
+
+    /// Returns the underlying [`ClusterStateApplier`].
+    #[must_use]
+    pub fn applier(&self) -> &Arc<ClusterStateApplier> {
+        &self.applier
     }
 
     /// Signals the `EdgeAgent` stream loop to stop and awaits task exit.
@@ -143,6 +150,13 @@ impl EdgeAgent {
 
         let recovered_rev = applier.restore_from_disk().await?;
         let status = Arc::new(AgentStatus::default());
+        status
+            .cache_epoch
+            .store(applier.cache_epoch(), Ordering::Relaxed);
+        status
+            .earliest_valid_cache_epoch
+            .store(applier.earliest_valid_cache_epoch(), Ordering::Relaxed);
+        *status.witness.lock() = applier.witness();
         if let Some(rev) = recovered_rev {
             status.applied_rev.store(rev.as_u64(), Ordering::Relaxed);
             info!(
@@ -169,6 +183,7 @@ impl EdgeAgent {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let status_clone = Arc::clone(&status);
+        let applier_clone = Arc::clone(&applier);
         let task = tokio::spawn(run_agent_loop(
             config,
             watch_endpoint,
@@ -184,6 +199,7 @@ impl EdgeAgent {
 
         Ok(EdgeAgentHandle {
             status,
+            applier: applier_clone,
             shutdown_tx,
             task,
         })
@@ -408,6 +424,7 @@ async fn run_single_session(
                                 match try_decode_frame::<CtrlToEdgeFrame>(&mut decode_buf, DEFAULT_MAX_FRAME_BYTES) {
                                     Ok(Some(ctrl_frame)) => {
                                         match handle_ctrl_frame(
+                                            config.node_id.as_str(),
                                             ctrl_frame,
                                             applier,
                                             tls_state,
@@ -534,7 +551,9 @@ fn break_with_rotate(task: &JoinHandle<()>) {
     task.abort();
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_ctrl_frame(
+    node_id: &str,
     frame: CtrlToEdgeFrame,
     applier: &Arc<ClusterStateApplier>,
     tls_state: &Arc<TlsIngressState>,
@@ -544,29 +563,138 @@ async fn handle_ctrl_frame(
 ) -> Result<bool, FrameControl> {
     match frame {
         CtrlToEdgeFrame::FullSnapshot(snapshot) => {
-            let rev = applier
-                .apply_full_snapshot(snapshot)
-                .await
-                .map_err(|e| FrameControl::Disconnect(format!("FullSnapshot apply error: {e}")))?;
-            status.applied_rev.store(rev.as_u64(), Ordering::Relaxed);
-            info!(rev = rev.as_u64(), "applied cluster FullSnapshot");
-            Ok(false)
+            match applier.apply_full_snapshot(snapshot).await {
+                Ok(rev) => {
+                    sync_applier_status(applier, status, rev);
+                    info!(rev = rev.as_u64(), "applied cluster FullSnapshot");
+                    Ok(false)
+                }
+                Err(err) if is_oversize_error(&err) => {
+                    warn!(error = %err, "FullSnapshot exceeded limit; entering oversize_isolated");
+                    applier.enter_oversize_isolation().await;
+                    status.oversize_isolated.store(true, Ordering::Relaxed);
+                    status.data_plane_ready.store(false, Ordering::Relaxed);
+                    Ok(false)
+                }
+                Err(err) => Err(FrameControl::Disconnect(format!(
+                    "FullSnapshot apply error: {err}"
+                ))),
+            }
+        }
+        CtrlToEdgeFrame::FullSnapshotV2(v2) => {
+            match applier.apply_full_snapshot_v2(v2, true).await {
+                Ok(rev) => {
+                    applier.set_compat_mode(false);
+                    status.migration_committed.store(true, Ordering::Relaxed);
+                    sync_applier_status(applier, status, rev);
+                    send_cache_epoch_ack(node_id, applier.cache_epoch(), rev, raw_tx).await?;
+                    info!(
+                        rev = rev.as_u64(),
+                        cache_epoch = applier.cache_epoch(),
+                        "applied cluster FullSnapshotV2"
+                    );
+                    Ok(false)
+                }
+                Err(err) if is_oversize_error(&err) => {
+                    warn!(error = %err, "FullSnapshotV2 exceeded limit; entering oversize_isolated");
+                    applier.enter_oversize_isolation().await;
+                    status.oversize_isolated.store(true, Ordering::Relaxed);
+                    status.data_plane_ready.store(false, Ordering::Relaxed);
+                    Ok(false)
+                }
+                Err(err) => Err(FrameControl::Disconnect(format!(
+                    "FullSnapshotV2 apply error: {err}"
+                ))),
+            }
         }
         CtrlToEdgeFrame::DeltaBatch {
             from_rev,
             to_rev,
             events,
+        } => match applier.apply_delta_batch(from_rev, to_rev, events).await {
+            Ok(rev) => {
+                sync_applier_status(applier, status, rev);
+                debug!(
+                    from = from_rev.as_u64(),
+                    to = rev.as_u64(),
+                    "applied cluster DeltaBatch"
+                );
+                Ok(false)
+            }
+            Err(err) if is_oversize_error(&err) => {
+                warn!(error = %err, "DeltaBatch exceeded limit; entering oversize_isolated");
+                applier.enter_oversize_isolation().await;
+                status.oversize_isolated.store(true, Ordering::Relaxed);
+                status.data_plane_ready.store(false, Ordering::Relaxed);
+                Ok(false)
+            }
+            Err(err) => Err(FrameControl::Disconnect(format!(
+                "DeltaBatch apply error: {err}"
+            ))),
+        },
+        CtrlToEdgeFrame::DeltaBatchV2 {
+            from_rev,
+            to_rev,
+            cache_epoch,
+            earliest_valid_cache_epoch,
+            events,
         } => {
-            let rev = applier
-                .apply_delta_batch(from_rev, to_rev, events)
+            match applier
+                .apply_delta_batch_v2(
+                    from_rev,
+                    to_rev,
+                    cache_epoch,
+                    earliest_valid_cache_epoch,
+                    events,
+                )
                 .await
-                .map_err(|e| FrameControl::Disconnect(format!("DeltaBatch apply error: {e}")))?;
-            status.applied_rev.store(rev.as_u64(), Ordering::Relaxed);
-            debug!(
-                from = from_rev.as_u64(),
-                to = rev.as_u64(),
-                "applied cluster DeltaBatch"
-            );
+            {
+                Ok(rev) => {
+                    applier.set_compat_mode(false);
+                    status.migration_committed.store(true, Ordering::Relaxed);
+                    sync_applier_status(applier, status, rev);
+                    send_cache_epoch_ack(node_id, applier.cache_epoch(), rev, raw_tx).await?;
+                    debug!(
+                        from = from_rev.as_u64(),
+                        to = rev.as_u64(),
+                        cache_epoch = applier.cache_epoch(),
+                        "applied cluster DeltaBatchV2"
+                    );
+                    Ok(false)
+                }
+                Err(err) if is_oversize_error(&err) => {
+                    warn!(error = %err, "DeltaBatchV2 exceeded limit; entering oversize_isolated");
+                    applier.enter_oversize_isolation().await;
+                    status.oversize_isolated.store(true, Ordering::Relaxed);
+                    status.data_plane_ready.store(false, Ordering::Relaxed);
+                    Ok(false)
+                }
+                Err(err) => Err(FrameControl::Disconnect(format!(
+                    "DeltaBatchV2 apply error: {err}"
+                ))),
+            }
+        }
+        CtrlToEdgeFrame::CacheEpochUpdate {
+            cache_epoch,
+            earliest_valid_cache_epoch,
+            migration_committed,
+        } => {
+            applier.set_compat_mode(!migration_committed);
+            status
+                .migration_committed
+                .store(migration_committed, Ordering::Relaxed);
+            applier
+                .advance_cache_epoch(cache_epoch, earliest_valid_cache_epoch)
+                .map_err(|e| FrameControl::Disconnect(format!("CacheEpochUpdate error: {e}")))?;
+            let rev = applier.current_revision().await;
+            status
+                .cache_epoch
+                .store(applier.cache_epoch(), Ordering::Relaxed);
+            status
+                .earliest_valid_cache_epoch
+                .store(applier.earliest_valid_cache_epoch(), Ordering::Relaxed);
+            *status.witness.lock() = applier.witness();
+            send_cache_epoch_ack(node_id, applier.cache_epoch(), rev, raw_tx).await?;
             Ok(false)
         }
         CtrlToEdgeFrame::ChallengeCommand { challenge_id, op } => {
@@ -597,6 +725,46 @@ async fn handle_ctrl_frame(
         }
         CtrlToEdgeFrame::Pong(_) => Ok(false),
     }
+}
+
+fn sync_applier_status(applier: &ClusterStateApplier, status: &AgentStatus, rev: Revision) {
+    status.applied_rev.store(rev.as_u64(), Ordering::Relaxed);
+    status
+        .cache_epoch
+        .store(applier.cache_epoch(), Ordering::Relaxed);
+    status
+        .earliest_valid_cache_epoch
+        .store(applier.earliest_valid_cache_epoch(), Ordering::Relaxed);
+    status
+        .oversize_isolated
+        .store(applier.is_oversize_isolated(), Ordering::Relaxed);
+    status
+        .data_plane_ready
+        .store(!applier.is_oversize_isolated(), Ordering::Relaxed);
+    *status.witness.lock() = applier.witness();
+}
+
+fn is_oversize_error(err: &AgentError) -> bool {
+    let msg = err.to_string();
+    msg.contains("exceeds") || msg.contains("oversize") || msg.contains("frame payload limit")
+}
+
+async fn send_cache_epoch_ack(
+    node_id: &str,
+    cache_epoch: u64,
+    applied_rev: Revision,
+    raw_tx: &mpsc::Sender<Bytes>,
+) -> Result<(), FrameControl> {
+    send_edge_frame(
+        raw_tx,
+        &EdgeToCtrlFrame::CacheEpochAck {
+            node_id: nozdormu_proto::NodeId::new(node_id),
+            cache_epoch,
+            applied_rev,
+        },
+    )
+    .await
+    .map_err(|e| FrameControl::Disconnect(format!("CacheEpochAck send error: {e}")))
 }
 
 async fn send_edge_frame(

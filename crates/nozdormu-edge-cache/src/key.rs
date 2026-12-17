@@ -226,6 +226,15 @@ impl VaryIndex {
         let mut shard = self.shard_for(primary).write();
         shard.entries.remove(primary);
     }
+
+    /// Clears all recorded [`VarySpec`] entries across all shards.
+    pub fn clear(&self) {
+        for shard in &self.shards {
+            let mut guard = shard.write();
+            guard.entries.clear();
+            guard.order.clear();
+        }
+    }
 }
 
 fn feed_len_prefixed(ctx: &mut Context, bytes: &[u8]) {

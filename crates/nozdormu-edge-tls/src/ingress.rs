@@ -2,6 +2,7 @@
 //! bound exclusively to `aws-lc-rs` via [`nozdormu_proto::tls`].
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,7 @@ use nozdormu_proto::{ChallengeOp, EdgeCertificateBundle};
 use rustls::ServerConfig;
 use rustls::crypto::CryptoProvider;
 use rustls::sign::CertifiedKey;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio_rustls::LazyConfigAcceptor;
@@ -173,6 +175,20 @@ impl TlsIngressState {
     /// Returns [`TlsError`] if the TCP or TLS handshake fails.
     pub async fn accept_tls(&self, stream: TcpStream) -> Result<TlsStream<TcpStream>, TlsError> {
         let local_ip = stream.local_addr().ok().map(|addr| addr.ip());
+        self.accept_tls_stream(stream, local_ip).await
+    }
+
+    /// Accepts a TLS handshake on an arbitrary async byte stream (e.g. an inherited socket or
+    /// `UnixStream` passed from the `Front` process to a `Worker`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TlsError`] if the TLS handshake fails.
+    pub async fn accept_tls_stream<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: S,
+        local_ip: Option<IpAddr>,
+    ) -> Result<TlsStream<S>, TlsError> {
         let start = LazyConfigAcceptor::new(Acceptor::default(), stream).await?;
         let hello = start.client_hello();
 

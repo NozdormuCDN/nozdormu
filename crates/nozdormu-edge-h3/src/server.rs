@@ -66,9 +66,18 @@ pub fn bind_h3_endpoint_with_pqc(
 pub async fn serve_h3_endpoint(
     endpoint: quinn::Endpoint,
     pipeline: Arc<ProxyPipeline>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
     drain: ServerDrainConfig,
 ) {
+    serve_with_outcome(endpoint, pipeline, shutdown, drain).await;
+}
+
+pub(super) async fn serve_with_outcome(
+    endpoint: quinn::Endpoint,
+    pipeline: Arc<ProxyPipeline>,
+    mut shutdown: watch::Receiver<bool>,
+    drain: ServerDrainConfig,
+) -> DrainOutcome {
     let local_addr = endpoint
         .local_addr()
         .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
@@ -137,6 +146,7 @@ pub async fn serve_h3_endpoint(
         natural_retirement = "unknown",
         "HTTP/3 endpoint close outcome"
     );
+    outcome
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -153,11 +163,20 @@ enum IdleAfterClose {
 
 // The two pre-close samples are not atomic. Neither they nor post-close idle
 // establish why any connection ended.
-struct DrainOutcome {
+pub(super) struct DrainOutcome {
     request_wait: RequestWait,
     active_requests_before_close: usize,
     open_connections_before_close: usize,
     idle_after_close: IdleAfterClose,
+}
+
+impl DrainOutcome {
+    pub(super) fn was_idle_before_close(&self) -> bool {
+        self.request_wait == RequestWait::ObservedZero
+            && self.active_requests_before_close == 0
+            && self.open_connections_before_close == 0
+            && self.idle_after_close == IdleAfterClose::Idle
+    }
 }
 
 async fn drain_endpoint<F: Future<Output = ()>>(

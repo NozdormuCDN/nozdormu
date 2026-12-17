@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
@@ -86,6 +86,7 @@ pub struct ProxyPipeline {
     h3_alt_svc_port: ArcSwap<Option<u16>>,
     telemetry: Option<Arc<dyn ProxyTelemetry>>,
     active_conns: AtomicU64,
+    data_plane_ready: AtomicBool,
 }
 
 impl std::fmt::Debug for ProxyPipeline {
@@ -116,7 +117,20 @@ impl ProxyPipeline {
             h3_alt_svc_port: ArcSwap::from_pointee(None),
             telemetry: None,
             active_conns: AtomicU64::new(0),
+            data_plane_ready: AtomicBool::new(true),
         }
+    }
+
+    /// Toggles data-plane readiness; when `false` (`oversize_isolated` or pre-sync), business
+    /// requests fail closed with `503 Service Unavailable` while keeping admin/`WatchHub` alive.
+    pub fn set_data_plane_ready(&self, ready: bool) {
+        self.data_plane_ready.store(ready, Ordering::Release);
+    }
+
+    /// Returns whether the data plane is ready to serve business requests.
+    #[must_use]
+    pub fn is_data_plane_ready(&self) -> bool {
+        self.data_plane_ready.load(Ordering::Acquire)
     }
 
     /// Attaches a pre-built [`SiteGovernanceTable`] to this pipeline (Stage 3).
@@ -293,6 +307,16 @@ impl ProxyPipeline {
                 bytes_in,
                 start,
             );
+            return resp;
+        }
+
+        if !self.is_data_plane_ready() {
+            let mut resp = plain_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "edge data plane isolated pending compacted snapshot recovery",
+            );
+            resp.headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from_static("5"));
             return resp;
         }
 

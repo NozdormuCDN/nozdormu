@@ -521,6 +521,27 @@ impl ShardedS3Fifo {
         }
     }
 
+    /// Clears all cached chunks, metadata, and ghost entries across every L1 shard.
+    pub fn clear(&self) {
+        for s in &self.shards {
+            let mut guard = s.write();
+            guard.slots.clear();
+            guard.free_list.clear();
+            guard.index.clear();
+            guard.small.clear();
+            guard.main.clear();
+            guard.ghost.clear();
+            guard.ghost_set.clear();
+            guard.small_bytes = 0;
+            guard.main_bytes = 0;
+            guard.entry_count = 0;
+            guard.meta_map.clear();
+            guard.meta_order.clear();
+        }
+        self.total_bytes.store(0, Ordering::Relaxed);
+        self.total_entries.store(0, Ordering::Relaxed);
+    }
+
     /// Returns a snapshot of current L1 occupancy statistics.
     #[must_use]
     pub fn stats(&self) -> L1Stats {

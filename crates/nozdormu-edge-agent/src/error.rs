@@ -76,4 +76,8 @@ pub enum AgentError {
     /// WAF compilation error.
     #[error("edge WAF error: {0}")]
     EdgeWaf(#[from] nozdormu_edge_waf::WafError),
+
+    /// Cache engine error.
+    #[error("edge cache error: {0}")]
+    EdgeCache(#[from] nozdormu_edge_cache::CacheError),
 }

@@ -515,6 +515,18 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8], mode_0600: bool) -> Result<
         path: path.to_path_buf(),
         source,
     })?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let dir = fs::File::open(parent).map_err(|source| AgentError::IoPath {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+        dir.sync_all().map_err(|source| AgentError::IoPath {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
     Ok(())
 }
 

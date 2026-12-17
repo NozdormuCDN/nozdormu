@@ -14,10 +14,13 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
+use nozdormu_proto::ObservationSessionRegistry;
+use parking_lot::Mutex;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use crate::applier::ForwardExecutionWitness;
 use crate::config::AdminServerConfig;
 use crate::error::AgentError;
 use crate::metrics::MetricsRegistry;
@@ -25,12 +28,57 @@ use crate::metrics::MetricsRegistry;
 type BoxBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
 
 /// Shared cluster sync status exposed on `GET /healthz`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AgentStatus {
     /// Latest applied configuration revision.
     pub applied_rev: AtomicU64,
     /// Whether the outbound `WatchHub` mTLS stream is currently connected.
     pub connected: AtomicBool,
+    /// Process role (`native`, `front`, `worker`).
+    pub role: Mutex<String>,
+    /// Current node writer lease epoch (`worker`/`front`).
+    pub lease_epoch: AtomicU64,
+    /// Current worker incarnation (`worker`).
+    pub worker_incarnation: AtomicU64,
+    /// Latest active `cache_epoch`.
+    pub cache_epoch: AtomicU64,
+    /// Earliest valid `cache_epoch`.
+    pub earliest_valid_cache_epoch: AtomicU64,
+    /// Whether cluster-wide `migration_committed` has lifted `O <-> A'` compatibility gating.
+    pub migration_committed: AtomicBool,
+    /// Whether an oversize snapshot/delta forced `oversize_isolated` mode.
+    pub oversize_isolated: AtomicBool,
+    /// Whether a retiring worker is fenced into `draining_readonly` mode.
+    pub draining_readonly: AtomicBool,
+    /// Whether the data plane is currently accepting business traffic cleanly.
+    pub data_plane_ready: AtomicBool,
+    /// Optional sanitized JSON snapshot of `Front` handover / lease arbitrator state.
+    pub handover_json: Mutex<Option<String>>,
+    /// Candidate forward-execution witness (`D1.4`).
+    pub witness: Mutex<ForwardExecutionWitness>,
+    /// Per-run read-only `observation_session_id` high-water observers (`D4`).
+    pub obs: ObservationSessionRegistry,
+}
+
+impl Default for AgentStatus {
+    fn default() -> Self {
+        Self {
+            applied_rev: AtomicU64::new(0),
+            connected: AtomicBool::new(false),
+            role: Mutex::new("native".to_owned()),
+            lease_epoch: AtomicU64::new(0),
+            worker_incarnation: AtomicU64::new(0),
+            cache_epoch: AtomicU64::new(0),
+            earliest_valid_cache_epoch: AtomicU64::new(0),
+            migration_committed: AtomicBool::new(false),
+            oversize_isolated: AtomicBool::new(false),
+            draining_readonly: AtomicBool::new(false),
+            data_plane_ready: AtomicBool::new(true),
+            handover_json: Mutex::new(None),
+            witness: Mutex::new(ForwardExecutionWitness::default()),
+            obs: ObservationSessionRegistry::new(),
+        }
+    }
 }
 
 /// Handle to the running Prometheus `/metrics` & `/healthz` admin listener.
@@ -120,18 +168,67 @@ pub async fn spawn_admin_server(
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn handle_admin_request(
     metrics: &MetricsRegistry,
     status: &AgentStatus,
     req: &Request<Incoming>,
 ) -> Response<BoxBody> {
+    let gauges = [
+        ("applied_rev", status.applied_rev.load(Ordering::Relaxed)),
+        ("cache_epoch", status.cache_epoch.load(Ordering::Relaxed)),
+        ("lease_epoch", status.lease_epoch.load(Ordering::Relaxed)),
+        (
+            "requests_total",
+            metrics.requests_total.load(Ordering::Relaxed),
+        ),
+        (
+            "active_connections",
+            metrics.active_connections.load(Ordering::Relaxed),
+        ),
+    ];
+    status.obs.observe("requests_total", gauges[3].1);
+    status.obs.observe("active_connections", gauges[4].1);
+
+    let path = req.uri().path();
+    if let Some(session_id) = path.strip_prefix("/obs/")
+        && !session_id.is_empty()
+    {
+        return match *req.method() {
+            Method::POST => json_response(
+                StatusCode::OK,
+                &status.obs.start_session(session_id, &gauges),
+            ),
+            Method::GET => status.obs.sample_session(session_id, &gauges).map_or_else(
+                || text_response(StatusCode::NOT_FOUND, "unknown observation session"),
+                |snap| json_response(StatusCode::OK, &snap),
+            ),
+            Method::DELETE => status.obs.stop_session(session_id, &gauges).map_or_else(
+                || text_response(StatusCode::NOT_FOUND, "unknown observation session"),
+                |snap| json_response(StatusCode::OK, &snap),
+            ),
+            _ => text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
+        };
+    }
+
     if req.method() != Method::GET {
         return text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
     }
 
-    match req.uri().path() {
+    match path {
         "/metrics" => {
-            let body = metrics.render_prometheus();
+            let mut body = metrics.render_prometheus();
+            let witness = status.witness.lock().clone();
+            let _ = std::fmt::Write::write_fmt(
+                &mut body,
+                format_args!(
+                    "# TYPE nozdormu_edge_cache_epoch gauge\nnozdormu_edge_cache_epoch {}\n# TYPE nozdormu_edge_oversize_isolated gauge\nnozdormu_edge_oversize_isolated {}\n# TYPE nozdormu_edge_delta_batches_applied counter\nnozdormu_edge_delta_batches_applied {}\n# TYPE nozdormu_edge_purge_watermarks_moved_total counter\nnozdormu_edge_purge_watermarks_moved_total {}\n",
+                    status.cache_epoch.load(Ordering::Relaxed),
+                    u8::from(status.oversize_isolated.load(Ordering::Relaxed)),
+                    witness.delta_batches_applied,
+                    witness.purge_watermarks_moved_count,
+                ),
+            );
             let mut resp = Response::new(Full::new(Bytes::from(body)).boxed());
             *resp.status_mut() = StatusCode::OK;
             resp.headers_mut().insert(
@@ -141,22 +238,53 @@ fn handle_admin_request(
             resp
         }
         "/healthz" => {
+            let role = status.role.lock().clone();
+            let witness = status.witness.lock().clone();
+            let ready = status.data_plane_ready.load(Ordering::Relaxed)
+                && !status.oversize_isolated.load(Ordering::Relaxed);
             let payload = serde_json::json!({
-                "status": "ok",
+                "status": if ready { "ok" } else { "isolated" },
+                "role": role,
                 "applied_rev": status.applied_rev.load(Ordering::Relaxed),
                 "connected": status.connected.load(Ordering::Relaxed),
+                "lease_epoch": status.lease_epoch.load(Ordering::Relaxed),
+                "worker_incarnation": status.worker_incarnation.load(Ordering::Relaxed),
+                "cache_epoch": status.cache_epoch.load(Ordering::Relaxed),
+                "earliest_valid_cache_epoch": status.earliest_valid_cache_epoch.load(Ordering::Relaxed),
+                "migration_committed": status.migration_committed.load(Ordering::Relaxed),
+                "oversize_isolated": status.oversize_isolated.load(Ordering::Relaxed),
+                "draining_readonly": status.draining_readonly.load(Ordering::Relaxed),
+                "data_plane_ready": ready,
+                "witness": witness,
             });
-            let json = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
-            let mut resp = Response::new(Full::new(Bytes::from(json)).boxed());
-            *resp.status_mut() = StatusCode::OK;
-            resp.headers_mut().insert(
-                CONTENT_TYPE,
-                http::HeaderValue::from_static("application/json"),
-            );
-            resp
+            json_response(StatusCode::OK, &payload)
         }
+        "/front/handover" => status.handover_json.lock().as_ref().map_or_else(
+            || text_response(StatusCode::NOT_FOUND, "not front role"),
+            |raw| {
+                let mut resp =
+                    Response::new(Full::new(Bytes::from(raw.as_bytes().to_vec())).boxed());
+                *resp.status_mut() = StatusCode::OK;
+                resp.headers_mut().insert(
+                    CONTENT_TYPE,
+                    http::HeaderValue::from_static("application/json"),
+                );
+                resp
+            },
+        ),
         _ => text_response(StatusCode::NOT_FOUND, "not found"),
     }
+}
+
+fn json_response<T: serde::Serialize>(status: StatusCode, value: &T) -> Response<BoxBody> {
+    let json = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    let mut resp = Response::new(Full::new(Bytes::from(json)).boxed());
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        http::HeaderValue::from_static("application/json"),
+    );
+    resp
 }
 
 fn text_response(status: StatusCode, msg: &'static str) -> Response<BoxBody> {

@@ -122,6 +122,9 @@ pub struct ObjectMeta {
     pub total_chunks: Option<u32>,
     /// Bitset tracking which chunks have been populated into cache storage.
     pub chunk_bitmap: Vec<u64>,
+    /// Control-plane `cache_epoch` active when this object was fetched/validated (`D2`).
+    #[serde(default)]
+    pub cache_epoch: u64,
 }
 
 impl ObjectMeta {
@@ -685,6 +688,7 @@ pub fn build_object_meta(
         chunk_size,
         total_chunks,
         chunk_bitmap: Vec::new(),
+        cache_epoch: 0,
     }
 }
 

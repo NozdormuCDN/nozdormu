@@ -4,17 +4,22 @@
 
 pub mod config;
 pub mod error;
+pub mod front;
+pub mod ipc;
 pub mod runtime;
 pub mod socket;
+pub mod worker;
 
 pub use config::{
-    AdminConfig, ClusterConfig, EdgeAccessLogConfig, EdgeConfig, EdgeMode, ListenersConfig,
-    PemCertConfig, StandaloneCacheConfig, StandaloneCertConfig, StandaloneHealthCheckConfig,
-    StandaloneLbPolicy, StandaloneOriginMtlsConfig, StandaloneSiteCachePolicy,
-    StandaloneSiteConfig, StandaloneSiteGovernanceConfig, StandaloneUpstreamConfig,
-    StandaloneUrlAuthConfig, StandaloneWafFile, StandaloneWafProfileConfig, TlsConfig,
-    UpstreamEndpointConfig,
+    AdminConfig, ClusterConfig, EdgeAccessLogConfig, EdgeConfig, EdgeMode, EdgeRole,
+    ListenersConfig, PemCertConfig, StandaloneCacheConfig, StandaloneCertConfig,
+    StandaloneHealthCheckConfig, StandaloneLbPolicy, StandaloneOriginMtlsConfig,
+    StandaloneSiteCachePolicy, StandaloneSiteConfig, StandaloneSiteGovernanceConfig,
+    StandaloneUpstreamConfig, StandaloneUrlAuthConfig, StandaloneWafFile,
+    StandaloneWafProfileConfig, TlsConfig, UpstreamEndpointConfig,
 };
 pub use error::EdgeError;
+pub use front::{FrontHandle, FrontRuntime};
 pub use runtime::{EdgeRuntime, EdgeServerHandle};
 pub use socket::{bind_tcp_listener, bind_udp_socket};
+pub use worker::{WorkerHandle, WorkerRuntime};

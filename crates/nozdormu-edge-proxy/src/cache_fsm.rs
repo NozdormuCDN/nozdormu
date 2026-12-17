@@ -103,6 +103,8 @@ pub(crate) struct CacheRequestMeta {
     pub(crate) next_hop: Option<u32>,
     pub(crate) raw_range: Option<String>,
     pub(crate) is_head: bool,
+    pub(crate) t1_epoch: u64,
+    pub(crate) t1_purge_seq: u64,
 }
 
 /// Executes the Stage 2 Cache FSM for a cache-eligible request.
@@ -155,6 +157,7 @@ pub(crate) async fn handle_cached_request(
             .map(str::to_owned)
     };
 
+    let (t1_epoch, t1_purge_seq) = cache.current_t1_stamp();
     let req_meta = CacheRequestMeta {
         primary_key,
         host: ctx.host.clone(),
@@ -163,6 +166,8 @@ pub(crate) async fn handle_cached_request(
         next_hop,
         raw_range,
         is_head,
+        t1_epoch,
+        t1_purge_seq,
     };
 
     // 3. Two-phase Vary resolution
@@ -277,7 +282,13 @@ async fn handle_cold_full_miss(
     loop {
         attempts += 1;
         let chunk0_key = ChunkKey::new(cache_key, 0);
-        match cache.locks().acquire(chunk0_key) {
+        match cache.acquire_chunk_lock(
+            chunk0_key,
+            req_meta.t1_epoch,
+            req_meta.t1_purge_seq,
+            ctx.site.id.as_str(),
+            &req_meta.url_key,
+        ) {
             LockOutcome::Wait(mut watcher) => {
                 match watcher.wait_headers().await {
                     HeaderWaitOutcome::Ready(meta) => {
@@ -463,7 +474,7 @@ async fn handle_cold_full_miss(
                     .and_then(|v| v.to_str().ok())
                     .and_then(|s| s.trim().parse::<u64>().ok());
                 let chunk_size = u32::try_from(cache.chunk_size()).unwrap_or(1_048_576);
-                let meta = build_object_meta(
+                let mut meta = build_object_meta(
                     actual_cache_key,
                     ctx.site.id.as_str(),
                     &req_meta.url_key,
@@ -477,23 +488,39 @@ async fn handle_cold_full_miss(
                     unix_now_ms(),
                     cache.next_seq(),
                 );
+                meta.cache_epoch = req_meta.t1_epoch;
 
                 if req_meta.is_head {
-                    cache.put_meta(meta.clone());
+                    let _ = cache.put_meta_for_t1(
+                        meta.clone(),
+                        req_meta.t1_epoch,
+                        Some(req_meta.t1_purge_seq),
+                    );
                     permit.finish(Some(Arc::new(meta)));
                     inject_xcache(&mut resp, CacheStatus::Miss);
                     return resp;
                 }
 
-                // Publish headers immediately to wake waiting readers before upstream body finishes!
+                // T4 atomic gate: verify active cache_epoch and watermarks under lock before
+                // persisting metadata or letting waiting readers treat it as cached.
+                if !cache.put_meta_for_t1(
+                    meta.clone(),
+                    req_meta.t1_epoch,
+                    Some(req_meta.t1_purge_seq),
+                ) {
+                    permit.abort_uncacheable();
+                    inject_xcache(&mut resp, CacheStatus::Bypass);
+                    return resp;
+                }
                 permit.publish_headers(Arc::new(meta.clone()));
-                cache.put_meta(meta.clone());
 
                 let (parts, upstream_body) = resp.into_parts();
                 let fill_body = CacheFillBody::new(
                     upstream_body,
                     Arc::clone(cache),
                     meta,
+                    req_meta.t1_epoch,
+                    req_meta.t1_purge_seq,
                     permit,
                     ctx.site.cache_policy.max_object_bytes,
                 );
@@ -518,7 +545,13 @@ async fn handle_expired_revalidation(
     allow_sie: bool,
 ) -> Response<BoxBody> {
     let chunk0_key = ChunkKey::new(cache_key, 0);
-    let permit = match cache.locks().acquire(chunk0_key) {
+    let permit = match cache.acquire_chunk_lock(
+        chunk0_key,
+        req_meta.t1_epoch,
+        req_meta.t1_purge_seq,
+        ctx.site.id.as_str(),
+        &req_meta.url_key,
+    ) {
         LockOutcome::Write(p) => p,
         LockOutcome::Wait(mut watcher) => match watcher.wait_headers().await {
             HeaderWaitOutcome::Ready(m) => {
@@ -618,8 +651,20 @@ async fn handle_expired_revalidation(
             unix_now_ms(),
             cache.next_seq(),
         );
+        meta.cache_epoch = req_meta.t1_epoch;
         let revived_arc = Arc::new(meta.clone());
-        cache.put_meta(meta.clone());
+        if !cache.put_meta_for_t1(meta.clone(), req_meta.t1_epoch, Some(req_meta.t1_purge_seq)) {
+            permit.fail();
+            return forward_bypass(
+                pipeline,
+                ctx,
+                req,
+                &req_meta.target_pool,
+                req_meta.next_hop,
+                true,
+            )
+            .await;
+        }
 
         // Publish headers and cached chunk 0 frames so any coalesced waiters finish cleanly.
         permit.publish_headers(Arc::clone(&revived_arc));
@@ -672,7 +717,7 @@ async fn handle_expired_revalidation(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok());
     let chunk_size = u32::try_from(cache.chunk_size()).unwrap_or(1_048_576);
-    let new_meta = build_object_meta(
+    let mut new_meta = build_object_meta(
         actual_cache_key,
         ctx.site.id.as_str(),
         &req_meta.url_key,
@@ -686,22 +731,37 @@ async fn handle_expired_revalidation(
         unix_now_ms(),
         cache.next_seq(),
     );
+    new_meta.cache_epoch = req_meta.t1_epoch;
 
     if req_meta.is_head {
-        cache.put_meta(new_meta.clone());
+        let _ = cache.put_meta_for_t1(
+            new_meta.clone(),
+            req_meta.t1_epoch,
+            Some(req_meta.t1_purge_seq),
+        );
         permit.finish(Some(Arc::new(new_meta)));
         inject_xcache(&mut resp, CacheStatus::Expired);
         return resp;
     }
 
+    if !cache.put_meta_for_t1(
+        new_meta.clone(),
+        req_meta.t1_epoch,
+        Some(req_meta.t1_purge_seq),
+    ) {
+        permit.abort_uncacheable();
+        inject_xcache(&mut resp, CacheStatus::Bypass);
+        return resp;
+    }
     permit.publish_headers(Arc::new(new_meta.clone()));
-    cache.put_meta(new_meta.clone());
 
     let (parts, upstream_body) = resp.into_parts();
     let fill_body = CacheFillBody::new(
         upstream_body,
         Arc::clone(cache),
         new_meta,
+        req_meta.t1_epoch,
+        req_meta.t1_purge_seq,
         permit,
         ctx.site.cache_policy.max_object_bytes,
     );
@@ -730,6 +790,7 @@ fn spawn_background_swr(
         return;
     };
 
+    let (swr_epoch, _swr_purge_seq) = cache.current_t1_stamp();
     let upstreams = Arc::clone(pipeline.upstreams());
     let cache = Arc::clone(cache);
     let tracker = Arc::clone(swr_tracker);
@@ -778,7 +839,7 @@ fn spawn_background_swr(
                     unix_now_ms(),
                     cache.next_seq(),
                 );
-                cache.put_meta(meta);
+                let _ = cache.put_meta_for_epoch(meta, swr_epoch);
             } else {
                 let status = resp.status();
                 let cc = parse_cache_control(resp.headers());
@@ -812,7 +873,7 @@ fn spawn_background_swr(
                         let bytes = collected.to_bytes();
                         let len_u64 = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                         if len_u64 <= policy.max_object_bytes {
-                            store_full_bytes_into_cache(&cache, &mut new_meta, &bytes);
+                            store_full_bytes_into_cache(&cache, &mut new_meta, &bytes, swr_epoch);
                         }
                     }
                 }
@@ -912,6 +973,8 @@ async fn serve_cached_meta(
     let url_key = req_meta.url_key.clone();
     let host = req_meta.host.clone();
     let next_hop = req_meta.next_hop;
+    let t1_epoch = req_meta.t1_epoch;
+    let t1_purge_seq = req_meta.t1_purge_seq;
 
     tokio::spawn(async move {
         stream_chunks_from_idx(
@@ -924,6 +987,8 @@ async fn serve_cached_meta(
             next_hop,
             meta_clone,
             0,
+            t1_epoch,
+            t1_purge_seq,
         )
         .await;
     });
@@ -974,6 +1039,8 @@ async fn serve_range_from_cache_or_origin(
                 req_meta.next_hop,
                 meta,
                 idx,
+                req_meta.t1_epoch,
+                req_meta.t1_purge_seq,
             )
             .await
             {
@@ -1138,16 +1205,21 @@ async fn handle_cold_range_miss(
         };
         let first_bytes = collected.to_bytes();
         if first_bytes.len() as u64 != end - start + 1
-            || cache.check_watermarks(&meta) != InvalidationState::Valid
+            || !cache.put_chunk_for_t1(
+                ChunkKey::new(actual_key, first_chunk_idx),
+                first_bytes,
+                req_meta.t1_epoch,
+                Some(req_meta.t1_purge_seq),
+                &meta,
+            )
         {
             return plain_error(
                 StatusCode::BAD_GATEWAY,
                 "incomplete or invalidated upstream range",
             );
         }
-        cache.put_chunk(ChunkKey::new(actual_key, first_chunk_idx), first_bytes);
         meta.mark_chunk(first_chunk_idx);
-        cache.put_meta(meta.clone());
+        let _ = cache.put_meta_for_t1(meta.clone(), req_meta.t1_epoch, Some(req_meta.t1_purge_seq));
 
         if req_start >= total_len {
             let mut r416 = Response::builder()
@@ -1216,7 +1288,7 @@ async fn handle_cold_range_miss(
                     unix_now_ms(),
                     cache.next_seq(),
                 );
-                store_full_bytes_into_cache(cache, &mut meta, &full_bytes);
+                store_full_bytes_into_cache(cache, &mut meta, &full_bytes, req_meta.t1_epoch);
                 return serve_cached_meta(pipeline, cache, ctx, req_meta, &meta, CacheStatus::Miss)
                     .await;
             }
@@ -1239,6 +1311,7 @@ fn invalid_range() -> UpstreamError {
 
 fn same_fill(a: &ObjectMeta, b: &ObjectMeta) -> bool {
     a.cache_key == b.cache_key
+        && a.cache_epoch == b.cache_epoch
         && a.created_seq == b.created_seq
         && a.created_at_ms == b.created_at_ms
         && a.etag == b.etag
@@ -1264,10 +1337,12 @@ async fn fetch_and_store_aligned_chunk(
     next_hop: Option<u32>,
     meta: &ObjectMeta,
     chunk_idx: u32,
+    t1_epoch: u64,
+    t1_purge_seq: u64,
 ) -> Result<Bytes, UpstreamError> {
     let ck = ChunkKey::new(meta.cache_key, chunk_idx);
     loop {
-        match cache.locks().acquire(ck) {
+        match cache.acquire_chunk_lock(ck, t1_epoch, t1_purge_seq, &meta.site_id, &meta.url_key) {
             LockOutcome::Wait(mut watcher) => {
                 if let HeaderWaitOutcome::Ready(filling) = watcher.wait_headers().await {
                     if !same_fill(&filling, meta) {
@@ -1394,7 +1469,7 @@ async fn fetch_chunk_with_permit(
     if status == StatusCode::RANGE_NOT_SATISFIABLE && meta.content_length.is_none() {
         let mut updated = current_fill(cache, meta)?;
         updated.total_chunks = Some(chunk_idx);
-        cache.put_meta(updated.clone());
+        let _ = cache.put_meta_for_epoch(updated.clone(), meta.cache_epoch);
         permit.finish(Some(Arc::new(updated)));
         return Ok(None);
     }
@@ -1444,11 +1519,14 @@ async fn fetch_chunk_with_permit(
     let mut updated = current_fill(cache, meta)?;
     updated.content_length = Some(total);
     updated.total_chunks = Some(u32::try_from(total.div_ceil(cs)).map_err(|_| invalid_range())?);
+    if !cache.put_chunk_for_epoch(ck, chunk_bytes.clone(), updated.cache_epoch, &updated) {
+        permit.fail();
+        return Err(invalid_range());
+    }
     permit.publish_headers(Arc::new(updated.clone()));
     permit.push_frame(chunk_bytes.clone());
-    cache.put_chunk(ck, chunk_bytes.clone());
     updated.mark_chunk(chunk_idx);
-    cache.put_meta(updated.clone());
+    let _ = cache.put_meta_for_epoch(updated.clone(), updated.cache_epoch);
     permit.finish(Some(Arc::new(updated)));
     Ok(Some(chunk_bytes))
 }
@@ -1482,6 +1560,8 @@ fn stream_from_watcher(
     let next_hop = req_meta.next_hop;
     let cache_key = meta.cache_key;
     let meta_for_task = Arc::clone(meta);
+    let t1_epoch = req_meta.t1_epoch;
+    let t1_purge_seq = req_meta.t1_purge_seq;
 
     tokio::spawn(async move {
         // 1. Drain chunk 0 frames from watcher cursor
@@ -1528,6 +1608,8 @@ fn stream_from_watcher(
             next_hop,
             meta_for_task,
             1,
+            t1_epoch,
+            t1_purge_seq,
         )
         .await;
     });
@@ -1555,6 +1637,8 @@ async fn stream_chunks_from_idx(
     next_hop: Option<u32>,
     meta_for_task: Arc<ObjectMeta>,
     start_idx: u32,
+    t1_epoch: u64,
+    t1_purge_seq: u64,
 ) {
     let cache_key = meta_for_task.cache_key;
     let chunk_size = usize::try_from(meta_for_task.chunk_size.max(1)).unwrap_or(1_048_576);
@@ -1598,7 +1682,13 @@ async fn stream_chunks_from_idx(
             continue;
         }
 
-        match cache_clone.locks().acquire(ck) {
+        match cache_clone.acquire_chunk_lock(
+            ck,
+            t1_epoch,
+            t1_purge_seq,
+            &meta_for_task.site_id,
+            &meta_for_task.url_key,
+        ) {
             LockOutcome::Wait(mut chunk_watcher) => match chunk_watcher.wait_headers().await {
                 HeaderWaitOutcome::Ready(filling) => {
                     if !same_fill(&filling, &meta_for_task) {
@@ -1818,13 +1908,19 @@ fn attach_conditional_headers(headers: &mut HeaderMap, meta: &ObjectMeta) {
     }
 }
 
-fn store_full_bytes_into_cache(cache: &CacheEngine, meta: &mut ObjectMeta, bytes: &Bytes) {
+fn store_full_bytes_into_cache(
+    cache: &CacheEngine,
+    meta: &mut ObjectMeta,
+    bytes: &Bytes,
+    req_epoch: u64,
+) {
     let cs = usize::try_from(meta.chunk_size.max(1)).unwrap_or(1_048_576);
     let total_len = u64::try_from(bytes.len()).unwrap_or(0);
     meta.content_length = Some(total_len);
+    meta.cache_epoch = req_epoch;
     if bytes.is_empty() {
         meta.total_chunks = Some(0);
-        cache.put_meta(meta.clone());
+        let _ = cache.put_meta_for_epoch(meta.clone(), req_epoch);
         return;
     }
     let mut offset = 0usize;
@@ -1832,13 +1928,15 @@ fn store_full_bytes_into_cache(cache: &CacheEngine, meta: &mut ObjectMeta, bytes
     while offset < bytes.len() {
         let end = (offset + cs).min(bytes.len());
         let slice = bytes.slice(offset..end);
-        cache.put_chunk(ChunkKey::new(meta.cache_key, idx), slice);
+        if !cache.put_chunk_for_epoch(ChunkKey::new(meta.cache_key, idx), slice, req_epoch, meta) {
+            return;
+        }
         meta.mark_chunk(idx);
         offset = end;
         idx += 1;
     }
     meta.total_chunks = Some(idx);
-    cache.put_meta(meta.clone());
+    let _ = cache.put_meta_for_epoch(meta.clone(), req_epoch);
 }
 
 fn build_response_from_meta(meta: &ObjectMeta, body: BoxBody) -> Response<BoxBody> {
@@ -1938,6 +2036,8 @@ struct CacheFillBody {
     inner: BoxBody,
     cache: Arc<CacheEngine>,
     meta: ObjectMeta,
+    req_epoch: u64,
+    req_purge_seq: u64,
     active_permit: Option<WritePermit>,
     chunk_buf: BytesMut,
     chunk_idx: u32,
@@ -1952,6 +2052,8 @@ impl CacheFillBody {
         inner: BoxBody,
         cache: Arc<CacheEngine>,
         meta: ObjectMeta,
+        req_epoch: u64,
+        req_purge_seq: u64,
         chunk0_permit: WritePermit,
         max_object_bytes: u64,
     ) -> Self {
@@ -1960,6 +2062,8 @@ impl CacheFillBody {
             inner,
             cache,
             meta,
+            req_epoch,
+            req_purge_seq,
             active_permit: Some(chunk0_permit),
             chunk_buf: BytesMut::with_capacity(cs.min(64 * 1024)),
             chunk_idx: 0,
@@ -2000,10 +2104,13 @@ impl CacheFillBody {
             if self.chunk_buf.is_empty()
                 && self.active_permit.is_none()
                 && self.chunk_idx > 0
-                && let LockOutcome::Write(p) = self
-                    .cache
-                    .locks()
-                    .acquire(ChunkKey::new(self.meta.cache_key, self.chunk_idx))
+                && let LockOutcome::Write(p) = self.cache.acquire_chunk_lock(
+                    ChunkKey::new(self.meta.cache_key, self.chunk_idx),
+                    self.req_epoch,
+                    self.req_purge_seq,
+                    &self.meta.site_id,
+                    &self.meta.url_key,
+                )
             {
                 p.publish_headers(Arc::new(self.meta.clone()));
                 self.active_permit = Some(p);
@@ -2030,16 +2137,34 @@ impl CacheFillBody {
     fn flush_full_chunk(&mut self, cs: usize, acquire_next: bool) {
         let chunk_bytes = self.chunk_buf.split_to(cs).freeze();
         let ck = ChunkKey::new(self.meta.cache_key, self.chunk_idx);
-        self.cache.put_chunk(ck, chunk_bytes);
+        if !self.cache.put_chunk_for_t1(
+            ck,
+            chunk_bytes,
+            self.req_epoch,
+            Some(self.req_purge_seq),
+            &self.meta,
+        ) {
+            self.exceeded_limit = true;
+            if let Some(p) = self.active_permit.take() {
+                p.fail();
+            }
+            self.chunk_buf.clear();
+            return;
+        }
         self.meta.mark_chunk(self.chunk_idx);
-        self.cache.put_meta(self.meta.clone());
+        let _ =
+            self.cache
+                .put_meta_for_t1(self.meta.clone(), self.req_epoch, Some(self.req_purge_seq));
         let prev_permit = self.active_permit.take();
         self.chunk_idx += 1;
         if acquire_next
-            && let LockOutcome::Write(next_p) = self
-                .cache
-                .locks()
-                .acquire(ChunkKey::new(self.meta.cache_key, self.chunk_idx))
+            && let LockOutcome::Write(next_p) = self.cache.acquire_chunk_lock(
+                ChunkKey::new(self.meta.cache_key, self.chunk_idx),
+                self.req_epoch,
+                self.req_purge_seq,
+                &self.meta.site_id,
+                &self.meta.url_key,
+            )
         {
             next_p.publish_headers(Arc::new(self.meta.clone()));
             self.active_permit = Some(next_p);
@@ -2060,11 +2185,25 @@ impl CacheFillBody {
         let cs = usize::try_from(self.meta.chunk_size.max(1)).unwrap_or(1_048_576);
         while self.chunk_buf.len() >= cs {
             self.flush_full_chunk(cs, false);
+            if self.exceeded_limit {
+                return;
+            }
         }
         if !self.chunk_buf.is_empty() {
             let final_bytes = self.chunk_buf.split().freeze();
             let ck = ChunkKey::new(self.meta.cache_key, self.chunk_idx);
-            self.cache.put_chunk(ck, final_bytes);
+            if !self.cache.put_chunk_for_t1(
+                ck,
+                final_bytes,
+                self.req_epoch,
+                Some(self.req_purge_seq),
+                &self.meta,
+            ) {
+                if let Some(p) = self.active_permit.take() {
+                    p.fail();
+                }
+                return;
+            }
             self.meta.mark_chunk(self.chunk_idx);
             self.chunk_idx += 1;
         }
@@ -2074,7 +2213,15 @@ impl CacheFillBody {
         } else {
             self.chunk_idx
         });
-        self.cache.put_meta(self.meta.clone());
+        if !self
+            .cache
+            .put_meta_for_t1(self.meta.clone(), self.req_epoch, Some(self.req_purge_seq))
+        {
+            if let Some(p) = self.active_permit.take() {
+                p.fail();
+            }
+            return;
+        }
         if let Some(p) = self.active_permit.take() {
             p.finish(Some(Arc::new(self.meta.clone())));
         }

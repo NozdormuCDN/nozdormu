@@ -36,9 +36,34 @@ pub enum EdgeMode {
     Cluster,
 }
 
+/// Operating role for `nozdormu-edge` (`D1`: default `native`, or split `front`/`worker`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EdgeRole {
+    /// Monolithic single-process edge proxy (`native`, default).
+    #[default]
+    Native,
+    /// Persistent socket owner (`:80`/`:443`), single-writer lease arbitrator, and H3 CID router.
+    Front,
+    /// Upgradable worker handling proxy/TLS/WAF/Cache/WatchHub traffic handed over by `Front`.
+    Worker,
+}
+
 /// Top-level TOML configuration for `nozdormu-edge`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct EdgeConfig {
+    /// Process role (`native`, `front`, or `worker`).
+    #[serde(default)]
+    pub role: EdgeRole,
+    /// IPC socket/lease directory shared between `Front` and `Worker` processes.
+    #[serde(default)]
+    pub front_ipc_dir: Option<PathBuf>,
+    /// Worker incarnation identifier when `role = "worker"`.
+    #[serde(default)]
+    pub worker_incarnation: Option<u64>,
+    /// Number of H3 CID router shards in `Front` (`>= 4`).
+    #[serde(default = "default_front_shards")]
+    pub front_shards: usize,
     /// Operating mode (`standalone` or `cluster`).
     #[serde(default)]
     pub mode: EdgeMode,
@@ -578,6 +603,7 @@ impl StandaloneCacheConfig {
             uncacheable_ttl_secs: self.uncacheable_ttl_secs,
             prefetch_queue_capacity: self.prefetch_queue_capacity,
             prefetch_concurrency: self.prefetch_concurrency,
+            enforce_l2_epoch_proof: false,
         }
     }
 }
@@ -1251,6 +1277,10 @@ const fn default_l1_max_entries() -> usize {
 
 const fn default_cache_shards() -> usize {
     16
+}
+
+const fn default_front_shards() -> usize {
+    4
 }
 
 const fn default_chunk_size() -> usize {

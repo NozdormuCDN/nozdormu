@@ -8,6 +8,7 @@ use std::io::Write as _;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use crc32fast::Hasher as Crc32;
@@ -24,8 +25,10 @@ const BLOCK_KIND_CHUNK: u8 = 1;
 const BLOCK_KIND_META: u8 = 2;
 
 const CKPT_MAGIC: [u8; 4] = *b"NZCK";
-const CKPT_VERSION: u32 = 1;
-const CKPT_HEADER_LEN: usize = 16;
+const CKPT_VERSION_V1: u32 = 1;
+const CKPT_VERSION: u32 = 2;
+const CKPT_V1_HEADER_LEN: usize = 16;
+const CKPT_V2_HEADER_LEN: usize = 32;
 
 /// Default L2 region file size (`16 MiB`).
 pub const DEFAULT_REGION_SIZE_BYTES: usize = 16 * 1024 * 1024;
@@ -295,6 +298,14 @@ pub struct NvmeRecoveryReport {
     pub restored_chunks: usize,
     /// Total object metadata entries indexed after startup recovery.
     pub restored_metas: usize,
+    /// Checkpoint `cache_epoch` observed across healthy restored shards (if any existed).
+    pub restored_cache_epoch: Option<u64>,
+    /// Maximum monotonic checkpoint sequence observed across shards.
+    pub max_checkpoint_seq: u64,
+    /// True if different shards reported different `cache_epoch` values on startup.
+    pub mixed_cache_epochs: bool,
+    /// True if at least one existing checkpoint file was restored cleanly.
+    pub has_restored_checkpoints: bool,
 }
 
 /// Sharded sequential `NVMe` region volume store with atomic per-shard checkpoints.
@@ -303,6 +314,9 @@ pub struct NvmeRegionStore {
     checkpoints_dir: PathBuf,
     shards: Vec<RwLock<RegionShardState>>,
     recovery_report: NvmeRecoveryReport,
+    cache_epoch: AtomicU64,
+    checkpoint_seq: AtomicU64,
+    sealed_generations: AtomicU64,
 }
 
 impl std::fmt::Debug for NvmeRegionStore {
@@ -322,6 +336,7 @@ impl NvmeRegionStore {
     /// # Errors
     ///
     /// Returns [`CacheError`] if directories cannot be created or `config` is invalid.
+    #[allow(clippy::too_many_lines)]
     pub fn open(config: NvmeConfig) -> Result<Self, CacheError> {
         if config.shards == 0 {
             return Err(CacheError::Config("shards must be >= 1".to_owned()));
@@ -374,7 +389,17 @@ impl NvmeRegionStore {
 
             let ckpt_path = checkpoints_dir.join(format!("shard_{shard_id:04}.ckpt"));
             match load_shard_checkpoint(&ckpt_path, shard_id) {
-                Ok(Some(ckpt)) => {
+                Ok(Some((ckpt, ckpt_epoch, ckpt_seq))) => {
+                    report.has_restored_checkpoints = true;
+                    report.max_checkpoint_seq = report.max_checkpoint_seq.max(ckpt_seq);
+                    if report
+                        .restored_cache_epoch
+                        .is_some_and(|prev| prev != ckpt_epoch)
+                    {
+                        report.mixed_cache_epochs = true;
+                    } else {
+                        report.restored_cache_epoch = Some(ckpt_epoch);
+                    }
                     let mut valid_regions = VecDeque::new();
                     for rid in ckpt.region_ids {
                         let reg_path = RegionShardState::region_path(&regions_dir, shard_id, rid);
@@ -416,12 +441,42 @@ impl NvmeRegionStore {
             shards.push(RwLock::new(state));
         }
 
+        let initial_epoch = report.restored_cache_epoch.unwrap_or(0);
+        let initial_seq = report.max_checkpoint_seq;
+
         Ok(Self {
             config,
             checkpoints_dir,
             shards,
             recovery_report: report,
+            cache_epoch: AtomicU64::new(initial_epoch),
+            checkpoint_seq: AtomicU64::new(initial_seq),
+            sealed_generations: AtomicU64::new(0),
         })
+    }
+
+    /// Returns the active `cache_epoch` recorded for this L2 store.
+    #[must_use]
+    pub fn cache_epoch(&self) -> u64 {
+        self.cache_epoch.load(Ordering::Acquire)
+    }
+
+    /// Updates the active `cache_epoch` without discarding existing contents (only safe when L2
+    /// has already been validated or initialized empty for `epoch`).
+    pub fn set_cache_epoch(&self, epoch: u64) {
+        self.cache_epoch.store(epoch, Ordering::Release);
+    }
+
+    /// Returns the current monotonic L2 checkpoint sequence counter.
+    #[must_use]
+    pub fn checkpoint_seq(&self) -> u64 {
+        self.checkpoint_seq.load(Ordering::Acquire)
+    }
+
+    /// Returns how many times this `NvmeRegionStore` has quarantined/sealed stale L2 generations.
+    #[must_use]
+    pub fn sealed_generations(&self) -> u64 {
+        self.sealed_generations.load(Ordering::Acquire)
     }
 
     /// Returns the startup recovery report (healthy vs degraded shards).
@@ -572,6 +627,8 @@ impl NvmeRegionStore {
     ///
     /// Returns [`CacheError`] if flushing or checkpoint persistence fails.
     pub fn flush_and_checkpoint(&self) -> Result<(), CacheError> {
+        let epoch = self.cache_epoch.load(Ordering::Acquire);
+        let seq = self.checkpoint_seq.fetch_add(1, Ordering::AcqRel) + 1;
         for (idx, shard_lock) in self.shards.iter().enumerate() {
             let ckpt = {
                 let mut shard = shard_lock.write();
@@ -579,9 +636,85 @@ impl NvmeRegionStore {
                 shard.to_checkpoint()
             };
             let ckpt_path = self.checkpoints_dir.join(format!("shard_{idx:04}.ckpt"));
-            write_shard_checkpoint_atomic(&ckpt_path, &ckpt)?;
+            write_shard_checkpoint_atomic(&ckpt_path, &ckpt, epoch, seq)?;
         }
         Ok(())
+    }
+
+    /// Quarantines all existing region files and checkpoints into a sealed sibling directory and
+    /// initializes a clean empty L2 store bound to `new_epoch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheError`] if filesystem quarantine or empty checkpoint creation fails.
+    pub fn seal_and_reset(&self, new_epoch: u64) -> Result<PathBuf, CacheError> {
+        let mut guards = Vec::with_capacity(self.shards.len());
+        for shard_lock in &self.shards {
+            guards.push(shard_lock.write());
+        }
+
+        let old_epoch = self.cache_epoch.swap(new_epoch, Ordering::AcqRel);
+        let seal_seq = self.sealed_generations.fetch_add(1, Ordering::AcqRel) + 1;
+        let seal_dir = self
+            .config
+            .dir
+            .join("sealed")
+            .join(format!("epoch_{old_epoch}_{seal_seq}"));
+        let sealed_regions = seal_dir.join("regions");
+        let sealed_checkpoints = seal_dir.join("checkpoints");
+        fs::create_dir_all(&sealed_regions).map_err(|source| CacheError::IoPath {
+            path: sealed_regions.clone(),
+            source,
+        })?;
+        fs::create_dir_all(&sealed_checkpoints).map_err(|source| CacheError::IoPath {
+            path: sealed_checkpoints.clone(),
+            source,
+        })?;
+
+        let regions_dir = self.config.dir.join("regions");
+        if regions_dir.exists() {
+            for entry in fs::read_dir(&regions_dir).map_err(|source| CacheError::IoPath {
+                path: regions_dir.clone(),
+                source,
+            })? {
+                let entry = entry?;
+                let dst = sealed_regions.join(entry.file_name());
+                let _ = fs::rename(entry.path(), dst);
+            }
+        }
+        if self.checkpoints_dir.exists() {
+            for entry in
+                fs::read_dir(&self.checkpoints_dir).map_err(|source| CacheError::IoPath {
+                    path: self.checkpoints_dir.clone(),
+                    source,
+                })?
+            {
+                let entry = entry?;
+                let dst = sealed_checkpoints.join(entry.file_name());
+                let _ = fs::rename(entry.path(), dst);
+            }
+        }
+
+        for guard in &mut guards {
+            guard.regions.clear();
+            guard.region_order.clear();
+            guard.active_region_id = 0;
+            guard.active_offset = 0;
+            guard.write_buf.clear();
+            guard.staged_records.clear();
+            guard.staging_chunks.clear();
+            guard.staging_metas.clear();
+            guard.chunk_index.clear();
+            guard.meta_index.clear();
+        }
+
+        let seq = self.checkpoint_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        for (idx, guard) in guards.iter().enumerate() {
+            let ckpt_path = self.checkpoints_dir.join(format!("shard_{idx:04}.ckpt"));
+            let ckpt = guard.to_checkpoint();
+            write_shard_checkpoint_atomic(&ckpt_path, &ckpt, new_epoch, seq)?;
+        }
+        Ok(seal_dir)
     }
 
     /// Returns the path of shard `shard_idx`'s checkpoint file (useful for testing/diagnostics).
@@ -660,17 +793,24 @@ fn read_and_verify_block(
     Ok(body.to_vec())
 }
 
-fn write_shard_checkpoint_atomic(path: &Path, ckpt: &ShardCheckpoint) -> Result<(), CacheError> {
+fn write_shard_checkpoint_atomic(
+    path: &Path,
+    ckpt: &ShardCheckpoint,
+    cache_epoch: u64,
+    checkpoint_seq: u64,
+) -> Result<(), CacheError> {
     let payload = postcard::to_allocvec(ckpt)?;
     let payload_len = u32::try_from(payload.len())
         .map_err(|_| CacheError::Corrupt("checkpoint exceeds u32 length".to_owned()))?;
     let crc = crc32fast::hash(&payload);
 
-    let mut hdr = [0u8; CKPT_HEADER_LEN];
+    let mut hdr = [0u8; CKPT_V2_HEADER_LEN];
     hdr[0..4].copy_from_slice(&CKPT_MAGIC);
     hdr[4..8].copy_from_slice(&CKPT_VERSION.to_le_bytes());
     hdr[8..12].copy_from_slice(&payload_len.to_le_bytes());
     hdr[12..16].copy_from_slice(&crc.to_le_bytes());
+    hdr[16..24].copy_from_slice(&cache_epoch.to_le_bytes());
+    hdr[24..32].copy_from_slice(&checkpoint_seq.to_le_bytes());
 
     let tmp_path = path.with_extension("ckpt.tmp");
     {
@@ -702,7 +842,7 @@ fn write_shard_checkpoint_atomic(path: &Path, ckpt: &ShardCheckpoint) -> Result<
 fn load_shard_checkpoint(
     path: &Path,
     expected_shard_id: u32,
-) -> Result<Option<ShardCheckpoint>, CacheError> {
+) -> Result<Option<(ShardCheckpoint, u64, u64)>, CacheError> {
     if !path.exists() {
         return Ok(None);
     }
@@ -710,26 +850,43 @@ fn load_shard_checkpoint(
         path: path.to_path_buf(),
         source,
     })?;
-    if bytes.len() < CKPT_HEADER_LEN {
+    if bytes.len() < CKPT_V1_HEADER_LEN {
         return Err(CacheError::Corrupt("checkpoint truncated".to_owned()));
     }
     if bytes[0..4] != CKPT_MAGIC {
         return Err(CacheError::Corrupt("bad checkpoint magic".to_owned()));
     }
     let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    if version != CKPT_VERSION {
-        return Err(CacheError::Corrupt(format!(
-            "unsupported checkpoint version {version}"
-        )));
-    }
+    let (hdr_len, cache_epoch, checkpoint_seq) = match version {
+        CKPT_VERSION_V1 => (CKPT_V1_HEADER_LEN, 0u64, 0u64),
+        CKPT_VERSION => {
+            if bytes.len() < CKPT_V2_HEADER_LEN {
+                return Err(CacheError::Corrupt("v2 checkpoint truncated".to_owned()));
+            }
+            let epoch = u64::from_le_bytes([
+                bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22],
+                bytes[23],
+            ]);
+            let seq = u64::from_le_bytes([
+                bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30],
+                bytes[31],
+            ]);
+            (CKPT_V2_HEADER_LEN, epoch, seq)
+        }
+        _ => {
+            return Err(CacheError::Corrupt(format!(
+                "unsupported checkpoint version {version}"
+            )));
+        }
+    };
     let payload_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
     let stored_crc = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
-    if bytes.len() != CKPT_HEADER_LEN + payload_len {
+    if bytes.len() != hdr_len + payload_len {
         return Err(CacheError::Corrupt(
             "checkpoint payload length mismatch".to_owned(),
         ));
     }
-    let payload = &bytes[CKPT_HEADER_LEN..];
+    let payload = &bytes[hdr_len..];
     if crc32fast::hash(payload) != stored_crc {
         return Err(CacheError::Corrupt("checkpoint CRC32 mismatch".to_owned()));
     }
@@ -739,7 +896,7 @@ fn load_shard_checkpoint(
             "checkpoint shard_id mismatch".to_owned(),
         ));
     }
-    Ok(Some(ckpt))
+    Ok(Some((ckpt, cache_epoch, checkpoint_seq)))
 }
 
 fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> Result<(), CacheError> {

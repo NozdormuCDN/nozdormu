@@ -39,6 +39,8 @@ struct ChunkFrames {
 #[derive(Debug)]
 struct ChunkFlight {
     id: u64,
+    cache_epoch: u64,
+    t1_purge_seq: u64,
     inner: RwLock<ChunkFrames>,
     tx: watch::Sender<u64>,
 }
@@ -87,21 +89,48 @@ impl ChunkLockTable {
     /// attached to the active flight.
     #[must_use]
     pub fn acquire(&self, key: ChunkKey) -> LockOutcome {
+        self.acquire_epoch_scoped(key, 0, 0, |_, _| false)
+    }
+
+    /// Acquires either a [`WritePermit`] or a [`ReadWatcher`] bound to `(cache_epoch, t1_purge_seq)`
+    /// at `T1` (`D2.1` `CE-02`/`CE-03`).
+    ///
+    /// Existing flights from an earlier `cache_epoch` or invalidated by a subsequent Purge
+    /// (`is_stale_flight(existing_epoch, existing_t1_seq) == true`) are detached from the active
+    /// lock map so new requests NEVER join an old-epoch or post-Purge `ReadWatcher`, while
+    /// existing subscribers of the old flight finish naturally.
+    #[must_use]
+    pub fn acquire_epoch_scoped(
+        &self,
+        key: ChunkKey,
+        cache_epoch: u64,
+        t1_purge_seq: u64,
+        is_stale_flight: impl FnOnce(u64, u64) -> bool,
+    ) -> LockOutcome {
         let shard_idx = self.shard_idx(&key);
         let mut map = self.inner.shards[shard_idx].lock();
         if let Some(existing) = map.get(&key) {
-            let rx = existing.tx.subscribe();
-            return LockOutcome::Wait(ReadWatcher {
-                flight: Arc::clone(existing),
-                rx,
-                cursor: 0,
-            });
+            if existing.cache_epoch == cache_epoch
+                && !is_stale_flight(existing.cache_epoch, existing.t1_purge_seq)
+            {
+                let rx = existing.tx.subscribe();
+                return LockOutcome::Wait(ReadWatcher {
+                    flight: Arc::clone(existing),
+                    rx,
+                    cursor: 0,
+                });
+            }
+            // Detach stale old-epoch or post-Purge flight so new requests start a clean flight
+            // while existing subscribers finish their original stream cleanly.
+            map.remove(&key);
         }
 
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, _rx) = watch::channel(0u64);
         let flight = Arc::new(ChunkFlight {
             id,
+            cache_epoch,
+            t1_purge_seq,
             inner: RwLock::new(ChunkFrames {
                 meta: None,
                 frames: Vec::new(),
@@ -385,6 +414,7 @@ mod tests {
             chunk_size: u32::try_from(DEFAULT_CHUNK_SIZE).unwrap_or(1_048_576),
             total_chunks: Some(1),
             chunk_bitmap: vec![1],
+            cache_epoch: 0,
         })
     }
 

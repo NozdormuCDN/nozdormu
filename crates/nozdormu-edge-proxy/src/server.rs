@@ -15,6 +15,7 @@ use hyper_util::server::conn::auto;
 use hyper_util::server::graceful::GracefulShutdown;
 use nozdormu_edge_tls::TlsIngressState;
 use nozdormu_edge_upstream::UpstreamError;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
@@ -109,6 +110,128 @@ pub async fn serve_http_listener(
 
     drop(listener);
     drain_graceful(graceful, drain.drain_timeout).await;
+}
+
+/// Serves a single pre-accepted plain HTTP/1.1 + HTTP/2 stream (such as a socket handed over
+/// from a `Front` router process) until EOF or `shutdown`.
+pub async fn serve_http_stream<S>(
+    stream: S,
+    client_addr: SocketAddr,
+    local_addr: SocketAddr,
+    pipeline: Arc<ProxyPipeline>,
+    mut shutdown: watch::Receiver<bool>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let builder = auto::Builder::new(TokioExecutor::new());
+    let _guard = ConnGuard::new(Arc::clone(&pipeline));
+    let pipeline_svc = Arc::clone(&pipeline);
+    let svc = service_fn(move |req: Request<Incoming>| {
+        let pipeline = Arc::clone(&pipeline_svc);
+        async move {
+            let protocol = if req.version() == http::Version::HTTP_2 {
+                IngressProtocol::Http2
+            } else {
+                IngressProtocol::Http1
+            };
+            let conn_ctx = ConnContext {
+                client_addr,
+                local_addr,
+                is_tls: false,
+                tls_sni: None,
+                protocol,
+            };
+            let (parts, body) = req.into_parts();
+            let boxed = Request::from_parts(parts, body.map_err(UpstreamError::Hyper).boxed());
+            Ok::<_, Infallible>(pipeline.handle(boxed, &conn_ctx).await)
+        }
+    });
+    let mut conn = std::pin::pin!(
+        builder
+            .serve_connection_with_upgrades(TokioIo::new(stream), svc)
+            .into_owned()
+    );
+    tokio::select! {
+        res = &mut conn => {
+            if let Err(err) = res {
+                tracing::debug!(error = %err, %client_addr, "handed-over HTTP stream ended");
+            }
+        }
+        changed = shutdown.changed() => {
+            if changed.is_ok() && *shutdown.borrow() {
+                conn.as_mut().graceful_shutdown();
+                let _ = conn.await;
+            }
+        }
+    }
+}
+
+/// Serves a single pre-accepted TLS stream (such as a `Front`-passed socket) through `tls_state`
+/// and `pipeline` until EOF or `shutdown`.
+pub async fn serve_https_stream<S>(
+    stream: S,
+    client_addr: SocketAddr,
+    local_addr: SocketAddr,
+    tls_state: Arc<TlsIngressState>,
+    pipeline: Arc<ProxyPipeline>,
+    mut shutdown: watch::Receiver<bool>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let builder = auto::Builder::new(TokioExecutor::new());
+    let _guard = ConnGuard::new(Arc::clone(&pipeline));
+    let tls_stream = match tls_state
+        .accept_tls_stream(stream, Some(local_addr.ip()))
+        .await
+    {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::debug!(error = %err, %client_addr, "handed-over TLS accept error");
+            return;
+        }
+    };
+    let (_, session) = tls_stream.get_ref();
+    let tls_sni = session.server_name().map(str::to_owned);
+    let is_h2 = session.alpn_protocol() == Some(b"h2");
+    let svc = service_fn(move |req: Request<Incoming>| {
+        let pipeline = Arc::clone(&pipeline);
+        let tls_sni = tls_sni.clone();
+        async move {
+            let protocol = if is_h2 || req.version() == http::Version::HTTP_2 {
+                IngressProtocol::Http2
+            } else {
+                IngressProtocol::Http1
+            };
+            let conn_ctx = ConnContext {
+                client_addr,
+                local_addr,
+                is_tls: true,
+                tls_sni,
+                protocol,
+            };
+            let (parts, body) = req.into_parts();
+            let boxed = Request::from_parts(parts, body.map_err(UpstreamError::Hyper).boxed());
+            Ok::<_, Infallible>(pipeline.handle(boxed, &conn_ctx).await)
+        }
+    });
+    let mut conn = std::pin::pin!(
+        builder
+            .serve_connection_with_upgrades(TokioIo::new(tls_stream), svc)
+            .into_owned()
+    );
+    tokio::select! {
+        res = &mut conn => {
+            if let Err(err) = res {
+                tracing::debug!(error = %err, %client_addr, "handed-over HTTPS stream ended");
+            }
+        }
+        changed = shutdown.changed() => {
+            if changed.is_ok() && *shutdown.borrow() {
+                conn.as_mut().graceful_shutdown();
+                let _ = conn.await;
+            }
+        }
+    }
 }
 
 /// Serves TLS-terminated HTTP/1.1 + HTTP/2 traffic from `listener` using `tls_state` and

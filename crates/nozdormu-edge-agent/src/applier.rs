@@ -4,23 +4,44 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use aws_lc_rs::digest::{SHA256, digest};
 use nozdormu_edge_cache::CacheEngine;
 use nozdormu_edge_proxy::{ProxyPipeline, SiteTable};
 use nozdormu_edge_tls::{CertRoutingTable, TlsIngressState};
 use nozdormu_edge_upstream::{UpstreamPool, UpstreamPoolManager};
 use nozdormu_edge_waf::WafProfilePool;
 use nozdormu_proto::{
-    EdgeClusterSnapshot, EdgeConfigDeltaOp, EdgeRevisionEvent, PrefetchRequest, PurgeRequest,
-    Revision,
+    EdgeClusterSnapshot, EdgeClusterSnapshotV2, EdgeConfigDeltaOp, EdgeRevisionEvent,
+    PrefetchRequest, PurgeRequest, Revision,
 };
 use rustls::sign::CertifiedKey;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::error::AgentError;
+use crate::identity::bytes_to_hex;
 use crate::snapshot::SnapshotCipher;
 
-const MAX_RETAINED_PURGE_WATERMARKS: usize = 4096;
+/// Sanitized candidate forward-execution witness (`D1.4`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardExecutionWitness {
+    /// Hex-encoded SHA-256 of the running executable (or `"unavailable"`).
+    pub binary_sha256: String,
+    /// Number of non-empty delta batches applied by this process.
+    pub delta_batches_applied: u64,
+    /// Number of snapshots encrypted and persisted to disk.
+    pub snapshots_persisted: u64,
+    /// Latest applied configuration revision.
+    pub last_applied_rev: u64,
+    /// Latest active `cache_epoch`.
+    pub last_cache_epoch: u64,
+    /// Count of retained `purge_watermarks` entries after the latest batch/snapshot.
+    pub purge_watermarks_retained: usize,
+    /// Number of delta batches that moved `purge_watermarks` ownership without full cloning (`B'`).
+    pub purge_watermarks_moved_count: u64,
+}
 
 enum CacheUpdate {
     Purge(PurgeRequest),
@@ -39,6 +60,11 @@ pub struct ClusterStateApplier {
     snapshot_cipher: Arc<SnapshotCipher>,
     snapshot_enc_path: PathBuf,
     current: Mutex<Option<EdgeClusterSnapshot>>,
+    compat_mode: AtomicBool,
+    cache_epoch: AtomicU64,
+    earliest_valid_cache_epoch: AtomicU64,
+    oversize_isolated: AtomicBool,
+    witness: parking_lot::Mutex<ForwardExecutionWitness>,
 }
 
 impl std::fmt::Debug for ClusterStateApplier {
@@ -63,6 +89,7 @@ impl ClusterStateApplier {
         snapshot_cipher: Arc<SnapshotCipher>,
         snapshot_enc_path: PathBuf,
     ) -> Self {
+        let binary_sha256 = compute_self_binary_sha256();
         Self {
             tls_state,
             upstreams,
@@ -73,7 +100,75 @@ impl ClusterStateApplier {
             snapshot_cipher,
             snapshot_enc_path,
             current: Mutex::new(None),
+            compat_mode: AtomicBool::new(true),
+            cache_epoch: AtomicU64::new(0),
+            earliest_valid_cache_epoch: AtomicU64::new(0),
+            oversize_isolated: AtomicBool::new(false),
+            witness: parking_lot::Mutex::new(ForwardExecutionWitness {
+                binary_sha256,
+                ..ForwardExecutionWitness::default()
+            }),
         }
+    }
+
+    /// Toggles `O <-> A'` compatibility mode (`D3`).
+    pub fn set_compat_mode(&self, compat: bool) {
+        self.compat_mode.store(compat, Ordering::Release);
+        self.snapshot_cipher.set_compat_mode(compat);
+    }
+
+    /// Returns whether `O <-> A'` compatibility mode is currently active.
+    #[must_use]
+    pub fn is_compat_mode(&self) -> bool {
+        self.compat_mode.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if data-plane readiness has been isolated due to an oversize snapshot/delta.
+    #[must_use]
+    pub fn is_oversize_isolated(&self) -> bool {
+        self.oversize_isolated.load(Ordering::Acquire)
+    }
+
+    /// Returns the sanitized candidate forward-execution witness (`D1.4`).
+    #[must_use]
+    pub fn witness(&self) -> ForwardExecutionWitness {
+        self.witness.lock().clone()
+    }
+
+    /// Returns the latest active `cache_epoch`.
+    #[must_use]
+    pub fn cache_epoch(&self) -> u64 {
+        self.cache_epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns the earliest valid `cache_epoch` confirmed by `Ctrl`.
+    #[must_use]
+    pub fn earliest_valid_cache_epoch(&self) -> u64 {
+        self.earliest_valid_cache_epoch.load(Ordering::Acquire)
+    }
+
+    /// Advances `cache_epoch` and clears/seals L1/L2 if the cluster epoch moved forward.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError`] if resetting/sealing L2 fails.
+    pub fn advance_cache_epoch(
+        &self,
+        new_epoch: u64,
+        earliest_valid_epoch: u64,
+    ) -> Result<bool, AgentError> {
+        let changed = self
+            .cache
+            .advance_cache_epoch(new_epoch, earliest_valid_epoch)?;
+        let prev = self.cache_epoch.load(Ordering::Acquire);
+        if new_epoch > prev {
+            self.cache_epoch.store(new_epoch, Ordering::Release);
+        }
+        self.earliest_valid_cache_epoch
+            .store(earliest_valid_epoch, Ordering::Release);
+        let mut w = self.witness.lock();
+        w.last_cache_epoch = self.cache_epoch.load(Ordering::Acquire);
+        Ok(changed)
     }
 
     /// Loads and applies `snapshot.enc` if present on disk, returning the recovered [`Revision`].
@@ -85,14 +180,22 @@ impl ClusterStateApplier {
     ///
     /// Returns [`AgentError`] if decrypting `snapshot.enc` or applying the snapshot fails.
     pub async fn restore_from_disk(&self) -> Result<Option<Revision>, AgentError> {
-        let Some(snapshot) = self
+        let Some(v2) = self
             .snapshot_cipher
-            .load_snapshot(&self.snapshot_enc_path)?
+            .load_snapshot_v2(&self.snapshot_enc_path)?
         else {
             return Ok(None);
         };
-        let rev = snapshot.revision;
-        self.apply_snapshot_inner(snapshot, false).await?;
+        let rev = v2.snapshot.revision;
+        let _ = self.cache.verify_or_reset_l2_epoch(
+            v2.cache_epoch,
+            v2.earliest_valid_cache_epoch,
+            false,
+        );
+        self.cache_epoch.store(v2.cache_epoch, Ordering::Release);
+        self.earliest_valid_cache_epoch
+            .store(v2.earliest_valid_cache_epoch, Ordering::Release);
+        self.apply_snapshot_inner(v2.snapshot, false, None).await?;
         Ok(Some(rev))
     }
 
@@ -108,14 +211,109 @@ impl ClusterStateApplier {
         snapshot: EdgeClusterSnapshot,
     ) -> Result<Revision, AgentError> {
         let rev = snapshot.revision;
-        self.apply_snapshot_inner(snapshot, true).await?;
+        let epoch = self.cache_epoch.load(Ordering::Acquire);
+        let _ = self.cache.verify_or_reset_l2_epoch(
+            epoch,
+            self.earliest_valid_cache_epoch.load(Ordering::Acquire),
+            true,
+        );
+        self.apply_snapshot_inner(snapshot, true, None).await?;
+        self.oversize_isolated.store(false, Ordering::Release);
+        self.pipeline.set_data_plane_ready(true);
         Ok(rev)
+    }
+
+    /// Applies an [`EdgeClusterSnapshotV2`] carrying `cache_epoch` and valid-epoch range proof.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError`] if compiling/applying any subsystem state or sealing `snapshot.enc`
+    /// fails.
+    pub async fn apply_full_snapshot_v2(
+        &self,
+        v2: EdgeClusterSnapshotV2,
+        has_ctrl_range_proof: bool,
+    ) -> Result<Revision, AgentError> {
+        let rev = v2.snapshot.revision;
+        let cache_epoch = v2.cache_epoch;
+        let earliest_valid = v2.earliest_valid_cache_epoch;
+        self.cache
+            .verify_or_reset_l2_epoch(cache_epoch, earliest_valid, has_ctrl_range_proof)?;
+        self.cache_epoch.store(cache_epoch, Ordering::Release);
+        self.earliest_valid_cache_epoch
+            .store(earliest_valid, Ordering::Release);
+        let v2_meta = (cache_epoch, earliest_valid);
+        self.apply_snapshot_inner(v2.snapshot, true, Some(v2_meta))
+            .await?;
+        self.oversize_isolated.store(false, Ordering::Release);
+        self.pipeline.set_data_plane_ready(true);
+        Ok(rev)
+    }
+
+    /// Exports the current authoritative snapshot for read-only synchronization into a draining
+    /// peer worker (`D1` Worker handover).
+    pub async fn export_readonly_state(&self) -> Option<EdgeClusterSnapshotV2> {
+        let guard = self.current.lock().await;
+        guard.as_ref().map(|snap| EdgeClusterSnapshotV2 {
+            cache_epoch: self.cache_epoch.load(Ordering::Acquire),
+            earliest_valid_cache_epoch: self.earliest_valid_cache_epoch.load(Ordering::Acquire),
+            snapshot: snap.clone(),
+        })
+    }
+
+    /// Applies read-only cluster configuration (sites, upstreams, WAF, certs, purge watermarks,
+    /// `cache_epoch`) synchronized from the new active worker to the draining worker without
+    /// modifying disk files.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError`] if compiling any subsystem fails.
+    pub async fn apply_readonly_sync(&self, v2: EdgeClusterSnapshotV2) -> Result<(), AgentError> {
+        self.cache.set_draining_readonly(true);
+        self.cache_epoch.store(v2.cache_epoch, Ordering::Release);
+        self.earliest_valid_cache_epoch
+            .store(v2.earliest_valid_cache_epoch, Ordering::Release);
+        let _ = self
+            .cache
+            .advance_cache_epoch(v2.cache_epoch, v2.earliest_valid_cache_epoch);
+        self.apply_snapshot_inner(v2.snapshot, false, None).await
+    }
+
+    /// Enters `oversize_isolated`: withdraws data-plane readiness (serving 503 for business
+    /// traffic) while keeping `WatchHub` and admin endpoints operational so a subsequent compacted
+    /// `FullSnapshot` can restore readiness cleanly (`D2`).
+    pub async fn enter_oversize_isolation(&self) {
+        self.oversize_isolated.store(true, Ordering::Release);
+        self.pipeline.set_data_plane_ready(false);
+        let _ = self.reconcile_disk_after_publish_failure().await;
+    }
+
+    /// Reloads the authoritative encrypted snapshot from disk after a runtime publish/cutpoint
+    /// failure so in-memory state matches disk (`D2` Cutpoint 3 recovery).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError`] if reading or applying disk `snapshot.enc` fails.
+    pub async fn reconcile_disk_after_publish_failure(&self) -> Result<(), AgentError> {
+        if let Some(v2) = self
+            .snapshot_cipher
+            .load_snapshot_v2(&self.snapshot_enc_path)?
+        {
+            self.cache_epoch.store(v2.cache_epoch, Ordering::Release);
+            self.earliest_valid_cache_epoch
+                .store(v2.earliest_valid_cache_epoch, Ordering::Release);
+            self.apply_snapshot_inner(v2.snapshot, false, None).await?;
+        } else {
+            self.pipeline.set_data_plane_ready(false);
+        }
+        Ok(())
     }
 
     async fn apply_snapshot_inner(
         &self,
         snapshot: EdgeClusterSnapshot,
         persist_to_disk: bool,
+        v2_epoch_meta: Option<(u64, u64)>,
     ) -> Result<(), AgentError> {
         let mut guard = self.current.lock().await;
 
@@ -135,8 +333,18 @@ impl ClusterStateApplier {
             .reload_profiles(snapshot.waf_profiles.clone())
             .await?;
         if persist_to_disk {
-            self.snapshot_cipher
-                .save_snapshot(&self.snapshot_enc_path, &snapshot)?;
+            if let Some((cache_epoch, earliest_valid_cache_epoch)) = v2_epoch_meta {
+                let v2 = EdgeClusterSnapshotV2 {
+                    cache_epoch,
+                    earliest_valid_cache_epoch,
+                    snapshot: snapshot.clone(),
+                };
+                self.snapshot_cipher
+                    .save_snapshot_v2(&self.snapshot_enc_path, &v2)?;
+            } else {
+                self.snapshot_cipher
+                    .save_snapshot(&self.snapshot_enc_path, &snapshot)?;
+            }
         }
         self.waf_pool.publish(profiles);
         self.upstreams.publish(upstreams);
@@ -146,7 +354,16 @@ impl ClusterStateApplier {
         for purge in &snapshot.purge_watermarks {
             self.cache.apply_purge(purge);
         }
+        let rev_u64 = snapshot.revision.as_u64();
+        let retained = snapshot.purge_watermarks.len();
         *guard = Some(snapshot);
+        let mut w = self.witness.lock();
+        if persist_to_disk {
+            w.snapshots_persisted += 1;
+        }
+        w.last_applied_rev = rev_u64;
+        w.last_cache_epoch = self.cache_epoch.load(Ordering::Acquire);
+        w.purge_watermarks_retained = retained;
         Ok(())
     }
 
@@ -166,6 +383,7 @@ impl ClusterStateApplier {
         // Both stores project one event per revision. A reconnect at the current
         // revision can legitimately deliver an empty batch, but never a gap.
         let current = guard.as_ref().map_or(Revision::ZERO, |s| s.revision);
+        let prev_watermarks_len = guard.as_ref().map_or(0, |s| s.purge_watermarks.len());
         if from_rev != current {
             return Err(AgentError::Config(
                 "delta base differs from current revision".into(),
@@ -280,10 +498,6 @@ impl ClusterStateApplier {
                 EdgeConfigDeltaOp::Purge(purge_req) => {
                     cache_updates.push(CacheUpdate::Purge(purge_req.clone()));
                     snap.purge_watermarks.push(purge_req);
-                    if snap.purge_watermarks.len() > MAX_RETAINED_PURGE_WATERMARKS {
-                        let excess = snap.purge_watermarks.len() - MAX_RETAINED_PURGE_WATERMARKS;
-                        snap.purge_watermarks.drain(..excess);
-                    }
                 }
                 EdgeConfigDeltaOp::Prefetch(prefetch_req) => {
                     cache_updates.push(CacheUpdate::Prefetch(prefetch_req));
@@ -319,8 +533,62 @@ impl ClusterStateApplier {
                 }
             }
         }
+        let moved_watermarks = prev_watermarks_len > 0
+            && guard
+                .as_ref()
+                .is_some_and(|prev| prev.purge_watermarks.is_empty());
+        let retained = snap.purge_watermarks.len();
         *guard = Some(snap);
+        {
+            let mut w = self.witness.lock();
+            w.delta_batches_applied += 1;
+            w.snapshots_persisted += 1;
+            w.last_applied_rev = to_rev.as_u64();
+            w.last_cache_epoch = self.cache_epoch.load(Ordering::Acquire);
+            w.purge_watermarks_retained = retained;
+            if moved_watermarks {
+                w.purge_watermarks_moved_count += 1;
+            }
+        }
         Ok(to_rev)
+    }
+
+    /// Applies an ordered `DeltaBatchV2` carrying `cache_epoch` and `earliest_valid_cache_epoch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError`] if epoch verification, delta validation, or persistence fails.
+    pub async fn apply_delta_batch_v2(
+        &self,
+        from_rev: Revision,
+        to_rev: Revision,
+        cache_epoch: u64,
+        earliest_valid_cache_epoch: u64,
+        events: Vec<EdgeRevisionEvent>,
+    ) -> Result<Revision, AgentError> {
+        let _ = self.advance_cache_epoch(cache_epoch, earliest_valid_cache_epoch)?;
+        let _ =
+            self.cache
+                .verify_or_reset_l2_epoch(cache_epoch, earliest_valid_cache_epoch, true)?;
+        self.cache_epoch.store(cache_epoch, Ordering::Release);
+        self.earliest_valid_cache_epoch
+            .store(earliest_valid_cache_epoch, Ordering::Release);
+        let rev = self.apply_delta_batch(from_rev, to_rev, events).await?;
+        let guard = self.current.lock().await;
+        if let Some(snap) = guard.as_ref()
+            && (!self.compat_mode.load(Ordering::Acquire) || cache_epoch > 0)
+        {
+            let v2 = EdgeClusterSnapshotV2 {
+                cache_epoch,
+                earliest_valid_cache_epoch,
+                snapshot: snap.clone(),
+            };
+            self.snapshot_cipher
+                .save_snapshot_v2(&self.snapshot_enc_path, &v2)?;
+        }
+        self.oversize_isolated.store(false, Ordering::Release);
+        self.pipeline.set_data_plane_ready(true);
+        Ok(rev)
     }
 
     /// Returns the currently applied revision, or `Revision::ZERO` if none.
@@ -331,4 +599,14 @@ impl ClusterStateApplier {
             .as_ref()
             .map_or(Revision::ZERO, |s| s.revision)
     }
+}
+
+fn compute_self_binary_sha256() -> String {
+    let Ok(exe) = std::env::current_exe() else {
+        return "unavailable".to_owned();
+    };
+    let Ok(bytes) = std::fs::read(exe) else {
+        return "unavailable".to_owned();
+    };
+    bytes_to_hex(digest(&SHA256, &bytes).as_ref())
 }

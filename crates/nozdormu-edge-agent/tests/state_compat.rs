@@ -137,13 +137,13 @@ fn store(cache: &CacheEngine, path: &str, body: &Bytes, created_ms: u64) {
 }
 
 async fn range(proxy: &ProxyPipeline, n: u8) -> String {
-    let (status, data) = request_range(proxy, &format!("/media/{n}")).await;
+    let (status, data) = request(proxy, &format!("/media/{n}"), true).await;
     assert_eq!(status, "HIT");
     assert_eq!(data.as_ref(), &payload(n)[START..=END]);
     range_digest(&data)
 }
 
-async fn request_range(proxy: &ProxyPipeline, path: &str) -> (String, Bytes) {
+async fn request(proxy: &ProxyPipeline, path: &str, partial: bool) -> (String, Bytes) {
     let addr = ([127, 0, 0, 1], 40001).into();
     let ctx = ConnContext {
         client_addr: addr,
@@ -152,23 +152,27 @@ async fn request_range(proxy: &ProxyPipeline, path: &str) -> (String, Bytes) {
         tls_sni: None,
         protocol: IngressProtocol::Http1,
     };
-    let req = Request::builder()
-        .uri(path)
-        .header(HOST, HOSTNAME)
-        .header(RANGE, format!("bytes={START}-{END}"))
-        .body(empty_body())
-        .unwrap();
-    let resp = proxy.handle(req, &ctx).await;
-    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    let mut req = Request::builder().uri(path).header(HOST, HOSTNAME);
+    if partial {
+        req = req.header(RANGE, format!("bytes={START}-{END}"));
+    }
+    let resp = proxy.handle(req.body(empty_body()).unwrap(), &ctx).await;
     let status = resp.headers()[X_CACHE_HEADER].to_str().unwrap().to_owned();
-    assert_eq!(
-        resp.headers()[CONTENT_RANGE],
-        format!("bytes {START}-{END}/{LEN}")
-    );
-    assert_eq!(
-        resp.headers()[CONTENT_LENGTH],
-        (END - START + 1).to_string()
-    );
+    if partial {
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            resp.headers()[CONTENT_RANGE],
+            format!("bytes {START}-{END}/{LEN}")
+        );
+        assert_eq!(
+            resp.headers()[CONTENT_LENGTH],
+            (END - START + 1).to_string()
+        );
+    } else {
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!resp.headers().contains_key(CONTENT_RANGE));
+        assert_eq!(resp.headers()[CONTENT_LENGTH], LEN.to_string());
+    }
     let data = resp.into_body().collect().await.unwrap().to_bytes();
     (status, data)
 }
@@ -193,6 +197,54 @@ struct Fixture {
 }
 
 impl Fixture {
+    fn open(root: &Path, port: u16) -> (Self, Arc<TlsIngressState>) {
+        let cipher = Arc::new(
+            SnapshotCipher::load_or_generate_for_snapshot(
+                &root.join("snapshot.key"),
+                &root.join("snapshot.enc"),
+            )
+            .unwrap(),
+        );
+        let cache = Arc::new(
+            CacheEngine::open(CacheConfig {
+                cache_dir: Some(root.join("cache")),
+                shards: 1,
+                chunk_size: SIZE,
+                l2_region_size_bytes: 128 * 1024,
+                l2_max_total_bytes: 1024 * 1024,
+                l2_admission: L2AdmissionPolicy::Always,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let tls = Arc::new(TlsIngressState::new(Arc::new(SniCertRouter::new())).unwrap());
+        let pools = Arc::new(UpstreamPoolManager::new());
+        let waf = Arc::new(WafProfilePool::new());
+        let proxy = Arc::new(
+            ProxyPipeline::new(pools.clone(), tls.http01_responder().clone())
+                .with_cache(cache.clone())
+                .with_waf_pool(waf.clone()),
+        );
+        let agent = ClusterStateApplier::new(
+            tls.clone(),
+            pools,
+            proxy.clone(),
+            waf,
+            cache.clone(),
+            None,
+            cipher.clone(),
+            root.join("snapshot.enc"),
+        );
+        let f = Fixture {
+            agent,
+            cache,
+            proxy,
+            cipher,
+            port,
+        };
+        (f, tls)
+    }
+
     async fn verify(&self, n: u8) -> serde_json::Value {
         let expected = snapshot(n, self.port);
         assert_eq!(self.agent.current_revision().await, expected.revision);
@@ -293,7 +345,7 @@ impl Fixture {
                 self.cache.l1_stats().entries,
                 if stage == "order-refill" { 3 } else { 0 }
             );
-            let (status, bytes) = request_range(&self.proxy, path).await;
+            let (status, bytes) = request(&self.proxy, path, true).await;
             let source = (2..=4)
                 .find(|i| bytes.as_ref() == &payload(*i)[START..=END])
                 .unwrap();
@@ -348,6 +400,187 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn replay_keeps_independent_cache_invalidations() {
+    let at = unix_now_ms();
+    let mut marks = vec![purge(1), purge(2)];
+    for mark in &mut marks {
+        mark.issued_at_ms = at;
+    }
+    marks.extend((3..=4098).map(|id| PurgeRequest {
+        id,
+        site_id: SiteId::new("fixture"),
+        kind: PurgeKind::ExactUrl(format!("/other/{id}")),
+        mode: PurgeMode::Delete,
+        issued_at_ms: at,
+    }));
+    let end = Revision::new(10 + u64::try_from(marks.len()).unwrap());
+    for delta in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, tls) = Fixture::open(dir.path(), port);
+        for path in ["/old/1", "/old/2", "/media/1"] {
+            store(&writer.cache, path, &payload(1), at - 1);
+        }
+        let mut snap = snapshot(0, port);
+        if delta {
+            let mut cursor = writer.agent.apply_full_snapshot(snap).await.unwrap();
+            for batch in marks.chunks(2048) {
+                let events = batch
+                    .iter()
+                    .cloned()
+                    .zip(cursor.as_u64() + 1..)
+                    .map(|(mark, rev)| EdgeRevisionEvent {
+                        revision: Revision::new(rev),
+                        timestamp_ms: at,
+                        op: EdgeConfigDeltaOp::Purge(mark),
+                    })
+                    .collect();
+                let next = Revision::new(cursor.as_u64() + u64::try_from(batch.len()).unwrap());
+                cursor = writer
+                    .agent
+                    .apply_delta_batch(cursor, next, events)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(cursor, end);
+        } else {
+            snap.revision = end;
+            snap.purge_watermarks.clone_from(&marks);
+            assert_eq!(writer.agent.apply_full_snapshot(snap).await.unwrap(), end);
+        }
+        let states = |f: &Fixture| {
+            ["/old/1", "/old/2", "/media/1"].map(|path| {
+                let meta = f.cache.lookup_meta(&key(path)).unwrap();
+                assert!(meta.has_all_chunks());
+                f.cache.check_watermarks(&meta)
+            })
+        };
+        let expected = [
+            InvalidationState::Deleted,
+            InvalidationState::Expired,
+            InvalidationState::Valid,
+        ];
+        assert_eq!(states(&writer), expected);
+        writer.cache.flush_and_checkpoint().unwrap();
+        tls.shutdown().await;
+        drop(writer);
+        drop(tls);
+        let (reader, tls) = Fixture::open(dir.path(), port);
+        assert_eq!(reader.cache.l1_stats().entries, 0);
+        let recovered = reader.cache.l2_recovery_report().unwrap();
+        assert_eq!(
+            (recovered.restored_metas, recovered.restored_chunks),
+            (3, 9)
+        );
+        assert_eq!(reader.agent.restore_from_disk().await.unwrap(), Some(end));
+        let restored = states(&reader);
+        let saved = reader
+            .cipher
+            .load_snapshot(&dir.path().join("snapshot.enc"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(reader.agent.restore_from_disk().await.unwrap(), Some(end));
+        let repeated = states(&reader);
+        let (hits, mut paths) = tokio::sync::mpsc::unbounded_channel();
+        let origin = async {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let service = hyper::service::service_fn(|req: Request<hyper::body::Incoming>| {
+                    let path = req.uri().path();
+                    hits.send(path.to_owned()).unwrap();
+                    let body = match path {
+                        "/old/1" => payload(2),
+                        "/old/2" => payload(3),
+                        _ => panic!("unexpected origin request"),
+                    };
+                    async move {
+                        Ok::<_, std::convert::Infallible>(
+                            http::Response::builder()
+                                .header(CONTENT_LENGTH, LEN.to_string())
+                                .header(http::header::CACHE_CONTROL, "public, max-age=600")
+                                .body(http_body_util::Full::new(body))
+                                .unwrap(),
+                        )
+                    }
+                });
+                hyper::server::conn::http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                    .await
+                    .unwrap();
+            }
+        };
+        let verify = async {
+            for (path, partial, version, cache_status) in [
+                ("/old/1", true, 2, "MISS"),
+                ("/old/2", false, 3, "EXPIRED"),
+                ("/media/1", true, 1, "HIT"),
+                ("/old/1", false, 2, "HIT"),
+                ("/old/2", true, 3, "HIT"),
+            ] {
+                let (observed_cache, data) = request(&reader.proxy, path, partial).await;
+                let body = payload(version);
+                let expected_body = if partial {
+                    &body[START..=END]
+                } else {
+                    &body[..]
+                };
+                assert_eq!(
+                    (observed_cache.as_str(), range_digest(&data)),
+                    (cache_status, range_digest(expected_body)),
+                    "{path} delta={delta}"
+                );
+                assert_eq!(data.as_ref(), expected_body);
+                if cache_status != "HIT" {
+                    assert_eq!(paths.try_recv().unwrap(), path);
+                }
+                assert!(paths.is_empty());
+            }
+        };
+        tokio::select! {
+            () = origin => panic!("origin stopped"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(5), verify) => result.unwrap(),
+        }
+        assert_eq!(restored, expected, "offline replay, delta={delta}");
+        assert_eq!(repeated, expected);
+        assert_eq!(saved.purge_watermarks, marks);
+        tls.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn replay_rejects_oversize_before_publishing_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let (writer, tls) = Fixture::open(dir.path(), 8080);
+    let initial = snapshot(0, 8080);
+    let rev = writer
+        .agent
+        .apply_full_snapshot(initial.clone())
+        .await
+        .unwrap();
+    let path = dir.path().join("snapshot.enc");
+    let before = fs::read(&path).unwrap();
+    let next = Revision::new(rev.as_u64() + 1);
+    let mut mark = purge(1);
+    mark.kind = PurgeKind::ExactUrl("x".repeat(nozdormu_proto::DEFAULT_MAX_FRAME_BYTES));
+    let event = EdgeRevisionEvent {
+        revision: next,
+        timestamp_ms: mark.issued_at_ms,
+        op: EdgeConfigDeltaOp::Purge(mark),
+    };
+    let result = writer.agent.apply_delta_batch(rev, next, vec![event]).await;
+    assert!(matches!(
+        result,
+        Err(nozdormu_edge_agent::AgentError::Config(_))
+    ));
+    assert_eq!(writer.agent.current_revision().await, rev);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(writer.cipher.load_snapshot(&path).unwrap(), Some(initial));
+    tls.shutdown().await;
+}
+
+#[tokio::test]
 #[ignore = "requires the isolated G4.2 process driver"]
 async fn state_compat() {
     let stage = std::env::var("EDGE_FIXTURE_STAGE").unwrap();
@@ -371,20 +604,8 @@ async fn state_compat() {
     let key_path = Path::new("snapshot.key");
     assert_eq!(key_path.is_file(), before != 0);
     assert_eq!(path.is_file(), before != 0);
-    let cipher = Arc::new(SnapshotCipher::load_or_generate_for_snapshot(key_path, path).unwrap());
-    let cache = Arc::new(
-        CacheEngine::open(CacheConfig {
-            cache_dir: Some("cache".into()),
-            shards: 1,
-            chunk_size: SIZE,
-            l2_region_size_bytes: 128 * 1024,
-            l2_max_total_bytes: 1024 * 1024,
-            l2_admission: L2AdmissionPolicy::Always,
-            ..Default::default()
-        })
-        .unwrap(),
-    );
-    let report = cache.l2_recovery_report().unwrap();
+    let (f, tls) = Fixture::open(Path::new("."), port);
+    let report = f.cache.l2_recovery_report().unwrap();
     let cold = stage == "cold";
     let objects = if cold { 0 } else { usize::from(before) };
     assert_eq!((report.healthy_shards, report.degraded_shards), (1, 0));
@@ -399,32 +620,7 @@ async fn state_compat() {
             }
         )
     );
-    assert_eq!(cache.l1_stats().entries, 0);
-    let tls = Arc::new(TlsIngressState::new(Arc::new(SniCertRouter::new())).unwrap());
-    let pools = Arc::new(UpstreamPoolManager::new());
-    let waf = Arc::new(WafProfilePool::new());
-    let proxy = Arc::new(
-        ProxyPipeline::new(pools.clone(), tls.http01_responder().clone())
-            .with_cache(cache.clone())
-            .with_waf_pool(waf.clone()),
-    );
-    let agent = ClusterStateApplier::new(
-        tls.clone(),
-        pools,
-        proxy.clone(),
-        waf,
-        cache.clone(),
-        None,
-        cipher.clone(),
-        path.to_owned(),
-    );
-    let f = Fixture {
-        agent,
-        cache,
-        proxy,
-        cipher,
-        port,
-    };
+    assert_eq!(f.cache.l1_stats().entries, 0);
     let rev = f.agent.restore_from_disk().await.unwrap();
     assert_eq!(rev, (before != 0).then(|| snapshot(before, port).revision));
     let mut result = json!({"stage":stage, "metas":report.restored_metas, "chunks":report.restored_chunks, "restored_revision":rev.map(Revision::as_u64)});

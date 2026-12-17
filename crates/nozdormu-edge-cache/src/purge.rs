@@ -158,6 +158,95 @@ impl InvalidationWatermarks {
         self.seq.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// Returns the current monotonic purge/fill sequence watermark without advancing it (`T1`).
+    #[must_use]
+    pub fn current_seq(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if any purge watermark covering `(site_id, url_key)` (including any site-wide
+    /// `CacheTag` purge on `site_id`) was recorded strictly after `t1_seq` (`CE-03`).
+    #[must_use]
+    pub fn has_purge_after_seq(&self, site_id: &str, url_key: &str, t1_seq: u64) -> bool {
+        let sites = self.sites.read();
+        let Some(site) = sites.get(site_id) else {
+            return false;
+        };
+        Self::site_has_purge_after_seq(site, url_key, t1_seq)
+    }
+
+    fn site_has_purge_after_seq(site: &SiteWatermarks, url_key: &str, t1_seq: u64) -> bool {
+        let mut invalidated = false;
+        let check_pair = |pair: &WatermarkPair| -> bool {
+            pair.delete.seq >= t1_seq || pair.expire.seq >= t1_seq
+        };
+        if check_pair(&site.entire_site) {
+            return true;
+        }
+        if let Some(pair) = site.exact_urls.get(url_key)
+            && check_pair(pair)
+        {
+            return true;
+        }
+        site.prefixes.visit(url_key, &mut |pair| {
+            if check_pair(pair) {
+                invalidated = true;
+            }
+        });
+        if invalidated {
+            return true;
+        }
+        site.tags.values().any(check_pair)
+    }
+
+    /// Executes `f` under the watermark read lock while verifying `meta` has not been invalidated
+    /// by any purge matching `meta` (`T4` atomic fill acceptance/rejection gate, `CE-01`).
+    pub fn verify_and_commit_under_lock<R>(
+        &self,
+        meta: &ObjectMeta,
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
+        self.verify_t1_and_commit_under_lock(meta, None, f)
+    }
+
+    /// Executes `f` under the watermark read lock while verifying BOTH that `meta` is not
+    /// currently invalidated AND that no matching purge occurred at or after `t1_seq` (`CE-01`, `CE-09`).
+    pub fn verify_t1_and_commit_under_lock<R>(
+        &self,
+        meta: &ObjectMeta,
+        t1_seq: Option<u64>,
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let sites = self.sites.read();
+        if let Some(site) = sites.get(&meta.site_id) {
+            if let Some(seq) = t1_seq
+                && Self::site_has_purge_after_seq(site, &meta.url_key, seq)
+            {
+                return None;
+            }
+            let mut invalidated = false;
+            let mut check = |pair: &WatermarkPair| {
+                if pair.delete.invalidates(meta) || pair.expire.invalidates(meta) {
+                    invalidated = true;
+                }
+            };
+            check(&site.entire_site);
+            if let Some(pair) = site.exact_urls.get(&meta.url_key) {
+                check(pair);
+            }
+            site.prefixes.visit(&meta.url_key, &mut check);
+            for tag in &meta.cache_tags {
+                if let Some(pair) = site.tags.get(tag) {
+                    check(pair);
+                }
+            }
+            if invalidated {
+                return None;
+            }
+        }
+        Some(f())
+    }
+
     /// Records a [`PurgeRequest`] in $O(1)$ time (bounded by target string length for prefixes).
     pub fn apply_purge(&self, req: &PurgeRequest) {
         let mut sites = self.sites.write();
@@ -444,6 +533,7 @@ mod tests {
             chunk_size: u32::try_from(DEFAULT_CHUNK_SIZE).unwrap_or(1_048_576),
             total_chunks: Some(1),
             chunk_bitmap: vec![1],
+            cache_epoch: 0,
         }
     }
 

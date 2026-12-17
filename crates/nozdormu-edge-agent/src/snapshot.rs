@@ -2,14 +2,18 @@
 //! offline autonomous `snapshot.enc` storage, with lossless migration from legacy 32-byte
 //! `NOZSNAP1` snapshots.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::hkdf::{HKDF_SHA384, Salt};
 use aws_lc_rs::kem::{Ciphertext, DecapsulationKey, EncapsulationKey, ML_KEM_1024};
 use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
-use nozdormu_proto::EdgeClusterSnapshot;
+use nozdormu_proto::{
+    DEFAULT_MAX_FRAME_BYTES, EdgeClusterSnapshot, EdgeClusterSnapshotV2, MAX_AGENT_ENC_FILE_BYTES,
+};
 use parking_lot::Mutex;
 use zeroize::Zeroizing;
 
@@ -17,6 +21,7 @@ use crate::error::AgentError;
 use crate::identity::write_atomic;
 
 const KEY_MAGIC_V1: &[u8; 8] = b"NOZKEMK1";
+const KEYRING_MAGIC_V1: &[u8; 8] = b"NOZKEMR1";
 const ML_KEM_1024_EK_LEN: usize = 1568;
 const ML_KEM_1024_DK_LEN: usize = 3168;
 const ML_KEM_1024_CT_LEN: usize = 1568;
@@ -27,29 +32,54 @@ const LEGACY_SNAPSHOT_AAD: &[u8] = b"nozdormu-edge-snapshot-v1";
 
 const SNAPSHOT_MAGIC_V2: &[u8; 8] = b"NOZSNAP2";
 const SNAPSHOT_HKDF_INFO_V2: &[u8] = b"nozdormu-edge-snapshot-v2";
+const SNAPSHOT_MAGIC_V3: &[u8; 8] = b"NOZSNAP3";
+const SNAPSHOT_HKDF_INFO_V3: &[u8] = b"nozdormu-edge-snapshot-v3";
 const HKDF_SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
+const KEY_ID_LEN: usize = 8;
 const SNAPSHOT_V2_AAD_LEN: usize = SNAPSHOT_MAGIC_V2.len() + ML_KEM_1024_CT_LEN + HKDF_SALT_LEN;
 const SNAPSHOT_V2_HEADER_LEN: usize = SNAPSHOT_V2_AAD_LEN + NONCE_LEN;
+const SNAPSHOT_V3_AAD_LEN: usize =
+    SNAPSHOT_MAGIC_V3.len() + KEY_ID_LEN + ML_KEM_1024_CT_LEN + HKDF_SALT_LEN;
+const SNAPSHOT_V3_HEADER_LEN: usize = SNAPSHOT_V3_AAD_LEN + NONCE_LEN;
+
+/// Five crash/interruption cutpoints for 2-phase key-ring & snapshot persistence (`D2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PersistCutpoint {
+    /// Normal completion without simulated crash/interruption.
+    None,
+    /// Fail right after persisting the new key into `snapshot.keyring`, before writing `snapshot.enc`.
+    AfterNewKeyWrittenBeforeSnapshot,
+    /// Fail right after staging `snapshot.enc.tmp`, before atomic `rename` to `snapshot.enc`.
+    AfterSnapshotWrittenBeforeRename,
+    /// Fail right after renaming new `snapshot.enc`, before publishing to runtime memory.
+    AfterNewSnapshotRenamedBeforePublish,
+    /// Fail while garbage-collecting stale keys from `snapshot.keyring`.
+    DuringOldKeyGc,
+}
 
 struct KemKeyPair {
+    key_id: u64,
     ek: EncapsulationKey,
     dk: DecapsulationKey,
 }
 
 /// Post-quantum `ML-KEM-1024` + `HKDF-SHA384` + `AES-256-GCM` cipher backed by `snapshot.key`
-/// (`0o600`) for sealing/unsealing `snapshot.enc`, with backward-compatible decryption of legacy
-/// `NOZSNAP1` snapshots.
+/// (`0o600`) and optional two-phase `snapshot.keyring` (`NOZKEMR1`) for sealing/unsealing
+/// `snapshot.enc`, with backward-compatible decryption of legacy `NOZSNAP1`/`NOZSNAP2` snapshots.
 pub struct SnapshotCipher {
-    kem: Option<KemKeyPair>,
+    kem: Mutex<Option<KemKeyPair>>,
+    keyring: Mutex<BTreeMap<u64, KemKeyPair>>,
     legacy_key: Option<LessSafeKey>,
     pending_key_upgrade: Mutex<Option<PathBuf>>,
+    active_key_id: AtomicU64,
+    compat_mode: AtomicBool,
     rng: SystemRandom,
 }
 
 impl std::fmt::Debug for SnapshotCipher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let algorithm = if self.kem.is_some() {
+        let algorithm = if self.kem.lock().is_some() {
             "ML-KEM-1024+HKDF-SHA384+AES-256-GCM"
         } else {
             "AES-256-GCM"
@@ -57,11 +87,37 @@ impl std::fmt::Debug for SnapshotCipher {
         f.debug_struct("SnapshotCipher")
             .field("algorithm", &algorithm)
             .field("has_legacy_key", &self.legacy_key.is_some())
+            .field("active_key_id", &self.active_key_id.load(Ordering::Relaxed))
+            .field("compat_mode", &self.compat_mode.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
 }
 
 impl SnapshotCipher {
+    /// Sets `O <-> A'` compatibility mode (`D3`): while `true`, persisted snapshots use `O`'s
+    /// `NOZSNAP2` format unless a non-zero `cache_epoch` forces `NOZSNAP3`.
+    pub fn set_compat_mode(&self, compat: bool) {
+        self.compat_mode.store(compat, Ordering::Release);
+    }
+
+    /// Returns whether `O <-> A'` compatibility mode is currently enabled.
+    #[must_use]
+    pub fn is_compat_mode(&self) -> bool {
+        self.compat_mode.load(Ordering::Acquire)
+    }
+
+    /// Returns the currently active KEM `key_id`.
+    #[must_use]
+    pub fn active_key_id(&self) -> u64 {
+        self.active_key_id.load(Ordering::Acquire)
+    }
+
+    /// Returns the sorted list of KEM `key_id`s currently loaded in the key ring.
+    #[must_use]
+    pub fn ring_key_ids(&self) -> Vec<u64> {
+        self.keyring.lock().keys().copied().collect()
+    }
+
     /// Constructs a legacy-compatible [`SnapshotCipher`] from a raw 32-byte `AES-256-GCM` key.
     ///
     /// # Errors
@@ -70,9 +126,12 @@ impl SnapshotCipher {
     pub fn from_raw_key(raw_key: &[u8; 32]) -> Result<Self, AgentError> {
         let legacy_key = build_aes_key(raw_key, "failed to initialize AES-256-GCM key")?;
         Ok(Self {
-            kem: None,
+            kem: Mutex::new(None),
+            keyring: Mutex::new(BTreeMap::new()),
             legacy_key: Some(legacy_key),
             pending_key_upgrade: Mutex::new(None),
+            active_key_id: AtomicU64::new(0),
+            compat_mode: AtomicBool::new(true),
             rng: SystemRandom::new(),
         })
     }
@@ -98,7 +157,9 @@ impl SnapshotCipher {
             })?);
 
             if raw.starts_with(KEY_MAGIC_V1) || raw.len() == KEM_KEY_V1_LEN {
-                return Self::parse_kem_key_v1(&raw);
+                let mut cipher = Self::parse_kem_key_v1(&raw)?;
+                cipher.load_keyring_if_exists(&keyring_path_for(key_path))?;
+                return Ok(cipher);
             }
 
             let mut legacy_bytes = Zeroizing::new([0u8; 32]);
@@ -119,24 +180,50 @@ impl SnapshotCipher {
                 &legacy_bytes,
                 "failed to initialize legacy AES-256-GCM snapshot key",
             )?;
-            let kem = generate_kem_keypair()?;
+            let kem = generate_kem_keypair(1)?;
             return Ok(Self {
-                kem: Some(kem),
+                kem: Mutex::new(Some(kem)),
+                keyring: Mutex::new(BTreeMap::new()),
                 legacy_key: Some(legacy_key),
                 pending_key_upgrade: Mutex::new(Some(key_path.to_path_buf())),
+                active_key_id: AtomicU64::new(1),
+                compat_mode: AtomicBool::new(true),
                 rng: SystemRandom::new(),
             });
         }
 
-        let kem = generate_kem_keypair()?;
+        let ring_path = keyring_path_for(key_path);
+        if ring_path.exists() {
+            let mut empty = Self {
+                kem: Mutex::new(None),
+                keyring: Mutex::new(BTreeMap::new()),
+                legacy_key: None,
+                pending_key_upgrade: Mutex::new(None),
+                active_key_id: AtomicU64::new(0),
+                compat_mode: AtomicBool::new(true),
+                rng: SystemRandom::new(),
+            };
+            empty.load_keyring_if_exists(&ring_path)?;
+            if empty.kem.lock().is_some() {
+                return Ok(empty);
+            }
+        }
+
+        let kem = generate_kem_keypair(1)?;
         let encoded = encode_kem_key_v1(&kem.ek, &kem.dk)?;
         write_atomic(key_path, &encoded, true)?;
-        Ok(Self {
-            kem: Some(kem),
+        let mut ring = BTreeMap::new();
+        ring.insert(1, clone_kem_pair(&kem)?);
+        let cipher = Self {
+            kem: Mutex::new(Some(kem)),
+            keyring: Mutex::new(ring),
             legacy_key: None,
             pending_key_upgrade: Mutex::new(None),
+            active_key_id: AtomicU64::new(1),
+            compat_mode: AtomicBool::new(true),
             rng: SystemRandom::new(),
-        })
+        };
+        Ok(cipher)
     }
 
     /// Loads or generates `snapshot.key` with awareness of `snapshot_path`.
@@ -175,12 +262,102 @@ impl SnapshotCipher {
         let dk = DecapsulationKey::new(&ML_KEM_1024, &raw[dk_start..]).map_err(|_| {
             AgentError::Crypto("invalid ML-KEM-1024 decapsulation key in snapshot.key".to_owned())
         })?;
+        let pair = KemKeyPair { key_id: 1, ek, dk };
+        let mut ring = BTreeMap::new();
+        ring.insert(1, clone_kem_pair(&pair)?);
         Ok(Self {
-            kem: Some(KemKeyPair { ek, dk }),
+            kem: Mutex::new(Some(pair)),
+            keyring: Mutex::new(ring),
             legacy_key: None,
             pending_key_upgrade: Mutex::new(None),
+            active_key_id: AtomicU64::new(1),
+            compat_mode: AtomicBool::new(true),
             rng: SystemRandom::new(),
         })
+    }
+
+    fn load_keyring_if_exists(&mut self, ring_path: &Path) -> Result<(), AgentError> {
+        if !ring_path.is_file() {
+            return Ok(());
+        }
+        let raw = Zeroizing::new(fs::read(ring_path).map_err(|source| AgentError::IoPath {
+            path: ring_path.to_path_buf(),
+            source,
+        })?);
+        if raw.len() < KEYRING_MAGIC_V1.len() + 12
+            || &raw[..KEYRING_MAGIC_V1.len()] != KEYRING_MAGIC_V1
+        {
+            return Err(AgentError::Crypto(
+                "invalid NOZKEMR1 edge snapshot keyring header".to_owned(),
+            ));
+        }
+        let mut off = KEYRING_MAGIC_V1.len();
+        let active_id = u64::from_le_bytes(
+            raw[off..off + 8]
+                .try_into()
+                .map_err(|_| AgentError::Crypto("truncated keyring active_id".to_owned()))?,
+        );
+        off += 8;
+        let count = u32::from_le_bytes(
+            raw[off..off + 4]
+                .try_into()
+                .map_err(|_| AgentError::Crypto("truncated keyring count".to_owned()))?,
+        ) as usize;
+        off += 4;
+        let entry_len = 8 + ML_KEM_1024_EK_LEN + ML_KEM_1024_DK_LEN;
+        if raw.len() != off + count * entry_len {
+            return Err(AgentError::Crypto(
+                "truncated NOZKEMR1 edge snapshot keyring payload".to_owned(),
+            ));
+        }
+        let mut ring = self.keyring.lock();
+        for _ in 0..count {
+            let key_id = u64::from_le_bytes(
+                raw[off..off + 8]
+                    .try_into()
+                    .map_err(|_| AgentError::Crypto("truncated ring key_id".to_owned()))?,
+            );
+            off += 8;
+            let ek = EncapsulationKey::new(&ML_KEM_1024, &raw[off..off + ML_KEM_1024_EK_LEN])
+                .map_err(|_| AgentError::Crypto("invalid EK in keyring".to_owned()))?;
+            off += ML_KEM_1024_EK_LEN;
+            let dk = DecapsulationKey::new(&ML_KEM_1024, &raw[off..off + ML_KEM_1024_DK_LEN])
+                .map_err(|_| AgentError::Crypto("invalid DK in keyring".to_owned()))?;
+            off += ML_KEM_1024_DK_LEN;
+            ring.insert(key_id, KemKeyPair { key_id, ek, dk });
+        }
+        if let Some(active) = ring.get(&active_id) {
+            *self.kem.lock() = Some(clone_kem_pair(active)?);
+            self.active_key_id.store(active_id, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn persist_keyring(&self, key_path: &Path, active_id: u64) -> Result<(), AgentError> {
+        let ring = self.keyring.lock();
+        let entry_len = 8 + ML_KEM_1024_EK_LEN + ML_KEM_1024_DK_LEN;
+        let mut out = Zeroizing::new(Vec::with_capacity(
+            KEYRING_MAGIC_V1.len() + 12 + ring.len() * entry_len,
+        ));
+        out.extend_from_slice(KEYRING_MAGIC_V1);
+        out.extend_from_slice(&active_id.to_le_bytes());
+        let count = u32::try_from(ring.len())
+            .map_err(|_| AgentError::Crypto("keyring size exceeds u32".to_owned()))?;
+        out.extend_from_slice(&count.to_le_bytes());
+        for (&id, pair) in &*ring {
+            let ek_bytes = pair
+                .ek
+                .key_bytes()
+                .map_err(|_| AgentError::Crypto("failed to serialize ring EK".to_owned()))?;
+            let dk_bytes = pair
+                .dk
+                .key_bytes()
+                .map_err(|_| AgentError::Crypto("failed to serialize ring DK".to_owned()))?;
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(ek_bytes.as_ref());
+            out.extend_from_slice(dk_bytes.as_ref());
+        }
+        write_atomic(&keyring_path_for(key_path), &out, true)
     }
 
     fn commit_pending_key_upgrade(&self) -> Result<(), AgentError> {
@@ -188,10 +365,13 @@ impl SnapshotCipher {
         let Some(key_path) = guard.as_ref() else {
             return Ok(());
         };
-        let Some(kem) = &self.kem else {
-            return Ok(());
+        let encoded = {
+            let kem_guard = self.kem.lock();
+            let Some(kem) = kem_guard.as_ref() else {
+                return Ok(());
+            };
+            encode_kem_key_v1(&kem.ek, &kem.dk)?
         };
-        let encoded = encode_kem_key_v1(&kem.ek, &kem.dk)?;
         write_atomic(key_path, &encoded, true)?;
         *guard = None;
         Ok(())
@@ -207,8 +387,17 @@ impl SnapshotCipher {
     /// encryption fails.
     pub fn seal(&self, snapshot: &EdgeClusterSnapshot) -> Result<Vec<u8>, AgentError> {
         let mut plaintext = Zeroizing::new(postcard::to_stdvec(snapshot)?);
+        if plaintext.len() > DEFAULT_MAX_FRAME_BYTES {
+            return Err(AgentError::Config(
+                "serialized edge snapshot exceeds the frame payload limit".into(),
+            ));
+        }
 
-        if let Some(kem) = &self.kem {
+        let kem_opt = {
+            let guard = self.kem.lock();
+            guard.as_ref().map(clone_kem_pair).transpose()?
+        };
+        if let Some(kem) = kem_opt {
             let (kem_ct, shared_secret) = kem
                 .ek
                 .encapsulate()
@@ -229,7 +418,7 @@ impl SnapshotCipher {
                 AgentError::Crypto("CSPRNG failure generating AEAD nonce".to_owned())
             })?;
 
-            let dek = derive_dek_v2(shared_secret.as_ref(), &salt_bytes)?;
+            let dek = derive_dek(shared_secret.as_ref(), &salt_bytes, SNAPSHOT_HKDF_INFO_V2)?;
 
             let mut out = Vec::with_capacity(
                 SNAPSHOT_V2_HEADER_LEN + plaintext.len() + AES_256_GCM.tag_len(),
@@ -248,6 +437,11 @@ impl SnapshotCipher {
 
             out.extend_from_slice(&nonce_bytes);
             out.extend_from_slice(&plaintext);
+            if out.len() > MAX_AGENT_ENC_FILE_BYTES {
+                return Err(AgentError::Config(
+                    "sealed snapshot.enc exceeds MAX_AGENT_ENC_FILE_BYTES (64 MiB)".into(),
+                ));
+            }
             return Ok(out);
         }
 
@@ -269,11 +463,163 @@ impl SnapshotCipher {
         out.extend_from_slice(LEGACY_SNAPSHOT_MAGIC);
         out.extend_from_slice(&nonce_bytes);
         out.extend_from_slice(&plaintext);
+        if out.len() > MAX_AGENT_ENC_FILE_BYTES {
+            return Err(AgentError::Config(
+                "sealed snapshot.enc exceeds MAX_AGENT_ENC_FILE_BYTES (64 MiB)".into(),
+            ));
+        }
         Ok(out)
     }
 
-    /// Decrypts, authenticates, and deserializes either a `NOZSNAP2` (`ML-KEM-1024`) or legacy
-    /// `NOZSNAP1` (`AES-256-GCM`) `snapshot.enc` payload.
+    /// Seals an [`EdgeClusterSnapshotV2`] (`NOZSNAP3` post-`migration_committed`, or `NOZSNAP2`
+    /// while `compat_mode` is active and `cache_epoch == 0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError`] if serialization, encryption, or `MAX_AGENT_ENC_FILE_BYTES` fails.
+    pub fn seal_v2(&self, snap: &EdgeClusterSnapshotV2) -> Result<Vec<u8>, AgentError> {
+        if self.compat_mode.load(Ordering::Acquire)
+            && snap.cache_epoch == 0
+            && snap.earliest_valid_cache_epoch == 0
+        {
+            return self.seal(&snap.snapshot);
+        }
+        let mut plaintext = Zeroizing::new(postcard::to_stdvec(snap)?);
+        let kem_opt = {
+            let guard = self.kem.lock();
+            guard.as_ref().map(clone_kem_pair).transpose()?
+        };
+        let Some(kem) = kem_opt else {
+            return self.seal(&snap.snapshot);
+        };
+        let (kem_ct, shared_secret) = kem
+            .ek
+            .encapsulate()
+            .map_err(|_| AgentError::Crypto("ML-KEM-1024 encapsulation failed".to_owned()))?;
+        let mut salt_bytes = [0u8; HKDF_SALT_LEN];
+        self.rng
+            .fill(&mut salt_bytes)
+            .map_err(|_| AgentError::Crypto("CSPRNG failure generating HKDF salt".to_owned()))?;
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        self.rng
+            .fill(&mut nonce_bytes)
+            .map_err(|_| AgentError::Crypto("CSPRNG failure generating AEAD nonce".to_owned()))?;
+        let dek = derive_dek(shared_secret.as_ref(), &salt_bytes, SNAPSHOT_HKDF_INFO_V3)?;
+
+        let mut out =
+            Vec::with_capacity(SNAPSHOT_V3_HEADER_LEN + plaintext.len() + AES_256_GCM.tag_len());
+        out.extend_from_slice(SNAPSHOT_MAGIC_V3);
+        out.extend_from_slice(&kem.key_id.to_le_bytes());
+        out.extend_from_slice(kem_ct.as_ref());
+        out.extend_from_slice(&salt_bytes);
+        let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+        dek.seal_in_place_append_tag(
+            nonce,
+            Aad::from(&out[..SNAPSHOT_V3_AAD_LEN]),
+            &mut *plaintext,
+        )
+        .map_err(|_| AgentError::Crypto("AES-256-GCM seal failed for NOZSNAP3".to_owned()))?;
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&plaintext);
+        if out.len() > MAX_AGENT_ENC_FILE_BYTES {
+            return Err(AgentError::Config(
+                "sealed NOZSNAP3 snapshot.enc exceeds MAX_AGENT_ENC_FILE_BYTES (64 MiB)".into(),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Decrypts `NOZSNAP3`, `NOZSNAP2`, or `NOZSNAP1` into [`EdgeClusterSnapshotV2`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError`] if magic, key lookup, AEAD verification, or decoding fails.
+    pub fn open_v2(&self, blob: &[u8]) -> Result<EdgeClusterSnapshotV2, AgentError> {
+        if blob.len() < SNAPSHOT_MAGIC_V2.len() {
+            return Err(AgentError::Crypto(
+                "encrypted snapshot payload is truncated".to_owned(),
+            ));
+        }
+        let magic = &blob[..8];
+        if magic == SNAPSHOT_MAGIC_V3 {
+            let min_len = SNAPSHOT_V3_HEADER_LEN + AES_256_GCM.tag_len();
+            if blob.len() < min_len {
+                return Err(AgentError::Crypto(
+                    "encrypted NOZSNAP3 snapshot payload is truncated".to_owned(),
+                ));
+            }
+            let key_id_start = 8;
+            let kem_ct_start = key_id_start + KEY_ID_LEN;
+            let salt_start = kem_ct_start + ML_KEM_1024_CT_LEN;
+            let nonce_start = salt_start + HKDF_SALT_LEN;
+            let ct_start = nonce_start + NONCE_LEN;
+            let key_id = u64::from_le_bytes(
+                blob[key_id_start..kem_ct_start]
+                    .try_into()
+                    .map_err(|_| AgentError::Crypto("invalid NOZSNAP3 key_id".to_owned()))?,
+            );
+            let kem_ct = &blob[kem_ct_start..salt_start];
+            let salt = &blob[salt_start..nonce_start];
+            let nonce_bytes: [u8; NONCE_LEN] = blob[nonce_start..ct_start]
+                .try_into()
+                .map_err(|_| AgentError::Crypto("invalid snapshot nonce length".to_owned()))?;
+            let aad = &blob[..nonce_start];
+
+            let dk_bytes_opt =
+                {
+                    let ring = self.keyring.lock();
+                    if let Some(pair) = ring.get(&key_id) {
+                        Some(pair.dk.key_bytes().map_err(|_| {
+                            AgentError::Crypto("ring dk serialize error".to_owned())
+                        })?)
+                    } else {
+                        let cur = self.kem.lock();
+                        cur.as_ref()
+                            .filter(|p| p.key_id == key_id)
+                            .map(|p| {
+                                p.dk.key_bytes().map_err(|_| {
+                                    AgentError::Crypto("kem dk serialize error".to_owned())
+                                })
+                            })
+                            .transpose()?
+                    }
+                };
+            let Some(dk_bytes) = dk_bytes_opt else {
+                return Err(AgentError::Crypto(format!(
+                    "NOZSNAP3 snapshot references unknown key_id {key_id}"
+                )));
+            };
+            let dk = DecapsulationKey::new(&ML_KEM_1024, dk_bytes.as_ref())
+                .map_err(|_| AgentError::Crypto("failed reconstructing DK".to_owned()))?;
+            let shared_secret = dk.decapsulate(Ciphertext::from(kem_ct)).map_err(|_| {
+                AgentError::Crypto("ML-KEM-1024 decapsulation failed for NOZSNAP3".to_owned())
+            })?;
+            let dek = derive_dek(shared_secret.as_ref(), salt, SNAPSHOT_HKDF_INFO_V3)?;
+            let mut in_out = Zeroizing::new(blob[ct_start..].to_vec());
+            let plaintext = dek
+                .open_in_place(
+                    Nonce::assume_unique_for_key(nonce_bytes),
+                    Aad::from(aad),
+                    &mut in_out,
+                )
+                .map_err(|_| {
+                    AgentError::Crypto(
+                        "AES-256-GCM authentication failed for NOZSNAP3 snapshot.enc".to_owned(),
+                    )
+                })?;
+            return Ok(postcard::from_bytes(plaintext)?);
+        }
+
+        let snap = self.open(blob)?;
+        Ok(EdgeClusterSnapshotV2 {
+            cache_epoch: 0,
+            earliest_valid_cache_epoch: 0,
+            snapshot: snap,
+        })
+    }
+
+    /// Decrypts, authenticates, and deserializes a `NOZSNAP3`, `NOZSNAP2`, or legacy `NOZSNAP1`
+    /// `snapshot.enc` payload into [`EdgeClusterSnapshot`].
     ///
     /// # Errors
     ///
@@ -287,6 +633,9 @@ impl SnapshotCipher {
         }
 
         let magic = &blob[..SNAPSHOT_MAGIC_V2.len()];
+        if magic == SNAPSHOT_MAGIC_V3 {
+            return Ok(self.open_v2(blob)?.snapshot);
+        }
         if magic == SNAPSHOT_MAGIC_V2 {
             let min_len = SNAPSHOT_V2_HEADER_LEN + AES_256_GCM.tag_len();
             if blob.len() < min_len {
@@ -294,12 +643,6 @@ impl SnapshotCipher {
                     "encrypted NOZSNAP2 snapshot payload is truncated".to_owned(),
                 ));
             }
-            let Some(kem) = &self.kem else {
-                return Err(AgentError::Crypto(
-                    "NOZSNAP2 snapshot requires an ML-KEM-1024 snapshot key".to_owned(),
-                ));
-            };
-
             let kem_ct_start = SNAPSHOT_MAGIC_V2.len();
             let salt_start = kem_ct_start + ML_KEM_1024_CT_LEN;
             let nonce_start = salt_start + HKDF_SALT_LEN;
@@ -312,24 +655,45 @@ impl SnapshotCipher {
                 .map_err(|_| AgentError::Crypto("invalid snapshot nonce length".to_owned()))?;
             let aad = &blob[..nonce_start];
 
-            let shared_secret = kem.dk.decapsulate(Ciphertext::from(kem_ct)).map_err(|_| {
-                AgentError::Crypto("ML-KEM-1024 decapsulation failed for snapshot.enc".to_owned())
-            })?;
-            let dek = derive_dek_v2(shared_secret.as_ref(), salt)?;
-
-            let mut in_out = Zeroizing::new(blob[ct_start..].to_vec());
-            let plaintext = dek
-                .open_in_place(
+            let candidates: Vec<_> = {
+                let mut list = Vec::new();
+                if let Some(cur) = self.kem.lock().as_ref()
+                    && let Ok(b) = cur.dk.key_bytes()
+                {
+                    list.push(b);
+                }
+                for pair in self.keyring.lock().values() {
+                    if let Ok(b) = pair.dk.key_bytes() {
+                        list.push(b);
+                    }
+                }
+                list
+            };
+            if candidates.is_empty() {
+                return Err(AgentError::Crypto(
+                    "NOZSNAP2 snapshot requires an ML-KEM-1024 snapshot key".to_owned(),
+                ));
+            }
+            for dk_bytes in candidates {
+                let Ok(dk) = DecapsulationKey::new(&ML_KEM_1024, dk_bytes.as_ref()) else {
+                    continue;
+                };
+                let Ok(shared_secret) = dk.decapsulate(Ciphertext::from(kem_ct)) else {
+                    continue;
+                };
+                let dek = derive_dek(shared_secret.as_ref(), salt, SNAPSHOT_HKDF_INFO_V2)?;
+                let mut in_out = Zeroizing::new(blob[ct_start..].to_vec());
+                if let Ok(plaintext) = dek.open_in_place(
                     Nonce::assume_unique_for_key(nonce_bytes),
                     Aad::from(aad),
                     &mut in_out,
-                )
-                .map_err(|_| {
-                    AgentError::Crypto(
-                        "AES-256-GCM authentication failed for NOZSNAP2 snapshot.enc".to_owned(),
-                    )
-                })?;
-            return Ok(postcard::from_bytes(plaintext)?);
+                ) {
+                    return Ok(postcard::from_bytes(plaintext)?);
+                }
+            }
+            return Err(AgentError::Crypto(
+                "AES-256-GCM authentication failed for NOZSNAP2 snapshot.enc".to_owned(),
+            ));
         }
 
         if magic == LEGACY_SNAPSHOT_MAGIC {
@@ -387,6 +751,104 @@ impl SnapshotCipher {
         Ok(())
     }
 
+    /// Seals and atomically persists an [`EdgeClusterSnapshotV2`] to `snapshot_path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError`] if encryption or filesystem write fails.
+    pub fn save_snapshot_v2(
+        &self,
+        snapshot_path: &Path,
+        snapshot: &EdgeClusterSnapshotV2,
+    ) -> Result<(), AgentError> {
+        let sealed = self.seal_v2(snapshot)?;
+        write_atomic(snapshot_path, &sealed, true)?;
+        self.commit_pending_key_upgrade()?;
+        Ok(())
+    }
+
+    /// Executes a 2-phase key rotation + snapshot persistence commit with injectable cutpoint
+    /// testing support (`D2`: retains rollback-referenced keys across all 5 cutpoints).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError`] on crypto/I/O failures or injected cutpoint aborts.
+    pub fn rotate_key_and_save_snapshot_v2(
+        &self,
+        key_path: &Path,
+        snapshot_path: &Path,
+        snapshot: &EdgeClusterSnapshotV2,
+        cutpoint: PersistCutpoint,
+    ) -> Result<(), AgentError> {
+        let prev_active = self.active_key_id.load(Ordering::Acquire);
+        let next_id = {
+            let ring = self.keyring.lock();
+            ring.keys()
+                .next_back()
+                .copied()
+                .unwrap_or(prev_active)
+                .saturating_add(1)
+        };
+        let new_pair = generate_kem_keypair(next_id)?;
+        {
+            let mut ring = self.keyring.lock();
+            ring.insert(next_id, clone_kem_pair(&new_pair)?);
+        }
+        // Phase 1: write keyring keeping BOTH old active key and new key on disk!
+        self.persist_keyring(key_path, prev_active)?;
+        if cutpoint == PersistCutpoint::AfterNewKeyWrittenBeforeSnapshot {
+            return Err(AgentError::Config(
+                "injected crash cutpoint: after new key written before snapshot".into(),
+            ));
+        }
+
+        // Phase 2: seal snapshot with new key, write tmp + fsync, then rename.
+        {
+            let mut kem_guard = self.kem.lock();
+            *kem_guard = Some(clone_kem_pair(&new_pair)?);
+            self.active_key_id.store(next_id, Ordering::Release);
+        }
+        let sealed = self.seal_v2(snapshot)?;
+        if cutpoint == PersistCutpoint::AfterSnapshotWrittenBeforeRename {
+            let tmp_path = snapshot_path.with_extension("enc.tmp");
+            write_atomic(&tmp_path, &sealed, true)?;
+            return Err(AgentError::Config(
+                "injected crash cutpoint: after snapshot written before rename".into(),
+            ));
+        }
+        write_atomic(snapshot_path, &sealed, true)?;
+        let encoded_active = encode_kem_key_v1(&new_pair.ek, &new_pair.dk)?;
+        write_atomic(key_path, &encoded_active, true)?;
+        self.persist_keyring(key_path, next_id)?;
+        if cutpoint == PersistCutpoint::AfterNewSnapshotRenamedBeforePublish {
+            return Err(AgentError::Config(
+                "injected crash cutpoint: after new snapshot renamed before publish".into(),
+            ));
+        }
+
+        if cutpoint == PersistCutpoint::DuringOldKeyGc {
+            return Err(AgentError::Config(
+                "injected crash cutpoint: during old key gc".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Garbage-collects stale KEM keys from `snapshot.keyring`, always preserving the active key
+    /// and any IDs listed in `retained_key_ids`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError`] if persisting the compacted keyring fails.
+    pub fn gc_old_keys(&self, key_path: &Path, retained_key_ids: &[u64]) -> Result<(), AgentError> {
+        let active_id = self.active_key_id.load(Ordering::Acquire);
+        {
+            let mut ring = self.keyring.lock();
+            ring.retain(|id, _| *id == active_id || retained_key_ids.contains(id));
+        }
+        self.persist_keyring(key_path, active_id)
+    }
+
     /// Loads and decrypts `snapshot_path` if it exists; returns `Ok(None)` when missing.
     ///
     /// # Errors
@@ -405,15 +867,60 @@ impl SnapshotCipher {
         })?;
         self.open(&blob).map(Some)
     }
+
+    /// Loads and decrypts `snapshot_path` into [`EdgeClusterSnapshotV2`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError`] if reading, decrypting, or decoding fails.
+    pub fn load_snapshot_v2(
+        &self,
+        snapshot_path: &Path,
+    ) -> Result<Option<EdgeClusterSnapshotV2>, AgentError> {
+        if !snapshot_path.is_file() {
+            return Ok(None);
+        }
+        let blob = fs::read(snapshot_path).map_err(|source| AgentError::IoPath {
+            path: snapshot_path.to_path_buf(),
+            source,
+        })?;
+        self.open_v2(&blob).map(Some)
+    }
 }
 
-fn generate_kem_keypair() -> Result<KemKeyPair, AgentError> {
+fn keyring_path_for(key_path: &Path) -> PathBuf {
+    let mut name = key_path.as_os_str().to_os_string();
+    name.push(".ring");
+    PathBuf::from(name)
+}
+
+fn clone_kem_pair(pair: &KemKeyPair) -> Result<KemKeyPair, AgentError> {
+    let ek_bytes = pair
+        .ek
+        .key_bytes()
+        .map_err(|_| AgentError::Crypto("failed cloning ML-KEM EK".to_owned()))?;
+    let dk_bytes = pair
+        .dk
+        .key_bytes()
+        .map_err(|_| AgentError::Crypto("failed cloning ML-KEM DK".to_owned()))?;
+    let ek = EncapsulationKey::new(&ML_KEM_1024, ek_bytes.as_ref())
+        .map_err(|_| AgentError::Crypto("invalid EK bytes during clone".to_owned()))?;
+    let dk = DecapsulationKey::new(&ML_KEM_1024, dk_bytes.as_ref())
+        .map_err(|_| AgentError::Crypto("invalid DK bytes during clone".to_owned()))?;
+    Ok(KemKeyPair {
+        key_id: pair.key_id,
+        ek,
+        dk,
+    })
+}
+
+fn generate_kem_keypair(key_id: u64) -> Result<KemKeyPair, AgentError> {
     let dk = DecapsulationKey::generate(&ML_KEM_1024)
         .map_err(|_| AgentError::Crypto("ML-KEM-1024 key generation failed".to_owned()))?;
     let ek = dk
         .encapsulation_key()
         .map_err(|_| AgentError::Crypto("ML-KEM-1024 public key extraction failed".to_owned()))?;
-    Ok(KemKeyPair { ek, dk })
+    Ok(KemKeyPair { key_id, ek, dk })
 }
 
 fn encode_kem_key_v1(
@@ -441,11 +948,16 @@ fn encode_kem_key_v1(
     Ok(out)
 }
 
-fn derive_dek_v2(shared_secret: &[u8], salt_bytes: &[u8]) -> Result<LessSafeKey, AgentError> {
+fn derive_dek(
+    shared_secret: &[u8],
+    salt_bytes: &[u8],
+    info: &[u8],
+) -> Result<LessSafeKey, AgentError> {
     let mut dek_bytes = Zeroizing::new([0u8; 32]);
     let prk = Salt::new(HKDF_SHA384, salt_bytes).extract(shared_secret);
+    let context = [info];
     let okm = prk
-        .expand(&[SNAPSHOT_HKDF_INFO_V2], &AES_256_GCM)
+        .expand(&context, &AES_256_GCM)
         .map_err(|_| AgentError::Crypto("HKDF-SHA384 expand failed for snapshot DEK".to_owned()))?;
     okm.fill(&mut *dek_bytes)
         .map_err(|_| AgentError::Crypto("HKDF-SHA384 fill failed for snapshot DEK".to_owned()))?;

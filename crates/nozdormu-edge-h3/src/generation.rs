@@ -2,8 +2,13 @@
 //! listener never installs this dispatcher. A dispatcher lives for one trial.
 
 mod channel;
+pub mod ipc;
 pub use channel::worker_endpoint;
 use channel::{INBOUND, MAX_PACKET, RECEIVE, REPLY, valid_peer};
+pub use ipc::{
+    FrontH3MultiShardRouter, FrontH3ShardRouter, generate_route_seed, serve_ipc_worker_endpoint,
+    worker_endpoint_ipc,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::future::poll_fn;

@@ -26,5 +26,8 @@ pub use hooks::{
     ProxyTelemetry, RequestOutcomeKind, RequestTelemetryEvent,
 };
 pub use pipeline::{ConnContext, IngressProtocol, ProxyPipeline, SHIELD_HOP_HEADER};
-pub use server::{ServerDrainConfig, serve_http_listener, serve_https_listener};
+pub use server::{
+    ServerDrainConfig, serve_http_listener, serve_http_stream, serve_https_listener,
+    serve_https_stream,
+};
 pub use site_table::SiteTable;
