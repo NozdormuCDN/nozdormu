@@ -126,14 +126,29 @@ impl AuthoritativeEngine {
     ///
     /// Returns [`GslbError`] without altering active state if validation fails.
     pub fn apply_cluster_snapshot(&self, snapshot: DnsClusterSnapshot) -> Result<(), GslbError> {
+        self.apply_cluster_snapshot_with_commit(snapshot, || Ok(()))
+    }
+
+    /// Validates the snapshot, runs `commit`, then publishes the compiled state without
+    /// repeating fallible validation. The callback must not re-enter engine writers.
+    ///
+    /// # Errors
+    ///
+    /// Validation or commit failure leaves the active state untouched.
+    pub fn apply_cluster_snapshot_with_commit<E: From<GslbError>>(
+        &self,
+        snapshot: DnsClusterSnapshot,
+        commit: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
         let health = snapshot.health.clone();
         let next_state = ClusterState::from_cluster_snapshot(snapshot);
         let geo_entries = next_state.build_geo_entries();
         let compiled = next_state.compile_snapshot()?;
-        let next_trie = OverrideRadixTrie::from_entries(&geo_entries)?;
+        let next_trie = OverrideRadixTrie::from_entries(&geo_entries).map_err(GslbError::from)?;
 
         {
             let mut guard = self.writer_state.lock();
+            commit()?;
             *guard = next_state;
             self.geo.reload_overrides(next_trie);
             self.zone_snapshot.store(Arc::new(compiled));
@@ -152,6 +167,20 @@ impl AuthoritativeEngine {
     /// Returns [`GslbError`] if revision ordering regresses or the resulting snapshot is invalid,
     /// leaving the previously active [`ZoneSnapshot`] untouched.
     pub fn apply_delta_events(&self, events: &[DnsRevisionEvent]) -> Result<(), GslbError> {
+        self.apply_delta_events_with_commit(events, || Ok(()))
+    }
+
+    /// For a non-empty batch, runs `commit` under the writer lock after validation and
+    /// before publishing any changes. The callback must not re-enter engine writers.
+    ///
+    /// # Errors
+    ///
+    /// Validation or commit failure leaves the active state untouched.
+    pub fn apply_delta_events_with_commit<E: From<GslbError>>(
+        &self,
+        events: &[DnsRevisionEvent],
+        commit: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
         if events.is_empty() {
             return Ok(());
         }
@@ -160,13 +189,15 @@ impl AuthoritativeEngine {
         let geo_changed = candidate.apply_events(events)?;
         let compiled = candidate.compile_snapshot()?;
         let next_trie = if geo_changed {
-            Some(OverrideRadixTrie::from_entries(
-                &candidate.build_geo_entries(),
-            )?)
+            Some(
+                OverrideRadixTrie::from_entries(&candidate.build_geo_entries())
+                    .map_err(GslbError::from)?,
+            )
         } else {
             None
         };
 
+        commit()?;
         *guard = candidate;
         if let Some(trie) = next_trie {
             self.geo.reload_overrides(trie);

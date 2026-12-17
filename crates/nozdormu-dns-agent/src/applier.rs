@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use nozdormu_dns_gslb::AuthoritativeEngine;
+use nozdormu_dns_gslb::{AuthoritativeEngine, GslbError};
 use nozdormu_proto::{
     Dns01ChallengeOp, DnsClusterSnapshot, DnsConfigDeltaOp, DnsRevisionEvent, GslbHealthSnapshot,
     Revision,
@@ -13,6 +13,9 @@ use tokio::sync::Mutex;
 
 use crate::error::AgentError;
 use crate::snapshot::DnsSnapshotCipher;
+
+#[cfg(test)]
+mod tests;
 
 /// Coordinates atomic snapshot & delta updates on [`AuthoritativeEngine`] (and its [`GeoEngine`](nozdormu_dns_geo::GeoEngine)
 /// override trie) while sealing committed states into `dns_snapshot.enc` for offline autonomy.
@@ -67,22 +70,33 @@ impl DnsStateApplier {
         Ok(Some(rev))
     }
 
-    /// Atomically applies a [`DnsClusterSnapshot`] received from `WatchHub` and seals it into
-    /// `dns_snapshot.enc`.
+    /// Validates a `WatchHub` snapshot and seals it into `dns_snapshot.enc` before publication.
     ///
     /// # Errors
     ///
-    /// Returns [`AgentError`] if applying to [`AuthoritativeEngine`] or sealing `dns_snapshot.enc`
-    /// fails.
+    /// Returns [`AgentError`] if the revision regresses, validation fails or sealing fails.
     pub async fn apply_full_snapshot(
         &self,
         snapshot: DnsClusterSnapshot,
     ) -> Result<Revision, AgentError> {
         let rev = snapshot.revision;
         let mut guard = self.current.lock().await;
-        self.engine.apply_cluster_snapshot(snapshot.clone())?;
-        self.snapshot_cipher
-            .save_snapshot(&self.snapshot_enc_path, &snapshot)?;
+        if let Some(current) = guard.as_ref()
+            && rev < current.revision
+        {
+            return Err(GslbError::RevisionRegression {
+                current: current.revision.as_u64(),
+                event: rev.as_u64(),
+            }
+            .into());
+        }
+        self.engine
+            .apply_cluster_snapshot_with_commit(snapshot.clone(), || {
+                #[cfg(test)]
+                tests::pause_before_save();
+                self.snapshot_cipher
+                    .save_snapshot(&self.snapshot_enc_path, &snapshot)
+            })?;
         *guard = Some(snapshot);
         Ok(rev)
     }
@@ -158,28 +172,25 @@ impl DnsStateApplier {
             health: None,
         });
 
-        self.engine.apply_delta_events(&events)?;
-        for ev in events {
-            apply_op_to_snapshot(&mut next_snap, ev.op);
-            if ev.revision > next_snap.revision {
-                next_snap.revision = ev.revision;
+        self.engine.apply_delta_events_with_commit(&events, || {
+            for ev in &events {
+                apply_op_to_snapshot(&mut next_snap, ev.op.clone());
             }
-        }
-        if to_rev > next_snap.revision {
             next_snap.revision = to_rev;
-        }
-
-        self.snapshot_cipher
-            .save_snapshot(&self.snapshot_enc_path, &next_snap)?;
-        let final_rev = next_snap.revision;
+            #[cfg(test)]
+            tests::pause_before_save();
+            self.snapshot_cipher
+                .save_snapshot(&self.snapshot_enc_path, &next_snap)
+        })?;
         *guard = Some(next_snap);
-        Ok(final_rev)
+        Ok(to_rev)
     }
 
-    /// Updates [`AuthoritativeEngine`] with a new [`GslbHealthSnapshot`].
+    /// Updates live and in-memory health without saving or advancing the revision.
     pub async fn apply_health_snapshot(&self, health: GslbHealthSnapshot) {
-        self.engine.apply_health_snapshot(health.clone());
+        // Serialize both writes with configuration commits, with no cancellation point between them.
         let mut guard = self.current.lock().await;
+        self.engine.apply_health_snapshot(health.clone());
         if let Some(snap) = guard.as_mut() {
             snap.health = Some(health);
         }

@@ -539,3 +539,109 @@ async fn sleep_or_shutdown(duration: Duration, shutdown_rx: &mut watch::Receiver
         () = tokio::time::sleep(duration) => false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nozdormu_dns_geo::GeoEngine;
+    use nozdormu_proto::{DnsClusterSnapshot, DnsConfigDeltaOp, DnsRevisionEvent};
+    use std::fs;
+
+    fn full(rev: u64) -> CtrlToDnsFrame {
+        CtrlToDnsFrame::FullSnapshot(DnsClusterSnapshot {
+            revision: Revision::new(rev),
+            zones: vec![],
+            records: vec![],
+            gslb_pools: vec![],
+            dnssec_keys: vec![],
+            geo_overrides: vec![],
+            health: None,
+        })
+    }
+
+    fn batch(from: u64, to: u64, revisions: &[u64]) -> CtrlToDnsFrame {
+        CtrlToDnsFrame::DeltaBatch {
+            from_rev: Revision::new(from),
+            to_rev: Revision::new(to),
+            events: revisions
+                .iter()
+                .map(|&rev| DnsRevisionEvent {
+                    revision: Revision::new(rev),
+                    timestamp_ms: rev,
+                    op: DnsConfigDeltaOp::DeleteGeoOverride("old".to_owned()),
+                })
+                .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn frame_status_tracks_only_committed_revisions_across_resync() -> Result<(), AgentError>
+    {
+        let dir = tempfile::tempdir()?;
+        let store = NodeIdentityStore::new(dir.path().to_path_buf());
+        let status = Arc::new(DnsAgentStatus::default());
+        let engine = Arc::new(AuthoritativeEngine::new(Arc::new(GeoEngine::new())));
+        let cipher = Arc::new(DnsSnapshotCipher::load_or_generate(
+            &dir.path().join("key"),
+        )?);
+        let path = dir.path().join("state/snapshot.enc");
+        let applier = Arc::new(DnsStateApplier::new(
+            Arc::clone(&engine),
+            Arc::clone(&cipher),
+            path.clone(),
+        ));
+        let (tx, mut rx) = mpsc::channel(1);
+        let handle = |frame| handle_ctrl_frame(frame, &applier, &store, &status, &tx);
+        assert!(handle(full(5)).await.is_ok());
+        let confirmed = fs::read(&path)?;
+        assert!(handle(batch(5, 5, &[])).await.is_ok());
+        for gap in [
+            batch(5, 6, &[]),
+            batch(5, 8, &[6, 8]),
+            batch(5, 7, &[6]),
+            batch(4, 5, &[5]),
+        ] {
+            assert!(matches!(
+                handle(gap).await,
+                Err(FrameControl::ResyncFull(_))
+            ));
+        }
+        assert_eq!(fs::read(&path)?, confirmed);
+        let state = dir.path().join("state");
+        let saved = dir.path().join("saved");
+        fs::rename(&state, &saved)?;
+        fs::write(&state, [])?;
+        for frame in [batch(5, 6, &[6]), full(8)] {
+            assert!(matches!(
+                handle(frame).await,
+                Err(FrameControl::Disconnect(_))
+            ));
+            assert_eq!(status.applied_rev.load(Ordering::Relaxed), 5);
+            assert_eq!(applier.current_revision().await, Revision::new(5));
+            assert_eq!(engine.revision(), Revision::new(5));
+        }
+        fs::remove_file(&state)?;
+        fs::rename(&saved, &state)?;
+        assert_eq!(fs::read(&path)?, confirmed);
+        assert!(handle(full(8)).await.is_ok());
+        assert_eq!(status.applied_rev.load(Ordering::Relaxed), 8);
+        assert!(handle(full(8)).await.is_ok());
+        assert!(handle(batch(8, 9, &[9])).await.is_ok());
+        let committed = fs::read(&path)?;
+        assert!(matches!(
+            handle(batch(8, 9, &[9])).await,
+            Err(FrameControl::ResyncFull(_))
+        ));
+        assert!(matches!(
+            handle(full(8)).await,
+            Err(FrameControl::Disconnect(_))
+        ));
+        assert_eq!(fs::read(&path)?, committed);
+        assert_eq!(cipher.open(&committed)?.revision, Revision::new(9));
+        assert_eq!(status.applied_rev.load(Ordering::Relaxed), 9);
+        assert_eq!(applier.current_revision().await, Revision::new(9));
+        assert_eq!(engine.revision(), Revision::new(9));
+        assert!(rx.try_recv().is_err());
+        Ok(())
+    }
+}

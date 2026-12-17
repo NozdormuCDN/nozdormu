@@ -14,7 +14,8 @@ use nozdormu_dns_gslb::{AuthoritativeEngine, QueryContext};
 use nozdormu_dns_wire::{DnsMessage, DnsName, DnsQuestion, RCode, RData, RecordType};
 use nozdormu_proto::{
     DnsClusterSnapshot, DnsConfigDeltaOp, DnsRecordConfig, DnsRecordData, DnsRecordId,
-    DnsRevisionEvent, DnsZoneConfig, DnsZoneId, GeoOverrideRule, Revision, TenantId,
+    DnsRevisionEvent, DnsZoneConfig, DnsZoneId, GeoOverrideRule, GslbHealthSnapshot, Revision,
+    TenantId,
 };
 use tempfile::TempDir;
 
@@ -212,4 +213,173 @@ async fn applier_delta_continuity_and_cold_disk_restore() {
         resp.answers[0].rdata,
         RData::A(Ipv4Addr::new(198, 51, 100, 22))
     );
+}
+
+fn assert_answer(engine: &AuthoritativeEngine, revision: Revision, address: Ipv4Addr) {
+    let name = "www.agent.example.test.".parse().unwrap();
+    let query = DnsMessage::new_query(1, DnsQuestion::new(name, RecordType::A));
+    let response = engine.resolve(&query, QueryContext::new(Ipv4Addr::LOCALHOST.into()));
+    assert_eq!(response.header.rcode, RCode::NoError);
+    assert_eq!(response.answers.len(), 1);
+    assert_eq!(
+        (engine.revision(), &response.answers[0].rdata),
+        (revision, &RData::A(address))
+    );
+}
+
+async fn assert_cold_restore(dir: &TempDir, expected: &DnsClusterSnapshot, address: Ipv4Addr) {
+    let cipher = DnsSnapshotCipher::load_or_generate(&dir.path().join("dns_snapshot.key")).unwrap();
+    let path = dir.path().join("dns_snapshot.enc");
+    assert_eq!(
+        cipher.load_snapshot(&path).unwrap().as_ref(),
+        Some(expected)
+    );
+    let engine = Arc::new(AuthoritativeEngine::new(Arc::new(GeoEngine::new())));
+    let cold = DnsStateApplier::new(Arc::clone(&engine), Arc::new(cipher), path);
+    assert_eq!(
+        cold.restore_from_disk().await.unwrap(),
+        Some(expected.revision)
+    );
+    assert_eq!(cold.current_revision().await, expected.revision);
+    assert_answer(&engine, expected.revision, address);
+}
+
+#[tokio::test]
+async fn full_snapshot_rename_failure_keeps_confirmed_answer_until_retry() {
+    check_rename_failure(true).await;
+}
+
+#[tokio::test]
+async fn delta_batch_rename_failure_keeps_confirmed_answer_until_retry() {
+    check_rename_failure(false).await;
+}
+
+async fn check_rename_failure(full: bool) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("dns_snapshot.enc");
+    let key = dir.path().join("dns_snapshot.key");
+    let cipher = Arc::new(DnsSnapshotCipher::load_or_generate(&key).unwrap());
+    let geo = Arc::new(GeoEngine::new());
+    let engine = Arc::new(AuthoritativeEngine::new(Arc::clone(&geo)));
+    let applier = DnsStateApplier::new(Arc::clone(&engine), cipher, path.clone());
+    let old = sample_snapshot(1);
+    let old_ip = Ipv4Addr::new(192, 0, 2, 10);
+    let new_ip = Ipv4Addr::new(192, 0, 2, 20);
+    applier.apply_full_snapshot(old.clone()).await.unwrap();
+    let mut next = sample_snapshot(3);
+    next.records[0].data = DnsRecordData::A(new_ip);
+    next.geo_overrides.clear();
+    // Separate health frames update live state without rewriting the confirmed file.
+    applier
+        .apply_health_snapshot(GslbHealthSnapshot {
+            timestamp_ms: 11,
+            endpoints: vec![],
+        })
+        .await;
+    let next_health = if full { 12 } else { 11 };
+    next.health = Some(GslbHealthSnapshot {
+        timestamp_ms: next_health,
+        endpoints: vec![],
+    });
+    let apply = || async {
+        if full {
+            applier.apply_full_snapshot(next.clone()).await
+        } else {
+            applier
+                .apply_delta_batch(
+                    old.revision,
+                    next.revision,
+                    vec![
+                        DnsRevisionEvent {
+                            revision: Revision::new(2),
+                            timestamp_ms: 2,
+                            op: DnsConfigDeltaOp::UpsertRecord(Box::new(next.records[0].clone())),
+                        },
+                        DnsRevisionEvent {
+                            revision: Revision::new(3),
+                            timestamp_ms: 3,
+                            op: DnsConfigDeltaOp::DeleteGeoOverride("ov-1".to_owned()),
+                        },
+                    ],
+                )
+                .await
+        }
+    };
+
+    // Force rename failure after the real temp file has been written and synced.
+    let saved = dir.path().join("confirmed.enc");
+    fs::rename(&path, &saved).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(
+        matches!(apply().await, Err(AgentError::IoPath { path: failed, .. }) if failed == path)
+    );
+    fs::remove_dir(&path).unwrap();
+    fs::rename(&saved, &path).unwrap();
+    assert_eq!(applier.current_revision().await, old.revision);
+    assert_cold_restore(&dir, &old, old_ip).await;
+    assert_answer(&engine, old.revision, old_ip);
+    assert_eq!(geo.override_count(), 1);
+    assert_eq!(engine.health_snapshot().timestamp_ms, 11);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+
+    assert_eq!(apply().await.unwrap(), next.revision);
+    assert_eq!(applier.current_revision().await, next.revision);
+    assert_answer(&engine, next.revision, new_ip);
+    assert_eq!(geo.override_count(), 0);
+    assert_eq!(engine.health_snapshot().timestamp_ms, next_health);
+    assert_cold_restore(&dir, &next, new_ip).await;
+}
+
+#[tokio::test]
+async fn interrupted_save_and_invalid_candidates_preserve_last_snapshot() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("dns_snapshot.enc");
+    let key = dir.path().join("dns_snapshot.key");
+    let cipher = Arc::new(DnsSnapshotCipher::load_or_generate(&key).unwrap());
+    let engine = Arc::new(AuthoritativeEngine::new(Arc::new(GeoEngine::new())));
+    let applier = DnsStateApplier::new(Arc::clone(&engine), Arc::clone(&cipher), path.clone());
+    let old = sample_snapshot(5);
+    let old_ip = Ipv4Addr::new(192, 0, 2, 10);
+    applier.apply_full_snapshot(old.clone()).await.unwrap();
+    let bytes = fs::read(&path).unwrap();
+    let mut next = sample_snapshot(6);
+    let partial = cipher.seal(&next).unwrap();
+    fs::write(
+        dir.path().join(".dns_snapshot.enc.tmp.0000000000000001"),
+        &partial[..partial.len() / 2],
+    )
+    .unwrap();
+    assert_cold_restore(&dir, &old, old_ip).await;
+    let other = DnsSnapshotCipher::load_or_generate(&dir.path().join("other.key")).unwrap();
+    assert!(matches!(
+        other.load_snapshot(&path),
+        Err(AgentError::Crypto(_))
+    ));
+    next.geo_overrides[0].cidr = "invalid".to_owned();
+    assert!(matches!(
+        applier.apply_full_snapshot(next.clone()).await,
+        Err(AgentError::Gslb(_))
+    ));
+    let event = DnsRevisionEvent {
+        revision: next.revision,
+        timestamp_ms: 6,
+        op: DnsConfigDeltaOp::UpsertGeoOverride(next.geo_overrides.remove(0)),
+    };
+    assert!(matches!(
+        applier
+            .apply_delta_batch(old.revision, next.revision, vec![event])
+            .await,
+        Err(AgentError::Gslb(_))
+    ));
+    assert_eq!(
+        applier
+            .apply_delta_batch(old.revision, old.revision, vec![])
+            .await
+            .unwrap(),
+        old.revision
+    );
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(applier.current_revision().await, old.revision);
+    assert_answer(&engine, old.revision, old_ip);
+    assert_cold_restore(&dir, &old, old_ip).await;
 }

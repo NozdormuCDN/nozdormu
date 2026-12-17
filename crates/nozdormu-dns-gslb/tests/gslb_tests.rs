@@ -688,8 +688,7 @@ fn ipv4_only_pool_returns_nodata_for_aaaa_without_backup_or_fail_open() {
     assert_eq!(reply_ecs.scope_prefix_len, 0);
 }
 
-#[test]
-fn gslb_overload_5xx_backup_fallback_and_fail_open() {
+fn fallback_engine() -> AuthoritativeEngine {
     let geo = Arc::new(GeoEngine::new());
     let primary = GslbPoolConfig {
         id: GslbPoolId::new("primary"),
@@ -749,7 +748,7 @@ fn gslb_overload_5xx_backup_fallback_and_fail_open() {
         fail_open: true,
     };
 
-    let engine = AuthoritativeEngine::from_snapshot(
+    AuthoritativeEngine::from_snapshot(
         geo,
         DnsClusterSnapshot {
             revision: Revision::new(1),
@@ -772,8 +771,155 @@ fn gslb_overload_5xx_backup_fallback_and_fail_open() {
             health: None,
         },
     )
-    .expect("engine");
+    .expect("engine")
+}
 
+// Compare decoded sections as multisets: compression, case and RR order are not semantic.
+// Keep duplicates, TTLs, flags (including TC), questions and EDNS options observable.
+fn assert_udp_parity(
+    engine: &AuthoritativeEngine,
+    query: &DnsMessage,
+    precompiled: bool,
+) -> DnsMessage {
+    use nozdormu_dns_wire::{FastPacketDisposition, inspect_fast_query};
+
+    let ctx = QueryContext::with_time(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)), TEST_NOW);
+    let packet = encode_message(query, 1232).unwrap();
+    let FastPacketDisposition::Fast(fast) = inspect_fast_query(&packet) else {
+        panic!("fixture must enter the fast UDP dispatcher");
+    };
+    let max = fast.clamped_udp_max_bytes();
+    let snapshot = engine.load_zone_snapshot();
+    let zone = snapshot.find_zone_canonical_wire(fast.canonical_qname.as_wire());
+    let mut out = [0; 1232];
+    let mut scratch = Vec::new();
+    let len = engine
+        .resolve_fast_udp_into(
+            &snapshot,
+            zone,
+            &fast,
+            ctx,
+            None,
+            max,
+            &mut out,
+            &mut scratch,
+            None,
+        )
+        .unwrap();
+    assert_eq!(scratch.is_empty(), precompiled);
+    let actual = decode_message(&out[..len]).unwrap();
+    let resolved = engine.resolve(&decode_message(&packet).unwrap(), ctx);
+    let expected = decode_message(&encode_message(&resolved, max).unwrap()).unwrap();
+    assert_eq!(actual.header, expected.header);
+    assert_eq!(actual.questions, expected.questions);
+    assert_eq!(actual.edns, expected.edns);
+    for (records, mut remaining) in [
+        (&actual.answers, expected.answers),
+        (&actual.authorities, expected.authorities),
+        (&actual.additionals, expected.additionals),
+    ] {
+        for record in records {
+            let pos = remaining
+                .iter()
+                .position(|other| other == record)
+                .expect("unexpected RR");
+            remaining.swap_remove(pos);
+        }
+        assert!(remaining.is_empty(), "missing RRs: {remaining:?}");
+    }
+    actual
+}
+
+#[test]
+fn udp_parity_static_ecs_and_negative_answers() {
+    let engine = fallback_engine();
+    for i in 1..=2 {
+        engine
+            .upsert_record(make_record(
+                &format!("static-{i}"),
+                "z1",
+                "static",
+                120,
+                DnsRecordData::A(Ipv4Addr::new(192, 0, 2, i)),
+            ))
+            .unwrap();
+    }
+    let subnet = ClientSubnet::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 0)), 24, 0).unwrap();
+    for ecs in [None, Some(subnet)] {
+        let query = make_query("Static.Fallback.test", RecordType::A, false, ecs);
+        let reply = assert_udp_parity(&engine, &query, true);
+        assert_eq!(reply.header.rcode, RCode::NoError);
+        assert_eq!(reply.answers.len(), 2);
+        assert!(reply.answers.iter().all(|rr| rr.ttl == 120));
+        assert_eq!(
+            reply.client_subnet().map(|s| s.scope_prefix_len),
+            ecs.map(|_| 0)
+        );
+    }
+    for (host, code) in [
+        ("static.fallback.test", RCode::NoError),
+        ("missing.fallback.test", RCode::NxDomain),
+    ] {
+        let reply = assert_udp_parity(
+            &engine,
+            &make_query(host, RecordType::AAAA, false, None),
+            false,
+        );
+        assert_eq!(reply.header.rcode, code);
+        assert!(reply.answers.is_empty());
+        assert!(
+            reply
+                .authorities
+                .iter()
+                .any(|rr| rr.rtype == RecordType::SOA)
+        );
+    }
+}
+
+#[test]
+fn udp_parity_health_backup_and_recovery() {
+    let engine = fallback_engine();
+    let query = make_query("api.fallback.test", RecordType::A, false, None);
+    let primary = Ipv4Addr::new(192, 0, 2, 1);
+    let backup = Ipv4Addr::new(198, 51, 100, 1);
+    for (timestamp_ms, healthy, target, ttl) in [
+        (10, true, primary, 60),
+        (20, false, backup, 45),
+        (30, true, primary, 60),
+    ] {
+        let endpoints = ["p1", "p2"]
+            .into_iter()
+            .map(|id| GslbEndpointHealth {
+                pool_id: GslbPoolId::new("primary"),
+                endpoint_id: id.to_owned(),
+                node_id: None,
+                healthy: healthy && id == "p1",
+                active_conns: 0,
+                max_conns: 1000,
+                error_5xx_rate_bps: 0,
+                rtt_ms: 5,
+            })
+            .collect();
+        engine.apply_health_snapshot(GslbHealthSnapshot {
+            timestamp_ms,
+            endpoints,
+        });
+        let reply = assert_udp_parity(&engine, &query, false);
+        assert_eq!(reply.header.rcode, RCode::NoError);
+        assert_eq!(
+            reply.answers,
+            [DnsRecord::new(
+                name("api.fallback.test"),
+                ttl,
+                RData::A(target)
+            )]
+        );
+    }
+}
+
+#[test]
+fn gslb_overload_5xx_backup_fallback_and_fail_open() {
+    let engine = fallback_engine();
     let ctx = QueryContext::with_time(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)), TEST_NOW);
 
     // 1. p1 hits 90% overload boundary (900/1000) -> p2 is chosen

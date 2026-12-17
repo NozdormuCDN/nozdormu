@@ -499,10 +499,13 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8], mode_0600: bool) -> Result<
     }
     drop(file);
 
-    fs::rename(&tmp_path, path).map_err(|source| AgentError::IoPath {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    if let Err(source) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AgentError::IoPath {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
     Ok(())
 }
 
