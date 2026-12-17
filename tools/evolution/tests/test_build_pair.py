@@ -339,3 +339,54 @@ fn main() {
         (self.output / 'A-1/nozdormu-edge').write_bytes(b'stale')
         with self.assertRaises(ValueError):
             check(receipt)
+
+    def test_vendor_allows_crate_cargo_config_and_all_three_cc_targets(self):
+        fake(self.root)
+        vendor = self.root.parent / 'vendor_cc_cfg'
+        sources = {'A': {'ctrl': {'external_packages': {}}}, 'B': {'ctrl': {'external_packages': {}}}}
+
+        # 1) Create cc-1.12.0, cc-1.13.0, cc-1.14.0 with src/target/{apple,generated,llvm,parser}.rs
+        #    and tokio-rustls-0.26.6 with .cargo/config.toml
+        for cc_ver in ('1.12.0', '1.13.0', '1.14.0'):
+            cdir = vendor / f'cc-{cc_ver}'
+            pkg_toml = f'[package]\nname = "cc"\nversion = "{cc_ver}"\nedition = "2021"\n'
+            write(cdir / 'Cargo.toml', pkg_toml)
+            write(cdir / 'src/lib.rs', 'pub fn cc() {}\n')
+            for mod in ('apple.rs', 'generated.rs', 'llvm.rs', 'parser.rs'):
+                write(cdir / f'src/target/{mod}', f'// {mod}\n')
+            csum = digest(f'cc-{cc_ver}')
+            files_map = {
+                rel: bp._hash(cdir / rel)
+                for rel in ('Cargo.toml', 'src/lib.rs',
+                            *(f'src/target/{mod}' for mod in ('apple.rs', 'generated.rs', 'llvm.rs', 'parser.rs')))
+            }
+            write(cdir / '.cargo-checksum.json', json.dumps({'package': csum, 'files': files_map}))
+            sources['A']['ctrl']['external_packages'][f'cc@{cc_ver}'] = csum
+            sources['B']['ctrl']['external_packages'][f'cc@{cc_ver}'] = csum
+
+        tr_dir = vendor / 'tokio-rustls-0.26.6'
+        write(tr_dir / 'Cargo.toml', '[package]\nname = "tokio-rustls"\nversion = "0.26.6"\nedition = "2021"\n')
+        write(tr_dir / 'src/lib.rs', 'pub fn tls() {}\n')
+        write(tr_dir / '.cargo/config.toml', '[alias]\nfmt-unstable = ["fmt"]\n')
+        tr_csum = digest('tokio-rustls@0.26.6')
+        tr_files = {p: sha for p, (_, sha) in bp._files(tr_dir).items()} if False else {}
+        for rel in ('Cargo.toml', 'src/lib.rs', '.cargo/config.toml'):
+            tr_files[rel] = bp._hash(tr_dir / rel)
+        write(tr_dir / '.cargo-checksum.json', json.dumps({'package': tr_csum, 'files': tr_files}))
+        sources['A']['ctrl']['external_packages']['tokio-rustls@0.26.6'] = tr_csum
+        sources['B']['ctrl']['external_packages']['tokio-rustls@0.26.6'] = tr_csum
+
+        pin = digest(bp._files(vendor, vendor_source=True))
+        self.assertEqual(bp._vendor(vendor, pin, sources), pin)
+
+        # Negative: vendor/.cargo/config.toml at top level or unknown cc-1.15.0/src/target must still reject
+        write(vendor / '.cargo/config.toml', '[alias]\nx = "y"\n')
+        with self.assertRaises(ValueError):
+            bp._files(vendor, vendor_source=True)
+        (vendor / '.cargo/config.toml').unlink()
+        (vendor / '.cargo').rmdir()
+
+        bad_cc = vendor / 'cc-1.15.0'
+        write(bad_cc / 'src/target/apple.rs', '// bad\n')
+        with self.assertRaises(ValueError):
+            bp._files(vendor, vendor_source=True)

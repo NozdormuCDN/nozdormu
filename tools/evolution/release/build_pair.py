@@ -89,9 +89,10 @@ def _files(repo, tree=None, *, source_copy=False, vendor_source=False):
             path = base / name
             require(not path.is_symlink() and name != '.git')
             if name == 'target':
-                # This published cc source module is not a Cargo build directory.
+                # Published cc source modules are not Cargo build directories.
                 require(vendor_source and tree is None and not source_copy and
-                        path.relative_to(repo).as_posix() == 'cc-1.14.0/src/target' and
+                        path.relative_to(repo).as_posix() in (
+                            'cc-1.12.0/src/target', 'cc-1.13.0/src/target', 'cc-1.14.0/src/target') and
                         {p.name for p in path.iterdir()} == {'apple.rs', 'generated.rs', 'llvm.rs', 'parser.rs'} and
                         all(stat.S_ISREG(p.lstat().st_mode) for p in path.iterdir()))
         for name in files:
@@ -100,10 +101,15 @@ def _files(repo, tree=None, *, source_copy=False, vendor_source=False):
             info = path.lstat()
             require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
             if base.name == '.cargo' and name.startswith('config'):
-                require((tree is not None or source_copy) and repo.name in XTASK_REPOS
-                        and relative == '.cargo/config.toml')
-                with path.open('rb') as stream:
-                    require(tomllib.load(stream) == {'alias': {'xtask': 'run --package xtask --'}})
+                if vendor_source and tree is None and not source_copy:
+                    require(name == 'config.toml' and len(Path(relative).parts) == 3)
+                    with path.open('rb') as stream:
+                        require(isinstance(tomllib.load(stream), dict))
+                else:
+                    require((tree is not None or source_copy) and repo.name in XTASK_REPOS
+                            and relative == '.cargo/config.toml')
+                    with path.open('rb') as stream:
+                        require(tomllib.load(stream) == {'alias': {'xtask': 'run --package xtask --'}})
             mode = '100755' if info.st_mode & 0o111 else '100644'
             if tree is not None:
                 require(relative in tree)
@@ -205,8 +211,8 @@ def _vendor(directory, expected, sources):
         meta = tomllib.loads((package / 'Cargo.toml').read_text('utf-8'))['package']
         key = meta['name'] + '@' + meta['version']
         require(key in required and key not in seen)
-        if top == 'cc-1.14.0':
-            require(key == 'cc@1.14.0')
+        if top in ('cc-1.12.0', 'cc-1.13.0', 'cc-1.14.0'):
+            require(key == 'cc@' + top.split('-', 1)[1])
         seen.add(key)
         checks = json.loads((package / '.cargo-checksum.json').read_bytes(), object_pairs_hook=unique_object)
         fields(checks, 'package files')
