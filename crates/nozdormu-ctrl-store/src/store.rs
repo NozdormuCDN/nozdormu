@@ -4,13 +4,16 @@ use std::future::Future;
 use std::pin::Pin;
 
 use nozdormu_proto::{
-    ApiTokenDto, CertId, CertificateBundleDto, DnsClusterSnapshot, DnsConfigDeltaOp,
-    DnsRecordConfig, DnsRecordId, DnsRevisionEvent, DnsZoneConfig, DnsZoneId, DnssecKeyMaterial,
-    EdgeCertificateBundle, EdgeConfigDeltaOp, EdgeDnssecKeyMaterial, EdgeOriginMtls,
-    EdgeRevisionEvent, EdgeSiteConfig, EdgeUpstreamPoolConfig, EdgeUrlAuthConfig, GeoOverrideRule,
-    GslbPoolConfig, GslbPoolId, JoinTokenInfo, NodeId, NodeStatusDto, PrefetchRequest,
-    PurgeRequest, Revision, SecretBytes, SiteConfig, SiteId, TenantConfig, TenantId,
-    UpstreamPoolConfig, UpstreamPoolId, WafProfileConfig, WafProfileId,
+    ApiTokenDto, CAPACITY_WARN_PERCENT, CertId, CertificateBundleDto, CtrlToEdgeFrame,
+    DnsClusterSnapshot, DnsClusterSnapshotV2, DnsConfigDeltaOp, DnsRecordConfig, DnsRecordId,
+    DnsRevisionEvent, DnsZoneConfig, DnsZoneId, DnssecKeyMaterial, EdgeCertificateBundle,
+    EdgeClusterSnapshot, EdgeClusterSnapshotV2, EdgeConfigDeltaOp, EdgeDnssecKeyMaterial,
+    EdgeOriginMtls, EdgeRevisionEvent, EdgeSiteConfig, EdgeUpstreamPoolConfig, EdgeUrlAuthConfig,
+    GeoOverrideRule, GslbPoolConfig, GslbPoolId, JoinTokenInfo, MAX_AGENT_ENC_FILE_BYTES,
+    MAX_DELTA_BATCH_WIRE_BYTES, MAX_HUB_WIRE_FRAME_BYTES, NodeId, NodeStatusDto, PrefetchRequest,
+    PurgeRequest, Revision, SecretBytes, SecretText, SiteConfig, SiteId, TenantConfig, TenantId,
+    UpstreamPoolConfig, UpstreamPoolId, WafProfileConfig, WafProfileId, check_agent_enc_file_limit,
+    check_delta_batch_wire_limit, check_full_snapshot_wire_limit,
 };
 use tokio::sync::broadcast;
 
@@ -18,8 +21,8 @@ use crate::cipher::{EnvelopeCipher, SecretAad};
 use crate::error::StoreError;
 use crate::types::{
     ClusterCaState, CreateJoinToken, CtrlDeltaOp, DEFAULT_LEADER_LEASE_NAME, DeltaResult,
-    DnsDeltaResult, StoredAcmeAccountRecord, StoredAcmeCertRecord, StoredDnsDeltaOp,
-    StoredDnsRevisionEvent, StoredRevisionEvent, now_unix_ms,
+    DnsDeltaResult, MigrationState, StoredAcmeAccountRecord, StoredAcmeCertRecord,
+    StoredDnsDeltaOp, StoredDnsRevisionEvent, StoredRevisionEvent, now_unix_ms,
 };
 
 /// Boxed `Send` future returned by [`CtrlStore`] trait methods so callers can use
@@ -239,7 +242,7 @@ pub trait CtrlStore: Send + Sync {
         cipher: &'a EnvelopeCipher,
     ) -> StoreFuture<'a, DeltaResult>;
 
-    /// Builds a consistent [`EdgeClusterSnapshot`](nozdormu_proto::EdgeClusterSnapshot)
+    /// Builds a consistent [`nozdormu_proto::EdgeClusterSnapshot`]
     /// decrypting all at-rest secrets with `cipher`.
     fn build_edge_snapshot<'a>(
         &'a self,
@@ -397,6 +400,44 @@ pub trait CtrlStore: Send + Sync {
 
     /// Releases a named lease if currently held by `holder`, returning `true` if released.
     fn release_lease(&self, lease_name: &str, holder: &str) -> StoreFuture<'_, bool>;
+
+    // ── D2/D3 Migration Compatibility Gate & Cache Epoch ─────────────────────
+
+    /// Returns the persisted `D2`/`D3` migration state (`migration_committed`, `cache_epoch`,
+    /// `earliest_valid_cache_epoch`, and `node_epoch_acks`).
+    fn get_migration_state(&self) -> StoreFuture<'_, MigrationState>;
+
+    /// Sets `D3` `migration_committed` (`false` = `O`-compatible mode, `true` = new format enabled).
+    fn set_migration_committed(&self, committed: bool) -> StoreFuture<'_, MigrationState>;
+
+    /// Records a node's acknowledgement of `cache_epoch`.
+    fn record_node_cache_epoch_ack(
+        &self,
+        node_id: &NodeId,
+        cache_epoch: u64,
+    ) -> StoreFuture<'_, ()>;
+
+    /// Builds an epoch-aware [`EdgeClusterSnapshotV2`] decrypting all secrets with `cipher`.
+    fn build_edge_snapshot_v2<'a>(
+        &'a self,
+        cipher: &'a EnvelopeCipher,
+    ) -> StoreFuture<'a, EdgeClusterSnapshotV2>;
+
+    /// Builds an epoch-aware [`DnsClusterSnapshotV2`] decrypting all `DNSSEC` keys with `cipher`.
+    fn build_dns_snapshot_v2<'a>(
+        &'a self,
+        cipher: &'a EnvelopeCipher,
+    ) -> StoreFuture<'a, DnsClusterSnapshotV2>;
+
+    /// Atomically compacts `purge_watermarks` strictly older than `keep_from_rev` (or all when
+    /// `keep_from_rev > current_revision`) and advances `cache_epoch`, enforcing that all
+    /// enrolled nodes confirmed `>= current_cache_epoch` or offline nodes are fenced when
+    /// `fence_unconfirmed == true`. Returns `(removed_purges, updated_migration_state)`.
+    fn compact_purge_history_with_epoch_gate(
+        &self,
+        keep_from_rev: Revision,
+        fence_unconfirmed: bool,
+    ) -> StoreFuture<'_, (u64, MigrationState)>;
 }
 
 /// Projects a control-plane [`SiteConfig`] into an edge-ready [`EdgeSiteConfig`] by decrypting
@@ -582,4 +623,183 @@ pub(crate) fn project_dns_revision_event(
         timestamp_ms: event.timestamp_ms,
         op,
     })
+}
+
+/// Projects a [`SiteConfig`] into an [`EdgeSiteConfig`] with exact plaintext secret length
+/// derived from the AES-GCM ciphertext (`len - 16`) for capacity-gate validation.
+#[must_use]
+pub(crate) fn project_site_for_limit(site: &SiteConfig) -> EdgeSiteConfig {
+    let url_auth = site.url_auth.as_ref().map(|cfg| {
+        let secret_len = cfg.encrypted_secret.ciphertext.len().saturating_sub(16);
+        EdgeUrlAuthConfig {
+            secret_id: cfg.secret_id.clone(),
+            secret: SecretText::new("x".repeat(secret_len)),
+            ttl_secs: cfg.ttl_secs,
+            param_name: cfg.param_name.clone(),
+            sign_mode: cfg.sign_mode,
+        }
+    });
+    EdgeSiteConfig {
+        id: site.id.clone(),
+        tenant_id: site.tenant_id.clone(),
+        hosts: site.hosts.clone(),
+        upstream_pool: site.upstream_pool.clone(),
+        origin_shield: site.origin_shield.clone(),
+        cache_policy: site.cache_policy.clone(),
+        rules: site.rules.clone(),
+        acl: site.acl.clone(),
+        rate_limit: site.rate_limit.clone(),
+        url_auth,
+        compression: site.compression.clone(),
+        waf: site.waf.clone(),
+        h3_alt_svc: site.h3_alt_svc,
+    }
+}
+
+/// Projects an [`UpstreamPoolConfig`] into an [`EdgeUpstreamPoolConfig`] with exact plaintext
+/// secret length for capacity-gate validation.
+#[must_use]
+pub(crate) fn project_upstream_for_limit(pool: &UpstreamPoolConfig) -> EdgeUpstreamPoolConfig {
+    let origin_mtls = pool.origin_mtls.as_ref().map(|mtls| {
+        let key_len = mtls
+            .encrypted_client_key
+            .ciphertext
+            .len()
+            .saturating_sub(16);
+        EdgeOriginMtls {
+            client_cert_pem: mtls.client_cert_pem.clone(),
+            client_key_pem: SecretText::new("x".repeat(key_len)),
+            ca_pem: mtls.ca_pem.clone(),
+        }
+    });
+    EdgeUpstreamPoolConfig {
+        id: pool.id.clone(),
+        endpoints: pool.endpoints.clone(),
+        lb_policy: pool.lb_policy,
+        health_check: pool.health_check.clone(),
+        origin_sni: pool.origin_sni.clone(),
+        origin_mtls,
+        pqc_strict: pool.pqc_strict,
+    }
+}
+
+/// Projects a [`CertificateBundleDto`] into an [`EdgeCertificateBundle`] with exact plaintext
+/// secret length for capacity-gate validation.
+#[must_use]
+pub(crate) fn project_certificate_for_limit(cert: &CertificateBundleDto) -> EdgeCertificateBundle {
+    let key_len = cert.encrypted_key.ciphertext.len().saturating_sub(16);
+    EdgeCertificateBundle {
+        id: cert.id.clone(),
+        tenant_id: cert.tenant_id.clone(),
+        subjects: cert.subjects.clone(),
+        chain_pem: cert.chain_pem.clone(),
+        key_pem: SecretText::new("x".repeat(key_len)),
+        not_after_unix: cert.not_after_unix,
+        source: cert.source,
+    }
+}
+
+/// Projects a [`StoredRevisionEvent`] into an [`EdgeRevisionEvent`] with exact plaintext
+/// lengths for `DeltaBatch` capacity-gate validation.
+#[must_use]
+pub(crate) fn project_event_for_limit(event: &StoredRevisionEvent) -> EdgeRevisionEvent {
+    let op = match &event.op {
+        CtrlDeltaOp::UpsertSite(site) => {
+            EdgeConfigDeltaOp::UpsertSite(Box::new(project_site_for_limit(site)))
+        }
+        CtrlDeltaOp::DeleteSite(id) => EdgeConfigDeltaOp::DeleteSite(id.clone()),
+        CtrlDeltaOp::UpsertUpstream(pool) => {
+            EdgeConfigDeltaOp::UpsertUpstream(Box::new(project_upstream_for_limit(pool)))
+        }
+        CtrlDeltaOp::DeleteUpstream(id) => EdgeConfigDeltaOp::DeleteUpstream(id.clone()),
+        CtrlDeltaOp::UpsertWafProfile(profile) => {
+            EdgeConfigDeltaOp::UpsertWafProfile(profile.clone())
+        }
+        CtrlDeltaOp::DeleteWafProfile(id) => EdgeConfigDeltaOp::DeleteWafProfile(id.clone()),
+        CtrlDeltaOp::UpsertCert(cert) => {
+            EdgeConfigDeltaOp::UpsertCert(Box::new(project_certificate_for_limit(cert)))
+        }
+        CtrlDeltaOp::DeleteCert(id) => EdgeConfigDeltaOp::DeleteCert(id.clone()),
+        CtrlDeltaOp::Purge(purge) => EdgeConfigDeltaOp::Purge(purge.clone()),
+        CtrlDeltaOp::Prefetch(prefetch) => EdgeConfigDeltaOp::Prefetch(prefetch.clone()),
+    };
+    EdgeRevisionEvent {
+        revision: event.revision,
+        timestamp_ms: event.timestamp_ms,
+        op,
+    }
+}
+
+/// Enforces all three `D2` 64 MiB capacity hard gates inside the `Ctrl` commit serialization lock:
+/// 1. `FullSnapshot` wire frame (`< MAX_HUB_WIRE_FRAME_BYTES`)
+/// 2. `DeltaBatch` wire frame (`<= MAX_DELTA_BATCH_WIRE_BYTES`)
+/// 3. Agent `snapshot.enc` ciphertext length (`<= MAX_AGENT_ENC_FILE_BYTES`)
+///
+/// Logs a soft compaction warning when any metric reaches `>= 80%` of its hard limit.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CapacityLimit`] if any of the three limits is exceeded.
+pub fn validate_edge_commit_limits(
+    snapshot: &EdgeClusterSnapshot,
+    cache_epoch: u64,
+    earliest_valid_cache_epoch: u64,
+    event: &EdgeRevisionEvent,
+) -> Result<(), StoreError> {
+    let v2 = EdgeClusterSnapshotV2 {
+        snapshot: snapshot.clone(),
+        cache_epoch,
+        earliest_valid_cache_epoch,
+    };
+    let full_v1_frame = CtrlToEdgeFrame::FullSnapshot(snapshot.clone());
+    let full_v2_frame = CtrlToEdgeFrame::FullSnapshotV2(v2.clone());
+    let full_len_v1 = check_full_snapshot_wire_limit(&full_v1_frame)
+        .map_err(|e| StoreError::CapacityLimit(format!("FullSnapshot wire frame: {e}")))?;
+    let full_len_v2 = check_full_snapshot_wire_limit(&full_v2_frame)
+        .map_err(|e| StoreError::CapacityLimit(format!("FullSnapshotV2 wire frame: {e}")))?;
+    let full_len = full_len_v1.max(full_len_v2);
+
+    let from_rev = Revision::new(event.revision.as_u64().saturating_sub(1));
+    let delta_v1 = CtrlToEdgeFrame::DeltaBatch {
+        from_rev,
+        to_rev: event.revision,
+        events: vec![event.clone()],
+    };
+    let delta_v2 = CtrlToEdgeFrame::DeltaBatchV2 {
+        from_rev,
+        to_rev: event.revision,
+        events: vec![event.clone()],
+        cache_epoch,
+        earliest_valid_cache_epoch,
+    };
+    let delta_len_v1 = check_delta_batch_wire_limit(&delta_v1)
+        .map_err(|e| StoreError::CapacityLimit(format!("DeltaBatch wire frame: {e}")))?;
+    let delta_len_v2 = check_delta_batch_wire_limit(&delta_v2)
+        .map_err(|e| StoreError::CapacityLimit(format!("DeltaBatchV2 wire frame: {e}")))?;
+    let delta_len = delta_len_v1.max(delta_len_v2);
+
+    let enc_len_v1 = check_agent_enc_file_limit(snapshot)
+        .map_err(|e| StoreError::CapacityLimit(format!("snapshot.enc ciphertext: {e}")))?;
+    let enc_len_v2 = check_agent_enc_file_limit(&v2)
+        .map_err(|e| StoreError::CapacityLimit(format!("snapshot.enc v2 ciphertext: {e}")))?;
+    let enc_len = enc_len_v1.max(enc_len_v2);
+
+    if full_len.saturating_mul(100)
+        >= MAX_HUB_WIRE_FRAME_BYTES.saturating_mul(CAPACITY_WARN_PERCENT)
+        || delta_len.saturating_mul(100)
+            >= MAX_DELTA_BATCH_WIRE_BYTES.saturating_mul(CAPACITY_WARN_PERCENT)
+        || enc_len.saturating_mul(100)
+            >= MAX_AGENT_ENC_FILE_BYTES.saturating_mul(CAPACITY_WARN_PERCENT)
+    {
+        tracing::warn!(
+            full_wire_bytes = full_len,
+            delta_wire_bytes = delta_len,
+            enc_file_bytes = enc_len,
+            cache_epoch,
+            purge_watermarks = snapshot.purge_watermarks.len(),
+            "edge snapshot capacity reached >=80% soft threshold; epoch purge compaction recommended"
+        );
+    }
+
+    Ok(())
 }

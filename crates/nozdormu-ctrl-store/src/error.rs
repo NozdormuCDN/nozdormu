@@ -75,6 +75,14 @@ pub enum StoreError {
     /// Revision counter overflowed `u64::MAX`.
     #[error("revision counter overflow")]
     RevisionOverflow,
+
+    /// Transaction rejected because encoded snapshot, delta batch, or encrypted file exceeds 64 MiB hard gate.
+    #[error("capacity limit exceeded: {0}")]
+    CapacityLimit(String),
+
+    /// Operation blocked by `D3` migration compatibility gate or `cache_epoch` confirmation precondition.
+    #[error("migration or epoch gate blocked: {0}")]
+    MigrationBlocked(String),
 }
 
 impl From<redb::Error> for StoreError {

@@ -13,7 +13,7 @@ use nozdormu_proto::{
     ChallengeOp, CtrlToDnsFrame, CtrlToEdgeFrame, Dns01ChallengeOp, DnsClusterSnapshot,
     DnsRevisionEvent, DnsToCtrlFrame, EdgeToCtrlFrame, EnrollRequest, EnrollResponse,
     GslbEndpointHealth, GslbHealthSnapshot, GslbPoolId, NodeId, NodeStatusDto, Revision, SiteId,
-    SiteMetricsSummary,
+    SiteMetricsSummary, check_delta_batch_wire_limit,
 };
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Notify, RwLock, broadcast, mpsc, oneshot, watch};
@@ -946,6 +946,7 @@ impl WatchHub {
     /// # Errors
     ///
     /// Returns [`HubError::Store`] if querying the store or unsealing `DNSSEC` keys fails.
+    #[allow(clippy::too_many_lines)]
     pub async fn push_pending_dns_revisions(&self) -> Result<(), HubError> {
         let mut last_guard = self.last_pushed_dns_rev.lock().await;
         let current = self.store.current_dns_revision().await?;
@@ -967,6 +968,7 @@ impl WatchHub {
             return Ok(());
         }
 
+        let mig = self.store.get_migration_state().await?;
         let (to_rev, frame) = match self
             .store
             .list_dns_events_since(since, &self.cipher)
@@ -976,19 +978,46 @@ impl WatchHub {
                 let Some(to_rev) = events.last().map(|ev| ev.revision) else {
                     return Ok(());
                 };
-                (
-                    to_rev,
+                let candidate = if mig.migration_committed {
+                    CtrlToDnsFrame::DeltaBatchV2 {
+                        from_rev: since,
+                        to_rev,
+                        events,
+                        cache_epoch: mig.cache_epoch,
+                    }
+                } else {
                     CtrlToDnsFrame::DeltaBatch {
                         from_rev: since,
                         to_rev,
                         events,
-                    },
-                )
+                    }
+                };
+                if check_delta_batch_wire_limit(&candidate).is_ok() {
+                    (to_rev, candidate)
+                } else if mig.migration_committed {
+                    let mut snap_v2 = self.store.build_dns_snapshot_v2(&self.cipher).await?;
+                    snap_v2.snapshot.health = self.build_gslb_health_snapshot().await.ok();
+                    let r = snap_v2.snapshot.revision;
+                    (r, CtrlToDnsFrame::FullSnapshotV2(snap_v2))
+                } else {
+                    let mut snapshot = self.store.build_dns_snapshot(&self.cipher).await?;
+                    snapshot.health = self.build_gslb_health_snapshot().await.ok();
+                    let r = snapshot.revision;
+                    (r, CtrlToDnsFrame::FullSnapshot(snapshot))
+                }
             }
             DnsDeltaResult::SnapshotRequired => {
-                let mut snapshot = self.store.build_dns_snapshot(&self.cipher).await?;
-                snapshot.health = self.build_gslb_health_snapshot().await.ok();
-                (snapshot.revision, CtrlToDnsFrame::FullSnapshot(snapshot))
+                if mig.migration_committed {
+                    let mut snap_v2 = self.store.build_dns_snapshot_v2(&self.cipher).await?;
+                    snap_v2.snapshot.health = self.build_gslb_health_snapshot().await.ok();
+                    let r = snap_v2.snapshot.revision;
+                    (r, CtrlToDnsFrame::FullSnapshotV2(snap_v2))
+                } else {
+                    let mut snapshot = self.store.build_dns_snapshot(&self.cipher).await?;
+                    snapshot.health = self.build_gslb_health_snapshot().await.ok();
+                    let r = snapshot.revision;
+                    (r, CtrlToDnsFrame::FullSnapshot(snapshot))
+                }
             }
         };
         let after = |cursor: Revision| match &frame {
@@ -996,6 +1025,16 @@ impl WatchHub {
                 from_rev: cursor,
                 to_rev,
                 events: events[events.partition_point(|ev| ev.revision <= cursor)..].to_vec(),
+            },
+            CtrlToDnsFrame::DeltaBatchV2 {
+                events,
+                cache_epoch,
+                ..
+            } => CtrlToDnsFrame::DeltaBatchV2 {
+                from_rev: cursor,
+                to_rev,
+                events: events[events.partition_point(|ev| ev.revision <= cursor)..].to_vec(),
+                cache_epoch: *cache_epoch,
             },
             _ => frame.clone(),
         };
@@ -1017,10 +1056,19 @@ impl WatchHub {
             for sink in sinks {
                 match &fresh {
                     CtrlToDnsFrame::FullSnapshot(snap) => sink.apply_snapshot(snap.clone()),
+                    CtrlToDnsFrame::FullSnapshotV2(snap) => {
+                        sink.apply_snapshot(snap.snapshot.clone());
+                    }
                     CtrlToDnsFrame::DeltaBatch {
                         from_rev,
                         to_rev,
                         events,
+                    }
+                    | CtrlToDnsFrame::DeltaBatchV2 {
+                        from_rev,
+                        to_rev,
+                        events,
+                        ..
                     } => sink.apply_delta_batch(*from_rev, *to_rev, events.clone()),
                     _ => {}
                 }
@@ -1189,6 +1237,7 @@ impl WatchHub {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn register_dns_session(
         &self,
         node_id: NodeId,
@@ -1222,12 +1271,20 @@ impl WatchHub {
 
         let health_snap = self.build_gslb_health_snapshot().await.ok();
 
+        let mig = self.store.get_migration_state().await?;
         let mut rev_guard = self.last_pushed_dns_rev.lock().await;
         let (initial_frame, sync_rev, send_separate_health) = if last_seen_rev == Revision::ZERO {
-            let mut snapshot = self.store.build_dns_snapshot(&self.cipher).await?;
-            snapshot.health.clone_from(&health_snap);
-            let rev = snapshot.revision;
-            (CtrlToDnsFrame::FullSnapshot(snapshot), rev, false)
+            if mig.migration_committed {
+                let mut snap_v2 = self.store.build_dns_snapshot_v2(&self.cipher).await?;
+                snap_v2.snapshot.health.clone_from(&health_snap);
+                let rev = snap_v2.snapshot.revision;
+                (CtrlToDnsFrame::FullSnapshotV2(snap_v2), rev, false)
+            } else {
+                let mut snapshot = self.store.build_dns_snapshot(&self.cipher).await?;
+                snapshot.health.clone_from(&health_snap);
+                let rev = snapshot.revision;
+                (CtrlToDnsFrame::FullSnapshot(snapshot), rev, false)
+            }
         } else {
             match self
                 .store
@@ -1236,21 +1293,46 @@ impl WatchHub {
             {
                 DnsDeltaResult::Deltas(events) => {
                     let to_rev = events.last().map_or(last_seen_rev, |ev| ev.revision);
-                    (
+                    let candidate = if mig.migration_committed {
+                        CtrlToDnsFrame::DeltaBatchV2 {
+                            from_rev: last_seen_rev,
+                            to_rev,
+                            events,
+                            cache_epoch: mig.cache_epoch,
+                        }
+                    } else {
                         CtrlToDnsFrame::DeltaBatch {
                             from_rev: last_seen_rev,
                             to_rev,
                             events,
-                        },
-                        to_rev,
-                        true,
-                    )
+                        }
+                    };
+                    if check_delta_batch_wire_limit(&candidate).is_ok() {
+                        (candidate, to_rev, true)
+                    } else if mig.migration_committed {
+                        let mut snap_v2 = self.store.build_dns_snapshot_v2(&self.cipher).await?;
+                        snap_v2.snapshot.health.clone_from(&health_snap);
+                        let rev = snap_v2.snapshot.revision;
+                        (CtrlToDnsFrame::FullSnapshotV2(snap_v2), rev, false)
+                    } else {
+                        let mut snapshot = self.store.build_dns_snapshot(&self.cipher).await?;
+                        snapshot.health.clone_from(&health_snap);
+                        let rev = snapshot.revision;
+                        (CtrlToDnsFrame::FullSnapshot(snapshot), rev, false)
+                    }
                 }
                 DnsDeltaResult::SnapshotRequired => {
-                    let mut snapshot = self.store.build_dns_snapshot(&self.cipher).await?;
-                    snapshot.health.clone_from(&health_snap);
-                    let rev = snapshot.revision;
-                    (CtrlToDnsFrame::FullSnapshot(snapshot), rev, false)
+                    if mig.migration_committed {
+                        let mut snap_v2 = self.store.build_dns_snapshot_v2(&self.cipher).await?;
+                        snap_v2.snapshot.health.clone_from(&health_snap);
+                        let rev = snap_v2.snapshot.revision;
+                        (CtrlToDnsFrame::FullSnapshotV2(snap_v2), rev, false)
+                    } else {
+                        let mut snapshot = self.store.build_dns_snapshot(&self.cipher).await?;
+                        snapshot.health.clone_from(&health_snap);
+                        let rev = snapshot.revision;
+                        (CtrlToDnsFrame::FullSnapshot(snapshot), rev, false)
+                    }
                 }
             }
         };
@@ -1392,6 +1474,18 @@ impl WatchHub {
                 tx.send(CtrlToDnsFrame::Pong(seq))
                     .await
                     .map_err(|_| HubError::ChannelClosed)?;
+            }
+            DnsToCtrlFrame::CacheEpochAck {
+                node_id,
+                cache_epoch,
+                applied_rev: _,
+            } => {
+                if &node_id != authenticated_node {
+                    return Err(HubError::InvalidNode(node_id));
+                }
+                self.store
+                    .record_node_cache_epoch_ack(&node_id, cache_epoch)
+                    .await?;
             }
         }
         Ok(())
@@ -1601,23 +1695,51 @@ impl WatchHub {
             return Ok(());
         }
 
+        let mig = self.store.get_migration_state().await?;
         let (to_rev, frame) = match self.store.list_events_since(since, &self.cipher).await? {
             DeltaResult::Deltas(events) => {
                 let Some(to_rev) = events.last().map(|ev| ev.revision) else {
                     return Ok(());
                 };
-                (
-                    to_rev,
+                let candidate = if mig.migration_committed {
+                    CtrlToEdgeFrame::DeltaBatchV2 {
+                        from_rev: since,
+                        to_rev,
+                        events,
+                        cache_epoch: mig.cache_epoch,
+                        earliest_valid_cache_epoch: mig.earliest_valid_cache_epoch,
+                    }
+                } else {
                     CtrlToEdgeFrame::DeltaBatch {
                         from_rev: since,
                         to_rev,
                         events,
-                    },
-                )
+                    }
+                };
+                if check_delta_batch_wire_limit(&candidate).is_ok() {
+                    (to_rev, candidate)
+                } else if mig.migration_committed {
+                    let snap_v2 = self.store.build_edge_snapshot_v2(&self.cipher).await?;
+                    (
+                        snap_v2.snapshot.revision,
+                        CtrlToEdgeFrame::FullSnapshotV2(snap_v2),
+                    )
+                } else {
+                    let snapshot = self.store.build_edge_snapshot(&self.cipher).await?;
+                    (snapshot.revision, CtrlToEdgeFrame::FullSnapshot(snapshot))
+                }
             }
             DeltaResult::SnapshotRequired => {
-                let snapshot = self.store.build_edge_snapshot(&self.cipher).await?;
-                (snapshot.revision, CtrlToEdgeFrame::FullSnapshot(snapshot))
+                if mig.migration_committed {
+                    let snap_v2 = self.store.build_edge_snapshot_v2(&self.cipher).await?;
+                    (
+                        snap_v2.snapshot.revision,
+                        CtrlToEdgeFrame::FullSnapshotV2(snap_v2),
+                    )
+                } else {
+                    let snapshot = self.store.build_edge_snapshot(&self.cipher).await?;
+                    (snapshot.revision, CtrlToEdgeFrame::FullSnapshot(snapshot))
+                }
             }
         };
         let after = |cursor: Revision| match &frame {
@@ -1625,6 +1747,18 @@ impl WatchHub {
                 from_rev: cursor,
                 to_rev,
                 events: events[events.partition_point(|ev| ev.revision <= cursor)..].to_vec(),
+            },
+            CtrlToEdgeFrame::DeltaBatchV2 {
+                events,
+                cache_epoch,
+                earliest_valid_cache_epoch,
+                ..
+            } => CtrlToEdgeFrame::DeltaBatchV2 {
+                from_rev: cursor,
+                to_rev,
+                events: events[events.partition_point(|ev| ev.revision <= cursor)..].to_vec(),
+                cache_epoch: *cache_epoch,
+                earliest_valid_cache_epoch: *earliest_valid_cache_epoch,
             },
             _ => frame.clone(),
         };
@@ -1729,6 +1863,7 @@ impl WatchHub {
         self.next_session_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn register_session(
         &self,
         node_id: NodeId,
@@ -1761,11 +1896,18 @@ impl WatchHub {
 
         // Serialize initial sync computation and FIFO queueing with `push_pending_revisions()`
         // and register the session only after `initial_frame` is queued on `tx`.
+        let mig = self.store.get_migration_state().await?;
         let mut rev_guard = self.last_pushed_rev.lock().await;
         let (initial_frame, sync_rev) = if last_seen_rev == Revision::ZERO {
-            let snapshot = self.store.build_edge_snapshot(&self.cipher).await?;
-            let rev = snapshot.revision;
-            (CtrlToEdgeFrame::FullSnapshot(snapshot), rev)
+            if mig.migration_committed {
+                let snap_v2 = self.store.build_edge_snapshot_v2(&self.cipher).await?;
+                let rev = snap_v2.snapshot.revision;
+                (CtrlToEdgeFrame::FullSnapshotV2(snap_v2), rev)
+            } else {
+                let snapshot = self.store.build_edge_snapshot(&self.cipher).await?;
+                let rev = snapshot.revision;
+                (CtrlToEdgeFrame::FullSnapshot(snapshot), rev)
+            }
         } else {
             match self
                 .store
@@ -1774,19 +1916,43 @@ impl WatchHub {
             {
                 DeltaResult::Deltas(events) => {
                     let to_rev = events.last().map_or(last_seen_rev, |ev| ev.revision);
-                    (
+                    let candidate = if mig.migration_committed {
+                        CtrlToEdgeFrame::DeltaBatchV2 {
+                            from_rev: last_seen_rev,
+                            to_rev,
+                            events,
+                            cache_epoch: mig.cache_epoch,
+                            earliest_valid_cache_epoch: mig.earliest_valid_cache_epoch,
+                        }
+                    } else {
                         CtrlToEdgeFrame::DeltaBatch {
                             from_rev: last_seen_rev,
                             to_rev,
                             events,
-                        },
-                        to_rev,
-                    )
+                        }
+                    };
+                    if check_delta_batch_wire_limit(&candidate).is_ok() {
+                        (candidate, to_rev)
+                    } else if mig.migration_committed {
+                        let snap_v2 = self.store.build_edge_snapshot_v2(&self.cipher).await?;
+                        let rev = snap_v2.snapshot.revision;
+                        (CtrlToEdgeFrame::FullSnapshotV2(snap_v2), rev)
+                    } else {
+                        let snapshot = self.store.build_edge_snapshot(&self.cipher).await?;
+                        let rev = snapshot.revision;
+                        (CtrlToEdgeFrame::FullSnapshot(snapshot), rev)
+                    }
                 }
                 DeltaResult::SnapshotRequired => {
-                    let snapshot = self.store.build_edge_snapshot(&self.cipher).await?;
-                    let rev = snapshot.revision;
-                    (CtrlToEdgeFrame::FullSnapshot(snapshot), rev)
+                    if mig.migration_committed {
+                        let snap_v2 = self.store.build_edge_snapshot_v2(&self.cipher).await?;
+                        let rev = snap_v2.snapshot.revision;
+                        (CtrlToEdgeFrame::FullSnapshotV2(snap_v2), rev)
+                    } else {
+                        let snapshot = self.store.build_edge_snapshot(&self.cipher).await?;
+                        let rev = snapshot.revision;
+                        (CtrlToEdgeFrame::FullSnapshot(snapshot), rev)
+                    }
                 }
             }
         };
@@ -1917,6 +2083,51 @@ impl WatchHub {
                 tx.send(CtrlToEdgeFrame::Pong(seq))
                     .await
                     .map_err(|_| HubError::ChannelClosed)?;
+            }
+            EdgeToCtrlFrame::CacheEpochAck {
+                node_id,
+                cache_epoch,
+                applied_rev: _,
+            } => {
+                if &node_id != authenticated_node {
+                    return Err(HubError::InvalidNode(node_id));
+                }
+                self.store
+                    .record_node_cache_epoch_ack(&node_id, cache_epoch)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Broadcasts the current `cache_epoch` and `migration_committed` state to all connected
+    /// Edge and DNS nodes (only emits when `migration_committed == true` to uphold `D3`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HubError::Store`] if querying migration state fails.
+    pub async fn broadcast_cache_epoch_update(&self) -> Result<(), HubError> {
+        let mig = self.store.get_migration_state().await?;
+        if !mig.migration_committed {
+            return Ok(());
+        }
+        {
+            let sessions = self.sessions.read().await;
+            for sess in sessions.values() {
+                let _ = sess.tx.try_send(CtrlToEdgeFrame::CacheEpochUpdate {
+                    cache_epoch: mig.cache_epoch,
+                    earliest_valid_cache_epoch: mig.earliest_valid_cache_epoch,
+                    migration_committed: mig.migration_committed,
+                });
+            }
+        }
+        {
+            let dns_sessions = self.dns_sessions.read().await;
+            for sess in dns_sessions.values() {
+                let _ = sess.tx.try_send(CtrlToDnsFrame::CacheEpochUpdate {
+                    cache_epoch: mig.cache_epoch,
+                    migration_committed: mig.migration_committed,
+                });
             }
         }
         Ok(())
@@ -2311,5 +2522,84 @@ mod tests {
         }
 
         watcher.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn d3_watchhub_emits_v1_before_migration_commit_and_v2_after() {
+        let (_dir, store, hub) = test_hub().await;
+
+        let (edge_tx, mut edge_rx) = mpsc::channel(16);
+        let sid1 = hub.allocate_session_id();
+        hub.register_session(
+            NodeId::new("edge-pre"),
+            sid1,
+            edge_tx,
+            Revision::ZERO,
+            vec![],
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            edge_rx.recv().await.unwrap(),
+            CtrlToEdgeFrame::FullSnapshot(_)
+        ));
+
+        let (dns_tx, mut dns_rx) = mpsc::channel(16);
+        let dsid1 = hub.allocate_session_id();
+        hub.register_dns_session(
+            NodeId::new("dns-pre"),
+            dsid1,
+            dns_tx,
+            Revision::ZERO,
+            vec![],
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            dns_rx.recv().await.unwrap(),
+            nozdormu_proto::CtrlToDnsFrame::FullSnapshot(_)
+        ));
+
+        store.set_migration_committed(true).await.unwrap();
+        hub.broadcast_cache_epoch_update().await.unwrap();
+        assert!(matches!(
+            edge_rx.recv().await.unwrap(),
+            CtrlToEdgeFrame::CacheEpochUpdate {
+                migration_committed: true,
+                ..
+            }
+        ));
+
+        let (edge_writer, mut edge_reader) = mpsc::channel(16);
+        let sid2 = hub.allocate_session_id();
+        hub.register_session(
+            NodeId::new("edge-post"),
+            sid2,
+            edge_writer,
+            Revision::ZERO,
+            vec![],
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            edge_reader.recv().await.unwrap(),
+            CtrlToEdgeFrame::FullSnapshotV2(_)
+        ));
+
+        let (dns_writer, mut dns_reader) = mpsc::channel(16);
+        let dsid2 = hub.allocate_session_id();
+        hub.register_dns_session(
+            NodeId::new("dns-post"),
+            dsid2,
+            dns_writer,
+            Revision::ZERO,
+            vec![],
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            dns_reader.recv().await.unwrap(),
+            nozdormu_proto::CtrlToDnsFrame::FullSnapshotV2(_)
+        ));
     }
 }

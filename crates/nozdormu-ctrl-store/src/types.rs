@@ -1,5 +1,6 @@
 //! Storage record models, changelog delta types, and ACME persistence DTOs.
 
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nozdormu_proto::{
@@ -194,6 +195,35 @@ impl Default for ClusterMeta {
 
 /// Default lease key used by [`CtrlStore::try_acquire_lease`](crate::CtrlStore::try_acquire_lease).
 pub const DEFAULT_LEADER_LEASE_NAME: &str = "ctrl-leader";
+
+/// Persisted `D2`/`D3` migration compatibility gate and `cache_epoch` control state.
+///
+/// Stored separately from `O`'s legacy metadata schema so pre-`migration_committed` writes remain
+/// 100% readable by `O`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrationState {
+    /// When `false` (`O`-compatible mode), `Ctrl`, `WatchHub`, and Agents never emit `O`-incompatible
+    /// wire frames, snapshots, or DB columns/records. Once `true`, `cache_epoch` and v2/v3 formats are enabled.
+    pub migration_committed: bool,
+    /// Monotonic cluster-wide `cache_epoch` (`>= 1`).
+    pub cache_epoch: u64,
+    /// Earliest `cache_epoch` whose L2 caches and purge watermarks remain un-compacted/valid.
+    pub earliest_valid_cache_epoch: u64,
+    /// Per-node confirmed `cache_epoch` acknowledgements (`node_id -> cache_epoch`).
+    #[serde(default)]
+    pub node_epoch_acks: HashMap<String, u64>,
+}
+
+impl Default for MigrationState {
+    fn default() -> Self {
+        Self {
+            migration_committed: false,
+            cache_epoch: 1,
+            earliest_valid_cache_epoch: 1,
+            node_epoch_acks: HashMap::new(),
+        }
+    }
+}
 
 /// Returns current wall-clock time in Unix milliseconds.
 #[must_use]

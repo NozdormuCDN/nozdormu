@@ -20,7 +20,7 @@ use nozdormu_ctrl_acme::{AcmeError, AcmeManager, IssuedCertRecord, KeyAlgorithm}
 use nozdormu_ctrl_hub::WatchHub;
 use nozdormu_ctrl_store::now_unix_ms;
 use nozdormu_proto::tls::{pqc_priority_provider, provider_for_pqc_strict};
-use nozdormu_proto::{CertId, SecretText, TenantId};
+use nozdormu_proto::{CertId, ObservationSessionRegistry, SecretText, TenantId};
 use rustls::ServerConfig;
 use rustls_pki_types::pem::PemObject as _;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
@@ -256,6 +256,7 @@ pub(crate) struct CtrlApiState {
     pub(crate) acme: Arc<dyn AcmeOps>,
     pub(crate) default_acme_directory_url: Option<Url>,
     pub(crate) next_op_id: AtomicU64,
+    pub(crate) obs: ObservationSessionRegistry,
 }
 
 /// Running [`CtrlApiServer`] handle exposing the bound address and graceful shutdown.
@@ -331,6 +332,7 @@ impl CtrlApiServer {
             acme,
             default_acme_directory_url: config.default_acme_directory_url.clone(),
             next_op_id: AtomicU64::new(initial_op_id),
+            obs: ObservationSessionRegistry::new(),
         });
         Self { state, config }
     }

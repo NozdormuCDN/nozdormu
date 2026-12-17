@@ -24,9 +24,11 @@ pub use pg_store::{
 };
 pub use redb_store::RedbCtrlStore;
 pub use store::{
-    CtrlStore, StoreFuture, project_certificate, project_dnssec_key, project_site, project_upstream,
+    CtrlStore, StoreFuture, project_certificate, project_dnssec_key, project_site,
+    project_upstream, validate_edge_commit_limits,
 };
 pub use types::{
     ClusterCaState, CreateJoinToken, DEFAULT_LEADER_LEASE_NAME, DeltaResult, DnsDeltaResult,
-    LeaseRecord, StoredAcmeAccountRecord, StoredAcmeCertRecord, StoredApiToken, now_unix_ms,
+    LeaseRecord, MigrationState, StoredAcmeAccountRecord, StoredAcmeCertRecord, StoredApiToken,
+    now_unix_ms,
 };

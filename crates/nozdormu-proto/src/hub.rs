@@ -5,7 +5,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::SiteMetricsSummary;
-use crate::edge::{EdgeClusterSnapshot, EdgeRevisionEvent};
+use crate::edge::{EdgeClusterSnapshot, EdgeClusterSnapshotV2, EdgeRevisionEvent};
 use crate::ids::{NodeId, Revision};
 use crate::secret::SecretText;
 
@@ -110,6 +110,30 @@ pub enum CtrlToEdgeFrame {
     },
     /// Keepalive pong matching a client [`EdgeToCtrlFrame::Ping`].
     Pong(u64),
+    /// Epoch-aware full configuration snapshot (only emitted after `migration_committed`).
+    FullSnapshotV2(EdgeClusterSnapshotV2),
+    /// Epoch-aware incremental delta batch (only emitted after `migration_committed`).
+    DeltaBatchV2 {
+        /// Revision immediately preceding the first event in `events`.
+        from_rev: Revision,
+        /// Revision reached after applying the last event in `events`.
+        to_rev: Revision,
+        /// Ordered incremental configuration mutations.
+        events: Vec<EdgeRevisionEvent>,
+        /// Active control-plane cache epoch.
+        cache_epoch: u64,
+        /// Earliest valid non-compacted cache epoch.
+        earliest_valid_cache_epoch: u64,
+    },
+    /// Control-plane epoch & migration gate state notification (only emitted after `migration_committed`).
+    CacheEpochUpdate {
+        /// Current control-plane cache epoch.
+        cache_epoch: u64,
+        /// Earliest valid non-compacted cache epoch.
+        earliest_valid_cache_epoch: u64,
+        /// Whether `D3` `migration_committed` has been lifted.
+        migration_committed: bool,
+    },
 }
 
 /// Frames sent from an edge node to the control plane (`WatchHub`) over HTTP/2.
@@ -162,4 +186,13 @@ pub enum EdgeToCtrlFrame {
     },
     /// Keepalive ping sent to the control plane.
     Ping(u64),
+    /// Confirmation that the edge node advanced its active `cache_epoch` (post-`migration_committed`).
+    CacheEpochAck {
+        /// Node identifier.
+        node_id: NodeId,
+        /// Confirmed active `cache_epoch`.
+        cache_epoch: u64,
+        /// Applied configuration revision at acknowledgement time.
+        applied_rev: Revision,
+    },
 }

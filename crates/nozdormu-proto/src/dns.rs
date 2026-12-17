@@ -429,6 +429,15 @@ pub struct DnsClusterSnapshot {
     pub health: Option<GslbHealthSnapshot>,
 }
 
+/// Epoch-aware DNS snapshot used after `D3` `migration_committed` is active.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsClusterSnapshotV2 {
+    /// Base `O`-compatible DNS snapshot payload.
+    pub snapshot: DnsClusterSnapshot,
+    /// Monotonic control-plane epoch.
+    pub cache_epoch: u64,
+}
+
 /// Atomic incremental DNS/`GSLB`/`DNSSEC` mutation projected to DNS nodes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DnsConfigDeltaOp {
@@ -499,6 +508,26 @@ pub enum CtrlToDnsFrame {
     },
     /// Keepalive pong matching a client [`DnsToCtrlFrame::Ping`].
     Pong(u64),
+    /// Epoch-aware full DNS snapshot (only emitted after `migration_committed`).
+    FullSnapshotV2(DnsClusterSnapshotV2),
+    /// Epoch-aware incremental DNS delta batch (only emitted after `migration_committed`).
+    DeltaBatchV2 {
+        /// Revision immediately preceding the first event in `events`.
+        from_rev: Revision,
+        /// Revision reached after applying the last event in `events`.
+        to_rev: Revision,
+        /// Ordered incremental DNS mutations.
+        events: Vec<DnsRevisionEvent>,
+        /// Active control-plane epoch.
+        cache_epoch: u64,
+    },
+    /// Control-plane epoch & migration gate state notification (only emitted after `migration_committed`).
+    CacheEpochUpdate {
+        /// Current control-plane epoch.
+        cache_epoch: u64,
+        /// Whether `D3` `migration_committed` has been lifted.
+        migration_committed: bool,
+    },
 }
 
 /// Frames sent from a DNS node to the control plane (`WatchHub`) over HTTP/2.
@@ -535,4 +564,13 @@ pub enum DnsToCtrlFrame {
     },
     /// Keepalive ping sent to the control plane.
     Ping(u64),
+    /// Confirmation that the DNS node observed `cache_epoch` (post-`migration_committed`).
+    CacheEpochAck {
+        /// Node identifier.
+        node_id: NodeId,
+        /// Confirmed active epoch.
+        cache_epoch: u64,
+        /// Applied DNS revision at acknowledgement time.
+        applied_rev: Revision,
+    },
 }

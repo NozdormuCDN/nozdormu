@@ -129,6 +129,19 @@ pub struct EdgeClusterSnapshot {
     pub node_auth_epoch: u64,
 }
 
+/// Epoch-aware edge snapshot used after `D3` `migration_committed` is active.
+///
+/// Wraps [`EdgeClusterSnapshot`] without altering `O`'s `postcard` wire/storage layout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeClusterSnapshotV2 {
+    /// Base `O`-compatible edge snapshot payload.
+    pub snapshot: EdgeClusterSnapshot,
+    /// Monotonic control-plane cache epoch (`>= 1` post-migration).
+    pub cache_epoch: u64,
+    /// Earliest cache epoch whose purge watermarks and L2 caches remain valid to serve.
+    pub earliest_valid_cache_epoch: u64,
+}
+
 /// Atomic incremental mutation projected to edge nodes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EdgeConfigDeltaOp {

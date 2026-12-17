@@ -10,6 +10,22 @@ pub const FRAME_HEADER_BYTES: usize = 4;
 /// Default maximum permitted frame payload length (`64 MiB`).
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
+/// Maximum total `WatchHub` wire frame byte length (`4B` length prefix + `postcard` payload `< 64 MiB`).
+pub const MAX_HUB_WIRE_FRAME_BYTES: usize = DEFAULT_MAX_FRAME_BYTES;
+
+/// Maximum total `WatchHub` `DeltaBatch` wire frame byte length (`<= 60 MiB < MAX_HUB_WIRE_FRAME_BYTES`).
+pub const MAX_DELTA_BATCH_WIRE_BYTES: usize = 60 * 1024 * 1024;
+
+/// Maximum on-disk Agent `snapshot.enc` / `dns_snapshot.enc` ciphertext length (`<= 64 MiB`).
+pub const MAX_AGENT_ENC_FILE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Exact worst-case cryptographic envelope overhead (`NOZSNAP3` / `NOZDNSS2`:
+/// `8B magic + 24B (rev, cache_epoch, key_id) + 1568B ML-KEM-1024 CT + 16B salt + 12B nonce + 16B AES-GCM tag`).
+pub const MAX_SNAPSHOT_ENC_OVERHEAD_BYTES: usize = 8 + 24 + 1568 + 16 + 12 + 16;
+
+/// Soft capacity warning threshold percentage (`80%`) used to trigger epoch compaction.
+pub const CAPACITY_WARN_PERCENT: usize = 80;
+
 /// Errors produced when encoding or decoding length-prefixed `postcard` frames.
 #[derive(Debug, Error)]
 pub enum ProtoError {
@@ -199,4 +215,79 @@ pub fn try_decode_frame<T: DeserializeOwned>(
     let payload = buf.split_to(len);
     let decoded = postcard::from_bytes(&payload).map_err(ProtoError::Decode)?;
     Ok(Some(decoded))
+}
+
+/// Computes the exact total wire frame length (`4B` length prefix + `postcard` payload) for `value`.
+///
+/// # Errors
+///
+/// Returns [`ProtoError::Encode`] if serialization fails or [`ProtoError::LengthOverflow`] if the
+/// payload exceeds `u32::MAX`.
+pub fn wire_frame_total_len<T: Serialize>(value: &T) -> Result<usize, ProtoError> {
+    let payload = postcard::to_stdvec(value).map_err(ProtoError::Encode)?;
+    let len = payload.len();
+    if u32::try_from(len).is_err() {
+        return Err(ProtoError::LengthOverflow { len });
+    }
+    Ok(FRAME_HEADER_BYTES.saturating_add(len))
+}
+
+/// Computes the exact encrypted `snapshot.enc` ciphertext length upper bound for `snapshot`.
+///
+/// # Errors
+///
+/// Returns [`ProtoError::Encode`] if `postcard` serialization fails.
+pub fn snapshot_enc_len_upper_bound<T: Serialize>(snapshot: &T) -> Result<usize, ProtoError> {
+    let payload = postcard::to_stdvec(snapshot).map_err(ProtoError::Encode)?;
+    Ok(payload
+        .len()
+        .saturating_add(MAX_SNAPSHOT_ENC_OVERHEAD_BYTES))
+}
+
+/// Enforces the `FullSnapshot` wire frame limit (`total_wire_bytes < MAX_HUB_WIRE_FRAME_BYTES`).
+///
+/// # Errors
+///
+/// Returns [`ProtoError::FrameTooLarge`] if `total_wire_bytes >= MAX_HUB_WIRE_FRAME_BYTES`.
+pub fn check_full_snapshot_wire_limit<T: Serialize>(frame: &T) -> Result<usize, ProtoError> {
+    let total = wire_frame_total_len(frame)?;
+    if total >= MAX_HUB_WIRE_FRAME_BYTES {
+        return Err(ProtoError::FrameTooLarge {
+            len: total,
+            max: MAX_HUB_WIRE_FRAME_BYTES - 1,
+        });
+    }
+    Ok(total)
+}
+
+/// Enforces the `DeltaBatch` wire frame limit (`total_wire_bytes <= MAX_DELTA_BATCH_WIRE_BYTES`).
+///
+/// # Errors
+///
+/// Returns [`ProtoError::FrameTooLarge`] if `total_wire_bytes > MAX_DELTA_BATCH_WIRE_BYTES`.
+pub fn check_delta_batch_wire_limit<T: Serialize>(frame: &T) -> Result<usize, ProtoError> {
+    let total = wire_frame_total_len(frame)?;
+    if total > MAX_DELTA_BATCH_WIRE_BYTES {
+        return Err(ProtoError::FrameTooLarge {
+            len: total,
+            max: MAX_DELTA_BATCH_WIRE_BYTES,
+        });
+    }
+    Ok(total)
+}
+
+/// Enforces the Agent on-disk `snapshot.enc` ciphertext limit (`<= MAX_AGENT_ENC_FILE_BYTES`).
+///
+/// # Errors
+///
+/// Returns [`ProtoError::FrameTooLarge`] if the ciphertext length exceeds [`MAX_AGENT_ENC_FILE_BYTES`].
+pub fn check_agent_enc_file_limit<T: Serialize>(snapshot: &T) -> Result<usize, ProtoError> {
+    let total = snapshot_enc_len_upper_bound(snapshot)?;
+    if total > MAX_AGENT_ENC_FILE_BYTES {
+        return Err(ProtoError::FrameTooLarge {
+            len: total,
+            max: MAX_AGENT_ENC_FILE_BYTES,
+        });
+    }
+    Ok(total)
 }

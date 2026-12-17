@@ -16,11 +16,12 @@ use std::future::poll_fn;
 use std::sync::Arc;
 
 use nozdormu_proto::{
-    ApiTokenDto, ApiTokenRole, CertId, CertificateBundleDto, DnsClusterSnapshot, DnsRecordConfig,
-    DnsRecordId, DnsZoneConfig, DnsZoneId, DnssecKeyMaterial, EdgeClusterSnapshot, GeoOverrideRule,
-    GslbPoolConfig, GslbPoolId, JoinTokenInfo, NodeId, NodeStatusDto, PrefetchRequest,
-    PurgeRequest, Revision, SiteConfig, SiteId, TenantConfig, TenantId, UpstreamPoolConfig,
-    UpstreamPoolId, WafProfileConfig, WafProfileId,
+    ApiTokenDto, ApiTokenRole, CertId, CertificateBundleDto, DnsClusterSnapshot,
+    DnsClusterSnapshotV2, DnsRecordConfig, DnsRecordId, DnsZoneConfig, DnsZoneId,
+    DnssecKeyMaterial, EdgeClusterSnapshot, EdgeClusterSnapshotV2, GeoOverrideRule, GslbPoolConfig,
+    GslbPoolId, JoinTokenInfo, NodeId, NodeStatusDto, PrefetchRequest, PurgeRequest, Revision,
+    SiteConfig, SiteId, TenantConfig, TenantId, UpstreamPoolConfig, UpstreamPoolId,
+    WafProfileConfig, WafProfileId,
 };
 use rustls::ClientConfig;
 use rustls_pki_types::CertificateDer;
@@ -33,11 +34,13 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 use crate::cipher::{EnvelopeCipher, sha256_bytes};
 use crate::error::StoreError;
 use crate::store::{
-    CtrlStore, StoreFuture, project_certificate, project_dns_revision_event, project_dnssec_key,
-    project_revision_event, project_site, project_upstream,
+    CtrlStore, StoreFuture, project_certificate, project_certificate_for_limit,
+    project_dns_revision_event, project_dnssec_key, project_event_for_limit,
+    project_revision_event, project_site, project_site_for_limit, project_upstream,
+    project_upstream_for_limit, validate_edge_commit_limits,
 };
 use crate::types::{
-    ClusterCaState, CreateJoinToken, CtrlDeltaOp, DeltaResult, DnsDeltaResult,
+    ClusterCaState, CreateJoinToken, CtrlDeltaOp, DeltaResult, DnsDeltaResult, MigrationState,
     StoredAcmeAccountRecord, StoredAcmeCertRecord, StoredDnsDeltaOp, StoredDnsRevisionEvent,
     StoredRevisionEvent, now_unix_ms,
 };
@@ -438,6 +441,7 @@ pub struct PgCtrlStore {
     dns_rev_tx: broadcast::Sender<Revision>,
     pg_dns_notify_tx: broadcast::Sender<Revision>,
     listener: Option<Arc<ListenerHandle>>,
+    edge_commit_lock: Arc<Mutex<()>>,
 }
 
 impl fmt::Debug for PgCtrlStore {
@@ -469,6 +473,14 @@ impl PgCtrlStore {
             for stmt in MIGRATION_STATEMENTS {
                 client.batch_execute(stmt).await?;
             }
+            client
+                .batch_execute(
+                    "CREATE TABLE IF NOT EXISTS ctrl_migration_state (
+                        id SMALLINT PRIMARY KEY CHECK (id = 1),
+                        payload_json TEXT NOT NULL
+                    )",
+                )
+                .await?;
         }
 
         let (rev_tx, _) = broadcast::channel(256);
@@ -500,6 +512,7 @@ impl PgCtrlStore {
             dns_rev_tx,
             pg_dns_notify_tx,
             listener,
+            edge_commit_lock: Arc::new(Mutex::new(())),
         })
     }
 
@@ -741,10 +754,123 @@ fn role_str(role: ApiTokenRole) -> &'static str {
     }
 }
 
+async fn read_pg_migration_state(
+    txn: &tokio_postgres::Transaction<'_>,
+) -> Result<MigrationState, StoreError> {
+    let row = txn
+        .query_opt(
+            "SELECT payload_json FROM ctrl_migration_state WHERE id = 1",
+            &[],
+        )
+        .await?;
+    match row {
+        Some(r) => Ok(serde_json::from_str(r.get::<_, &str>(0))?),
+        None => Ok(MigrationState::default()),
+    }
+}
+
+async fn write_pg_migration_state(
+    txn: &tokio_postgres::Transaction<'_>,
+    state: &MigrationState,
+) -> Result<(), StoreError> {
+    let payload = serde_json::to_string(state)?;
+    txn.execute(
+        "INSERT INTO ctrl_migration_state (id, payload_json) VALUES (1, $1)
+         ON CONFLICT (id) DO UPDATE SET payload_json = EXCLUDED.payload_json",
+        &[&payload],
+    )
+    .await?;
+    Ok(())
+}
+
+async fn validate_pg_edge_commit(
+    txn: &tokio_postgres::Transaction<'_>,
+    event: &StoredRevisionEvent,
+) -> Result<(), StoreError> {
+    let meta_row = txn
+        .query_one(
+            "SELECT current_revision, node_auth_epoch FROM ctrl_cluster_meta WHERE id = 1",
+            &[],
+        )
+        .await?;
+    let current_rev = from_pg_u64(meta_row.get(0), "current_revision")?;
+    let node_auth_epoch = from_pg_u64(meta_row.get(1), "node_auth_epoch")?;
+    let mig = read_pg_migration_state(txn).await?;
+
+    let site_rows = txn
+        .query("SELECT payload_json FROM ctrl_sites ORDER BY id ASC", &[])
+        .await?;
+    let mut sites = Vec::with_capacity(site_rows.len());
+    for row in site_rows {
+        let s: SiteConfig = serde_json::from_str(row.get::<_, &str>(0))?;
+        sites.push(project_site_for_limit(&s));
+    }
+
+    let upstream_rows = txn
+        .query(
+            "SELECT payload_json FROM ctrl_upstreams ORDER BY id ASC",
+            &[],
+        )
+        .await?;
+    let mut upstreams = Vec::with_capacity(upstream_rows.len());
+    for row in upstream_rows {
+        let u: UpstreamPoolConfig = serde_json::from_str(row.get::<_, &str>(0))?;
+        upstreams.push(project_upstream_for_limit(&u));
+    }
+
+    let waf_rows = txn
+        .query(
+            "SELECT payload_json FROM ctrl_waf_profiles ORDER BY id ASC",
+            &[],
+        )
+        .await?;
+    let mut waf_profiles = Vec::with_capacity(waf_rows.len());
+    for row in waf_rows {
+        waf_profiles.push(serde_json::from_str(row.get::<_, &str>(0))?);
+    }
+
+    let cert_rows = txn
+        .query("SELECT payload_json FROM ctrl_certs ORDER BY id ASC", &[])
+        .await?;
+    let mut certificates = Vec::with_capacity(cert_rows.len());
+    for row in cert_rows {
+        let c: CertificateBundleDto = serde_json::from_str(row.get::<_, &str>(0))?;
+        certificates.push(project_certificate_for_limit(&c));
+    }
+
+    let purge_rows = txn
+        .query(
+            "SELECT payload_json FROM ctrl_purges ORDER BY revision ASC",
+            &[],
+        )
+        .await?;
+    let mut purge_watermarks = Vec::with_capacity(purge_rows.len());
+    for row in purge_rows {
+        purge_watermarks.push(serde_json::from_str(row.get::<_, &str>(0))?);
+    }
+
+    let snapshot = EdgeClusterSnapshot {
+        revision: Revision::new(current_rev),
+        sites,
+        upstreams,
+        waf_profiles,
+        certificates,
+        purge_watermarks,
+        node_auth_epoch,
+    };
+    let projected_event = project_event_for_limit(event);
+    validate_edge_commit_limits(
+        &snapshot,
+        mig.cache_epoch,
+        mig.earliest_valid_cache_epoch,
+        &projected_event,
+    )
+}
+
 async fn append_pg_changelog(
     txn: &tokio_postgres::Transaction<'_>,
     op: CtrlDeltaOp,
-) -> Result<Revision, StoreError> {
+) -> Result<StoredRevisionEvent, StoreError> {
     let row = txn
         .query_one(
             "UPDATE ctrl_cluster_meta
@@ -773,7 +899,7 @@ async fn append_pg_changelog(
     let rev_str = revision_num.to_string();
     txn.execute("SELECT pg_notify($1, $2)", &[&PG_NOTIFY_CHANNEL, &rev_str])
         .await?;
-    Ok(rev)
+    Ok(event)
 }
 
 async fn append_pg_dns_changelog(
@@ -1043,6 +1169,7 @@ impl CtrlStore for PgCtrlStore {
 
     fn upsert_site(&self, site: SiteConfig) -> StoreFuture<'_, Revision> {
         Box::pin(async move {
+            let _commit_guard = self.edge_commit_lock.lock().await;
             let payload_json = serde_json::to_string(&site)?;
             let site_id = site.id.as_str().to_owned();
             let tenant_id = site.tenant_id.as_str().to_owned();
@@ -1056,10 +1183,11 @@ impl CtrlStore for PgCtrlStore {
                     &[&site_id, &tenant_id, &payload_json],
                 )
                 .await?;
-                let rev =
+                let event =
                     append_pg_changelog(&txn, CtrlDeltaOp::UpsertSite(Box::new(site))).await?;
+                validate_pg_edge_commit(&txn, &event).await?;
                 txn.commit().await?;
-                rev
+                event.revision
             };
             self.notify_local(rev);
             Ok(rev)
@@ -1110,6 +1238,7 @@ impl CtrlStore for PgCtrlStore {
     fn delete_site(&self, id: &SiteId) -> StoreFuture<'_, Option<Revision>> {
         let id = id.clone();
         Box::pin(async move {
+            let _commit_guard = self.edge_commit_lock.lock().await;
             let rev = {
                 let mut conn = self.pool.checkout().await?;
                 let txn = conn.client_mut()?.transaction().await?;
@@ -1120,9 +1249,10 @@ impl CtrlStore for PgCtrlStore {
                     txn.commit().await?;
                     return Ok(None);
                 }
-                let rev = append_pg_changelog(&txn, CtrlDeltaOp::DeleteSite(id)).await?;
+                let event = append_pg_changelog(&txn, CtrlDeltaOp::DeleteSite(id)).await?;
+                validate_pg_edge_commit(&txn, &event).await?;
                 txn.commit().await?;
-                rev
+                event.revision
             };
             self.notify_local(rev);
             Ok(Some(rev))
@@ -1131,6 +1261,7 @@ impl CtrlStore for PgCtrlStore {
 
     fn upsert_upstream_pool(&self, pool_cfg: UpstreamPoolConfig) -> StoreFuture<'_, Revision> {
         Box::pin(async move {
+            let _commit_guard = self.edge_commit_lock.lock().await;
             let payload_json = serde_json::to_string(&pool_cfg)?;
             let pool_id = pool_cfg.id.as_str().to_owned();
             let tenant_id = pool_cfg.tenant_id.as_str().to_owned();
@@ -1144,11 +1275,12 @@ impl CtrlStore for PgCtrlStore {
                     &[&pool_id, &tenant_id, &payload_json],
                 )
                 .await?;
-                let rev =
+                let event =
                     append_pg_changelog(&txn, CtrlDeltaOp::UpsertUpstream(Box::new(pool_cfg)))
                         .await?;
+                validate_pg_edge_commit(&txn, &event).await?;
                 txn.commit().await?;
-                rev
+                event.revision
             };
             self.notify_local(rev);
             Ok(rev)
@@ -1206,6 +1338,7 @@ impl CtrlStore for PgCtrlStore {
     fn delete_upstream_pool(&self, id: &UpstreamPoolId) -> StoreFuture<'_, Option<Revision>> {
         let id = id.clone();
         Box::pin(async move {
+            let _commit_guard = self.edge_commit_lock.lock().await;
             let rev = {
                 let mut conn = self.pool.checkout().await?;
                 let txn = conn.client_mut()?.transaction().await?;
@@ -1216,9 +1349,10 @@ impl CtrlStore for PgCtrlStore {
                     txn.commit().await?;
                     return Ok(None);
                 }
-                let rev = append_pg_changelog(&txn, CtrlDeltaOp::DeleteUpstream(id)).await?;
+                let event = append_pg_changelog(&txn, CtrlDeltaOp::DeleteUpstream(id)).await?;
+                validate_pg_edge_commit(&txn, &event).await?;
                 txn.commit().await?;
-                rev
+                event.revision
             };
             self.notify_local(rev);
             Ok(Some(rev))
@@ -1227,6 +1361,7 @@ impl CtrlStore for PgCtrlStore {
 
     fn upsert_waf_profile(&self, profile: WafProfileConfig) -> StoreFuture<'_, Revision> {
         Box::pin(async move {
+            let _commit_guard = self.edge_commit_lock.lock().await;
             let payload_json = serde_json::to_string(&profile)?;
             let profile_id = profile.id.as_str().to_owned();
             let tenant_id = profile.tenant_id.as_ref().map(|t| t.as_str().to_owned());
@@ -1240,11 +1375,12 @@ impl CtrlStore for PgCtrlStore {
                     &[&profile_id, &tenant_id, &payload_json],
                 )
                 .await?;
-                let rev =
+                let event =
                     append_pg_changelog(&txn, CtrlDeltaOp::UpsertWafProfile(Box::new(profile)))
                         .await?;
+                validate_pg_edge_commit(&txn, &event).await?;
                 txn.commit().await?;
-                rev
+                event.revision
             };
             self.notify_local(rev);
             Ok(rev)
@@ -1302,6 +1438,7 @@ impl CtrlStore for PgCtrlStore {
     fn delete_waf_profile(&self, id: &WafProfileId) -> StoreFuture<'_, Option<Revision>> {
         let id = id.clone();
         Box::pin(async move {
+            let _commit_guard = self.edge_commit_lock.lock().await;
             let rev = {
                 let mut conn = self.pool.checkout().await?;
                 let txn = conn.client_mut()?.transaction().await?;
@@ -1315,9 +1452,10 @@ impl CtrlStore for PgCtrlStore {
                     txn.commit().await?;
                     return Ok(None);
                 }
-                let rev = append_pg_changelog(&txn, CtrlDeltaOp::DeleteWafProfile(id)).await?;
+                let event = append_pg_changelog(&txn, CtrlDeltaOp::DeleteWafProfile(id)).await?;
+                validate_pg_edge_commit(&txn, &event).await?;
                 txn.commit().await?;
-                rev
+                event.revision
             };
             self.notify_local(rev);
             Ok(Some(rev))
@@ -1326,6 +1464,7 @@ impl CtrlStore for PgCtrlStore {
 
     fn upsert_certificate(&self, cert: CertificateBundleDto) -> StoreFuture<'_, Revision> {
         Box::pin(async move {
+            let _commit_guard = self.edge_commit_lock.lock().await;
             let payload_json = serde_json::to_string(&cert)?;
             let cert_id = cert.id.as_str().to_owned();
             let tenant_id = cert.tenant_id.as_str().to_owned();
@@ -1339,10 +1478,11 @@ impl CtrlStore for PgCtrlStore {
                     &[&cert_id, &tenant_id, &payload_json],
                 )
                 .await?;
-                let rev =
+                let event =
                     append_pg_changelog(&txn, CtrlDeltaOp::UpsertCert(Box::new(cert))).await?;
+                validate_pg_edge_commit(&txn, &event).await?;
                 txn.commit().await?;
-                rev
+                event.revision
             };
             self.notify_local(rev);
             Ok(rev)
@@ -1396,6 +1536,7 @@ impl CtrlStore for PgCtrlStore {
     fn delete_certificate(&self, id: &CertId) -> StoreFuture<'_, Option<Revision>> {
         let id = id.clone();
         Box::pin(async move {
+            let _commit_guard = self.edge_commit_lock.lock().await;
             let rev = {
                 let mut conn = self.pool.checkout().await?;
                 let txn = conn.client_mut()?.transaction().await?;
@@ -1406,9 +1547,10 @@ impl CtrlStore for PgCtrlStore {
                     txn.commit().await?;
                     return Ok(None);
                 }
-                let rev = append_pg_changelog(&txn, CtrlDeltaOp::DeleteCert(id)).await?;
+                let event = append_pg_changelog(&txn, CtrlDeltaOp::DeleteCert(id)).await?;
+                validate_pg_edge_commit(&txn, &event).await?;
                 txn.commit().await?;
-                rev
+                event.revision
             };
             self.notify_local(rev);
             Ok(Some(rev))
@@ -1417,20 +1559,22 @@ impl CtrlStore for PgCtrlStore {
 
     fn record_purge(&self, purge: PurgeRequest) -> StoreFuture<'_, Revision> {
         Box::pin(async move {
+            let _commit_guard = self.edge_commit_lock.lock().await;
             let payload_json = serde_json::to_string(&purge)?;
             let site_id = purge.site_id.as_str().to_owned();
             let rev = {
                 let mut conn = self.pool.checkout().await?;
                 let txn = conn.client_mut()?.transaction().await?;
-                let rev = append_pg_changelog(&txn, CtrlDeltaOp::Purge(purge)).await?;
-                let rev_i64 = to_pg_i64(rev.as_u64(), "revision")?;
+                let event = append_pg_changelog(&txn, CtrlDeltaOp::Purge(purge)).await?;
+                let rev_i64 = to_pg_i64(event.revision.as_u64(), "revision")?;
                 txn.execute(
                     "INSERT INTO ctrl_purges (revision, site_id, payload_json) VALUES ($1, $2, $3)",
                     &[&rev_i64, &site_id, &payload_json],
                 )
                 .await?;
+                validate_pg_edge_commit(&txn, &event).await?;
                 txn.commit().await?;
-                rev
+                event.revision
             };
             self.notify_local(rev);
             Ok(rev)
@@ -1473,20 +1617,22 @@ impl CtrlStore for PgCtrlStore {
 
     fn record_prefetch(&self, prefetch: PrefetchRequest) -> StoreFuture<'_, Revision> {
         Box::pin(async move {
+            let _commit_guard = self.edge_commit_lock.lock().await;
             let payload_json = serde_json::to_string(&prefetch)?;
             let site_id = prefetch.site_id.as_str().to_owned();
             let rev = {
                 let mut conn = self.pool.checkout().await?;
                 let txn = conn.client_mut()?.transaction().await?;
-                let rev = append_pg_changelog(&txn, CtrlDeltaOp::Prefetch(prefetch)).await?;
-                let rev_i64 = to_pg_i64(rev.as_u64(), "revision")?;
+                let event = append_pg_changelog(&txn, CtrlDeltaOp::Prefetch(prefetch)).await?;
+                let rev_i64 = to_pg_i64(event.revision.as_u64(), "revision")?;
                 txn.execute(
                     "INSERT INTO ctrl_prefetches (revision, site_id, payload_json) VALUES ($1, $2, $3)",
                     &[&rev_i64, &site_id, &payload_json],
                 )
                 .await?;
+                validate_pg_edge_commit(&txn, &event).await?;
                 txn.commit().await?;
-                rev
+                event.revision
             };
             self.notify_local(rev);
             Ok(rev)
@@ -2889,6 +3035,172 @@ impl CtrlStore for PgCtrlStore {
                 )
                 .await?;
             Ok(affected > 0)
+        })
+    }
+
+    fn get_migration_state(&self) -> StoreFuture<'_, MigrationState> {
+        Box::pin(async move {
+            let mut conn = self.pool.checkout().await?;
+            let txn = conn.client_mut()?.transaction().await?;
+            let state = read_pg_migration_state(&txn).await?;
+            txn.commit().await?;
+            Ok(state)
+        })
+    }
+
+    fn set_migration_committed(&self, committed: bool) -> StoreFuture<'_, MigrationState> {
+        Box::pin(async move {
+            let _commit_guard = self.edge_commit_lock.lock().await;
+            let mut conn = self.pool.checkout().await?;
+            let txn = conn.client_mut()?.transaction().await?;
+            let mut state = read_pg_migration_state(&txn).await?;
+            state.migration_committed = committed;
+            write_pg_migration_state(&txn, &state).await?;
+            txn.commit().await?;
+            Ok(state)
+        })
+    }
+
+    fn record_node_cache_epoch_ack(
+        &self,
+        node_id: &NodeId,
+        cache_epoch: u64,
+    ) -> StoreFuture<'_, ()> {
+        let node_key = node_id.as_str().to_owned();
+        Box::pin(async move {
+            let mut conn = self.pool.checkout().await?;
+            let txn = conn.client_mut()?.transaction().await?;
+            let mut state = read_pg_migration_state(&txn).await?;
+            let entry = state.node_epoch_acks.entry(node_key).or_insert(0);
+            if cache_epoch > *entry {
+                *entry = cache_epoch;
+            }
+            write_pg_migration_state(&txn, &state).await?;
+            txn.commit().await?;
+            Ok(())
+        })
+    }
+
+    fn build_edge_snapshot_v2<'a>(
+        &'a self,
+        cipher: &'a EnvelopeCipher,
+    ) -> StoreFuture<'a, EdgeClusterSnapshotV2> {
+        Box::pin(async move {
+            let mig = self.get_migration_state().await?;
+            let snapshot = self.build_edge_snapshot(cipher).await?;
+            Ok(EdgeClusterSnapshotV2 {
+                snapshot,
+                cache_epoch: mig.cache_epoch,
+                earliest_valid_cache_epoch: mig.earliest_valid_cache_epoch,
+            })
+        })
+    }
+
+    fn build_dns_snapshot_v2<'a>(
+        &'a self,
+        cipher: &'a EnvelopeCipher,
+    ) -> StoreFuture<'a, DnsClusterSnapshotV2> {
+        Box::pin(async move {
+            let mig = self.get_migration_state().await?;
+            let snapshot = self.build_dns_snapshot(cipher).await?;
+            Ok(DnsClusterSnapshotV2 {
+                snapshot,
+                cache_epoch: mig.cache_epoch,
+            })
+        })
+    }
+
+    fn compact_purge_history_with_epoch_gate(
+        &self,
+        keep_from_rev: Revision,
+        fence_unconfirmed: bool,
+    ) -> StoreFuture<'_, (u64, MigrationState)> {
+        Box::pin(async move {
+            let _commit_guard = self.edge_commit_lock.lock().await;
+            let (removed, state, rev) = {
+                let mut conn = self.pool.checkout().await?;
+                let txn = conn.client_mut()?.transaction().await?;
+                let mut state = read_pg_migration_state(&txn).await?;
+                if !state.migration_committed {
+                    return Err(StoreError::MigrationBlocked(
+                        "cannot compact purge history across cache epochs before migration_committed".to_owned(),
+                    ));
+                }
+
+                let node_rows = txn
+                    .query(
+                        "SELECT payload_json FROM ctrl_nodes ORDER BY node_id ASC",
+                        &[],
+                    )
+                    .await?;
+                let mut unconfirmed = Vec::new();
+                for row in node_rows {
+                    let node: NodeStatusDto = serde_json::from_str(row.get::<_, &str>(0))?;
+                    let acked = state
+                        .node_epoch_acks
+                        .get(node.node_id.as_str())
+                        .copied()
+                        .unwrap_or(0);
+                    if acked < state.cache_epoch {
+                        unconfirmed.push(node.node_id.as_str().to_owned());
+                    }
+                }
+                if !unconfirmed.is_empty() && !fence_unconfirmed {
+                    return Err(StoreError::MigrationBlocked(format!(
+                        "nodes have not confirmed cache_epoch {}: {:?}",
+                        state.cache_epoch, unconfirmed
+                    )));
+                }
+
+                let meta_row = txn
+                    .query_one(
+                        "SELECT current_revision, earliest_retained_revision, node_auth_epoch
+                         FROM ctrl_cluster_meta WHERE id = 1 FOR UPDATE",
+                        &[],
+                    )
+                    .await?;
+                let current_rev = from_pg_u64(meta_row.get(0), "current_revision")?;
+                let prev_earliest = from_pg_u64(meta_row.get(1), "earliest_retained_revision")?;
+                let mut node_auth_epoch = from_pg_u64(meta_row.get(2), "node_auth_epoch")?;
+                if !unconfirmed.is_empty() {
+                    node_auth_epoch = node_auth_epoch.saturating_add(1);
+                }
+
+                let next_epoch = state.cache_epoch.saturating_add(1);
+                state.cache_epoch = next_epoch;
+                state.earliest_valid_cache_epoch = next_epoch;
+
+                let target = keep_from_rev.as_u64().min(current_rev.saturating_add(1));
+                let target_i64 = to_pg_i64(target, "keep_from_rev")?;
+                let earliest_i64 =
+                    to_pg_i64(target.max(prev_earliest), "earliest_retained_revision")?;
+                let auth_i64 = to_pg_i64(node_auth_epoch, "node_auth_epoch")?;
+
+                txn.execute(
+                    "UPDATE ctrl_cluster_meta
+                     SET earliest_retained_revision = $1, node_auth_epoch = $2
+                     WHERE id = 1",
+                    &[&earliest_i64, &auth_i64],
+                )
+                .await?;
+
+                let removed = txn
+                    .execute(
+                        "DELETE FROM ctrl_purges WHERE revision < $1",
+                        &[&target_i64],
+                    )
+                    .await?;
+                txn.execute(
+                    "DELETE FROM ctrl_changelog WHERE revision < $1",
+                    &[&target_i64],
+                )
+                .await?;
+                write_pg_migration_state(&txn, &state).await?;
+                txn.commit().await?;
+                (removed, state, Revision::new(current_rev))
+            };
+            self.notify_local(rev);
+            Ok((removed, state))
         })
     }
 }

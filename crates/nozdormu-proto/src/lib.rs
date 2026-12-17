@@ -8,15 +8,16 @@ pub mod edge;
 pub mod framing;
 pub mod hub;
 pub mod ids;
+pub mod obs;
 pub mod secret;
 #[cfg(feature = "tls")]
 pub mod tls;
 
 pub use dns::{
-    CtrlToDnsFrame, Dns01ChallengeLease, Dns01ChallengeOp, DnsClusterSnapshot, DnsConfigDeltaOp,
-    DnsRecordConfig, DnsRecordData, DnsRevisionEvent, DnsToCtrlFrame, DnsZoneConfig,
-    DnssecKeyMaterial, EdgeDnssecKeyMaterial, GeoOverrideRule, GslbEndpoint, GslbEndpointHealth,
-    GslbHealthSnapshot, GslbPoolConfig, canonicalize_origin,
+    CtrlToDnsFrame, Dns01ChallengeLease, Dns01ChallengeOp, DnsClusterSnapshot,
+    DnsClusterSnapshotV2, DnsConfigDeltaOp, DnsRecordConfig, DnsRecordData, DnsRevisionEvent,
+    DnsToCtrlFrame, DnsZoneConfig, DnssecKeyMaterial, EdgeDnssecKeyMaterial, GeoOverrideRule,
+    GslbEndpoint, GslbEndpointHealth, GslbHealthSnapshot, GslbPoolConfig, canonicalize_origin,
 };
 pub use domain::{
     ApiTokenDto, ApiTokenRole, CachePolicyConfig, CertSource, CertificateBundleDto,
@@ -27,16 +28,24 @@ pub use domain::{
     WafMode, WafProfileConfig,
 };
 pub use edge::{
-    EdgeCertificateBundle, EdgeClusterSnapshot, EdgeConfigDeltaOp, EdgeOriginMtls,
-    EdgeRevisionEvent, EdgeSiteConfig, EdgeUpstreamPoolConfig, EdgeUrlAuthConfig,
+    EdgeCertificateBundle, EdgeClusterSnapshot, EdgeClusterSnapshotV2, EdgeConfigDeltaOp,
+    EdgeOriginMtls, EdgeRevisionEvent, EdgeSiteConfig, EdgeUpstreamPoolConfig, EdgeUrlAuthConfig,
 };
 pub use framing::{
-    DEFAULT_MAX_FRAME_BYTES, FRAME_HEADER_BYTES, ProtoError, decode_frame, decode_frame_with_limit,
-    encode_frame, encode_frame_into, encode_frame_with_limit, try_decode_frame,
+    CAPACITY_WARN_PERCENT, DEFAULT_MAX_FRAME_BYTES, FRAME_HEADER_BYTES, MAX_AGENT_ENC_FILE_BYTES,
+    MAX_DELTA_BATCH_WIRE_BYTES, MAX_HUB_WIRE_FRAME_BYTES, MAX_SNAPSHOT_ENC_OVERHEAD_BYTES,
+    ProtoError, check_agent_enc_file_limit, check_delta_batch_wire_limit,
+    check_full_snapshot_wire_limit, decode_frame, decode_frame_with_limit, encode_frame,
+    encode_frame_into, encode_frame_with_limit, snapshot_enc_len_upper_bound, try_decode_frame,
+    wire_frame_total_len,
 };
 pub use hub::{ChallengeOp, CtrlToEdgeFrame, EdgeToCtrlFrame, EnrollRequest, EnrollResponse};
 pub use ids::{
     CertId, DnsRecordId, DnsZoneId, GslbPoolId, NodeId, Revision, SiteId, TenantId, UpstreamPoolId,
     WafProfileId,
+};
+pub use obs::{
+    ObservationMetricSample, ObservationSessionRegistry, ObservationSessionSnapshot,
+    current_open_fds,
 };
 pub use secret::{SealedBlob, SecretBytes, SecretText};

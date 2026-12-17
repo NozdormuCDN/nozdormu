@@ -121,7 +121,122 @@ pub(crate) fn build_router(state: Arc<CtrlApiState>) -> Router {
             "/api/v1/dns/geo-overrides/{id}",
             delete(delete_geo_override),
         )
+        .route("/api/v1/migration/status", get(get_migration_status))
+        .route("/api/v1/migration/commit", post(commit_migration))
+        .route("/api/v1/cache/compact-epoch", post(compact_cache_epoch))
+        .route(
+            "/obs/{session_id}",
+            get(obs_sample).post(obs_start).delete(obs_stop),
+        )
         .with_state(state)
+}
+
+#[derive(serde::Deserialize)]
+struct CompactEpochRequest {
+    #[serde(default)]
+    keep_from_rev: Option<u64>,
+    #[serde(default)]
+    fence_unconfirmed: bool,
+}
+
+async fn get_migration_status(
+    State(state): State<Arc<CtrlApiState>>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = AuthContext::authenticate(&headers, state.hub.store().as_ref()).await?;
+    auth.require_admin()?;
+    let mig = state.hub.store().get_migration_state().await?;
+    Ok(Json(mig))
+}
+
+async fn commit_migration(
+    State(state): State<Arc<CtrlApiState>>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = AuthContext::authenticate(&headers, state.hub.store().as_ref()).await?;
+    auth.require_admin()?;
+    let mig = state.hub.store().set_migration_committed(true).await?;
+    state.hub.broadcast_cache_epoch_update().await?;
+    Ok(Json(mig))
+}
+
+async fn compact_cache_epoch(
+    State(state): State<Arc<CtrlApiState>>,
+    headers: HeaderMap,
+    Json(req): Json<CompactEpochRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = AuthContext::authenticate(&headers, state.hub.store().as_ref()).await?;
+    auth.require_admin()?;
+    let current = state.hub.store().current_revision().await?;
+    let keep_from = nozdormu_proto::Revision::new(
+        req.keep_from_rev
+            .unwrap_or_else(|| current.as_u64().saturating_add(1)),
+    );
+    let (removed_purges, mig) = state
+        .hub
+        .store()
+        .compact_purge_history_with_epoch_gate(keep_from, req.fence_unconfirmed)
+        .await?;
+    state.hub.broadcast_cache_epoch_update().await?;
+    Ok(Json(serde_json::json!({
+        "removed_purges": removed_purges,
+        "migration_state": mig,
+    })))
+}
+
+async fn ctrl_obs_metrics(state: &CtrlApiState) -> Vec<(&'static str, u64)> {
+    let connected_edge = u64::try_from(state.hub.connected_nodes().await.len()).unwrap_or(u64::MAX);
+    let edge_revision = state
+        .hub
+        .store()
+        .current_revision()
+        .await
+        .map_or(0, nozdormu_proto::Revision::as_u64);
+    let open_fds = nozdormu_proto::current_open_fds();
+    vec![
+        ("edge_revision", edge_revision),
+        ("connected_edge_nodes", connected_edge),
+        ("open_fds", open_fds),
+    ]
+}
+
+async fn obs_start(
+    State(state): State<Arc<CtrlApiState>>,
+    Path(session_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let metrics = ctrl_obs_metrics(&state).await;
+    let snap = state.obs.start_session(&session_id, &metrics);
+    Ok(Json(snap))
+}
+
+async fn obs_sample(
+    State(state): State<Arc<CtrlApiState>>,
+    Path(session_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let metrics = ctrl_obs_metrics(&state).await;
+    state.obs.observe("connected_edge_nodes", metrics[0].1);
+    state.obs.observe("open_fds", metrics[1].1);
+    let snap = state
+        .obs
+        .sample_session(&session_id, &metrics)
+        .ok_or_else(|| {
+            ApiError::NotFound(format!("observation session `{session_id}` not found"))
+        })?;
+    Ok(Json(snap))
+}
+
+async fn obs_stop(
+    State(state): State<Arc<CtrlApiState>>,
+    Path(session_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let metrics = ctrl_obs_metrics(&state).await;
+    let snap = state
+        .obs
+        .stop_session(&session_id, &metrics)
+        .ok_or_else(|| {
+            ApiError::NotFound(format!("observation session `{session_id}` not found"))
+        })?;
+    Ok(Json(snap))
 }
 
 async fn healthz(State(state): State<Arc<CtrlApiState>>) -> Result<impl IntoResponse, ApiError> {

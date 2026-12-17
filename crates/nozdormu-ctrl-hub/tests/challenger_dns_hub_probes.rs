@@ -448,6 +448,37 @@ async fn dns_stream_rejects_san_spoofed_hello_and_spoofed_heartbeat() {
 
 #[tokio::test]
 async fn gslb_health_snapshot_exact_bps_boundaries_and_concurrent_edge_churn() {
+    async fn await_applied(
+        tx: &mpsc::Sender<EdgeToCtrlFrame>,
+        rx: &mut mpsc::Receiver<CtrlToEdgeFrame>,
+        marker: u64,
+    ) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tx.send(EdgeToCtrlFrame::Ping(marker)).await.unwrap();
+            loop {
+                match rx.recv().await.expect("edge stream closed before Pong") {
+                    CtrlToEdgeFrame::Pong(seq) => {
+                        assert_eq!(seq, marker);
+                        break;
+                    }
+                    CtrlToEdgeFrame::FullSnapshot(_) | CtrlToEdgeFrame::DeltaBatch { .. } => {}
+                    _ => panic!("unexpected control frame while awaiting Pong"),
+                }
+            }
+        })
+        .await
+        .expect("Hub did not acknowledge the preceding updates");
+    }
+
+    async fn endpoint_a(hub: &WatchHub) -> nozdormu_proto::GslbEndpointHealth {
+        hub.build_gslb_health_snapshot()
+            .await
+            .unwrap()
+            .endpoints
+            .into_iter()
+            .find(|e| e.endpoint_id == "ep-a")
+            .unwrap()
+    }
     let (_dir, store, ca, hub, handle) = setup_pqc_hub().await;
     let roots = ca.root_cert_store().unwrap();
 
@@ -509,7 +540,7 @@ async fn gslb_health_snapshot_exact_bps_boundaries_and_concurrent_edge_churn() {
     store.upsert_gslb_pool(pool).await.unwrap();
 
     // Connect both edges
-    let (tx_a, _rx_a) = open_edge_h2_stream(
+    let (tx_a, mut rx_a) = open_edge_h2_stream(
         handle.mtls_addr(),
         roots.clone(),
         certs_a.clone(),
@@ -556,13 +587,8 @@ async fn gslb_health_snapshot_exact_bps_boundaries_and_concurrent_edge_churn() {
     })
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    let snap0 = hub.build_gslb_health_snapshot().await.unwrap();
-    let ep0 = snap0
-        .endpoints
-        .iter()
-        .find(|e| e.endpoint_id == "ep-a")
-        .unwrap();
+    await_applied(&tx_a, &mut rx_a, 1).await;
+    let ep0 = endpoint_a(&hub).await;
     assert_eq!(ep0.error_5xx_rate_bps, 0);
     assert!(ep0.healthy);
 
@@ -594,13 +620,8 @@ async fn gslb_health_snapshot_exact_bps_boundaries_and_concurrent_edge_churn() {
     })
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    let snap999 = hub.build_gslb_health_snapshot().await.unwrap();
-    let ep999 = snap999
-        .endpoints
-        .iter()
-        .find(|e| e.endpoint_id == "ep-a")
-        .unwrap();
+    await_applied(&tx_a, &mut rx_a, 2).await;
+    let ep999 = endpoint_a(&hub).await;
     assert_eq!(ep999.error_5xx_rate_bps, 999);
     assert!(
         ep999.healthy,
@@ -620,13 +641,8 @@ async fn gslb_health_snapshot_exact_bps_boundaries_and_concurrent_edge_churn() {
     })
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    let snap1000 = hub.build_gslb_health_snapshot().await.unwrap();
-    let ep1000 = snap1000
-        .endpoints
-        .iter()
-        .find(|e| e.endpoint_id == "ep-a")
-        .unwrap();
+    await_applied(&tx_a, &mut rx_a, 3).await;
+    let ep1000 = endpoint_a(&hub).await;
     assert_eq!(ep1000.error_5xx_rate_bps, 1000);
     assert!(
         !ep1000.healthy,
@@ -662,16 +678,11 @@ async fn gslb_health_snapshot_exact_bps_boundaries_and_concurrent_edge_churn() {
     })
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    let snap899 = hub.build_gslb_health_snapshot().await.unwrap();
-    assert!(
-        snap899
-            .endpoints
-            .iter()
-            .find(|e| e.endpoint_id == "ep-a")
-            .unwrap()
-            .healthy
-    );
+    await_applied(&tx_a, &mut rx_a, 4).await;
+    let ep899 = endpoint_a(&hub).await;
+    assert_eq!(ep899.active_conns, 899);
+    assert_eq!(ep899.error_5xx_rate_bps, 0);
+    assert!(ep899.healthy);
 
     tx_a.send(EdgeToCtrlFrame::Heartbeat {
         node_id: edge_a.clone(),
@@ -681,15 +692,12 @@ async fn gslb_health_snapshot_exact_bps_boundaries_and_concurrent_edge_churn() {
     })
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    let snap900 = hub.build_gslb_health_snapshot().await.unwrap();
+    await_applied(&tx_a, &mut rx_a, 5).await;
+    let ep900 = endpoint_a(&hub).await;
+    assert_eq!(ep900.active_conns, 900);
+    assert_eq!(ep900.error_5xx_rate_bps, 0);
     assert!(
-        !snap900
-            .endpoints
-            .iter()
-            .find(|e| e.endpoint_id == "ep-a")
-            .unwrap()
-            .healthy,
+        !ep900.healthy,
         "900/1000 conns (9000 bps) must trip overload threshold 9000 bps"
     );
 
@@ -740,7 +748,7 @@ async fn gslb_health_snapshot_exact_bps_boundaries_and_concurrent_edge_churn() {
     });
 
     for round in 0..3 {
-        let (tx_churn, _rx_churn) = open_edge_h2_stream(
+        let (tx_churn, mut rx_churn) = open_edge_h2_stream(
             handle.mtls_addr(),
             roots.clone(),
             certs_a.clone(),
@@ -785,15 +793,12 @@ async fn gslb_health_snapshot_exact_bps_boundaries_and_concurrent_edge_churn() {
             })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        let recovered = hub.build_gslb_health_snapshot().await.unwrap();
+        await_applied(&tx_churn, &mut rx_churn, 6 + 2 * round).await;
+        let recovered = endpoint_a(&hub).await;
+        assert_eq!(recovered.active_conns, 10);
+        assert_eq!(recovered.error_5xx_rate_bps, 0);
         assert!(
-            recovered
-                .endpoints
-                .iter()
-                .find(|e| e.endpoint_id == "ep-a")
-                .unwrap()
-                .healthy,
+            recovered.healthy,
             "round {round}: reconnected edge-a with 10 conns and 0 5xx must recover healthy"
         );
         // Now spike 5xx burst on site-1 (2500 / (5000 + 5000) = 2500 bps >= 1000) -> must trip immediately
@@ -810,16 +815,11 @@ async fn gslb_health_snapshot_exact_bps_boundaries_and_concurrent_edge_churn() {
             })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let spiked = hub.build_gslb_health_snapshot().await.unwrap();
-        assert!(
-            !spiked
-                .endpoints
-                .iter()
-                .find(|e| e.endpoint_id == "ep-a")
-                .unwrap()
-                .healthy
-        );
+        await_applied(&tx_churn, &mut rx_churn, 7 + 2 * round).await;
+        let spiked = endpoint_a(&hub).await;
+        assert_eq!(spiked.active_conns, 10);
+        assert_eq!(spiked.error_5xx_rate_bps, 2500);
+        assert!(!spiked.healthy);
         drop(tx_churn);
         for _ in 0..40 {
             if !hub.is_node_connected(&edge_a).await {
@@ -827,6 +827,7 @@ async fn gslb_health_snapshot_exact_bps_boundaries_and_concurrent_edge_churn() {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        assert!(!hub.is_node_connected(&edge_a).await);
     }
 
     reader_task.await.unwrap();
