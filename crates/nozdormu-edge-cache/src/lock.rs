@@ -378,6 +378,7 @@ mod tests {
             content_length: Some(11),
             created_at_ms: 1000,
             created_seq: 1,
+            prior_purges: Vec::new(),
             expires_at_ms: 61_000,
             swr_until_ms: 61_000,
             sie_until_ms: 61_000,

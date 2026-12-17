@@ -64,6 +64,29 @@ impl WafProfilePool {
         }
     }
 
+    /// Stages profile bindings, sharing compiled instances but not compilation jobs.
+    #[must_use]
+    pub fn staged_copy(&self) -> Self {
+        let state = self.state.lock();
+        Self {
+            state: Mutex::new(PoolInner {
+                by_sha: state.by_sha.clone(),
+                by_id: state.by_id.clone(),
+                inflight: HashMap::new(),
+            }),
+            snapshot: ArcSwap::from(self.snapshot.load_full()),
+        }
+    }
+
+    /// Publishes prepared bindings. The caller serializes configuration writers.
+    pub fn publish(&self, staged: Self) {
+        let next = staged.state.into_inner();
+        let mut state = self.state.lock();
+        state.by_sha = next.by_sha;
+        state.by_id = next.by_id;
+        self.snapshot.store(staged.snapshot.into_inner());
+    }
+
     /// Lock-free lookup of a compiled [`HotReloadableWaf`] by [`WafProfileId`].
     #[must_use]
     pub fn get(&self, id: &WafProfileId) -> Option<Arc<HotReloadableWaf>> {

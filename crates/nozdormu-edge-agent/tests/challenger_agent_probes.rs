@@ -16,10 +16,11 @@ use nozdormu_edge_tls::{SniCertRouter, TlsIngressState};
 use nozdormu_edge_upstream::UpstreamPoolManager;
 use nozdormu_edge_waf::WafProfilePool;
 use nozdormu_proto::{
-    CachePolicyConfig, CompressionConfig, EdgeClusterSnapshot, EdgeConfigDeltaOp,
-    EdgeRevisionEvent, EdgeSiteConfig, EdgeUpstreamPoolConfig, HealthCheckConfig, IpAclConfig,
-    LbPolicy, PurgeKind, PurgeMode, PurgeRequest, Revision, SiteId, SiteWafBinding, TenantId,
-    UpstreamEndpoint, UpstreamPoolId,
+    CachePolicyConfig, CertId, CertSource, CompressionConfig, EdgeCertificateBundle,
+    EdgeClusterSnapshot, EdgeConfigDeltaOp, EdgeRevisionEvent, EdgeSiteConfig,
+    EdgeUpstreamPoolConfig, HealthCheckConfig, IpAclConfig, LbPolicy, PrefetchRequest, PurgeKind,
+    PurgeMode, PurgeRequest, Revision, SecretText, SiteId, SiteWafBinding, TenantId,
+    UpstreamEndpoint, UpstreamPoolId, WafProfileConfig, WafProfileId,
 };
 use tempfile::TempDir;
 
@@ -89,6 +90,265 @@ fn make_applier(
         enc_path,
     );
     (applier, tls_state, pipeline)
+}
+
+#[tokio::test]
+async fn delta_revision_rejects_gaps_and_retries_from_last_saved_base() {
+    let dir = TempDir::new().unwrap();
+    let cipher = Arc::new(SnapshotCipher::load_or_generate(&dir.path().join("test.key")).unwrap());
+    let path = dir.path().join("snapshot.enc");
+    let (applier, _, pipeline) = make_applier(Arc::clone(&cipher), path.clone());
+    let base = applier
+        .apply_full_snapshot(sample_snapshot(5))
+        .await
+        .unwrap();
+    let event = |rev| EdgeRevisionEvent {
+        revision: Revision::new(rev),
+        timestamp_ms: 1000,
+        op: EdgeConfigDeltaOp::DeleteSite(SiteId::new("site-offline")),
+    };
+    assert_eq!(
+        applier.apply_delta_batch(base, base, vec![]).await.unwrap(),
+        base
+    );
+    for (from, to, revisions) in [
+        (4, 5, vec![5]),
+        (5, 6, vec![]),
+        (5, 7, vec![7]),
+        (5, 7, vec![6, 6]),
+        (5, 7, vec![7, 6]),
+        (5, 7, vec![6]),
+    ] {
+        let events = revisions.into_iter().map(event).collect();
+        assert!(
+            applier
+                .apply_delta_batch(Revision::new(from), Revision::new(to), events)
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        applier
+            .apply_full_snapshot(sample_snapshot(4))
+            .await
+            .is_err()
+    );
+    assert!(
+        pipeline
+            .sites_snapshot()
+            .resolve("offline.example.com")
+            .is_some()
+    );
+    assert_eq!(applier.current_revision().await, base);
+    // A directory at the destination prevents atomic file replacement, even as root.
+    let saved = dir.path().join("saved");
+    std::fs::rename(&path, &saved).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let next = Revision::new(6);
+    assert!(
+        applier
+            .apply_delta_batch(base, next, vec![event(6)])
+            .await
+            .is_err()
+    );
+    assert_eq!(applier.current_revision().await, base);
+    assert_eq!(
+        cipher.load_snapshot(&saved).unwrap().unwrap().revision,
+        base
+    );
+    assert!(
+        pipeline
+            .sites_snapshot()
+            .resolve("offline.example.com")
+            .is_some()
+    );
+    std::fs::rename(&path, dir.path().join("obstruction")).unwrap();
+    std::fs::rename(&saved, &path).unwrap();
+    assert_eq!(
+        applier
+            .apply_delta_batch(base, next, vec![event(6)])
+            .await
+            .unwrap(),
+        next
+    );
+    let restored = cipher.load_snapshot(&path).unwrap().unwrap();
+    assert_eq!(restored.revision, next);
+    assert_eq!(restored.sites, []);
+    assert!(
+        pipeline
+            .sites_snapshot()
+            .resolve("offline.example.com")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn mixed_delta_publishes_only_after_save_and_can_retry() {
+    let dir = TempDir::new().unwrap();
+    let cipher = Arc::new(SnapshotCipher::load_or_generate(&dir.path().join("test.key")).unwrap());
+    let path = dir.path().join("snapshot.enc");
+    let (applier, tls, pipeline) = make_applier(Arc::clone(&cipher), path.clone());
+    let mut snapshot = sample_snapshot(5);
+    let host = "offline.example.com";
+    let cert = rcgen::generate_simple_self_signed(vec![host.to_owned()]).unwrap();
+    let cert_id = CertId::new("test-cert");
+    snapshot.certificates.push(EdgeCertificateBundle {
+        id: cert_id.clone(),
+        tenant_id: TenantId::new("t1"),
+        subjects: vec![host.to_owned()],
+        chain_pem: cert.cert.pem(),
+        key_pem: SecretText::new(cert.signing_key.serialize_pem()),
+        not_after_unix: 2_000_000_000,
+        source: CertSource::Custom,
+    });
+    let profile = WafProfileId::new("test");
+    snapshot.waf_profiles.push(WafProfileConfig {
+        id: profile.clone(),
+        tenant_id: None,
+        content_sha256: [0; 32],
+        directives_bundle: vec![("test.conf".into(), b"SecRuleEngine Off\n".to_vec())],
+    });
+    let base = applier.apply_full_snapshot(snapshot).await.unwrap();
+    let pool = UpstreamPoolId::new("pool-1");
+    let site = SiteId::new("site-offline");
+    let purge = PurgeRequest {
+        id: 1,
+        site_id: site.clone(),
+        kind: PurgeKind::EntireSite,
+        mode: PurgeMode::Delete,
+        issued_at_ms: 1000,
+    };
+    let prefetch = PrefetchRequest {
+        id: 2,
+        site_id: site.clone(),
+        urls: vec!["/item".into()],
+    };
+    let events: Vec<_> = (6..)
+        .zip([
+            EdgeConfigDeltaOp::Purge(purge.clone()),
+            EdgeConfigDeltaOp::Prefetch(prefetch.clone()),
+            EdgeConfigDeltaOp::DeleteSite(site),
+            EdgeConfigDeltaOp::DeleteUpstream(pool.clone()),
+            EdgeConfigDeltaOp::DeleteWafProfile(profile.clone()),
+            EdgeConfigDeltaOp::DeleteCert(cert_id),
+        ])
+        .map(|(rev, op)| EdgeRevisionEvent {
+            revision: Revision::new(rev),
+            timestamp_ms: 1000,
+            op,
+        })
+        .collect();
+    let end = Revision::new(11);
+    let cache = pipeline.cache().unwrap();
+    let before = cache.next_seq();
+    let saved = dir.path().join("saved");
+    std::fs::rename(&path, &saved).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(
+        applier
+            .apply_delta_batch(base, end, events.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(applier.current_revision().await, base);
+    assert!(tls.sni_router().resolve_host(host).is_some());
+    assert!(pipeline.upstreams().get(&pool).is_some());
+    assert!(pipeline.waf_pool().unwrap().get(&profile).is_some());
+    assert_eq!(cache.next_seq(), before + 1);
+    assert_eq!(cache.enqueue_prefetch(&prefetch), 1);
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&saved, &path).unwrap();
+    assert_eq!(
+        applier.apply_delta_batch(base, end, events).await.unwrap(),
+        end
+    );
+    assert!(tls.sni_router().resolve_host(host).is_none());
+    assert!(pipeline.upstreams().get(&pool).is_none());
+    assert!(pipeline.waf_pool().unwrap().get(&profile).is_none());
+    assert_eq!(cache.next_seq(), before + 3);
+    let disk = cipher.load_snapshot(&path).unwrap().unwrap();
+    assert_eq!(disk.revision, end);
+    assert_eq!(disk.purge_watermarks, vec![purge]);
+    assert_eq!(disk.certificates, []);
+    assert!(disk.sites.is_empty() && disk.upstreams.is_empty() && disk.waf_profiles.is_empty());
+    tls.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_full_snapshot_keeps_routes_until_retry_and_forward_rollback() {
+    let dir = TempDir::new().unwrap();
+    let cipher = Arc::new(SnapshotCipher::load_or_generate(&dir.path().join("test.key")).unwrap());
+    let path = dir.path().join("snapshot.enc");
+    let (applier, tls, pipeline) = make_applier(Arc::clone(&cipher), path.clone());
+    let routed = || {
+        pipeline
+            .sites_snapshot()
+            .resolve("offline.example.com")
+            .is_some()
+    };
+    let base = applier
+        .apply_full_snapshot(sample_snapshot(5))
+        .await
+        .unwrap();
+    let mut removed = sample_snapshot(8);
+    removed.sites.clear();
+    removed.upstreams.clear();
+    let saved = dir.path().join("saved");
+    std::fs::rename(&path, &saved).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(applier.apply_full_snapshot(removed.clone()).await.is_err());
+    assert!(routed());
+    assert!(
+        pipeline
+            .upstreams()
+            .get(&UpstreamPoolId::new("pool-1"))
+            .is_some()
+    );
+    assert_eq!(applier.current_revision().await, base);
+    assert_eq!(
+        applier.apply_delta_batch(base, base, vec![]).await.unwrap(),
+        base
+    );
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&saved, &path).unwrap();
+    let next = applier.apply_full_snapshot(removed).await.unwrap();
+    assert!(!routed());
+    assert!(
+        applier
+            .apply_full_snapshot(sample_snapshot(5))
+            .await
+            .is_err()
+    );
+    assert!(!routed());
+    let mut original = sample_snapshot(5);
+    let events = vec![
+        EdgeRevisionEvent {
+            revision: Revision::new(9),
+            timestamp_ms: 1000,
+            op: EdgeConfigDeltaOp::UpsertUpstream(Box::new(original.upstreams.remove(0))),
+        },
+        EdgeRevisionEvent {
+            revision: Revision::new(10),
+            timestamp_ms: 1001,
+            op: EdgeConfigDeltaOp::UpsertSite(Box::new(original.sites.remove(0))),
+        },
+    ];
+    let end = Revision::new(10);
+    assert_eq!(
+        applier.apply_delta_batch(next, end, events).await.unwrap(),
+        end
+    );
+    assert!(routed());
+    let disk = cipher.load_snapshot(&path).unwrap().unwrap();
+    assert_eq!(disk.revision, end);
+    assert_eq!(disk.sites.len(), 1);
+    assert!(
+        pipeline
+            .upstreams()
+            .get(&disk.sites[0].upstream_pool)
+            .is_some()
+    );
+    tls.shutdown().await;
 }
 
 #[tokio::test]

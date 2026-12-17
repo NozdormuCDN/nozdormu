@@ -8,6 +8,8 @@
 //!   with zero-copy `Bytes` streaming and graceful connection draining.
 
 mod error;
+#[cfg(all(unix, feature = "experimental-generation"))]
+pub mod generation;
 mod server;
 mod tls;
 

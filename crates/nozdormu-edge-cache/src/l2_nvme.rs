@@ -466,9 +466,26 @@ impl NvmeRegionStore {
     ///
     /// Returns [`CacheError`] if serialization or disk I/O fails.
     pub fn put_meta(&self, meta: &ObjectMeta) -> Result<(), CacheError> {
+        self.put_meta_with_order(meta, &meta.prior_purges)
+    }
+
+    pub(crate) fn put_meta_with_order(
+        &self,
+        meta: &ObjectMeta,
+        prior: &[u64],
+    ) -> Result<(), CacheError> {
         let idx = self.shard_idx_meta(&meta.cache_key);
         let key_bytes = encode_cache_key(&meta.cache_key);
-        let payload = postcard::to_allocvec(meta)?;
+        // Old readers decode just the postcard prefix. A process-local sequence
+        // cannot be compared with their replay counter; use the number of
+        // proven prior matches as a conservative lower bound instead.
+        let mut disk = meta.clone();
+        disk.created_seq = prior.len() as u64;
+        let mut payload = postcard::to_allocvec(&disk)?;
+        if !prior.is_empty() {
+            payload.extend_from_slice(b"ORD1");
+            payload.extend(postcard::to_allocvec(prior)?);
+        }
         let mut shard = self.shards[idx].write();
         shard.staging_metas.insert(meta.cache_key, meta.clone());
         shard.append_record(
@@ -537,7 +554,15 @@ impl NvmeRegionStore {
         if raw.len() < expected_key.len() || raw[..expected_key.len()] != expected_key {
             return None;
         }
-        postcard::from_bytes::<ObjectMeta>(&raw[expected_key.len()..]).ok()
+        let (mut meta, tail) =
+            postcard::take_from_bytes::<ObjectMeta>(&raw[expected_key.len()..]).ok()?;
+        // Legacy records have no evidence of local ordering. Only matching
+        // same-ms checks need to fall back to revalidation or a cold miss.
+        meta.created_seq = 0;
+        if !tail.is_empty() {
+            meta.prior_purges = postcard::from_bytes(tail.strip_prefix(b"ORD1")?).ok()?;
+        }
+        Some(meta)
     }
 
     /// Flushes all buffered sequential writes to `NVMe` region files (`sync_data`) and atomically

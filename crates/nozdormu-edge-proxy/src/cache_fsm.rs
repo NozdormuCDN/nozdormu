@@ -888,6 +888,7 @@ async fn serve_cached_meta(
 
     let chunk0_key = ChunkKey::new(meta.cache_key, 0);
     if meta.total_chunks == Some(1)
+        && meta.has_chunk(0)
         && let Some(chunk0) = cache.get_chunk(&chunk0_key)
     {
         let mut resp = build_response_from_meta(meta, full_body(chunk0));
@@ -958,7 +959,9 @@ async fn serve_range_from_cache_or_origin(
 
     for idx in start_chunk..=end_chunk {
         let ck = ChunkKey::new(meta.cache_key, idx);
-        let chunk_bytes = if let Some(b) = cache.get_chunk(&ck) {
+        let chunk_bytes = if meta.has_chunk(idx)
+            && let Some(b) = cache.get_chunk(&ck)
+        {
             b
         } else {
             fetched_any = true;
@@ -992,6 +995,9 @@ async fn serve_range_from_cache_or_origin(
         }
     }
 
+    if slices.iter().map(|b| b.len() as u64).sum::<u64>() != byte_range.len() {
+        return plain_error(StatusCode::BAD_GATEWAY, "incomplete cached range");
+    }
     let body = if slices.len() == 1 {
         full_body(slices.pop().unwrap_or_default())
     } else {
@@ -1099,10 +1105,12 @@ async fn handle_cold_range_miss(
             .get(CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
             .and_then(parse_content_range);
-        let Some((_s, _e, Some(total_len))) = content_range else {
-            inject_xcache(&mut resp, CacheStatus::Bypass);
-            return resp;
+        let Some((start, end, Some(total_len))) = content_range else {
+            return plain_error(StatusCode::BAD_GATEWAY, "invalid upstream Content-Range");
         };
+        if start != aligned_start || start >= total_len || end != aligned_end.min(total_len - 1) {
+            return plain_error(StatusCode::BAD_GATEWAY, "unexpected upstream range");
+        }
 
         let vary_headers =
             extract_vary_headers(resp.headers(), &ctx.site.cache_policy).unwrap_or_default();
@@ -1129,6 +1137,14 @@ async fn handle_cold_range_miss(
             return plain_error(StatusCode::BAD_GATEWAY, "failed reading upstream 206 body");
         };
         let first_bytes = collected.to_bytes();
+        if first_bytes.len() as u64 != end - start + 1
+            || cache.check_watermarks(&meta) != InvalidationState::Valid
+        {
+            return plain_error(
+                StatusCode::BAD_GATEWAY,
+                "incomplete or invalidated upstream range",
+            );
+        }
         cache.put_chunk(ChunkKey::new(actual_key, first_chunk_idx), first_bytes);
         meta.mark_chunk(first_chunk_idx);
         cache.put_meta(meta.clone());
@@ -1213,6 +1229,31 @@ async fn handle_cold_range_miss(
     resp
 }
 
+fn invalid_range() -> UpstreamError {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "inconsistent upstream range",
+    )
+    .into()
+}
+
+fn same_fill(a: &ObjectMeta, b: &ObjectMeta) -> bool {
+    a.cache_key == b.cache_key
+        && a.created_seq == b.created_seq
+        && a.created_at_ms == b.created_at_ms
+        && a.etag == b.etag
+}
+
+// The same chunk index can survive a purge. Only the current fill's bitmap authorizes reuse.
+fn current_fill(cache: &CacheEngine, meta: &ObjectMeta) -> Result<ObjectMeta, UpstreamError> {
+    cache
+        .lookup_meta(&meta.cache_key)
+        .filter(|latest| {
+            same_fill(latest, meta) && cache.check_watermarks(latest) == InvalidationState::Valid
+        })
+        .ok_or_else(invalid_range)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fetch_and_store_aligned_chunk(
     upstreams: &UpstreamPoolManager,
@@ -1228,7 +1269,10 @@ async fn fetch_and_store_aligned_chunk(
     loop {
         match cache.locks().acquire(ck) {
             LockOutcome::Wait(mut watcher) => {
-                if let HeaderWaitOutcome::Ready(_) = watcher.wait_headers().await {
+                if let HeaderWaitOutcome::Ready(filling) = watcher.wait_headers().await {
+                    if !same_fill(&filling, meta) {
+                        return Err(invalid_range());
+                    }
                     let mut out = Vec::new();
                     while let FrameBatch::Frames { frames, eof } = watcher.next_frames().await {
                         for f in frames {
@@ -1239,12 +1283,17 @@ async fn fetch_and_store_aligned_chunk(
                         }
                     }
                 }
-                if let Some(existing) = cache.get_chunk(&ck) {
+                if current_fill(cache, meta)?.has_chunk(chunk_idx)
+                    && let Some(existing) = cache.get_chunk(&ck)
+                {
                     return Ok(existing);
                 }
             }
             LockOutcome::Write(permit) => {
-                if let Some(existing) = cache.get_chunk(&ck) {
+                if current_fill(cache, meta)?.has_chunk(chunk_idx)
+                    && let Some(existing) = cache.get_chunk(&ck)
+                {
+                    permit.push_frame(existing.clone());
                     permit.finish(Some(Arc::new(meta.clone())));
                     return Ok(existing);
                 }
@@ -1269,6 +1318,35 @@ async fn fetch_and_store_aligned_chunk(
     }
 }
 
+fn aligned_chunk_request(
+    host: &str,
+    url_key: &str,
+    next_hop: Option<u32>,
+    etag: Option<&str>,
+    start: u64,
+    end: u64,
+) -> Request<BoxBody> {
+    let mut req = Request::builder()
+        .method(Method::GET)
+        .uri(url_key)
+        .header(http::header::HOST, host)
+        .header(RANGE, format!("bytes={start}-{end}"))
+        .body(empty_body())
+        .unwrap_or_else(|_| Request::new(empty_body()));
+    if let Some(tag) = etag
+        && !tag.starts_with("W/")
+        && let Ok(value) = HeaderValue::from_str(tag)
+    {
+        req.headers_mut().insert(http::header::IF_RANGE, value);
+    }
+    if let Some(hop) = next_hop
+        && let Ok(val) = HeaderValue::from_str(&hop.to_string())
+    {
+        req.headers_mut().insert(SHIELD_HOP_HEADER, val);
+    }
+    req
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fetch_chunk_with_permit(
     upstreams: &UpstreamPoolManager,
@@ -1289,18 +1367,7 @@ async fn fetch_chunk_with_permit(
         _ => start.saturating_add(cs).saturating_sub(1),
     };
 
-    let mut req = Request::builder()
-        .method(Method::GET)
-        .uri(url_key)
-        .header(http::header::HOST, host)
-        .header(RANGE, format!("bytes={start}-{end}"))
-        .body(empty_body())
-        .unwrap_or_else(|_| Request::new(empty_body()));
-    if let Some(hop) = next_hop
-        && let Ok(val) = HeaderValue::from_str(&hop.to_string())
-    {
-        req.headers_mut().insert(SHIELD_HOP_HEADER, val);
-    }
+    let req = aligned_chunk_request(host, url_key, next_hop, meta.etag.as_deref(), start, end);
 
     let lb_key = format!("{host}{url_key}");
     let upstream_res = upstreams
@@ -1324,38 +1391,62 @@ async fn fetch_chunk_with_permit(
 
     let resp = upstream_res.response;
     let status = resp.status();
-    if status == StatusCode::RANGE_NOT_SATISFIABLE {
-        let mut updated = meta.clone();
+    if status == StatusCode::RANGE_NOT_SATISFIABLE && meta.content_length.is_none() {
+        let mut updated = current_fill(cache, meta)?;
         updated.total_chunks = Some(chunk_idx);
         cache.put_meta(updated.clone());
         permit.finish(Some(Arc::new(updated)));
         return Ok(None);
     }
 
-    let Ok(collected) = resp.into_body().collect().await else {
+    let tag = resp
+        .headers()
+        .get(http::header::ETAG)
+        .and_then(|v| v.to_str().ok());
+    let extent = resp
+        .headers()
+        .get(CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_range);
+    if tag != meta.etag.as_deref()
+        || tag.is_some_and(|v| v.starts_with("W/"))
+        || !matches!(status, StatusCode::OK | StatusCode::PARTIAL_CONTENT)
+    {
         permit.fail();
-        return Err(UpstreamError::PoolNotFound(target_pool.clone()));
-    };
-    let body_bytes = collected.to_bytes();
-
-    let chunk_bytes = if status == StatusCode::PARTIAL_CONTENT {
-        body_bytes
-    } else {
-        let s = usize::try_from(start).unwrap_or(0).min(body_bytes.len());
-        let e = usize::try_from(end.saturating_add(1))
-            .unwrap_or(body_bytes.len())
-            .min(body_bytes.len());
-        if s >= e {
-            permit.finish(Some(Arc::new(meta.clone())));
-            return Ok(None);
+        return Err(invalid_range());
+    }
+    let body = resp.into_body().collect().await?.to_bytes();
+    let total = if status == StatusCode::PARTIAL_CONTENT {
+        let Some((s, e, Some(total))) = extent else {
+            permit.fail();
+            return Err(invalid_range());
+        };
+        if s != start || s >= total || e != end.min(total - 1) || body.len() as u64 != e - s + 1 {
+            permit.fail();
+            return Err(invalid_range());
         }
-        body_bytes.slice(s..e)
+        total
+    } else {
+        body.len() as u64
     };
-
-    permit.publish_headers(Arc::new(meta.clone()));
+    if start >= total || meta.content_length.is_some_and(|len| len != total) {
+        permit.fail();
+        return Err(invalid_range());
+    }
+    let chunk_bytes = if status == StatusCode::OK {
+        body.slice(
+            usize::try_from(start).map_err(|_| invalid_range())?
+                ..usize::try_from(end.min(total - 1) + 1).map_err(|_| invalid_range())?,
+        )
+    } else {
+        body
+    };
+    let mut updated = current_fill(cache, meta)?;
+    updated.content_length = Some(total);
+    updated.total_chunks = Some(u32::try_from(total.div_ceil(cs)).map_err(|_| invalid_range())?);
+    permit.publish_headers(Arc::new(updated.clone()));
     permit.push_frame(chunk_bytes.clone());
     cache.put_chunk(ck, chunk_bytes.clone());
-    let mut updated = meta.clone();
     updated.mark_chunk(chunk_idx);
     cache.put_meta(updated.clone());
     permit.finish(Some(Arc::new(updated)));
@@ -1473,6 +1564,10 @@ async fn stream_chunks_from_idx(
         let latest_meta = cache_clone
             .lookup_meta(&cache_key)
             .unwrap_or_else(|| (*meta_for_task).clone());
+        if !same_fill(&latest_meta, &meta_for_task) {
+            let _ = tx.send(Err(invalid_range())).await;
+            return;
+        }
         if let Some(total) = latest_meta.total_chunks
             && idx >= total
         {
@@ -1480,7 +1575,9 @@ async fn stream_chunks_from_idx(
         }
 
         let ck = ChunkKey::new(cache_key, idx);
-        if let Some(chunk_bytes) = cache_clone.get_chunk(&ck) {
+        if latest_meta.has_chunk(idx)
+            && let Some(chunk_bytes) = cache_clone.get_chunk(&ck)
+        {
             let full_len = chunk_bytes.len();
             let is_last_partial = latest_meta.total_chunks.is_none() && full_len < chunk_size;
             if already_sent_in_chunk < full_len {
@@ -1503,7 +1600,11 @@ async fn stream_chunks_from_idx(
 
         match cache_clone.locks().acquire(ck) {
             LockOutcome::Wait(mut chunk_watcher) => match chunk_watcher.wait_headers().await {
-                HeaderWaitOutcome::Ready(_) => {
+                HeaderWaitOutcome::Ready(filling) => {
+                    if !same_fill(&filling, &meta_for_task) {
+                        let _ = tx.send(Err(invalid_range())).await;
+                        return;
+                    }
                     let mut chunk_offset = 0usize;
                     let mut saw_eof = false;
                     while let FrameBatch::Frames { frames, eof } = chunk_watcher.next_frames().await
@@ -1550,11 +1651,18 @@ async fn stream_chunks_from_idx(
             },
             LockOutcome::Write(permit) => {
                 let refreshed = cache_clone.lookup_meta(&cache_key).unwrap_or(latest_meta);
+                if !same_fill(&refreshed, &meta_for_task) {
+                    let _ = tx.send(Err(invalid_range())).await;
+                    return;
+                }
                 if refreshed.total_chunks.is_some_and(|t| idx >= t) {
                     permit.finish(Some(Arc::new(refreshed)));
                     break;
                 }
-                if let Some(existing) = cache_clone.get_chunk(&ck) {
+                if refreshed.has_chunk(idx)
+                    && let Some(existing) = cache_clone.get_chunk(&ck)
+                {
+                    permit.push_frame(existing.clone());
                     permit.finish(Some(Arc::new(refreshed.clone())));
                     let full_len = existing.len();
                     let is_last_partial = refreshed.total_chunks.is_none() && full_len < chunk_size;

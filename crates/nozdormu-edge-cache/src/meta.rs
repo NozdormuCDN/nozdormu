@@ -107,6 +107,9 @@ pub struct ObjectMeta {
     pub created_at_ms: u64,
     /// Monotonic logical sequence number for sub-millisecond purge ordering.
     pub created_seq: u64,
+    /// Matching same-ms purge IDs proven to precede a recovered fill (sequence zero).
+    #[serde(skip)]
+    pub prior_purges: Vec<u64>,
     /// Freshness expiration Unix timestamp in milliseconds.
     pub expires_at_ms: u64,
     /// `stale-while-revalidate` deadline Unix timestamp in milliseconds.
@@ -208,6 +211,7 @@ impl ObjectMeta {
 
         self.created_at_ms = now_ms;
         self.created_seq = seq;
+        self.prior_purges.clear();
         self.expires_at_ms = now_ms.saturating_add(ttl_ms);
         self.swr_until_ms = self.expires_at_ms.saturating_add(swr_ms);
         self.sie_until_ms = self.expires_at_ms.saturating_add(sie_ms);
@@ -674,6 +678,7 @@ pub fn build_object_meta(
         content_length,
         created_at_ms: now_ms,
         created_seq: seq,
+        prior_purges: Vec::new(),
         expires_at_ms: now_ms.saturating_add(ttl_ms),
         swr_until_ms: now_ms.saturating_add(ttl_ms).saturating_add(swr_ms),
         sie_until_ms: now_ms.saturating_add(ttl_ms).saturating_add(sie_ms),

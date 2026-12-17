@@ -7,6 +7,13 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+experimental-generation = []
+
+[[test]]
+name = "generation_loopback"
+required-features = ["experimental-generation"]
+
 [dependencies]
 bytes.workspace = true
 h3.workspace = true

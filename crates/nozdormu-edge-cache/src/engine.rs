@@ -252,7 +252,7 @@ impl CacheEngine {
             );
         }
         if let Some(l2) = &self.l2
-            && let Err(err) = l2.put_meta(&meta)
+            && let Err(err) = l2.put_meta_with_order(&meta, &self.watermarks.prior_purges(&meta))
         {
             tracing::warn!(error = %err, "failed to persist ObjectMeta to L2 NVMe");
         }

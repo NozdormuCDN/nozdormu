@@ -25,48 +25,53 @@ pub enum InvalidationState {
     Deleted,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+// Only purges at the latest millisecond can tie. IDs are identities, not clocks:
+// replay order may differ, and a later request need not have a larger ID.
+#[derive(Debug, Default)]
 struct WatermarkStamp {
     ms: u64,
     seq: u64,
+    ids: HashSet<u64>,
 }
 
 impl WatermarkStamp {
-    fn update_max(&mut self, candidate: Self) {
-        if candidate.ms > self.ms || (candidate.ms == self.ms && candidate.seq > self.seq) {
-            *self = candidate;
+    fn record(&mut self, req: &PurgeRequest, seq: u64) {
+        if req.issued_at_ms < self.ms {
+            return;
+        }
+        if req.issued_at_ms > self.ms {
+            self.ms = req.issued_at_ms;
+            self.ids.clear();
+        }
+        if self.ids.insert(req.id) {
+            self.seq = seq;
         }
     }
 
-    const fn invalidates(self, created_at_ms: u64, created_seq: u64) -> bool {
-        if self.ms == 0 && self.seq == 0 {
-            return false;
+    fn invalidates(&self, meta: &ObjectMeta) -> bool {
+        if meta.created_at_ms != self.ms {
+            return meta.created_at_ms < self.ms;
         }
-        created_at_ms < self.ms || (created_at_ms == self.ms && created_seq < self.seq)
+        if meta.created_seq != 0 {
+            return meta.created_seq < self.seq;
+        }
+        // A disk record has no comparable process sequence. Only an explicit
+        // witness for every matching request can prove a post-purge write.
+        self.ids.iter().any(|id| !meta.prior_purges.contains(id))
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Default)]
 struct WatermarkPair {
     delete: WatermarkStamp,
     expire: WatermarkStamp,
 }
 
 impl WatermarkPair {
-    fn record(&mut self, mode: PurgeMode, stamp: WatermarkStamp) {
-        match mode {
-            PurgeMode::Delete => self.delete.update_max(stamp),
-            PurgeMode::Expire => self.expire.update_max(stamp),
-        }
-    }
-
-    fn merge_into(&self, created_at_ms: u64, created_seq: u64, acc: &mut InvalidationState) {
-        if self.delete.invalidates(created_at_ms, created_seq) {
-            *acc = InvalidationState::Deleted;
-        } else if *acc == InvalidationState::Valid
-            && self.expire.invalidates(created_at_ms, created_seq)
-        {
-            *acc = InvalidationState::Expired;
+    fn record(&mut self, req: &PurgeRequest, seq: u64) {
+        match req.mode {
+            PurgeMode::Delete => self.delete.record(req, seq),
+            PurgeMode::Expire => self.expire.record(req, seq),
         }
     }
 }
@@ -83,22 +88,19 @@ struct PrefixTrie {
 }
 
 impl PrefixTrie {
-    fn insert(&mut self, prefix: &str, mode: PurgeMode, stamp: WatermarkStamp) {
+    fn insert(&mut self, prefix: &str, req: &PurgeRequest, seq: u64) {
         let mut cur = &mut self.root;
         for &b in prefix.as_bytes() {
             cur = cur.children.entry(b).or_default();
         }
         let pair = cur.stamp.get_or_insert_with(WatermarkPair::default);
-        pair.record(mode, stamp);
+        pair.record(req, seq);
     }
 
-    fn check(&self, url: &str, created_at_ms: u64, created_seq: u64, acc: &mut InvalidationState) {
+    fn visit(&self, url: &str, visit: &mut impl FnMut(&WatermarkPair)) {
         let mut cur = &self.root;
         if let Some(pair) = &cur.stamp {
-            pair.merge_into(created_at_ms, created_seq, acc);
-            if *acc == InvalidationState::Deleted {
-                return;
-            }
+            visit(pair);
         }
         for &b in url.as_bytes() {
             let Some(next) = cur.children.get(&b) else {
@@ -106,10 +108,7 @@ impl PrefixTrie {
             };
             cur = next;
             if let Some(pair) = &cur.stamp {
-                pair.merge_into(created_at_ms, created_seq, acc);
-                if *acc == InvalidationState::Deleted {
-                    return;
-                }
+                visit(pair);
             }
         }
     }
@@ -161,22 +160,18 @@ impl InvalidationWatermarks {
 
     /// Records a [`PurgeRequest`] in $O(1)$ time (bounded by target string length for prefixes).
     pub fn apply_purge(&self, req: &PurgeRequest) {
-        let stamp = WatermarkStamp {
-            ms: req.issued_at_ms,
-            seq: self.next_seq(),
-        };
-
         let mut sites = self.sites.write();
+        let seq = self.next_seq();
         let entry = sites.entry(req.site_id.as_str().to_owned()).or_default();
 
         match &req.kind {
             PurgeKind::EntireSite => {
-                entry.entire_site.record(req.mode, stamp);
+                entry.entire_site.record(req, seq);
             }
             PurgeKind::ExactUrl(raw) => {
                 let normalized = normalize_purge_path(raw);
                 if let Some(pair) = entry.exact_urls.get_mut(&normalized) {
-                    pair.record(req.mode, stamp);
+                    pair.record(req, seq);
                 } else {
                     if entry.exact_urls.len() >= MAX_EXACT_WATERMARKS_PER_SITE
                         && let Some(oldest) = entry.exact_order.pop_front()
@@ -184,14 +179,14 @@ impl InvalidationWatermarks {
                         entry.exact_urls.remove(&oldest);
                     }
                     let mut pair = WatermarkPair::default();
-                    pair.record(req.mode, stamp);
+                    pair.record(req, seq);
                     entry.exact_order.push_back(normalized.clone());
                     entry.exact_urls.insert(normalized, pair);
                 }
             }
             PurgeKind::Prefix(raw) => {
                 let normalized = normalize_purge_path(raw);
-                entry.prefixes.insert(&normalized, req.mode, stamp);
+                entry.prefixes.insert(&normalized, req, seq);
             }
             PurgeKind::CacheTag(tag) => {
                 let normalized = tag.trim().to_owned();
@@ -199,7 +194,7 @@ impl InvalidationWatermarks {
                     return;
                 }
                 if let Some(pair) = entry.tags.get_mut(&normalized) {
-                    pair.record(req.mode, stamp);
+                    pair.record(req, seq);
                 } else {
                     if entry.tags.len() >= MAX_TAG_WATERMARKS_PER_SITE
                         && let Some(oldest) = entry.tag_order.pop_front()
@@ -207,7 +202,7 @@ impl InvalidationWatermarks {
                         entry.tags.remove(&oldest);
                     }
                     let mut pair = WatermarkPair::default();
-                    pair.record(req.mode, stamp);
+                    pair.record(req, seq);
                     entry.tag_order.push_back(normalized.clone());
                     entry.tags.insert(normalized, pair);
                 }
@@ -215,47 +210,53 @@ impl InvalidationWatermarks {
         }
     }
 
+    fn visit_matching(&self, meta: &ObjectMeta, mut visit: impl FnMut(&WatermarkPair)) {
+        let sites = self.sites.read();
+        let Some(site) = sites.get(&meta.site_id) else {
+            return;
+        };
+        visit(&site.entire_site);
+        if let Some(pair) = site.exact_urls.get(&meta.url_key) {
+            visit(pair);
+        }
+        site.prefixes.visit(&meta.url_key, &mut visit);
+        for tag in &meta.cache_tags {
+            if let Some(pair) = site.tags.get(tag) {
+                visit(pair);
+            }
+        }
+    }
+
+    /// Capture only matching, already applied ties. Updating a recovered chunk
+    /// bitmap is not a new fill and must never confer a new witness.
+    pub(crate) fn prior_purges(&self, meta: &ObjectMeta) -> Vec<u64> {
+        if meta.created_seq == 0 {
+            return meta.prior_purges.clone();
+        }
+        let mut ids = Vec::new();
+        self.visit_matching(meta, |pair| {
+            for stamp in [&pair.delete, &pair.expire] {
+                if stamp.ms == meta.created_at_ms && stamp.seq < meta.created_seq {
+                    ids.extend(&stamp.ids);
+                }
+            }
+        });
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
     /// Evaluates whether `meta` is still valid, soft-expired (`304` revalidatable), or hard-deleted.
     #[must_use]
     pub fn check_meta(&self, meta: &ObjectMeta) -> InvalidationState {
-        let sites = self.sites.read();
-        let Some(site) = sites.get(&meta.site_id) else {
-            return InvalidationState::Valid;
-        };
-
         let mut state = InvalidationState::Valid;
-        site.entire_site
-            .merge_into(meta.created_at_ms, meta.created_seq, &mut state);
-        if state == InvalidationState::Deleted {
-            return state;
-        }
-
-        if let Some(pair) = site.exact_urls.get(&meta.url_key) {
-            pair.merge_into(meta.created_at_ms, meta.created_seq, &mut state);
-            if state == InvalidationState::Deleted {
-                return state;
+        self.visit_matching(meta, |pair| {
+            if pair.delete.invalidates(meta) {
+                state = InvalidationState::Deleted;
+            } else if state == InvalidationState::Valid && pair.expire.invalidates(meta) {
+                state = InvalidationState::Expired;
             }
-        }
-
-        site.prefixes.check(
-            &meta.url_key,
-            meta.created_at_ms,
-            meta.created_seq,
-            &mut state,
-        );
-        if state == InvalidationState::Deleted {
-            return state;
-        }
-
-        for tag in &meta.cache_tags {
-            if let Some(pair) = site.tags.get(tag) {
-                pair.merge_into(meta.created_at_ms, meta.created_seq, &mut state);
-                if state == InvalidationState::Deleted {
-                    return state;
-                }
-            }
-        }
-
+        });
         state
     }
 }
@@ -436,6 +437,7 @@ mod tests {
             content_length: Some(4),
             created_at_ms,
             created_seq,
+            prior_purges: Vec::new(),
             expires_at_ms: created_at_ms + 60_000,
             swr_until_ms: created_at_ms + 60_000,
             sie_until_ms: created_at_ms + 60_000,

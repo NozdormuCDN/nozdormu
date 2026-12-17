@@ -1,6 +1,8 @@
 # cargo-deny configuration; run `cargo deny check` or `cargo xtask deny`.
 # Security baseline: aws-lc-rs is the only cryptography backend; OpenSSL, ring, rsa, protoc/prost
-# build crates, and any C/C++ `-sys` crates beyond aws-lc-sys / linux-raw-sys are forbidden.
+# build crates, and any C/C++ `-sys` crates beyond aws-lc-sys / linux-raw-sys are forbidden
+# except crates.io mimalloc 0.1.52 -> libmimalloc-sys 0.1.49 (MIT; bundled v3).
+# xtask checks both sources, versions and the sole sys parent; re-review before updates.
 
 [graph]
 all-features = true
@@ -41,14 +43,14 @@ deny = [
     { crate = "rustls-pemfile", reason = "RUSTSEC-2025-0134: unmaintained; use PemObject from rustls-pki-types instead" },
     { crate = "prost-build", reason = "protoc build dependencies are forbidden; use postcard + serde" },
     { crate = "tonic-build", reason = "protoc build dependencies are forbidden; use postcard + serde" },
-    { crate = "libz-sys", reason = "C/C++ -sys crates beyond aws-lc-sys and linux-raw-sys are forbidden; use pure-Rust flate2 rust_backend" },
-    { crate = "libz-ng-sys", reason = "C/C++ -sys crates beyond aws-lc-sys and linux-raw-sys are forbidden; use pure-Rust flate2 rust_backend" },
-    { crate = "pq-sys", reason = "C/C++ -sys crates beyond aws-lc-sys and linux-raw-sys are forbidden; use pure-Rust tokio-postgres" },
-    { crate = "sqlite3-sys", reason = "C/C++ -sys crates beyond aws-lc-sys and linux-raw-sys are forbidden; use pure-Rust redb" },
-    { crate = "libsqlite3-sys", reason = "C/C++ -sys crates beyond aws-lc-sys and linux-raw-sys are forbidden; use pure-Rust redb" },
-    { crate = "zstd-sys", reason = "C/C++ -sys crates beyond aws-lc-sys and linux-raw-sys are forbidden" },
-    { crate = "bzip2-sys", reason = "C/C++ -sys crates beyond aws-lc-sys and linux-raw-sys are forbidden" },
-    { crate = "curl-sys", reason = "C/C++ -sys crates beyond aws-lc-sys and linux-raw-sys are forbidden" },
+    { crate = "libz-sys", reason = "C/C++ -sys crate outside the xtask allowlist; use pure-Rust flate2 rust_backend" },
+    { crate = "libz-ng-sys", reason = "C/C++ -sys crate outside the xtask allowlist; use pure-Rust flate2 rust_backend" },
+    { crate = "pq-sys", reason = "C/C++ -sys crate outside the xtask allowlist; use pure-Rust tokio-postgres" },
+    { crate = "sqlite3-sys", reason = "C/C++ -sys crate outside the xtask allowlist; use pure-Rust redb" },
+    { crate = "libsqlite3-sys", reason = "C/C++ -sys crate outside the xtask allowlist; use pure-Rust redb" },
+    { crate = "zstd-sys", reason = "C/C++ -sys crate outside the xtask allowlist" },
+    { crate = "bzip2-sys", reason = "C/C++ -sys crate outside the xtask allowlist" },
+    { crate = "curl-sys", reason = "C/C++ -sys crate outside the xtask allowlist" },
 ]
 
 [sources]

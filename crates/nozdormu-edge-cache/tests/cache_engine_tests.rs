@@ -229,3 +229,200 @@ async fn concurrent_singleflight_dangling_and_prefetch_engine() {
     let _ = tx.send(true);
     worker.await.unwrap();
 }
+
+#[test]
+fn swr_and_sie_windows_are_half_open_and_do_not_stack() {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("max-age=1, stale-while-revalidate=2, stale-if-error=4"),
+    );
+    let meta = build_object_meta(
+        CacheKey::new(
+            PrimaryKey::compute("s", "GET", "http", "cache.example.com", "/ttl"),
+            VarianceKey::NONE,
+        ),
+        "s",
+        "/ttl",
+        StatusCode::OK,
+        &headers,
+        &CachePolicyConfig::default(),
+        None,
+        Vec::new(),
+        Some(1),
+        4096,
+        1000,
+        1,
+    );
+    for (now, expected) in [
+        (1999, TtlState::Fresh),
+        (2000, TtlState::StaleWhileRevalidate),
+        (3999, TtlState::StaleWhileRevalidate),
+        (4000, TtlState::StaleIfErrorOnly),
+        (5999, TtlState::StaleIfErrorOnly),
+        (6000, TtlState::Expired),
+    ] {
+        assert_eq!(meta.ttl_state(now), expected, "t={now}");
+    }
+}
+
+#[test]
+fn checkpoint_reopens_all_64_mib_after_l1_eviction() {
+    const MIB: usize = 1 << 20;
+    let dir = TempDir::new().unwrap();
+    let config = CacheConfig {
+        cache_dir: Some(dir.path().to_owned()),
+        shards: 1,
+        l1_max_bytes: 2 * MIB,
+        l2_admission: L2AdmissionPolicy::Always,
+        ..Default::default()
+    };
+    let key = CacheKey::new(
+        PrimaryKey::compute("s", "GET", "http", "cache.example.com", "/large"),
+        VarianceKey::NONE,
+    );
+    let engine = CacheEngine::open(config.clone()).unwrap();
+    let mut meta = build_object_meta(
+        key,
+        "s",
+        "/large",
+        StatusCode::OK,
+        &HeaderMap::new(),
+        &CachePolicyConfig::default(),
+        None,
+        Vec::new(),
+        Some(64 * 1024 * 1024),
+        1_048_576,
+        unix_now_ms(),
+        engine.next_seq(),
+    );
+    for i in 0..64 {
+        engine.put_chunk(
+            ChunkKey::new(key, i),
+            Bytes::from(vec![u8::try_from(i).unwrap(); MIB]),
+        );
+        meta.mark_chunk(i);
+    }
+    assert!(engine.l1_stats().entries <= 2);
+    engine.put_meta(meta);
+    engine.flush_and_checkpoint().unwrap();
+    drop(engine);
+    let reopened = CacheEngine::open(config).unwrap();
+    let report = reopened.l2_recovery_report().unwrap();
+    assert_eq!((report.healthy_shards, report.degraded_shards), (1, 0));
+    assert_eq!(reopened.l1_stats().entries, 0);
+    let restored = reopened.lookup_meta(&key).unwrap();
+    assert_eq!(restored.total_chunks, Some(64));
+    assert!(restored.has_all_chunks());
+    let mut logical_bytes = 0;
+    for i in 0..64 {
+        let data = reopened.get_chunk(&ChunkKey::new(key, i)).unwrap();
+        assert_eq!(data.len(), MIB);
+        assert!(data.iter().all(|&byte| u32::from(byte) == i));
+        logical_bytes += data.len();
+    }
+    assert_eq!(logical_bytes, 64 * MIB);
+    assert!(reopened.l1_stats().bytes_used <= 2 * MIB);
+}
+#[test]
+fn same_ms_purge_order_survives_checkpoint_replay_and_revival() {
+    let dir = TempDir::new().unwrap();
+    let cfg = CacheConfig {
+        cache_dir: Some(dir.path().to_owned()),
+        shards: 2,
+        ..Default::default()
+    };
+    let ms = unix_now_ms();
+    let key = CacheKey::new(
+        PrimaryKey::compute("s", "GET", "https", "example.com", "/file"),
+        VarianceKey::NONE,
+    );
+    let delete = PurgeRequest {
+        id: 42,
+        site_id: SiteId::new("s"),
+        kind: PurgeKind::Prefix("/fi".into()),
+        mode: PurgeMode::Delete,
+        issued_at_ms: ms,
+    };
+    let expire = PurgeRequest {
+        id: 3,
+        mode: PurgeMode::Expire,
+        kind: PurgeKind::ExactUrl("/file".into()),
+        ..delete.clone()
+    };
+    let second_delete = PurgeRequest {
+        id: 1,
+        ..delete.clone()
+    };
+    let store = |cache: &CacheEngine| {
+        cache.put_meta(build_object_meta(
+            key,
+            "s",
+            "/file",
+            StatusCode::OK,
+            &HeaderMap::new(),
+            &CachePolicyConfig::default(),
+            None,
+            vec![],
+            Some(1),
+            4096,
+            ms,
+            cache.next_seq(),
+        ));
+    };
+    let check = |cache: &CacheEngine, state| {
+        let meta = cache.lookup_meta(&key).unwrap();
+        assert_eq!(cache.check_watermarks(&meta), state);
+    };
+    {
+        let cache = CacheEngine::open(cfg.clone()).unwrap();
+        let _ = cache.next_seq();
+        store(&cache);
+        cache.apply_purge(&delete);
+        check(&cache, InvalidationState::Deleted);
+        cache.flush_and_checkpoint().unwrap();
+    }
+    {
+        let cache = CacheEngine::open(cfg.clone()).unwrap();
+        cache.apply_purge(&delete);
+        check(&cache, InvalidationState::Deleted);
+        store(&cache);
+        cache.apply_purge(&delete);
+        check(&cache, InvalidationState::Valid);
+        cache.apply_purge(&expire);
+        check(&cache, InvalidationState::Expired);
+        cache.flush_and_checkpoint().unwrap();
+    }
+    {
+        let cache = CacheEngine::open(cfg.clone()).unwrap();
+        cache.apply_purge(&delete);
+        cache.apply_purge(&expire);
+        check(&cache, InvalidationState::Expired);
+        let mut meta = cache.lookup_meta(&key).unwrap();
+        meta.revive_from_304(
+            &HeaderMap::new(),
+            &CachePolicyConfig::default(),
+            None,
+            ms,
+            cache.next_seq(),
+        );
+        cache.put_meta(meta);
+        cache.flush_and_checkpoint().unwrap();
+    }
+    for _ in 0..2 {
+        let cache = CacheEngine::open(cfg.clone()).unwrap();
+        for _ in 0..2 {
+            cache.apply_purge(&expire);
+            cache.apply_purge(&delete);
+            check(&cache, InvalidationState::Valid);
+        }
+        cache.apply_purge(&second_delete);
+        check(&cache, InvalidationState::Deleted);
+        cache.flush_and_checkpoint().unwrap();
+    }
+    let cache = CacheEngine::open(cfg).unwrap();
+    cache.apply_purge(&second_delete);
+    cache.apply_purge(&delete);
+    cache.apply_purge(&expire);
+    check(&cache, InvalidationState::Deleted);
+}

@@ -1744,6 +1744,22 @@ async fn send_https_h2_with_provider(
     Vec<CertificateDer<'static>>,
     Option<rustls::NamedGroup>,
 ) {
+    let (mut sender, certs, group) =
+        open_https_h2(addr, sni, provider, classical_only_schemes).await;
+    let (status, _) = get_h2(&mut sender, sni, path).await;
+    (status, certs, group)
+}
+
+async fn open_https_h2(
+    addr: SocketAddr,
+    sni: &str,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    classical_only_schemes: bool,
+) -> (
+    http2::SendRequest<Empty<Bytes>>,
+    Vec<CertificateDer<'static>>,
+    Option<rustls::NamedGroup>,
+) {
     let verifier = if classical_only_schemes {
         Arc::new(AcceptAnyCert::classical_only())
     } else {
@@ -1775,12 +1791,20 @@ async fn send_https_h2_with_provider(
         .map(|c| c.clone().into_owned())
         .collect();
 
-    let (mut sender, conn) = http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+    let (sender, conn) = http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
         .await
         .unwrap();
     tokio::spawn(async move {
         let _ = conn.await;
     });
+    (sender, peer_certs, kx_group)
+}
+
+async fn get_h2(
+    sender: &mut http2::SendRequest<Empty<Bytes>>,
+    sni: &str,
+    path: &str,
+) -> (StatusCode, Bytes) {
     let req = Request::builder()
         .method(Method::GET)
         .uri(path)
@@ -1789,8 +1813,8 @@ async fn send_https_h2_with_provider(
         .unwrap();
     let resp = sender.send_request(req).await.unwrap();
     let status = resp.status();
-    let _ = resp.into_body().collect().await.unwrap();
-    (status, peer_certs, kx_group)
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, body)
 }
 
 #[tokio::test]
@@ -2022,20 +2046,76 @@ async fn pqc_cluster_mtls_nozkemk1_acme_mldsa_and_dual_cert_h2_negotiation() {
     //    - Classical client falls back to ECDSA + X25519
     let mut cls_provider = (*pqc_priority_provider()).clone();
     cls_provider.kx_groups = CLASSICAL_KX_GROUPS.to_vec();
-    let (cls_status, cls_certs, cls_kx) = send_https_h2_with_provider(
-        edge_https_addr,
-        "dual.example.com",
-        "/classical-dual",
-        Arc::new(cls_provider),
-        true,
-    )
-    .await;
+    let host = "dual.example.com";
+    let classical = Arc::new(cls_provider);
+    let (mut old, cls_certs, cls_kx) =
+        open_https_h2(edge_https_addr, host, classical.clone(), true).await;
+    let (cls_status, _) = get_h2(&mut old, host, "/classical-dual").await;
     assert_eq!(cls_status, StatusCode::OK);
     assert_eq!(cls_certs.first(), Some(&ecdsa_leaf_der));
     assert!(
         cls_kx.is_some_and(|g| !g.post_quantum_secure()),
         "expected classical non-PQC KX group fallback, got {cls_kx:?}"
     );
+
+    // Commit five site revisions; observe each through real requests, not just Agent state.
+    let mut site = ctrl
+        .store
+        .get_site(&SiteId::new("site-dual"))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut previous = "not-configured.example.test".to_owned();
+    let mut revision = uploaded_ecdsa.revision;
+    for version in 1..=5 {
+        let alias = format!("v{version}.example.test");
+        site.hosts = vec![host.to_owned(), alias.clone()];
+        let next = ctrl.store.upsert_site(site.clone()).await.unwrap();
+        assert!(next > revision);
+        wait_until(Duration::from_secs(5), async || agent.applied_rev() == next).await;
+        let path = format!("/revision-{version}");
+        let (status, _, body) = send_h1(edge_http_addr, &alias, &path).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.starts_with(format!("origin:{path}:").as_bytes()));
+        assert_eq!(
+            send_h1(edge_http_addr, &previous, &path).await.0,
+            StatusCode::NOT_FOUND
+        );
+        previous = alias;
+        revision = next;
+    }
+
+    // Replace the same ECDSA slot. Keep the original H2 sender; it cannot reconnect.
+    let replacement_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let replacement = CertificateParams::new(vec![host.to_owned()])
+        .unwrap()
+        .self_signed(&replacement_key)
+        .unwrap();
+    assert_ne!(replacement.der(), &ecdsa_leaf_der);
+    let rotated = acme
+        .upload_custom_certificate(
+            TenantId::new("t-pqc"),
+            Some(uploaded_ecdsa.certificate.id),
+            vec![host.to_owned()],
+            replacement.pem(),
+            SecretText::new(replacement_key.serialize_pem()),
+        )
+        .await
+        .unwrap();
+    assert!(rotated.revision > revision);
+    wait_until(Duration::from_secs(5), async || {
+        agent.applied_rev() == rotated.revision
+    })
+    .await;
+    let (mut fresh, new_certs, _) = open_https_h2(edge_https_addr, host, classical, true).await;
+    assert_eq!(new_certs.first(), Some(replacement.der()));
+    let (status, body) = get_h2(&mut old, host, "/after-rotation").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.starts_with(b"origin:/after-rotation:"));
+    let (status, new_body) = get_h2(&mut fresh, host, "/after-rotation").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(new_body, body);
+    drop((fresh, old));
 
     mock_acme.shutdown().await;
     edge.shutdown().await;

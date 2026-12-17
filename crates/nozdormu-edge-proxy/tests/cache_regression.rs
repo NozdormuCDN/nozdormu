@@ -52,26 +52,41 @@ fn make_pipeline(
     hosts: Vec<String>,
     cache_cfg: CacheConfig,
 ) -> Arc<ProxyPipeline> {
+    make_pipeline_with_shield(origin_addr, hosts, cache_cfg, None)
+}
+
+fn make_pipeline_with_shield(
+    origin_addr: SocketAddr,
+    hosts: Vec<String>,
+    cache_cfg: CacheConfig,
+    shield: Option<SocketAddr>,
+) -> Arc<ProxyPipeline> {
     let pool_id = UpstreamPoolId::new("origin");
-    let upstreams = Arc::new(
-        UpstreamPoolManager::from_configs(&[EdgeUpstreamPoolConfig {
-            id: pool_id.clone(),
-            endpoints: vec![UpstreamEndpoint {
-                addr: origin_addr.to_string(),
-                weight: 1,
-                tls: false,
-            }],
-            lb_policy: LbPolicy::P2cEwma,
-            health_check: HealthCheckConfig {
-                enabled: false,
-                ..Default::default()
-            },
-            origin_sni: None,
-            origin_mtls: None,
-            pqc_strict: false,
-        }])
-        .unwrap(),
-    );
+    let mut pools = vec![EdgeUpstreamPoolConfig {
+        id: pool_id.clone(),
+        endpoints: vec![UpstreamEndpoint {
+            addr: origin_addr.to_string(),
+            weight: 1,
+            tls: false,
+        }],
+        lb_policy: LbPolicy::P2cEwma,
+        health_check: HealthCheckConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        origin_sni: None,
+        origin_mtls: None,
+        pqc_strict: false,
+    }];
+    let origin_shield = shield.map(|addr| {
+        let mut config = pools[0].clone();
+        let id = UpstreamPoolId::new("shield");
+        config.id = id.clone();
+        config.endpoints[0].addr = addr.to_string();
+        pools.push(config);
+        id
+    });
+    let upstreams = Arc::new(UpstreamPoolManager::from_configs(&pools).unwrap());
     let cache = Arc::new(CacheEngine::open(cache_cfg).unwrap());
     let pipeline =
         Arc::new(ProxyPipeline::new(upstreams, Http01Responder::new()).with_cache(cache));
@@ -80,7 +95,7 @@ fn make_pipeline(
         tenant_id: TenantId::new("t-1"),
         hosts,
         upstream_pool: pool_id,
-        origin_shield: None,
+        origin_shield,
         cache_policy: CachePolicyConfig::default(),
         rules: Vec::new(),
         acl: IpAclConfig::default(),
@@ -494,3 +509,431 @@ async fn cold_out_of_bounds_range_when_origin_ignores_range_returns_416_and_cach
 const _: fn() = || {
     let _ = std::mem::size_of::<UpstreamError>();
 };
+
+mod evolution {
+    use super::*;
+    use http::header::{CONTENT_LENGTH, ETAG};
+    use nozdormu_edge_cache::{CacheKey, PrimaryKey, VarianceKey, unix_now_ms};
+    use nozdormu_edge_proxy::SHIELD_HOP_HEADER;
+    use nozdormu_edge_upstream::{BoxBody, full_body};
+    use nozdormu_proto::{PurgeKind, PurgeMode, PurgeRequest};
+    use tokio::sync::Notify;
+
+    const MIB: usize = 1 << 20;
+    const HOSTNAME: &str = "media.example.com";
+    const PATH: &str = "/e09.bin";
+
+    async fn listen<F, Fut>(handler: F) -> SocketAddr
+    where
+        F: Fn(Request<Incoming>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Response<BoxBody>> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |req| {
+                        let response = handler(req);
+                        async move { Ok::<_, Infallible>(response.await) }
+                    });
+                    let _ = auto::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        addr
+    }
+
+    fn pipeline(addr: SocketAddr) -> Arc<ProxyPipeline> {
+        make_pipeline(addr, vec![HOSTNAME.to_owned()], CacheConfig::default())
+    }
+
+    fn request(range: Option<&str>) -> Request<BoxBody> {
+        let mut builder = Request::builder().uri(PATH).header(HOST, HOSTNAME);
+        if let Some(range) = range {
+            builder = builder.header(RANGE, range);
+        }
+        builder.body(empty_body()).unwrap()
+    }
+
+    async fn get(p: &ProxyPipeline, range: Option<&str>) -> Response<BoxBody> {
+        p.handle(request(range), &conn_ctx(([127, 0, 0, 1], 40001).into()))
+            .await
+    }
+
+    fn key() -> CacheKey {
+        CacheKey::new(
+            PrimaryKey::compute("site-1", "GET", "http", HOSTNAME, PATH),
+            VarianceKey::NONE,
+        )
+    }
+
+    fn digest(data: &[u8]) -> [u8; 32] {
+        // Use the SHA-256 provider already linked by the test crate.
+        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
+            .tls13()
+            .unwrap()
+            .common
+            .hash_provider
+            .hash(data)
+            .as_ref()
+            .try_into()
+            .unwrap()
+    }
+
+    async fn check(
+        resp: Response<BoxBody>,
+        expected: &[u8],
+        content_range: Option<&str>,
+        cache: &str,
+    ) {
+        assert_eq!(
+            resp.status(),
+            if content_range.is_some() {
+                StatusCode::PARTIAL_CONTENT
+            } else {
+                StatusCode::OK
+            }
+        );
+        assert_eq!(resp.headers()[X_CACHE_HEADER], cache);
+        assert_eq!(resp.headers()[CONTENT_LENGTH], expected.len().to_string());
+        assert_eq!(
+            resp.headers()
+                .get(CONTENT_RANGE)
+                .map(|v| v.to_str().unwrap()),
+            content_range
+        );
+        let data = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(data.len(), expected.len());
+        assert_eq!(digest(&data), digest(expected));
+        for (a, b) in data.chunks(MIB).zip(expected.chunks(MIB)) {
+            assert_eq!(digest(a), digest(b));
+        }
+        assert_eq!(data.iter().zip(expected).position(|(a, b)| a != b), None);
+    }
+
+    fn partial(
+        start: usize,
+        end: usize,
+        total: usize,
+        version: u8,
+        len: usize,
+    ) -> Response<BoxBody> {
+        Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(ETAG, format!("\"v{version}\""))
+            .header(CACHE_CONTROL, "max-age=120")
+            .header(CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
+            .body(full_body(vec![version; len]))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn full_64_mib_and_hot_ranges_have_exact_digests_and_no_refetch() {
+        let mut fixture = vec![0_u8; 64 * MIB];
+        for (i, chunk) in fixture.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            chunk.copy_from_slice(&u64::try_from(i).unwrap().to_le_bytes());
+        }
+        let fixture = Bytes::from(fixture);
+        let data = fixture.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let addr = listen(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            let data = data.clone();
+            async move {
+                Response::builder()
+                    .header(CACHE_CONTROL, "max-age=120")
+                    .body(full_body(data))
+                    .unwrap()
+            }
+        })
+        .await;
+        let p = pipeline(addr);
+        for status in ["MISS", "HIT"] {
+            check(get(&p, None).await, &fixture, None, status).await;
+        }
+        for (start, end) in [
+            (MIB - 1, 2 * MIB + 1),
+            (63 * MIB - 1, 64 * MIB - 1),
+            (64 * MIB - 1, 64 * MIB - 1),
+        ] {
+            check(
+                get(&p, Some(&format!("bytes={start}-{end}"))).await,
+                &fixture[start..=end],
+                Some(&format!("bytes {start}-{end}/{}", fixture.len())),
+                "HIT",
+            )
+            .await;
+        }
+        let oob = get(&p, Some("bytes=67108864-")).await;
+        assert_eq!(oob.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(oob.headers()[CONTENT_RANGE], "bytes */67108864");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let stats = p.cache().unwrap().l1_stats();
+        assert_eq!((stats.entries, stats.bytes_used), (64, 64 * MIB));
+    }
+
+    #[tokio::test]
+    async fn ignored_range_and_three_aligned_chunks_reconstruct_the_same_slice() {
+        let len = 2 * MIB + 1;
+        let mut content = vec![1; len];
+        content[MIB..2 * MIB].fill(2);
+        content[2 * MIB] = 3;
+        let data = Bytes::from(content);
+        for ignore in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let source = data.clone();
+            let addr = listen(move |req| {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                let source = source.clone();
+                async move {
+                    let start = n * MIB;
+                    let end = (start + MIB - 1).min(len - 1);
+                    assert_eq!(req.headers()[RANGE], format!("bytes={start}-{end}"));
+                    if n > 0 {
+                        assert_eq!(req.headers()[http::header::IF_RANGE], "\"v1\"");
+                    }
+                    let mut builder = Response::builder()
+                        .header(CACHE_CONTROL, "max-age=120")
+                        .header(ETAG, "\"v1\"");
+                    if ignore {
+                        return builder.body(full_body(source)).unwrap();
+                    }
+                    builder = builder
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(CONTENT_RANGE, format!("bytes {start}-{end}/{len}"));
+                    builder.body(full_body(source.slice(start..=end))).unwrap()
+                }
+            })
+            .await;
+            let p = pipeline(addr);
+            for label in ["MISS", "HIT"] {
+                check(
+                    get(&p, Some("bytes=1048575-")).await,
+                    &data[MIB - 1..],
+                    Some("bytes 1048575-2097152/2097153"),
+                    label,
+                )
+                .await;
+            }
+            check(get(&p, None).await, &data, None, "HIT").await;
+            assert_eq!(calls.load(Ordering::SeqCst), if ignore { 1 } else { 3 });
+            assert!(
+                p.cache()
+                    .unwrap()
+                    .lookup_meta(&key())
+                    .unwrap()
+                    .has_all_chunks()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_cross_chunk_rejects_changed_etag_bad_extent_and_short_read() {
+        for fault in [
+            "etag",
+            "extent",
+            "short",
+            "first",
+            "416",
+            "503",
+            "ignored-change",
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let addr = listen(move |req| {
+                let call = count.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if call == 0 {
+                        assert_eq!(req.headers()[RANGE], "bytes=0-1048575");
+                        return partial(usize::from(fault == "first"), MIB - 1, 2 * MIB, 1, MIB);
+                    }
+                    assert_eq!(req.headers()[RANGE], "bytes=1048576-2097151");
+                    match fault {
+                        "etag" => partial(MIB, 2 * MIB - 1, 2 * MIB, 2, MIB),
+                        "extent" => partial(0, MIB - 1, 2 * MIB, 1, MIB),
+                        "short" => partial(MIB, 2 * MIB - 1, 2 * MIB, 1, MIB - 1),
+                        "ignored-change" => Response::builder()
+                            .header(ETAG, "\"v2\"")
+                            .body(full_body(vec![2; 2 * MIB]))
+                            .unwrap(),
+                        "416" => Response::builder().status(416).body(empty_body()).unwrap(),
+                        _ => Response::builder().status(503).body(empty_body()).unwrap(),
+                    }
+                }
+            })
+            .await;
+            let p = pipeline(addr);
+            let resp = get(&p, Some("bytes=1048575-1048576")).await;
+            assert_eq!(resp.status(), StatusCode::BAD_GATEWAY, "{fault}");
+            let cached = p.cache().unwrap().lookup_meta(&key());
+            if fault == "first" {
+                assert!(cached.is_none());
+            } else {
+                let meta = cached.unwrap();
+                assert_eq!(meta.total_chunks, Some(2));
+                assert!(!meta.has_chunk(1));
+            }
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                if fault == "first" { 1 } else { 2 }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn purge_during_refill_cannot_publish_old_chunk_over_new_version() {
+        let waiting = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let ready = waiting.clone();
+        let resume = release.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let addr = listen(move |_| {
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            let ready = ready.clone();
+            let resume = resume.clone();
+            async move {
+                match n {
+                    0 => partial(0, MIB - 1, 2 * MIB, 1, MIB),
+                    1 => {
+                        ready.notify_one();
+                        resume.notified().await;
+                        partial(MIB, 2 * MIB - 1, 2 * MIB, 1, MIB)
+                    }
+                    2 => partial(0, MIB - 1, 2 * MIB, 2, MIB),
+                    _ => partial(MIB, 2 * MIB - 1, 2 * MIB, 2, MIB),
+                }
+            }
+        })
+        .await;
+        let p = pipeline(addr);
+        let old = p.clone();
+        let inflight = tokio::spawn(async move { get(&old, Some("bytes=1048575-1048576")).await });
+        tokio::time::timeout(Duration::from_secs(5), waiting.notified())
+            .await
+            .unwrap();
+        p.cache().unwrap().apply_purge(&PurgeRequest {
+            id: 1,
+            site_id: SiteId::new("site-1"),
+            kind: PurgeKind::ExactUrl(PATH.to_owned()),
+            mode: PurgeMode::Delete,
+            issued_at_ms: unix_now_ms(),
+        });
+        check(
+            get(&p, Some("bytes=0-1")).await,
+            &[2, 2],
+            Some("bytes 0-1/2097152"),
+            "MISS",
+        )
+        .await;
+        release.notify_one();
+        assert_eq!(inflight.await.unwrap().status(), StatusCode::BAD_GATEWAY);
+        for label in ["MISS", "HIT"] {
+            check(
+                get(&p, Some("bytes=1048575-1048576")).await,
+                &[2, 2],
+                Some("bytes 1048575-1048576/2097152"),
+                label,
+            )
+            .await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+    #[tokio::test]
+    async fn shield_coalesces_64_overlapping_cold_requests_and_serves_a_hot_hit() {
+        const N: usize = 64;
+        let gate = Arc::new(Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let bytes = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let sent = bytes.clone();
+        let ready = gate.clone();
+        let payload = Bytes::from(vec![0x5a; 16 * 1024]);
+        let data = payload.clone();
+        let origin = listen(move |req| {
+            assert_eq!(req.uri().path(), PATH);
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            let ready = ready.clone();
+            let data = data.clone();
+            let sent = sent.clone();
+            async move {
+                if n == 0 {
+                    ready.notified().await;
+                }
+                sent.fetch_add(data.len(), Ordering::SeqCst);
+                Response::builder()
+                    .header(CACHE_CONTROL, "max-age=120")
+                    .body(full_body(data))
+                    .unwrap()
+            }
+        })
+        .await;
+        let shield = pipeline(origin);
+        let arrivals = Arc::new(AtomicUsize::new(0));
+        let at_shield = arrivals.clone();
+        let shield_addr = listen(move |req| {
+            assert_eq!(req.headers()[SHIELD_HOP_HEADER], "1");
+            assert_eq!(req.uri().path(), PATH);
+            if at_shield.fetch_add(1, Ordering::SeqCst) + 1 == N {
+                gate.notify_one();
+            }
+            let shield = shield.clone();
+            async move {
+                shield
+                    .handle(
+                        req.map(|_| empty_body()),
+                        &conn_ctx(([127, 0, 0, 1], 40002).into()),
+                    )
+                    .await
+            }
+        })
+        .await;
+        // Keep all 64 arrivals visible at the Shield; only the Shield caches this key.
+        let edge = make_pipeline_with_shield(
+            origin,
+            vec![HOSTNAME.to_owned()],
+            CacheConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            Some(shield_addr),
+        );
+        let window = async {
+            let mut tasks = tokio::task::JoinSet::new();
+            for _ in 0..N {
+                let edge = edge.clone();
+                tasks.spawn(async move {
+                    let resp = get(&edge, None).await;
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    assert_eq!(resp.headers()[CONTENT_LENGTH], "16384");
+                    let miss = resp.headers()[X_CACHE_HEADER] == "MISS";
+                    (miss, resp.into_body().collect().await.unwrap().to_bytes())
+                });
+            }
+            let mut replies = 0;
+            let mut misses = 0;
+            while let Some(task) = tasks.join_next().await {
+                let (miss, body) = task.unwrap();
+                assert_eq!(body, payload);
+                replies += 1;
+                misses += usize::from(miss);
+            }
+            assert_eq!((replies, misses), (N, 1));
+        };
+        tokio::time::timeout(Duration::from_secs(15), window)
+            .await
+            .unwrap();
+        assert_eq!(arrivals.load(Ordering::SeqCst), N);
+        check(get(&edge, None).await, &payload, None, "HIT").await;
+        assert_eq!(arrivals.load(Ordering::SeqCst), N + 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(bytes.load(Ordering::SeqCst), payload.len());
+    }
+}

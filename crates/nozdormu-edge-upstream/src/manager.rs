@@ -25,6 +25,19 @@ impl UpstreamPoolManager {
         Self::default()
     }
 
+    /// Stages registry edits without resetting the health of unchanged pools.
+    #[must_use]
+    pub fn staged_copy(&self) -> Self {
+        Self {
+            pools: ArcSwap::from(self.pools.load_full()),
+        }
+    }
+
+    /// Publishes a prepared registry. The caller serializes configuration writers.
+    pub fn publish(&self, staged: Self) {
+        self.pools.store(staged.pools.into_inner());
+    }
+
     /// Constructs a manager populated from initial pool configurations.
     ///
     /// # Errors

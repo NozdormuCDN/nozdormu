@@ -62,7 +62,7 @@ pub fn bind_h3_endpoint_with_pqc(
 }
 
 /// Serves HTTP/3 traffic on `endpoint` into `pipeline` until `shutdown` becomes `true`, then
-/// initiates graceful GOAWAY + request drain and `endpoint.wait_idle()` within `drain.drain_timeout`.
+/// sends GOAWAY, waits for requests, closes the endpoint and waits for post-close idle.
 pub async fn serve_h3_endpoint(
     endpoint: quinn::Endpoint,
     pipeline: Arc<ProxyPipeline>,
@@ -111,24 +111,79 @@ pub async fn serve_h3_endpoint(
     // Refuse any new QUIC handshakes while draining in-flight HTTP/3 requests.
     endpoint.set_server_config(None);
 
-    let drain_start = Instant::now();
-    wait_for_active_requests(&active_requests, &drain_notify, drain.drain_timeout).await;
-
-    endpoint.close(quinn::VarInt::from_u32(0), b"graceful shutdown");
-    let remaining = drain
-        .drain_timeout
-        .saturating_sub(drain_start.elapsed())
-        .max(Duration::from_millis(250));
-    if tokio::time::timeout(remaining, endpoint.wait_idle())
-        .await
-        .is_err()
-    {
+    let outcome = drain_endpoint(
+        &active_requests,
+        &drain_notify,
+        drain.drain_timeout,
+        || endpoint.open_connections(),
+        || {
+            endpoint.close(quinn::VarInt::from_u32(0), b"graceful shutdown");
+            endpoint.wait_idle()
+        },
+    )
+    .await;
+    if outcome.idle_after_close == IdleAfterClose::TimedOut {
         tracing::warn!(
             timeout_secs = drain.drain_timeout.as_secs_f64(),
             "HTTP/3 endpoint idle drain timed out"
         );
-    } else {
-        tracing::info!("HTTP/3 endpoint drained cleanly");
+    }
+    tracing::info!(
+        %local_addr,
+        request_wait = ?outcome.request_wait,
+        active_requests_before_close = outcome.active_requests_before_close,
+        open_connections_before_close = outcome.open_connections_before_close,
+        idle_after_close = ?outcome.idle_after_close,
+        natural_retirement = "unknown",
+        "HTTP/3 endpoint close outcome"
+    );
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RequestWait {
+    ObservedZero,
+    TimedOut,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum IdleAfterClose {
+    Idle,
+    TimedOut,
+}
+
+// The two pre-close samples are not atomic. Neither they nor post-close idle
+// establish why any connection ended.
+struct DrainOutcome {
+    request_wait: RequestWait,
+    active_requests_before_close: usize,
+    open_connections_before_close: usize,
+    idle_after_close: IdleAfterClose,
+}
+
+async fn drain_endpoint<F: Future<Output = ()>>(
+    active_requests: &AtomicUsize,
+    drain_notify: &Notify,
+    timeout: Duration,
+    open_connections: impl FnOnce() -> usize,
+    close_and_wait_idle: impl FnOnce() -> F,
+) -> DrainOutcome {
+    let drain_start = Instant::now();
+    let request_wait = wait_for_active_requests(active_requests, drain_notify, timeout).await;
+    let active_requests_before_close = active_requests.load(Ordering::Acquire);
+    let open_connections_before_close = open_connections();
+    let wait_idle = close_and_wait_idle();
+    let remaining = timeout
+        .saturating_sub(drain_start.elapsed())
+        .max(Duration::from_millis(250));
+    let idle_after_close = match tokio::time::timeout(remaining, wait_idle).await {
+        Ok(()) => IdleAfterClose::Idle,
+        Err(_) => IdleAfterClose::TimedOut,
+    };
+    DrainOutcome {
+        request_wait,
+        active_requests_before_close,
+        open_connections_before_close,
+        idle_after_close,
     }
 }
 
@@ -136,14 +191,14 @@ async fn wait_for_active_requests(
     active_requests: &AtomicUsize,
     drain_notify: &Notify,
     timeout: Duration,
-) {
+) -> RequestWait {
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
 
     loop {
         let notified = drain_notify.notified();
         if active_requests.load(Ordering::Acquire) == 0 {
-            return;
+            return RequestWait::ObservedZero;
         }
         tokio::select! {
             () = notified => {}
@@ -152,7 +207,7 @@ async fn wait_for_active_requests(
                     remaining_requests = active_requests.load(Ordering::Acquire),
                     "HTTP/3 in-flight request drain timed out"
                 );
-                return;
+                return RequestWait::TimedOut;
             }
         }
     }
@@ -189,6 +244,8 @@ async fn serve_quic_connection(
         protocol: IngressProtocol::Http3,
     };
 
+    #[cfg(all(unix, feature = "experimental-generation"))]
+    let peer = conn.clone();
     let mut h3_conn = match h3::server::Connection::new(h3_quinn::Connection::new(conn)).await {
         Ok(conn) => conn,
         Err(err) => {
@@ -220,6 +277,10 @@ async fn serve_quic_connection(
                     Ok(Some(resolver)) => {
                         let pipeline = Arc::clone(&pipeline);
                         let conn_ctx = conn_ctx.clone();
+                        // Snapshot Quinn's current path for this request only. Existing
+                        // streams retain the context they entered the pipeline with.
+                        #[cfg(all(unix, feature = "experimental-generation"))]
+                        let conn_ctx = ConnContext { client_addr: peer.remote_address(), ..conn_ctx };
                         let active_requests = Arc::clone(&active_requests);
                         let drain_notify = Arc::clone(&drain_notify);
                         active_requests.fetch_add(1, Ordering::AcqRel);
@@ -392,5 +453,79 @@ impl Drop for RequestGuard {
         if self.active_requests.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.drain_notify.notify_waiters();
         }
+    }
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use std::cell::Cell;
+    use std::future::{pending, ready};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn post_close_idle_preserves_request_timeout_and_pre_close_counts() {
+        let active = Arc::new(AtomicUsize::new(1));
+        let notify = Arc::new(Notify::new());
+        let guard = RequestGuard::new(active.clone(), notify.clone());
+        let connections = Cell::new(1);
+        let outcome = drain_endpoint(
+            &active,
+            &notify,
+            Duration::ZERO,
+            || connections.get(),
+            || {
+                drop(guard);
+                connections.set(0);
+                ready(())
+            },
+        )
+        .await;
+        assert_eq!(outcome.request_wait, RequestWait::TimedOut);
+        assert_eq!(outcome.active_requests_before_close, 1);
+        assert_eq!(outcome.open_connections_before_close, 1);
+        assert_eq!(outcome.idle_after_close, IdleAfterClose::Idle);
+    }
+
+    #[tokio::test]
+    async fn request_finishes_before_close() {
+        let active = Arc::new(AtomicUsize::new(1));
+        let notify = Arc::new(Notify::new());
+        let guard = RequestGuard::new(active.clone(), notify.clone());
+        let connections = Cell::new(1);
+        let drain = drain_endpoint(
+            &active,
+            &notify,
+            Duration::from_secs(5),
+            || connections.get(),
+            || {
+                assert_eq!(active.load(Ordering::Acquire), 0);
+                ready(())
+            },
+        );
+        let (outcome, ()) = tokio::join!(biased; drain, async {
+            drop(guard);
+            connections.set(0);
+        });
+        assert_eq!(outcome.request_wait, RequestWait::ObservedZero);
+        assert_eq!(outcome.active_requests_before_close, 0);
+        assert_eq!(outcome.open_connections_before_close, 0);
+        assert_eq!(outcome.idle_after_close, IdleAfterClose::Idle);
+    }
+
+    #[tokio::test]
+    async fn zero_requests_does_not_imply_idle() {
+        let outcome = drain_endpoint(
+            &AtomicUsize::new(0),
+            &Notify::new(),
+            Duration::ZERO,
+            || 1,
+            pending,
+        )
+        .await;
+        assert_eq!(outcome.request_wait, RequestWait::ObservedZero);
+        assert_eq!(outcome.active_requests_before_close, 0);
+        assert_eq!(outcome.open_connections_before_close, 1);
+        assert_eq!(outcome.idle_after_close, IdleAfterClose::TimedOut);
     }
 }
