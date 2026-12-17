@@ -1,8 +1,10 @@
 """One registered, read-only E03 round. Inputs are reviewed HANDOFF registration fields."""
 import argparse
+from decimal import Decimal
 import hashlib
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -132,8 +134,19 @@ def check_dns(text, name, ips, server, transport):
 
 
 def snapshot(rows, i, rev, before, after):
-    clock = float(rows.pop(0))
-    require(before <= after and clock-after >= -2 and clock-before <= 2, 'clock observation window')
+    raw_clock = rows.pop(0)
+    try:
+        clock = float(raw_clock)
+    except ValueError:
+        raise ValueError('clock observation window: invalid_timestamp') from None
+    if not (math.isfinite(clock) and math.isfinite(before) and math.isfinite(after)):
+        raise ValueError('clock observation window: invalid_timestamp')
+    if before > after:
+        raise ValueError('clock observation window: probe_clock_regression')
+    if clock - after < -2 or clock - before > 2:
+        if after - before > 2 and before <= clock <= after:
+            raise ValueError('clock observation window: probe_rtt_exceeded')
+        raise ValueError('clock observation window: clock_drift')
     require(rows[0] in ('yes', 'no'), 'time synchronization flag')
     fields = rows[1:-1] if i < 5 else rows[1:]
     sizes = (64, 64) if i == 6 else (32, 64) * (4 if i == 0 else 1)
@@ -175,6 +188,150 @@ def acknowledged(stream, expected, timeout=6):
     return buf == expected
 
 
+def observe_clock(read, record, role, scan, previous=None, *, max_offset_ms=20, max_rtt_ms=None):
+    """Capture a bounded, typed clock result with fine-grained failure attribution."""
+    context = dict(role=role, scan=scan, sample=1 if previous is None else 2)
+
+    def reject(reason, **values):
+        record('clock_rejected', **context, reason=reason, **values)
+        raise ValueError(reason) from None
+
+    t_send_ns = time.monotonic_ns()
+    try:
+        result = read()
+    except sp.TimeoutExpired:
+        reject('transport_timeout')
+    except sp.CalledProcessError as exc:
+        reject('transport_exit', exit=exc.returncode)
+    except (OSError, UnicodeError):
+        reject('transport_io')
+    t_recv_ns = time.monotonic_ns()
+
+    if isinstance(result, tuple):
+        if len(result) != 3:
+            reject('probe_result_shape', count=len(result))
+        raw, probe_before_ns, probe_after_ns = result
+    else:
+        raw, probe_before_ns, probe_after_ns = result, t_send_ns, t_recv_ns
+
+    if not isinstance(raw, str):
+        reject('probe_result_type')
+    if (type(probe_before_ns) is not int or type(probe_after_ns) is not int
+            or probe_before_ns < 0 or probe_after_ns < 0):
+        reject('probe_timestamp_invalid')
+    if probe_before_ns > probe_after_ns:
+        reject('probe_clock_regression')
+    rtt_ms = (probe_after_ns - probe_before_ns) / 1_000_000
+    if max_rtt_ms is not None and rtt_ms > max_rtt_ms:
+        reject('probe_rtt_exceeded', rtt_ms=round(rtt_ms, 6), max_rtt_ms=max_rtt_ms)
+
+    parts = raw.split()
+    if len(parts) != 7:
+        reject('field_count', count=len(parts))
+    instance, ref, now, offset, stratum, poll, reach = parts
+    if not re.fullmatch('[0-9a-f]{32}', instance):
+        reject('instance')
+    if not all(re.fullmatch('[0-9]{1,11}', value) for value in (ref, now)):
+        reject('epoch')
+    if not re.fullmatch(r'-?[0-9]{1,10}\.[0-9]{1,12}', offset):
+        reject('offset_format')
+    if not re.fullmatch('[0-9]{1,2}', poll) or int(poll) > 10:
+        reject('poll')
+    if not re.fullmatch('[0-9]{1,2}', stratum) or not 1 <= int(stratum) <= 14:
+        reject('stratum')
+    if not re.fullmatch('[0-7]{1,3}', reach) or not 1 <= int(reach, 8) <= 255:
+        reject('reach')
+    period = 2 ** int(poll)
+    age = int(now) - int(ref)
+    if age < 0:
+        reject('future_reference', age_s=age)
+    if age > 3 * period + 5:
+        reject('stale_reference', age_s=age, poll_s=period)
+    ms = Decimal(offset) * 1000
+    if abs(ms) > max_offset_ms:
+        reject('offset', system_ms=float(ms))
+    if previous is not None:
+        prior_instance, first = previous
+        if instance != prior_instance:
+            reject('instance_changed')
+        if int(ref) <= first['ref_epoch']:
+            reject('reference_not_advanced', delta_s=int(ref) - first['ref_epoch'])
+    clock = dict(vm_epoch=int(now), ref_epoch=int(ref), system_ms=round(float(ms), 6),
+                 source_stratum=int(stratum), reach_oct=reach, poll_s=period)
+    record('clock', **context, invocation=instance, **clock)
+    return instance, clock
+
+
+def verify_direct_child_wait(wait_receipt, *, registration_sha256, earliest_ns, last_ack_ns, wait_elapsed_ns):
+    """Verify a direct-child-wait exit receipt recorded after the final coordinator ACK."""
+    require(re.fullmatch('[0-9a-f]{64}', registration_sha256 or ''), 'missing or invalid direct child registration pin')
+    require(isinstance(wait_receipt, dict)
+            and set(wait_receipt) == {'source', 'registration_sha256', 'ack_ns', 'reaped_ns', 'exit_code'},
+            'missing or invalid direct child wait receipt')
+    ack_ns = wait_receipt['ack_ns']
+    reaped_ns = wait_receipt['reaped_ns']
+    exit_code = wait_receipt['exit_code']
+    require(wait_receipt['source'] == 'direct-child-wait'
+            and wait_receipt['registration_sha256'] == registration_sha256
+            and type(exit_code) is int and exit_code == 0
+            and type(earliest_ns) is int and type(ack_ns) is int and type(reaped_ns) is int
+            and type(last_ack_ns) is int and type(wait_elapsed_ns) is int
+            and earliest_ns <= ack_ns < reaped_ns
+            and last_ack_ns < wait_elapsed_ns,
+            'missing or invalid direct child wait after ACK')
+    return dict(wait_receipt)
+
+
+def reap_direct_child(proc, *, registration_sha256, earliest_ns, ack_ns, timeout=6):
+    """Wait directly on the spawned child process and verify its direct-child-wait exit receipt."""
+    rc = proc.wait(timeout=timeout)
+    reaped_ns = time.monotonic_ns()
+    wait_receipt = dict(source='direct-child-wait', registration_sha256=registration_sha256,
+                        ack_ns=ack_ns, reaped_ns=reaped_ns, exit_code=rc)
+    verify_direct_child_wait(wait_receipt, registration_sha256=registration_sha256,
+                             earliest_ns=earliest_ns, last_ack_ns=ack_ns, wait_elapsed_ns=reaped_ns)
+    return wait_receipt
+
+
+def verify_wait_projection(data, run, generation, stable, transcript, before):
+    """Verify a direct-child exit and ordered, redacted ledger suffix projection."""
+    require(type(generation) is int and 0 < generation < 10**15, 'generation')
+    require(re.fullmatch(r'[A-Za-z0-9_-]{1,64}', run) and run != 'init', 'run')
+    require(all(re.fullmatch('[0-9a-f]{64}', value) for value in (stable, before)), 'pin')
+    require(isinstance(data, bytes) and data.endswith(b'\n') and b'\r' not in data, 'framing')
+    rows = data[:-1].decode('ascii').split('\n')
+    end = rows.pop().split(' ')
+    require(len(end) == 8 and end[:6] == ['waited', str(generation), run, '0', str(len(rows)), before]
+            and re.fullmatch('[0-9a-f]{64}', end[6]) and end[6] != before, 'exit or ledger binding')
+    require(len(rows) == len(transcript) >= 4, 'incomplete transcript')
+    phase, digest = 'held', '-'
+    previous, gap, scans = None, 0, 0
+    for n, (row, (request, ack)) in enumerate(zip(rows, transcript, strict=True), 1):
+        require(phase != 'released', 'trailing protocol data')
+        if n == 1:
+            require(request == 'claim', 'missing claim')
+        elif request != f'{generation} tick':
+            action = 'baseline' if not scans else 'recheck'
+            require(request == f'{generation} {action} {stable} 0', 'unexpected request')
+            digest = stable
+            phase = ('held', 'checked', 'released')[scans]
+            scans += 1
+        require(ack == f'{generation} {phase}', 'acknowledgement')
+        parts = row.split(' ')
+        require(len(parts) == 7 and parts[:5] == ['row', str(n), str(generation), run, phase]
+                and re.fullmatch('[1-9][0-9]{0,9}', parts[5]) and parts[6] == digest, 'ledger row')
+        epoch = int(parts[5])
+        if previous is not None:
+            require(0 <= epoch - previous < 30, 'ledger timing')
+            gap = max(gap, epoch - previous)
+        previous = epoch
+    require(scans == 3 and phase == 'released', 'incomplete rechecks')
+    require(hashlib.sha256(('\n'.join(rows) + '\n').encode('ascii')).hexdigest() == end[7], 'projection digest')
+    return dict(run=run, generation=generation, rows=len(rows), max_gap_seconds=gap,
+                ledger_before_sha256=before, ledger_after_sha256=end[6], projection_sha256=end[7],
+                wait_exit=int(end[3]), release_accepted=False, status='consistent_terminal_receipt_only')
+
+
 def run(c, *, exclusive_logins=False, origin_counts=False):
     check_registration(c)
     require(hashlib.sha256(Path(__file__).with_name('coordinator.sh').read_bytes()).hexdigest() == COORD,
@@ -187,14 +344,19 @@ def run(c, *, exclusive_logins=False, origin_counts=False):
     status = remote(client, inventory + 'bash coordinator.sh status', '1')
     old = output(status).split(); require(len(old) == 6 and old[3] == 'released', 'not released')
     g = str(int(old[0])+1); run_id = time.strftime('e03-%Y%m%dT%H%M%SZ', time.gmtime())
+    reg_pin = hashlib.sha256(json.dumps(c, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     chan = sp.Popen(remote(client, inventory + 'exec bash coordinator.sh claim "$2"', '1', run_id, persistent=True),
                     stdin=sp.PIPE, stdout=sp.PIPE, text=True, bufsize=1)
+    earliest_ns = time.monotonic_ns()
+    last_ack_ns = earliest_ns
 
     def ack(expected, cmd=None):
+        nonlocal last_ack_ns
         if cmd:
             print(g, cmd, file=chan.stdin, flush=True)
         require(acknowledged(chan.stdout, f'{g} {expected}\n'.encode()),
                 'missing coordinator acknowledgement: '+expected)
+        last_ack_ns = time.monotonic_ns()
 
     try:
         ack('held'); phase = 'held'
@@ -250,7 +412,10 @@ def run(c, *, exclusive_logins=False, origin_counts=False):
             phase = ('held', 'checked', 'released')[n]
             ack(phase, ('recheck' if n else 'baseline') + ' '+digest+' 0')
             print(g, run_id, phase, digest, flush=True)
-        require(chan.wait(timeout=6) == 0, 'coordinator exit')
+        wait_receipt = reap_direct_child(chan, registration_sha256=reg_pin,
+                                         earliest_ns=earliest_ns, ack_ns=last_ack_ns, timeout=6)
+        print('wait:', wait_receipt['source'], f"exit={wait_receipt['exit_code']}",
+              f"reg={wait_receipt['registration_sha256'][:12]}", flush=True)
     finally:
         chan.stdin.close()
         try:

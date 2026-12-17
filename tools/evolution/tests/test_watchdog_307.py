@@ -11,6 +11,9 @@ from time import monotonic, monotonic_ns, sleep
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import vm_round as vm
+
 GUARD = ROOT / 'watchdog_307.sh'
 SAMPLER = ROOT / 'sample_307.sh'
 ENV = {'LC_ALL': 'C'}
@@ -314,6 +317,32 @@ class Watchdog307(unittest.TestCase):
             p = sp.Popen([*BASH, GUARD, *args], stdin=stdin, stdout=sp.PIPE, stderr=sp.PIPE, env=ENV)
             self.assertEqual(p.communicate(timeout=2), (b'', b''))
             self.assertEqual(p.returncode, 2)
+
+    def test_direct_child_wait_receipt_on_watchdog_exit(self):
+        reg_pin = 'a' * 64
+        earliest_ns = monotonic_ns()
+        # Non-zero exit (bad first generation) must fail direct-child-wait verification.
+        manager = self.spawn('owner', [sys.executable, '-IBS', __file__, 'owner'])
+        sampler = self.spawn('sampler', [*BASH, SAMPLER, '11'], manager.stdout)
+        guard = self.spawn('guard', [*BASH, GUARD, '11'], sampler.stdout)
+        manager.stdin.write(b'b')
+        ack_ns = monotonic_ns()
+        with self.assertRaisesRegex(ValueError, 'direct child'):
+            vm.reap_direct_child(guard, registration_sha256=reg_pin,
+                                 earliest_ns=earliest_ns, ack_ns=ack_ns, timeout=3)
+        self.assertEqual(guard.returncode, 3)
+        self.assertEqual(sampler.wait(timeout=2), 3)
+        manager.stdin.close()
+        self.assertEqual(manager.wait(timeout=2), 0)
+
+        # Clean exit 0 produces a verified direct-child-wait receipt with ack_ns < reaped_ns.
+        ok_proc = self.spawn('clean_child', [sys.executable, '-c', 'import sys; sys.exit(0)'])
+        ok_ack_ns = monotonic_ns()
+        receipt = vm.reap_direct_child(ok_proc, registration_sha256=reg_pin,
+                                       earliest_ns=earliest_ns, ack_ns=ok_ack_ns, timeout=3)
+        self.assertEqual(receipt['source'], 'direct-child-wait')
+        self.assertEqual(receipt['exit_code'], 0)
+        self.assertGreater(receipt['reaped_ns'], receipt['ack_ns'])
 
 
 if __name__ == '__main__':

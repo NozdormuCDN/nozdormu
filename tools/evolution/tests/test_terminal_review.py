@@ -3,9 +3,14 @@ from copy import deepcopy
 from hashlib import sha256
 import json
 from pathlib import Path
+import subprocess as sp
+import sys
+import time
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from release import terminal_review as terminal
+import vm_round as vm
 
 RAW = (Path(__file__).parent / 'fixtures/g3-normal.jsonl').read_bytes()
 EVIDENCE = '3480e9d7ea5c4de0f71902ef2fedd2ef129d0cf1dc8c9de2988148eb99755c43'
@@ -112,3 +117,68 @@ class TerminalReview(unittest.TestCase):
             self.reject(trace, 'source pins')
         self.trace['pins_after']['ledger'] = '0'*64
         self.reject(self.trace, 'source pins')
+
+    def test_vm_round_direct_child_wait_and_projection_receipts(self):
+        reg_pin = sha256(b'reg-pin').hexdigest()
+        before = sha256(b'before-ledger').hexdigest()
+        after = sha256(b'after-ledger').hexdigest()
+        stable = sha256(b'stable-digest').hexdigest()
+        earliest_ns = time.monotonic_ns()
+        proc = sp.Popen([sys.executable, '-c', 'import sys; sys.exit(0)'])
+        ack_ns = time.monotonic_ns()
+        receipt = vm.reap_direct_child(proc, registration_sha256=reg_pin,
+                                       earliest_ns=earliest_ns, ack_ns=ack_ns, timeout=3)
+        self.assertEqual(receipt['source'], 'direct-child-wait')
+        self.assertEqual(receipt['exit_code'], 0)
+        self.assertGreater(receipt['reaped_ns'], receipt['ack_ns'])
+
+        # Reject invalid direct-child-wait receipts.
+        for bad in (
+            dict(receipt, source='channel-exit'),
+            dict(receipt, exit_code=3),
+            dict(receipt, registration_sha256='0' * 64),
+            dict(receipt, reaped_ns=receipt['ack_ns']),
+        ):
+            with self.assertRaisesRegex(ValueError, 'direct child'):
+                vm.verify_direct_child_wait(bad, registration_sha256=reg_pin,
+                                            earliest_ns=earliest_ns, last_ack_ns=ack_ns,
+                                            wait_elapsed_ns=receipt['reaped_ns'] + 1)
+        with self.assertRaisesRegex(ValueError, 'direct child'):
+            vm.verify_direct_child_wait(receipt, registration_sha256=reg_pin,
+                                        earliest_ns=earliest_ns, last_ack_ns=receipt['reaped_ns'],
+                                        wait_elapsed_ns=receipt['reaped_ns'])
+
+        # Verify wait projection matches transcript and rejects time-shifts or gaps >= 30s.
+        transcript = [
+            ('claim', '1 held'),
+            (f'1 baseline {stable} 0', '1 held'),
+            ('1 tick', '1 held'),
+            (f'1 recheck {stable} 0', '1 checked'),
+            (f'1 recheck {stable} 0', '1 released'),
+        ]
+        rows = [
+            f'row 1 1 test-run held 100 -',
+            f'row 2 1 test-run held 105 {stable}',
+            f'row 3 1 test-run held 110 {stable}',
+            f'row 4 1 test-run checked 115 {stable}',
+            f'row 5 1 test-run released 120 {stable}',
+        ]
+        proj_bytes = ('\n'.join(rows) + '\n').encode('ascii')
+        proj_sha = sha256(proj_bytes).hexdigest()
+        trailer = f'waited 1 test-run 0 {len(rows)} {before} {after} {proj_sha}\n'.encode('ascii')
+        verified = vm.verify_wait_projection(proj_bytes + trailer, 'test-run', 1, stable, transcript, before)
+        self.assertEqual((verified['rows'], verified['max_gap_seconds'], verified['wait_exit']), (5, 5, 0))
+        self.assertFalse(verified['release_accepted'])
+
+        shifted = rows[:]
+        shifted[0] = 'row 1 1 test-run held 101 -'
+        with self.assertRaisesRegex(ValueError, 'projection digest'):
+            vm.verify_wait_projection(('\n'.join(shifted) + '\n').encode('ascii') + trailer,
+                                      'test-run', 1, stable, transcript, before)
+        bad_gap = rows[:]
+        bad_gap[1] = f'row 2 1 test-run held 130 {stable}'
+        bad_gap_bytes = ('\n'.join(bad_gap) + '\n').encode('ascii')
+        bad_gap_trailer = f'waited 1 test-run 0 {len(rows)} {before} {after} {sha256(bad_gap_bytes).hexdigest()}\n'.encode('ascii')
+        with self.assertRaisesRegex(ValueError, 'ledger timing'):
+            vm.verify_wait_projection(bad_gap_bytes + bad_gap_trailer,
+                                      'test-run', 1, stable, transcript, before)
