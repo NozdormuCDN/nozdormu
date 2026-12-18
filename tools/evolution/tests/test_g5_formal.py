@@ -30,14 +30,54 @@ class G5FormalTests(unittest.TestCase):
         self.assertEqual(spec['source'], 'frozen')
         self.assertTrue(spec['edge303_split'])
         self.assertTrue(spec['sop7_physical_io_required'])
+        self.assertEqual(spec['histogram_us'], [1000, 10000, 100000, 300000, 1000000, 5000000])
         self.assertIn('edge303_front', spec['role_budgets'])
         self.assertIn('edge303_worker', spec['role_budgets'])
         self.assertEqual(m.role_budget(spec, 'edge303_front')['rss_bytes'],
                          spec['role_budgets']['edge303_front']['rss_bytes'])
+        self.assertEqual(m.role_budget(spec, 'shield')['rss_bytes'], 1073741824)
+        self.assertEqual(m.p99_budget(spec, scope='simultaneous', key='h1'), 100000)
+        self.assertEqual(m.p99_budget(spec, scope='simultaneous', key='full'), 300000)
+        self.assertEqual(m.p99_budget(spec, scope='simultaneous', key='revision'), 300000)
+        self.assertEqual(m.p99_budget(spec, scope='simultaneous', key='rotation'), 5000000)
+        self.assertEqual(m.p99_budget(spec, scope='3/h1:full:classical', key='3/h1:full:classical'), 300000)
+        self.assertEqual(m.p99_budget(spec, scope='8/revision', key='8/revision'), 100000)
+        self.assertEqual(m.p99_budget(spec, scope='8/revision', key='events'), 300000)
+        self.assertEqual(m.p99_budget(spec, scope='8/rotation', key='8/rotation'), 100000)
+        self.assertEqual(m.p99_budget(spec, scope='8/rotation', key='events'), 5000000)
+        self.assertEqual(m.p99_budget(spec, scope='8/h1', key='8/h1'), 100000)
+        self.assertEqual(m.p99_budget(spec, scope='8/h1', key='events'), 1000000)
+
+        try:
+            from test_live_metrics import fixture
+        except ModuleNotFoundError:
+            from tests.test_live_metrics import fixture
+        _, _, inputs, _ = fixture()
+        grid = m.matrix(spec, inputs)
+        self.assertEqual(grid['cells']['3/h1:full:classical']['budget']['p99_us'], 300000)
+        self.assertEqual(grid['cells']['2/peak']['budget']['p99_us'], 100000)
+
+        bad_default = json.loads(raw_frozen)
+        bad_default['p99_tiers']['default_us'] = 300000
+        bad_bytes = json.dumps(bad_default).encode()
+        with self.assertRaises(ValueError):
+            m.frozen(bad_bytes, sha256(bad_bytes))
+
+        bad_bound = json.loads(raw_frozen)
+        bad_bound['p99_tiers']['by_key']['full'] = 250000
+        bad_bytes2 = json.dumps(bad_bound).encode()
+        with self.assertRaises(ValueError):
+            m.frozen(bad_bytes2, sha256(bad_bytes2))
 
         raw_fix = (ROOT / 'scenarios/mixed.json').read_bytes()
         fix = m.frozen(raw_fix, sha256(raw_fix))
         self.assertEqual(fix['source'], 'fixture')
+        self.assertNotIn('p99_tiers', fix)
+        bad_fix = json.loads(raw_fix)
+        bad_fix['p99_tiers'] = spec['p99_tiers']
+        bad_fix_bytes = json.dumps(bad_fix).encode()
+        with self.assertRaises(ValueError):
+            m.frozen(bad_fix_bytes, sha256(bad_fix_bytes))
 
     def test_edge303_split_attribution_single_counted_denominators(self):
         roles_ok = {

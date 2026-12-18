@@ -9,7 +9,7 @@ from statistics import median
 import time
 
 from adapters.live_metrics import (COUNTERS, GROUPS, ROLES, SPLIT_303_ROLES, WINDOWS, calibration, check,
-                                   cumulative, delta, frozen, matrix, reconcile, resources,
+                                   cumulative, delta, frozen, matrix, p99_budget, reconcile, resources,
                                    role_budget, verify_candidate_forward_proof, verify_details,
                                    verify_edge303_split)
 from adapters.summaries import checksum, counters
@@ -59,7 +59,7 @@ def business(rows, target, spec):
         bounds = spec['histogram_us']
         require(isinstance(hist, list) and len(hist) == len(bounds) + 1)
         check(sum(map(count, hist)) == row['responses'], 'histogram')
-        within = sum(hist[:bounds.index(spec['budget']['p99_us']) + 1])
+        within = sum(hist[:bounds.index(p99_budget(spec, scope='simultaneous', key=key)) + 1])
         check(within * 100 >= 99 * row['responses'], 'p99_budget')
         if key in GROUPS['events']:
             check(sent[key] == target[key], 'event_coverage')

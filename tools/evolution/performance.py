@@ -230,7 +230,7 @@ def _round(row, plan, cell, spec, target, previous_end):
         elif spec['source'] == 'frozen' or spec.get('sop7_physical_io_required'):
             sop7_blocked = True
     p99 = _latency(row, scope == '2/steady-co', excluded)
-    if p99 is not None and p99 > m.role_budget(spec, plan['service'])['p99_us']:
+    if p99 is not None and p99 > m.p99_budget(spec, scope=scope, key=scope, service=plan['service']):
         hard.add('p99_budget')
     expected_roles = set(cell['roles']) | {'client'}
     require_split = bool(spec.get('edge303_split')) and 'edge303' in expected_roles

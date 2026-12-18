@@ -848,3 +848,147 @@ class VerifyEvidenceV3Tests(unittest.TestCase):
             with patch('sys.argv', argv_canon), patch('sys.stdout', new=out_bad):
                 self.assertEqual(ve.main(), 2)
             self.assertEqual(json.loads(out_bad.getvalue())['status'], 'invalid_evidence')
+
+    def _run_cli_v3(self, ctx, extra_args=()):
+        out = io.StringIO()
+        argv = [
+            'verify_evidence', str(ctx['bundle']),
+            '--index-sha256', ctx['index_pin'],
+            '--sidecar', str(ctx['sidecar']),
+            '--manifest-sha256', ctx['manifest_pin'],
+            '--capture-binding-manifest', str(ctx['capture_binding_path']),
+            '--contract-freeze-pin', ctx['cf_pin'],
+            '--run-ledger-pin', ctx['ledger_pin'],
+            '--pre-claim-pins', str(ctx['pre_pins_path']),
+            *extra_args,
+        ]
+        with patch('sys.argv', argv), patch('sys.stdout', new=out):
+            rc = ve.main()
+        return rc, json.loads(out.getvalue())
+
+    def _repin_task(self, ctx, task_name, mutator):
+        bundle = ctx['bundle']
+        raw_path = bundle / 'raw' / f'{task_name}.json'
+        doc = json.loads(raw_path.read_text(encoding='utf-8'))
+        mutator(doc)
+        new_task_pin = _put(raw_path, doc)
+        idx = json.loads((bundle / 'index.json').read_text(encoding='utf-8'))
+        idx['files'][f'raw/{task_name}.json'] = new_task_pin
+        ctx['index_pin'] = _put(bundle / 'index.json', idx)
+
+    def _dep_blocked_gate(self):
+        return {
+            'listed': 0, 'passed': 0, 'failed': 0, 'skipped': 0, 'unknown': 0,
+            'exit': 3, 'status': 'blocked', 'dependency_blocked': True,
+        }
+
+    def test_v3_incomplete_metrics_and_dependency_blocked_exit_3_and_negatives_exit_2(self):
+        # 1) G5.2 incomplete_metrics_blocked (2/54) + G5.3/G1.2/G1.3 dependency_blocked (claimed_307=False, recovery=None) -> exit 3
+        with TemporaryDirectory() as td:
+            ctx = self._build_v3_fixture(Path(td))
+            self._repin_task(ctx, 'G5.2', lambda d: (
+                d.update(exit=3),
+                d['gates'].update({
+                    'calibration': {
+                        'listed': 2, 'passed': 2, 'failed': 0, 'skipped': 0, 'unknown': 0,
+                        'required': 54, 'exit': 3, 'status': 'blocked', 'incomplete_calibration': True,
+                    },
+                }),
+            ))
+            for t in ('G5.3', 'G1.2', 'G1.3'):
+                self._repin_task(ctx, t, lambda d, t=t: (
+                    d.pop('recovery', None),
+                    d.update(exit=3, claimed_307=False),
+                    d['gates'].update({g: self._dep_blocked_gate() for g in ve.GATES[t]}),
+                ))
+            rc, parsed = self._run_cli_v3(ctx)
+            self.assertEqual(rc, 3)
+            self.assertEqual(parsed['status'], 'blocked')
+            self.assertEqual(parsed['blockers']['calibration'], 'incomplete_metrics_blocked')
+            self.assertEqual(parsed['blockers']['noninferiority'], 'dependency_blocked')
+            self.assertEqual(parsed['blockers']['soak_2h'], 'dependency_blocked')
+            self.assertEqual(parsed['blockers']['soak_24h'], 'dependency_blocked')
+
+            # Negative: passing --calibration-pins on incomplete G5.2 MUST fail with exit 2
+            rc_pin, parsed_pin = self._run_cli_v3(ctx, ['--calibration-pins', 'a' * 64, 'b' * 64])
+            self.assertEqual(rc_pin, 2)
+            self.assertEqual(parsed_pin['status'], 'invalid_evidence')
+
+            # Negative: wrong required denominator on incomplete_metrics_blocked -> exit 2
+            self._repin_task(ctx, 'G5.2', lambda d: d['gates']['calibration'].update(required=53))
+            rc_req, _ = self._run_cli_v3(ctx)
+            self.assertEqual(rc_req, 2)
+
+            # Negative: failed > 0 on incomplete_metrics_blocked -> exit 2
+            self._repin_task(ctx, 'G5.2', lambda d: d['gates']['calibration'].update(required=54, failed=1))
+            rc_fail, _ = self._run_cli_v3(ctx)
+            self.assertEqual(rc_fail, 2)
+
+        # 2) G5.2 passed, G5.3 incomplete_metrics_blocked (10/53), G1.2/G1.3 dependency_blocked -> exit 3, --matrix-pins -> exit 2
+        with TemporaryDirectory() as td:
+            ctx = self._build_v3_fixture(Path(td))
+            self._repin_task(ctx, 'G5.3', lambda d: (
+                d.update(exit=3),
+                d['gates'].update({
+                    g: {
+                        'listed': min(2, req - 1) if req > 1 else 0,
+                        'passed': min(2, req - 1) if req > 1 else 0,
+                        'failed': 0, 'skipped': 0, 'unknown': 0,
+                        'required': req, 'exit': 3, 'status': 'blocked', 'incomplete_matrix': True,
+                    }
+                    for g, req in ve.METRICS_REQUIRED.items() if g in ve.GATES['G5.3']
+                }),
+            ))
+            for t in ('G1.2', 'G1.3'):
+                self._repin_task(ctx, t, lambda d, t=t: (
+                    d.pop('recovery', None),
+                    d.update(exit=3, claimed_307=False),
+                    d['gates'].update({g: self._dep_blocked_gate() for g in ve.GATES[t]}),
+                ))
+            rc, parsed = self._run_cli_v3(ctx)
+            self.assertEqual(rc, 3)
+            self.assertEqual(parsed['blockers']['noninferiority'], 'incomplete_metrics_blocked')
+            self.assertEqual(parsed['blockers']['soak_2h'], 'dependency_blocked')
+
+            # Negative: passing --matrix-pins on incomplete G5.3 MUST fail with exit 2
+            rc_mat, parsed_mat = self._run_cli_v3(ctx, ['--matrix-pins', 'a' * 64, 'b' * 64])
+            self.assertEqual(rc_mat, 2)
+            self.assertEqual(parsed_mat['status'], 'invalid_evidence')
+
+        # 3) Negative: fake dependency_blocked when upstream passed -> exit 2
+        with TemporaryDirectory() as td:
+            ctx = self._build_v3_fixture(Path(td))
+            self._repin_task(ctx, 'G1.3', lambda d: (
+                d.pop('recovery', None),
+                d.update(exit=3, claimed_307=False),
+                d['gates'].update({'soak_24h': self._dep_blocked_gate()}),
+            ))
+            rc_fake, parsed_fake = self._run_cli_v3(ctx)
+            self.assertEqual(rc_fake, 2)
+            self.assertEqual(parsed_fake['status'], 'invalid_evidence')
+
+        # 4) Negative: mixed passed + dependency_blocked gates in one task (G5.3) -> exit 2
+        with TemporaryDirectory() as td:
+            ctx = self._build_v3_fixture(Path(td))
+            self._repin_task(ctx, 'G5.2', lambda d: (
+                d.update(exit=3),
+                d['gates'].update({
+                    'calibration': {
+                        'listed': 2, 'passed': 2, 'failed': 0, 'skipped': 0, 'unknown': 0,
+                        'required': 54, 'exit': 3, 'status': 'blocked', 'incomplete_calibration': True,
+                    },
+                }),
+            ))
+            self._repin_task(ctx, 'G5.3', lambda d: (
+                d.update(exit=3),
+                d['gates'].update({
+                    g: (
+                        {'listed': 2, 'passed': 2, 'failed': 0, 'skipped': 0, 'unknown': 0, 'exit': 0}
+                        if g == 'sop1' else self._dep_blocked_gate()
+                    )
+                    for g in ve.GATES['G5.3']
+                }),
+            ))
+            rc_mix, parsed_mix = self._run_cli_v3(ctx)
+            self.assertEqual(rc_mix, 2)
+            self.assertEqual(parsed_mix['status'], 'invalid_evidence')

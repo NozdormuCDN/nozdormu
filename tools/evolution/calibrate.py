@@ -73,7 +73,7 @@ def _resources(rows, roles, budget_or_spec, queues, limits, start_ms, *, require
             limits.add(role + ':backlog')
 
 
-def _counts(row, unit, spec, limits):
+def _counts(row, unit, spec, limits, *, scope=None, key=None):
     fields(row, 'unit requests responses correct errors timeouts histogram origin_delta sent_30s')
     check(row['unit'] == unit, 'unit')
     reconcile(row)
@@ -84,7 +84,7 @@ def _counts(row, unit, spec, limits):
     hist, bounds = row['histogram'], spec['histogram_us']
     require(isinstance(hist, list) and len(hist) == len(bounds) + 1)
     check(sum(map(count, hist)) == row['responses'], 'histogram')
-    within = sum(hist[:bounds.index(spec['budget']['p99_us']) + 1])
+    within = sum(hist[:bounds.index(metrics.p99_budget(spec, scope=scope, key=key)) + 1])
     if within * 100 < 99 * row['responses']:
         limits.add('p99_us')
     return row['requests']
@@ -112,7 +112,7 @@ def _mixed(rows, target, spec, i, limits):
         total = 0
         for key in keys:
             row = rows[key]
-            n = _counts(row, ROW_UNITS[group], spec, limits)
+            n = _counts(row, ROW_UNITS[group], spec, limits, scope=MIX, key=key)
             total += n
             origin = n if key == 'cold' else n // 64 if key == 'shield' else 0
             check(row['origin_delta'] == origin, 'origin')
@@ -146,12 +146,12 @@ def _isolated(scope, cell, rows, target, spec, i, limits):
         fields(row, 'bytes_sent bytes_received transfers')
         n = count(row['bytes_sent'])
         check(n > 0 and n == count(row['bytes_received']), 'link_bytes')
-        check(_counts(row['transfers'], 'transfer', spec, limits) > 0, 'missing_denominator')
+        check(_counts(row['transfers'], 'transfer', spec, limits, scope=scope, key=scope) > 0, 'missing_denominator')
         check(not row['transfers']['origin_delta'], 'origin')
         check(n * 8 <= cell['ceiling'] * 300, 'ceiling')
         _drift(n * 8, target['rate'] * 300, limits)
         return
-    n = _counts(row, cell['unit'], spec, limits)
+    n = _counts(row, cell['unit'], spec, limits, scope=scope, key=scope)
     check(n > 0, 'missing_denominator')
     check(n <= cell['ceiling'] * 300, 'ceiling')
     _drift(n, target['rate'] * 300, limits)
@@ -162,7 +162,7 @@ def _isolated(scope, cell, rows, target, spec, i, limits):
     check(row['origin_delta'] == expected, 'origin')
     if 'events' in target:
         event = rows['events']
-        _counts(event, 'event/h', spec, limits)
+        _counts(event, 'event/h', spec, limits, scope=scope, key='events')
         check(event['sent_30s'] == _events(target['events'], i) and not event['origin_delta'],
               'operation_coverage')
 

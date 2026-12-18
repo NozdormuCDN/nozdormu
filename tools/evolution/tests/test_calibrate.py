@@ -405,3 +405,102 @@ class Negative(Replay):
                 for w in row['windows']:
                     w['rows']['2/peak'] = counts([3001]*10, 'req/s')
         self.reject('ceiling')
+
+    def test_tiered_p99_frozen_pass_and_violations(self):
+        from collect import ROOT
+        raw_frozen = (ROOT / 'scenarios/mixed_frozen.json').read_bytes()
+        spec = m.frozen(raw_frozen, sha256(raw_frozen))
+        _, _, inputs, a, b, _, _ = self.base
+        ladders = {name: [dict(rate=32, events=12)] if name.startswith('8/') else [dict(rate=32)]
+                   for name in sorted(inputs)}
+        ladders[c.MIX] = [HIGH]
+        plan = dict(version=1, source='frozen', run_id='run-' + 'b'*16, pair_sha256=digest([a, b]),
+                    freeze_sha256=sha256(raw_frozen), matrix_sha256=digest(m.matrix(spec, inputs)),
+                    ladders=ladders)
+
+        def make_proof(idx):
+            return dict(pid=1000 + idx, binary_sha256=digest('b-bin'), holds_active_write_lock=True,
+                        delta_batches_applied=1, snapshot_persisted=True, purge_watermarks_moved_count=5,
+                        rev_range=[idx, idx + 1], outcome='ok')
+
+        def make_counts(sent, unit, origin=0, bucket_idx=2):
+            n = sum(sent)
+            hist = [0] * (len(spec['histogram_us']) + 1)
+            hist[bucket_idx] = n
+            return dict(unit=unit, requests=n, responses=n, correct=n, errors=0, timeouts=0,
+                        histogram=hist, origin_delta=origin, sent_30s=sent)
+
+        def build_rounds():
+            rounds, end, idx = [], 0, 1
+            for candidate, version in [('A', a), ('B', b)]:
+                for scope in [*sorted(inputs), c.MIX]:
+                    cell = inputs.get(scope)
+                    target = ladders[scope][-1]
+                    windows = []
+                    r = dict(scope=scope, candidate=candidate, version_sha256=digest(version),
+                             target=target.copy(), warmup_start_ms=end, windows=windows)
+                    if candidate == 'B' and (scope == c.MIX or scope.startswith('8/')):
+                        r['forward_execution_proof'] = make_proof(idx)
+                        idx += 1
+                    rounds.append(r)
+                    end += cell['warmup_ms'] if cell else 60000
+                    for i in range(3):
+                        samples = [dict(end_ms=end+30000*t, cpu_us=1, rss_bytes=10, io_bytes=0,
+                                        alloc_bytes=0, fd=4, queue=0, disk_free_bytes=2**31) for t in range(1, 11)]
+                        roles_list = m.ROLES if scope == c.MIX else set(cell['roles']) | {'client'}
+                        roles_map = {}
+                        for rk in roles_list:
+                            roles_map[rk] = dict(queue_start=0, samples=deepcopy(samples))
+                            if rk == 'edge303':
+                                for sk in m.SPLIT_303_ROLES:
+                                    roles_map[sk] = dict(queue_start=0, samples=deepcopy(samples))
+                        w_rows = rows(scope, target, spec, cell, i)
+                        for k, v in list(w_rows.items()):
+                            if scope == '1/parallel' or scope == '1/single':
+                                v['transfers']['histogram'] = [v['transfers']['responses'], 0, 0, 0, 0, 0, 0]
+                            elif isinstance(v, dict) and 'histogram' in v:
+                                tier_us = m.p99_budget(spec, scope=scope, key=k)
+                                b_idx = spec['histogram_us'].index(tier_us)
+                                v['histogram'] = make_counts(v['sent_30s'], v['unit'], v['origin_delta'], b_idx)['histogram']
+                        windows.append(dict(start_ms=end, end_ms=end+300000, roles=roles_map,
+                                            rows=w_rows, client307_saturated_ms=0))
+                        end += 300000
+            return rounds
+
+        plan_raw = encode(plan).encode()
+        ev = dict(version=1, source='frozen', run_id=plan['run_id'], plan_sha256=sha256(plan_raw), rounds=build_rounds())
+        ev_raw = json.dumps(ev).encode()
+        res = c.replay(raw_frozen, inputs, a, b, plan_raw, ev_raw,
+                       plan_sha256=sha256(plan_raw), evidence_sha256=sha256(ev_raw))
+        self.assertEqual(res['source'], 'frozen')
+        self.assertEqual(res['record']['per_hour'], HIGH)
+
+        # Ordinary key exceeding 100 ms (300 ms) must fail
+        ev_bad = deepcopy(ev)
+        mix_a = next(r for r in ev_bad['rounds'] if r['scope'] == c.MIX and r['candidate'] == 'A')
+        h1_row = mix_a['windows'][0]['rows']['h1']
+        h1_row['histogram'] = [0, 0, 0, h1_row['responses'], 0, 0, 0]
+        bad_raw = json.dumps(ev_bad).encode()
+        with self.assertRaisesRegex(ValueError, 'no_stable_target.*p99_us'):
+            c.replay(raw_frozen, inputs, a, b, plan_raw, bad_raw,
+                     plan_sha256=sha256(plan_raw), evidence_sha256=sha256(bad_raw))
+
+        # Tiered key exceeding its tier (full > 300 ms -> 1000 ms) must fail
+        ev_bad2 = deepcopy(ev)
+        full_a = next(r for r in ev_bad2['rounds'] if r['scope'] == '3/h1:full:classical' and r['candidate'] == 'A')
+        f_row = full_a['windows'][0]['rows']['3/h1:full:classical']
+        f_row['histogram'] = [0, 0, 0, 0, f_row['responses'], 0, 0]
+        bad_raw2 = json.dumps(ev_bad2).encode()
+        with self.assertRaisesRegex(ValueError, 'no_stable_target.*p99_us'):
+            c.replay(raw_frozen, inputs, a, b, plan_raw, bad_raw2,
+                     plan_sha256=sha256(plan_raw), evidence_sha256=sha256(bad_raw2))
+
+        # 8/h1 data request exceeding 100 ms must fail even though 8/h1:events allows 1000 ms
+        ev_bad3 = deepcopy(ev)
+        h1_8 = next(r for r in ev_bad3['rounds'] if r['scope'] == '8/h1' and r['candidate'] == 'A')
+        d_row = h1_8['windows'][0]['rows']['8/h1']
+        d_row['histogram'] = [0, 0, 0, d_row['responses'], 0, 0, 0]
+        bad_raw3 = json.dumps(ev_bad3).encode()
+        with self.assertRaisesRegex(ValueError, 'no_stable_target.*p99_us'):
+            c.replay(raw_frozen, inputs, a, b, plan_raw, bad_raw3,
+                     plan_sha256=sha256(plan_raw), evidence_sha256=sha256(bad_raw3))

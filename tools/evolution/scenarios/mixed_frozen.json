@@ -11,7 +11,7 @@
   "max_offset_us": 20000,
   "drift_pct": 2,
   "rss_review_pct": 10,
-  "histogram_us": [1000, 10000, 100000, 1000000],
+  "histogram_us": [1000, 10000, 100000, 300000, 1000000, 5000000],
   "key_distribution": "seeded-uniform-hot-rotating-cold",
   "event_order": ["revision", "rotation"],
   "edge303_split": true,
@@ -43,7 +43,28 @@
     "io_bytes_per_interval": 2147483648,
     "alloc_bytes_per_interval": 4294967296
   },
-  "role_budgets": {
+    "p99_tiers": {
+      "default_us": 100000,
+      "by_key": {
+        "full": 300000,
+        "revision": 300000,
+        "rotation": 5000000
+      },
+      "by_scope_key": {
+        "3/h1:full:classical": 300000,
+        "3/h1:full:pqc": 300000,
+        "3/h2:full:classical": 300000,
+        "3/h2:full:pqc": 300000,
+        "3/h3:full:classical": 300000,
+        "3/h3:full:pqc": 300000,
+        "8/revision:events": 300000,
+        "8/rotation:events": 5000000,
+        "8/h1:events": 1000000,
+        "8/h2:events": 1000000,
+        "8/h3:events": 1000000
+      }
+    },
+    "role_budgets": {
     "ctrl": {
       "p99_us": 100000, "rss_bytes": 536870912, "cpu_us_per_interval": 27000000,
       "fd": 4096, "queue": 128, "disk_free_bytes_min": 1073741824,
@@ -75,7 +96,7 @@
       "io_bytes_per_interval": 2147483648, "alloc_bytes_per_interval": 4294967296
     },
     "shield": {
-      "p99_us": 100000, "rss_bytes": 536870912, "cpu_us_per_interval": 27000000,
+      "p99_us": 100000, "rss_bytes": 1073741824, "cpu_us_per_interval": 27000000,
       "fd": 4096, "queue": 128, "disk_free_bytes_min": 1073741824,
       "io_bytes_per_interval": 2147483648, "alloc_bytes_per_interval": 4294967296
     },

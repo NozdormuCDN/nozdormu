@@ -374,3 +374,34 @@ class Sampler307(unittest.TestCase):
             proc = self.sampler()
             out, _ = proc.communicate(line+'\n', timeout=2)
             self.assertEqual((proc.returncode, out), (3, ''))
+
+
+class TieredP99BusinessTests(unittest.TestCase):
+    def test_business_tiered_p99_pass_and_failures(self):
+        from collect import ROOT
+        raw_frozen = (ROOT / 'scenarios/mixed_frozen.json').read_bytes()
+        spec = m.frozen(raw_frozen, sha256(raw_frozen))
+        rates = dict(http=160000, dns=60000, large=1200, events=12)
+        target = m.delta(m.cumulative(spec, rates, 0), m.cumulative(spec, rates, 1))
+        rows = {}
+        for k, n in target.items():
+            r = row(k, n)
+            tier_us = m.p99_budget(spec, scope='simultaneous', key=k)
+            hist = [0] * (len(spec['histogram_us']) + 1)
+            hist[spec['histogram_us'].index(tier_us)] = n
+            r['histogram'] = hist
+            rows[k] = r
+        sent, _ = live.business(rows, target, spec)
+        self.assertEqual(sent['full'], target['full'])
+
+        # Ordinary key exceeding 100 ms must fail
+        bad_ord = deepcopy(rows)
+        bad_ord['h1']['histogram'] = [0, 0, 0, target['h1'], 0, 0, 0]
+        with self.assertRaisesRegex(ValueError, 'p99_budget'):
+            live.business(bad_ord, target, spec)
+
+        # Tiered key exceeding its tier (full > 300 ms) must fail
+        bad_tier = deepcopy(rows)
+        bad_tier['full']['histogram'] = [0, 0, 0, 0, target['full'], 0, 0]
+        with self.assertRaisesRegex(ValueError, 'p99_budget'):
+            live.business(bad_tier, target, spec)

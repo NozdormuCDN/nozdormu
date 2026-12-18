@@ -79,6 +79,26 @@ def verify_recovery(row, previous):
 
 
 SOAK_WINDOWS = {'soak_2h': 240, 'soak_24h': 2880}
+METRICS_REQUIRED = {
+    'calibration': 54,
+    'noninferiority': 53,
+    'business': 1272,
+    'device': 1,
+    'sop1': 2,
+    'sop2': 2,
+    'sop3': 22,
+    'sop4': 10,
+    'sop5': 1,
+    'sop6': 2,
+    'sop7': 2,
+    'sop8': 5,
+    'sop9': 7,
+}
+DEPENDENCY_BLOCKED_UPSTREAM = {
+    'G5.3': ('G5.2',),
+    'G1.2': ('G5.2', 'G5.3'),
+    'G1.3': ('G5.2', 'G5.3', 'G1.2'),
+}
 TIMED_FIELDS = 'listed passed failed skipped unknown exit version run_id generation clock '
 SWITCH_ERRORS = ('errors misroutes unexpected_closes resets forced_closes timeouts retries '
                  'reconnects fallbacks wrong_bodies')
@@ -328,7 +348,7 @@ def verify_in_service_mapping(mapping, pair_sha256):
 
 
 def verify_gate_v3(name, obs, *, run_id=None, recovery=None, connections=None,
-                   authorized_gates=None, limited_auth_pin=None):
+                   authorized_gates=None, limited_auth_pin=None, task=None):
     if obs.get('status') == 'blocked' and obs.get('authorized_limited') is True:
         require(authorized_gates is not None and name in authorized_gates and limited_auth_pin is not None)
         require(obs.get('authorization_sha256') == limited_auth_pin)
@@ -336,6 +356,39 @@ def verify_gate_v3(name, obs, *, run_id=None, recovery=None, connections=None,
             require(count(obs[field_name]) == 0)
         require(count(obs['exit']) == 3)
         return 'authorized_limited_blocked'
+    if obs.get('status') == 'blocked' and (
+        obs.get('incomplete_calibration') is True or obs.get('incomplete_matrix') is True
+    ):
+        require(name in METRICS_REQUIRED)
+        if name == 'calibration':
+            require(task in (None, 'G5.2'))
+            require(obs.get('incomplete_calibration') is True and obs.get('incomplete_matrix') is not True)
+        else:
+            require(task in (None, 'G5.3'))
+            require(obs.get('incomplete_matrix') is True and obs.get('incomplete_calibration') is not True)
+        require(isinstance(run_id, str) and re.fullmatch(r'run-[A-Za-z0-9-]+', run_id))
+        verify_recovery(recovery, (0, 0))
+        first, second = recovery['checks']
+        require(checksum(first['restored_sha256']) == second['restored_sha256'])
+        expected_req = METRICS_REQUIRED[name]
+        require(count(obs['required']) == expected_req)
+        completed = count(obs['listed'])
+        require(0 <= completed < expected_req and count(obs['passed']) == completed)
+        for field_name in ('failed', 'skipped', 'unknown'):
+            require(count(obs[field_name]) == 0)
+        require(count(obs['exit']) == 3)
+        return 'incomplete_metrics_blocked'
+    if obs.get('status') == 'blocked' and obs.get('dependency_blocked') is True:
+        require(name in GATES['G5.3'] or name in SOAK_WINDOWS)
+        if task is not None:
+            require(task in DEPENDENCY_BLOCKED_UPSTREAM and name in GATES[task])
+        require(obs.get('incomplete_calibration') is not True
+                and obs.get('incomplete_matrix') is not True
+                and obs.get('incomplete_window') is not True)
+        for field_name in ('listed', 'passed', 'failed', 'skipped', 'unknown'):
+            require(count(obs[field_name]) == 0)
+        require(count(obs['exit']) == 3)
+        return 'dependency_blocked'
     if name in SOAK_WINDOWS and obs.get('status') == 'blocked' and obs.get('incomplete_window') is True:
         require(isinstance(run_id, str) and re.fullmatch(r'run-[A-Za-z0-9-]+', run_id))
         verify_recovery(recovery, (0, 0))
@@ -434,7 +487,7 @@ def final_review_v3(root, index, *, sidecar=None, manifest_sha256=None,
         required_run_ids=contract_freeze['runs'].values(),
     )
     previous = (0, count(contract_freeze['frozen_ns']))
-    runs, blockers = set(), {}
+    runs, blockers, task_blockers = set(), {}, {}
     pg_listed = None
     ci_gates = {}
     metrics_gates = {}
@@ -446,9 +499,14 @@ def final_review_v3(root, index, *, sidecar=None, manifest_sha256=None,
         require(run == contract_freeze['runs'][task] and run not in runs and re.fullmatch(r'run-[A-Za-z0-9-]+', run))
         runs.add(run)
         require(data['source'] == ('vm307' if task in VM_TASKS else 'frozen-build'))
+        recovery = data.get('recovery')
+        claimed_307 = data.get('claimed_307')
         if task in VM_TASKS:
-            previous = verify_recovery(data['recovery'], previous)
-            require(all(c['restored_sha256'] == digest(a) for c in data['recovery']['checks']))
+            if claimed_307 is False or recovery is None:
+                require(claimed_307 is False and recovery is None and task in DEPENDENCY_BLOCKED_UPSTREAM)
+            else:
+                previous = verify_recovery(recovery, previous)
+                require(all(c['restored_sha256'] == digest(a) for c in recovery['checks']))
         require(set(data['gates']) == set(names))
         if task in ('G5.2', 'G5.3'):
             metrics_gates[task] = data['gates']
@@ -461,12 +519,27 @@ def final_review_v3(root, index, *, sidecar=None, manifest_sha256=None,
                 name,
                 data['gates'][name],
                 run_id=run,
-                recovery=data.get('recovery'),
+                recovery=recovery,
                 connections=connections,
                 authorized_gates=authorized_gates,
                 limited_auth_pin=limited_auth_pin,
+                task=task,
             )
-        if any(blockers[n] in ('authorized_limited_blocked', 'incomplete_window_blocked') for n in names):
+        gate_statuses = [blockers[n] for n in names]
+        task_blockers[task] = gate_statuses
+        if recovery is None and task in VM_TASKS:
+            require(all(s == 'dependency_blocked' for s in gate_statuses))
+        if 'dependency_blocked' in gate_statuses:
+            require(task in DEPENDENCY_BLOCKED_UPSTREAM)
+            require(all(s == 'dependency_blocked' for s in gate_statuses))
+            upstream_blocked = any(
+                s in ('incomplete_metrics_blocked', 'incomplete_window_blocked', 'dependency_blocked')
+                for up_task in DEPENDENCY_BLOCKED_UPSTREAM[task]
+                for s in task_blockers[up_task]
+            )
+            require(upstream_blocked)
+        if any(s in ('authorized_limited_blocked', 'incomplete_window_blocked',
+                     'incomplete_metrics_blocked', 'dependency_blocked') for s in gate_statuses):
             require(count(data['exit']) in (0, 3))
         else:
             require(count(data['exit']) == 0)
@@ -508,6 +581,15 @@ def final_review_v3(root, index, *, sidecar=None, manifest_sha256=None,
         calibration_pins=calibration_pins,
         matrix_pins=matrix_pins,
     )
+    g52_incomplete = blockers['calibration'] == 'incomplete_metrics_blocked'
+    g53_incomplete = any(
+        blockers[n] in ('incomplete_metrics_blocked', 'dependency_blocked')
+        for n in GATES['G5.3']
+    )
+    if g52_incomplete:
+        require(calibration_pins is None)
+    if g53_incomplete:
+        require(matrix_pins is None)
     if calibration_pins is not None:
         require(raw['metrics']['calibration'] == 'blocked_origin_unverified')
     if matrix_pins is not None:

@@ -38,7 +38,7 @@ def frozen(raw, expected):
     if spec['source'] == 'fixture':
         fields(spec, ' '.join(template))
     else:
-        allowed_extra = {'role_budgets', 'edge303_split', 'sop7_physical_io_required'}
+        allowed_extra = {'role_budgets', 'edge303_split', 'sop7_physical_io_required', 'p99_tiers'}
         require(set(template) <= set(spec) <= set(template) | allowed_extra)
         if 'edge303_split' in spec:
             require(type(spec['edge303_split']) is bool)
@@ -66,6 +66,16 @@ def frozen(raw, expected):
             for value in b.values():
                 require(count(value) > 0)
             require(b['p99_us'] in bounds)
+    if 'p99_tiers' in spec:
+        tiers = spec['p99_tiers']
+        fields(tiers, 'default_us by_key by_scope_key')
+        require(count(tiers['default_us']) > 0 and tiers['default_us'] in bounds
+                and tiers['default_us'] == spec['budget']['p99_us'])
+        for map_name in ('by_key', 'by_scope_key'):
+            mapping = tiers[map_name]
+            require(isinstance(mapping, dict))
+            for k, v in mapping.items():
+                require(isinstance(k, str) and bool(k) and count(v) > 0 and v in bounds)
     for key in ('weights', 'concurrency', 'ceiling_per_hour'):
         fields(spec[key], ' '.join(GROUPS))
     for group, names in GROUPS.items():
@@ -84,6 +94,22 @@ def role_budget(spec, role):
     if rb and role in rb:
         return rb[role]
     return spec['budget']
+
+
+def p99_budget(spec, *, scope=None, key=None, service=None):
+    """Return tiered P99 budget for (scope, key) when configured, else legacy role/default budget."""
+    if 'p99_tiers' in spec:
+        tiers = spec['p99_tiers']
+        if scope is not None and key is not None:
+            sk = f'{scope}:{key}'
+            if sk in tiers['by_scope_key']:
+                return tiers['by_scope_key'][sk]
+        if scope is not None and scope in tiers['by_scope_key']:
+            return tiers['by_scope_key'][scope]
+        if key is not None and key in tiers['by_key']:
+            return tiers['by_key'][key]
+        return tiers['default_us']
+    return role_budget(spec, service)['p99_us'] if service else spec['budget']['p99_us']
 
 
 def verify_edge303_split(roles_dict, *, require_split=False):
@@ -178,7 +204,11 @@ def matrix(spec, inputs):
             require(entry['protocol'] == key.split(':')[0] and entry['unit'] == unit[key.split(':')[1]])
         if n == 9:
             require(entry['unit'] == 'query/s' and entry['protocol'] == key.split('-')[0])
-        cells[name] = dict(**entry, group=group, seed=spec['seed'], budget=spec['budget'])
+        cell_budget = (
+            {**spec['budget'], 'p99_us': p99_budget(spec, scope=name, key=name)}
+            if 'p99_tiers' in spec else spec['budget']
+        )
+        cells[name] = dict(**entry, group=group, seed=spec['seed'], budget=cell_budget)
     require(set(inputs) == set(cells))
     return dict(cells=cells, catalog_sha256=digest(catalog), mix_sha256=digest(spec),
                 comparison=dict(limits=LIMITS, seed=SEED, resamples=RESAMPLES, min_pairs=6))

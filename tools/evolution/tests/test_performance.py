@@ -267,3 +267,39 @@ class Performance(unittest.TestCase):
         cell = dict(self.base[2]['7/cold'], window_ms=15000)
         performance._business(plan['scope'], cell, {}, row, hard)
         self.assertEqual(hard, {'object_bytes'})
+
+    def test_tiered_p99_enforcement_in_performance_replay(self):
+        from copy import deepcopy
+        from collect import ROOT
+        raw_frozen = (ROOT / 'scenarios/mixed_frozen.json').read_bytes()
+        spec = m.frozen(raw_frozen, sha256(raw_frozen))
+        _, binding, inputs, a, b, cp, ce = self.base
+        # Build minimal frozen calibration plan/evidence via test_calibrate logic
+        mat_sha = digest(m.matrix(spec, inputs))
+        for scope, expected_limit in [('3/h1:full:classical', 300000), ('2/peak', 100000)]:
+            plan, rows = series(self.base, scope)
+            cell = m.matrix(spec, inputs)['cells'][scope]
+            # Verify _round enforces p99_budget(spec, scope=scope, key=scope)
+            row_ok = deepcopy(rows[0])
+            row_ok['cell_sha256'] = digest(cell)
+            row_ok['latency_us'] = [dict(us=expected_limit, n=row_ok['responses'])]
+            if scope.startswith('3/'):
+                r = spec['range']
+                row_ok['delivered_bytes'] = row_ok['responses'] * r['object_bytes']
+                row_ok['details'] = dict(negotiated='X25519', full_handshakes=None,
+                                         object=dict(bytes=row_ok['delivered_bytes'], range_start=0,
+                                                     range_end=r['object_bytes'] - 1, digest_matches=row_ok['responses']))
+                for rk in ('client', 'edge303'):
+                    row_ok['roles'][rk][1]['totals']['delivered_bytes'] = row_ok['delivered_bytes']
+            for rk in ('edge303_front', 'edge303_worker'):
+                row_ok['roles'][rk] = deepcopy(row_ok['roles']['edge303'])
+            if scope.startswith('3/'):
+                row_ok['roles']['edge303_front'][1]['totals'].update(requests=0, responses=0, correct=0,
+                                                                     delivered_bytes=0, origin_bytes=0)
+            res_ok = performance._round(row_ok, plan, cell, spec, None, 0)
+            self.assertNotIn('p99_budget', res_ok['hard_failures'])
+
+            row_bad = deepcopy(row_ok)
+            row_bad['latency_us'] = [dict(us=expected_limit + 1, n=row_bad['responses'])]
+            res_bad = performance._round(row_bad, plan, cell, spec, None, 0)
+            self.assertIn('p99_budget', res_bad['hard_failures'])
