@@ -9,8 +9,10 @@ use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _};
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::HeaderMap;
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::routing::{delete, get, post};
 use axum::{Router, response::IntoResponse};
 use lers_proto::{ChallengeType, SubjectId};
@@ -128,7 +130,39 @@ pub(crate) fn build_router(state: Arc<CtrlApiState>) -> Router {
             "/obs/{session_id}",
             get(obs_sample).post(obs_start).delete(obs_stop),
         )
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            obs_request_middleware,
+        ))
         .with_state(state)
+}
+
+async fn obs_request_middleware(
+    State(state): State<Arc<CtrlApiState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let is_obs = req.uri().path().starts_with("/obs/");
+    if !is_obs {
+        let depth = state
+            .inflight_requests
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        state.obs.observe_all(&[
+            ("queue_depth", depth),
+            ("open_fds", nozdormu_proto::current_open_fds()),
+        ]);
+    }
+    let resp = next.run(req).await;
+    if !is_obs {
+        let depth = state
+            .inflight_requests
+            .fetch_sub(1, Ordering::AcqRel)
+            .saturating_sub(1);
+        let metrics = ctrl_obs_metrics_with_depth(&state, depth).await;
+        state.obs.observe_all(&metrics);
+    }
+    resp
 }
 
 #[derive(serde::Deserialize)]
@@ -185,6 +219,14 @@ async fn compact_cache_epoch(
 }
 
 async fn ctrl_obs_metrics(state: &CtrlApiState) -> Vec<(&'static str, u64)> {
+    let depth = state.inflight_requests.load(Ordering::Acquire);
+    ctrl_obs_metrics_with_depth(state, depth).await
+}
+
+async fn ctrl_obs_metrics_with_depth(
+    state: &CtrlApiState,
+    queue_depth: u64,
+) -> Vec<(&'static str, u64)> {
     let connected_edge = u64::try_from(state.hub.connected_nodes().await.len()).unwrap_or(u64::MAX);
     let edge_revision = state
         .hub
@@ -197,6 +239,7 @@ async fn ctrl_obs_metrics(state: &CtrlApiState) -> Vec<(&'static str, u64)> {
         ("edge_revision", edge_revision),
         ("connected_edge_nodes", connected_edge),
         ("open_fds", open_fds),
+        ("queue_depth", queue_depth),
     ]
 }
 
@@ -214,8 +257,7 @@ async fn obs_sample(
     Path(session_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let metrics = ctrl_obs_metrics(&state).await;
-    state.obs.observe("connected_edge_nodes", metrics[0].1);
-    state.obs.observe("open_fds", metrics[1].1);
+    state.obs.observe_all(&metrics);
     let snap = state
         .obs
         .sample_session(&session_id, &metrics)

@@ -12,8 +12,9 @@ use nozdormu_ctrl_store::{CtrlStore, DeltaResult, DnsDeltaResult, EnvelopeCipher
 use nozdormu_proto::{
     ChallengeOp, CtrlToDnsFrame, CtrlToEdgeFrame, Dns01ChallengeOp, DnsClusterSnapshot,
     DnsRevisionEvent, DnsToCtrlFrame, EdgeToCtrlFrame, EnrollRequest, EnrollResponse,
-    GslbEndpointHealth, GslbHealthSnapshot, GslbPoolId, NodeId, NodeStatusDto, Revision, SiteId,
-    SiteMetricsSummary, check_delta_batch_wire_limit,
+    GslbEndpointHealth, GslbHealthSnapshot, GslbPoolId, NodeId, NodeStatusDto,
+    ObservationSessionRegistry, Revision, SiteId, SiteMetricsSummary, check_delta_batch_wire_limit,
+    current_open_fds,
 };
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Notify, RwLock, broadcast, mpsc, oneshot, watch};
@@ -215,6 +216,7 @@ pub struct WatchHub {
     gslb_probe_results: Arc<RwLock<HashMap<(GslbPoolId, String), GslbProbeState>>>,
     dns_sinks: Arc<RwLock<Vec<Arc<dyn DnsSyncSink>>>>,
     dns_frame_tx: broadcast::Sender<CtrlToDnsFrame>,
+    obs: Arc<ObservationSessionRegistry>,
 }
 
 impl std::fmt::Debug for WatchHub {
@@ -257,6 +259,28 @@ impl WatchHub {
             gslb_probe_results: Arc::new(RwLock::new(HashMap::new())),
             dns_sinks: Arc::new(RwLock::new(Vec::new())),
             dns_frame_tx,
+            obs: Arc::new(ObservationSessionRegistry::new()),
+        }
+    }
+
+    /// Returns the shared per-run read-only [`ObservationSessionRegistry`].
+    #[must_use]
+    pub const fn obs(&self) -> &Arc<ObservationSessionRegistry> {
+        &self.obs
+    }
+
+    fn observe_session_gauges(&self, connected_edge_nodes: usize, edge_rev: Option<u64>) {
+        let count = u64::try_from(connected_edge_nodes).unwrap_or(u64::MAX);
+        let fds = current_open_fds();
+        if let Some(rev) = edge_rev {
+            self.obs.observe_all(&[
+                ("edge_revision", rev),
+                ("connected_edge_nodes", count),
+                ("open_fds", fds),
+            ]);
+        } else {
+            self.obs
+                .observe_all(&[("connected_edge_nodes", count), ("open_fds", fds)]);
         }
     }
 
@@ -1674,6 +1698,7 @@ impl WatchHub {
     /// # Errors
     ///
     /// Returns [`HubError::Store`] if querying the store or projecting secrets fails.
+    #[allow(clippy::too_many_lines)]
     pub async fn push_pending_revisions(&self) -> Result<(), HubError> {
         let mut last_guard = self.last_pushed_rev.lock().await;
         let current = self.store.current_revision().await?;
@@ -1762,17 +1787,22 @@ impl WatchHub {
             },
             _ => frame.clone(),
         };
-        let mut sessions = self.sessions.write().await;
-        for session in sessions.values_mut() {
-            // A queue that became writable during the read may need an earlier base.
-            if (since..to_rev).contains(&session.queued_rev)
-                && let Ok(permit) = session.tx.try_reserve()
-            {
-                permit.send(after(session.queued_rev));
-                session.queued_rev = to_rev;
+        let session_count = {
+            let mut sessions = self.sessions.write().await;
+            for session in sessions.values_mut() {
+                // A queue that became writable during the read may need an earlier base.
+                if (since..to_rev).contains(&session.queued_rev)
+                    && let Ok(permit) = session.tx.try_reserve()
+                {
+                    permit.send(after(session.queued_rev));
+                    session.queued_rev = to_rev;
+                }
             }
-        }
-        *last_guard = Some(published.max(to_rev));
+            sessions.len()
+        };
+        let rev_now = published.max(to_rev);
+        *last_guard = Some(rev_now);
+        self.observe_session_gauges(session_count, Some(rev_now.as_u64()));
         Ok(())
     }
 
@@ -1820,7 +1850,9 @@ impl WatchHub {
                     }
                     recv = recv_opt(&mut store_rx) => {
                         match recv {
-                            Some(Ok(_rev)) => {
+                            Some(Ok(edge_rev)) => {
+                                let count = hub.sessions.read().await.len();
+                                hub.observe_session_gauges(count, Some(edge_rev.as_u64()));
                                 if let Err(err) = hub.push_pending_revisions().await {
                                     warn!(error = %err, "failed to push revision deltas");
                                 }
@@ -1972,7 +2004,7 @@ impl WatchHub {
             .await
             .map_err(|_| HubError::ChannelClosed)?;
 
-        {
+        let connected_count = {
             let mut guard = self.sessions.write().await;
             guard.insert(
                 node_id,
@@ -1987,8 +2019,10 @@ impl WatchHub {
                     capabilities,
                 },
             );
-        }
+            guard.len()
+        };
         drop(rev_guard);
+        self.observe_session_gauges(connected_count, Some(sync_rev.as_u64()));
         if self.has_dns_consumers().await {
             let _ = self.broadcast_gslb_health_snapshot().await;
         }
@@ -1996,9 +2030,9 @@ impl WatchHub {
     }
 
     pub(crate) async fn unregister_session(&self, node_id: &NodeId, session_id: u64) {
-        let removed = {
+        let (removed, remaining_count) = {
             let mut guard = self.sessions.write().await;
-            if guard
+            let removed = if guard
                 .get(node_id)
                 .is_some_and(|sess| sess.session_id == session_id)
             {
@@ -2006,8 +2040,12 @@ impl WatchHub {
                 true
             } else {
                 false
-            }
+            };
+            (removed, guard.len())
         };
+        if removed {
+            self.observe_session_gauges(remaining_count, None);
+        }
         if removed
             && !self.is_dns_node_connected(node_id).await
             && let Ok(Some(mut status)) = self.store.get_node(node_id).await

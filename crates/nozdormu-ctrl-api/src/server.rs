@@ -256,7 +256,8 @@ pub(crate) struct CtrlApiState {
     pub(crate) acme: Arc<dyn AcmeOps>,
     pub(crate) default_acme_directory_url: Option<Url>,
     pub(crate) next_op_id: AtomicU64,
-    pub(crate) obs: ObservationSessionRegistry,
+    pub(crate) obs: Arc<ObservationSessionRegistry>,
+    pub(crate) inflight_requests: AtomicU64,
 }
 
 /// Running [`CtrlApiServer`] handle exposing the bound address and graceful shutdown.
@@ -327,12 +328,14 @@ impl CtrlApiServer {
     #[must_use]
     pub fn with_acme_ops(hub: WatchHub, acme: Arc<dyn AcmeOps>, config: CtrlApiConfig) -> Self {
         let initial_op_id = now_unix_ms().saturating_mul(1000).max(1);
+        let obs = Arc::clone(hub.obs());
         let state = Arc::new(CtrlApiState {
             hub,
             acme,
             default_acme_directory_url: config.default_acme_directory_url.clone(),
             next_op_id: AtomicU64::new(initial_op_id),
-            obs: ObservationSessionRegistry::new(),
+            obs,
+            inflight_requests: AtomicU64::new(0),
         });
         Self { state, config }
     }

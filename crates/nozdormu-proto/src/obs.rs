@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -62,6 +63,7 @@ pub struct ObservationSessionRegistry {
     pid: u32,
     start_time_ticks: u64,
     sessions: Mutex<HashMap<String, SessionEntry>>,
+    has_active: AtomicBool,
     next_seq: std::sync::atomic::AtomicU64,
 }
 
@@ -81,12 +83,19 @@ impl ObservationSessionRegistry {
             pid: std::process::id(),
             start_time_ticks: read_proc_start_ticks(),
             sessions: Mutex::new(HashMap::new()),
+            has_active: AtomicBool::new(false),
             next_seq: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
     fn monotonic_ns(&self) -> u64 {
         u64::try_from(self.boot_instant.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    /// Returns `true` when at least one `observation_session_id` is currently active.
+    #[must_use]
+    pub fn has_active(&self) -> bool {
+        self.has_active.load(Ordering::Acquire)
     }
 
     /// Starts (or fetches if already active) an observation session with `initial_metrics`.
@@ -129,6 +138,7 @@ impl ObservationSessionRegistry {
                     created_seq: seq,
                 },
             );
+            self.has_active.store(true, Ordering::Release);
         }
         Self::build_snapshot_locked(
             session_id,
@@ -143,10 +153,14 @@ impl ObservationSessionRegistry {
 
     /// Updates peak high-water marks across all active observation sessions for `metric_name`.
     pub fn observe(&self, metric_name: &str, value: u64) {
+        if !self.has_active.load(Ordering::Acquire) {
+            return;
+        }
         let Ok(mut guard) = self.sessions.lock() else {
             return;
         };
         if guard.is_empty() {
+            self.has_active.store(false, Ordering::Release);
             return;
         }
         for entry in guard.values_mut() {
@@ -157,6 +171,33 @@ impl ObservationSessionRegistry {
             let peak = entry.peaks.entry(metric_name.to_owned()).or_insert(value);
             if value > *peak {
                 *peak = value;
+            }
+        }
+    }
+
+    /// Atomically updates peak high-water marks across all active observation sessions for all
+    /// named `(metric_name, value)` pairs in `samples`.
+    pub fn observe_all(&self, samples: &[(&str, u64)]) {
+        if !self.has_active.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut guard) = self.sessions.lock() else {
+            return;
+        };
+        if guard.is_empty() {
+            self.has_active.store(false, Ordering::Release);
+            return;
+        }
+        for entry in guard.values_mut() {
+            for &(metric_name, value) in samples {
+                entry
+                    .baselines
+                    .entry(metric_name.to_owned())
+                    .or_insert(value);
+                let peak = entry.peaks.entry(metric_name.to_owned()).or_insert(value);
+                if value > *peak {
+                    *peak = value;
+                }
             }
         }
     }
@@ -204,6 +245,7 @@ impl ObservationSessionRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.remove(session_id);
+        self.has_active.store(!guard.is_empty(), Ordering::Release);
         Some(snap)
     }
 
