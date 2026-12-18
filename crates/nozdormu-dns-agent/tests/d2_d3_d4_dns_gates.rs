@@ -148,7 +148,8 @@ async fn d2_dns_5_cutpoint_keyring_and_snapshot_persistence_recovery() {
     // Disk snapshot MUST have been reloaded cleanly into applier/current revision
     assert_eq!(applier.current_revision().await, Revision::new(3));
 
-    // Cutpoint 4: AfterPublishBeforeAck -> full commit persisted & published cleanly
+    // Cutpoint 4: AfterPublishBeforeAck -> disk & memory ALREADY published at rev 4 before ACK fails;
+    // clearing cutpoint and retrying ACK / reconnect completes idempotently!
     cipher.set_cutpoint_hook(Some(|cp| {
         if cp == PersistCutpoint::AfterPublishBeforeAck {
             Err(AgentError::Config("cutpoint-4".to_owned()))
@@ -156,11 +157,18 @@ async fn d2_dns_5_cutpoint_keyring_and_snapshot_persistence_recovery() {
             Ok(())
         }
     }));
-    cipher.set_cutpoint_hook::<fn(PersistCutpoint) -> Result<(), AgentError>>(None);
+    let snap4 = make_dns_snapshot(4, "v4");
     let key_v4 = cipher
-        .rotate_key_and_save_snapshot(&snap_path, &make_dns_snapshot(4, "v4"))
+        .rotate_key_and_save_snapshot(&snap_path, &snap4)
         .unwrap();
     assert_ne!(key_v4, key_v1);
+    assert_eq!(
+        applier.apply_full_snapshot(snap4.clone()).await.unwrap(),
+        Revision::new(4)
+    );
+    assert_eq!(applier.current_revision().await, Revision::new(4));
+    assert!(applier.confirm_published_before_ack().is_err());
+    // Disk & in-memory state are already consistent at rev 4!
     assert_eq!(
         DnsSnapshotCipher::load_or_generate(&key_path)
             .unwrap()
@@ -170,6 +178,13 @@ async fn d2_dns_5_cutpoint_keyring_and_snapshot_persistence_recovery() {
             .revision
             .as_u64(),
         4
+    );
+    cipher.set_cutpoint_hook::<fn(PersistCutpoint) -> Result<(), AgentError>>(None);
+    applier.confirm_published_before_ack().unwrap();
+    // Idempotent reconnect at rev 4 succeeds with zero duplicate side effects
+    assert_eq!(
+        applier.apply_full_snapshot(snap4).await.unwrap(),
+        Revision::new(4)
     );
 
     // Cutpoint 5: DuringKeyGcReplace retains rollback-referenced key_v1 while failing GC safely

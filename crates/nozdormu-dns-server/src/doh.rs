@@ -43,6 +43,7 @@ impl DohConnMetricGuard {
         metrics
             .active_doh_connections
             .fetch_add(1, Ordering::Relaxed);
+        metrics.observe_conn_change();
         Self { metrics }
     }
 }
@@ -52,6 +53,7 @@ impl Drop for DohConnMetricGuard {
         self.metrics
             .active_doh_connections
             .fetch_sub(1, Ordering::Relaxed);
+        self.metrics.observe_conn_change();
     }
 }
 
@@ -193,6 +195,7 @@ async fn handle_doh_request(
 
     metrics.doh_queries_total.fetch_add(1, Ordering::Relaxed);
     let dns_resp = engine.resolve(&query, QueryContext::new(peer_addr.ip()));
+    metrics.observe_query_spike(engine.metrics().queries_total.load(Ordering::Relaxed));
     let min_ttl = dns_resp
         .answers
         .iter()

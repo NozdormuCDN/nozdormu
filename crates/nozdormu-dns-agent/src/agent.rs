@@ -503,6 +503,9 @@ async fn handle_ctrl_frame(
                     status.cache_epoch.store(epoch, Ordering::Relaxed);
                     status.oversize_isolated.store(false, Ordering::Relaxed);
                     status.data_plane_ready.store(true, Ordering::Relaxed);
+                    applier
+                        .confirm_published_before_ack()
+                        .map_err(|err| FrameControl::Disconnect(err.to_string()))?;
                     let _ = send_dns_frame(
                         raw_tx,
                         &DnsToCtrlFrame::CacheEpochAck {
@@ -572,6 +575,9 @@ async fn handle_ctrl_frame(
                     status.cache_epoch.store(cache_epoch, Ordering::Relaxed);
                     status.oversize_isolated.store(false, Ordering::Relaxed);
                     status.data_plane_ready.store(true, Ordering::Relaxed);
+                    applier
+                        .confirm_published_before_ack()
+                        .map_err(|err| FrameControl::Disconnect(err.to_string()))?;
                     let _ = send_dns_frame(
                         raw_tx,
                         &DnsToCtrlFrame::CacheEpochAck {

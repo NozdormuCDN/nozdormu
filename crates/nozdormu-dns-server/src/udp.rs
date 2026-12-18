@@ -193,10 +193,12 @@ impl BatchCounters {
             self.udp_queries = 0;
         }
         if self.engine_queries > 0 {
-            engine
+            let total = engine
                 .metrics()
                 .queries_total
-                .fetch_add(self.engine_queries, Ordering::Relaxed);
+                .fetch_add(self.engine_queries, Ordering::Relaxed)
+                .saturating_add(self.engine_queries);
+            metrics.observe_query_spike(total);
             self.engine_queries = 0;
         }
         if self.malformed_packets > 0 {

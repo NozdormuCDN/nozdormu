@@ -86,6 +86,17 @@ impl DnsStateApplier {
         &self.snapshot_cipher
     }
 
+    /// Triggers `PersistCutpoint::AfterPublishBeforeAck` after disk and runtime memory
+    /// publication completes and before sending `WatchHub` ACK (`D2.3` Cutpoint 4).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError`] if an injected Cutpoint 4 failure fires.
+    pub fn confirm_published_before_ack(&self) -> Result<(), AgentError> {
+        self.snapshot_cipher
+            .trigger_cutpoint(PersistCutpoint::AfterPublishBeforeAck)
+    }
+
     /// Loads and applies `dns_snapshot.enc` if present on disk, returning the recovered [`Revision`].
     ///
     /// # Errors

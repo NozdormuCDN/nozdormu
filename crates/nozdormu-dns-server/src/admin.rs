@@ -55,7 +55,7 @@ pub(crate) fn spawn_admin_listener(
     drain: Arc<DrainTracker>,
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
-    let obs = Arc::new(ObservationSessionRegistry::new());
+    let obs = metrics.obs_registry();
     tokio::spawn(async move {
         let builder = auto::Builder::new(TokioExecutor::new());
         let graceful = GracefulShutdown::new();
@@ -135,20 +135,14 @@ fn handle_admin_request(
             .metrics()
             .queries_total
             .load(std::sync::atomic::Ordering::Relaxed);
-        let active_conns = u64::try_from(
-            metrics
-                .active_tcp_connections
-                .load(std::sync::atomic::Ordering::Relaxed),
-        )
-        .unwrap_or(0);
+        let active_conns = metrics.total_active_connections();
         let fds = current_open_fds();
         let samples = [
             ("active_connections", active_conns),
             ("open_fds", fds),
             ("queries_total", queries),
         ];
-        obs.observe("active_connections", active_conns);
-        obs.observe("open_fds", fds);
+        obs.observe_all(&samples);
         let result = match *req.method() {
             Method::POST => Some(obs.start_session(session_id, &samples)),
             Method::GET => obs.sample_session(session_id, &samples),

@@ -2,8 +2,10 @@
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use nozdormu_dns_gslb::AuthoritativeEngine;
+use nozdormu_proto::{ObservationSessionRegistry, current_open_fds};
 
 use crate::rrl::ShardedRrlLimiter;
 
@@ -30,6 +32,8 @@ pub struct ServerMetrics {
     pub active_doh_connections: AtomicUsize,
     /// Total live `TLS` certificate reloads performed via [`crate::HotReloadableCertResolver`].
     pub tls_cert_reloads_total: AtomicU64,
+    /// Shared per-run read-only [`ObservationSessionRegistry`] (`D4`).
+    pub obs: OnceLock<Arc<ObservationSessionRegistry>>,
 }
 
 /// Plain-value snapshot of [`ServerMetrics`].
@@ -72,6 +76,44 @@ impl ServerMetrics {
             active_dot_connections: AtomicUsize::new(0),
             active_doh_connections: AtomicUsize::new(0),
             tls_cert_reloads_total: AtomicU64::new(0),
+            obs: OnceLock::new(),
+        }
+    }
+
+    /// Returns the shared [`ObservationSessionRegistry`] bound to this server's metrics.
+    #[must_use]
+    pub fn obs_registry(&self) -> Arc<ObservationSessionRegistry> {
+        Arc::clone(
+            self.obs
+                .get_or_init(|| Arc::new(ObservationSessionRegistry::new())),
+        )
+    }
+
+    /// Returns total currently active stream/TLS/DoH connections.
+    #[must_use]
+    pub fn total_active_connections(&self) -> u64 {
+        let tcp = self.active_tcp_connections.load(Ordering::Relaxed);
+        let dot = self.active_dot_connections.load(Ordering::Relaxed);
+        let doh = self.active_doh_connections.load(Ordering::Relaxed);
+        u64::try_from(tcp.saturating_add(dot).saturating_add(doh)).unwrap_or(u64::MAX)
+    }
+
+    pub(crate) fn observe_conn_change(&self) {
+        if let Some(obs) = self.obs.get() {
+            obs.observe_all(&[
+                ("active_connections", self.total_active_connections()),
+                ("open_fds", current_open_fds()),
+            ]);
+        }
+    }
+
+    pub(crate) fn observe_query_spike(&self, engine_queries: u64) {
+        if let Some(obs) = self.obs.get() {
+            obs.observe_all(&[
+                ("queries_total", engine_queries),
+                ("active_connections", self.total_active_connections()),
+                ("open_fds", current_open_fds()),
+            ]);
         }
     }
 

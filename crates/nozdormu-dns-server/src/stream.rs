@@ -99,6 +99,7 @@ impl ActiveConnMetricGuard {
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
+        metrics.observe_conn_change();
         Self { metrics, protocol }
     }
 }
@@ -117,6 +118,7 @@ impl Drop for ActiveConnMetricGuard {
                     .fetch_sub(1, Ordering::Relaxed);
             }
         }
+        self.metrics.observe_conn_change();
     }
 }
 
@@ -239,6 +241,7 @@ fn process_single_frame(
                 return true;
             }
             let response = engine.resolve(&query, QueryContext::new(peer_addr.ip()));
+            metrics.observe_query_spike(engine.metrics().queries_total.load(Ordering::Relaxed));
             if let Ok(wire) = encode_message(&response, MAX_TCP_FRAME_LEN)
                 && let Ok(framed) = encode_tcp_frame(&wire)
             {
