@@ -241,6 +241,14 @@ curl -s http://127.0.0.1:9100/metrics | head -n 20
 
 ---
 
+## 📋 发布演进与离线/实机核验摘要（2026-12-19）
+
+- **架构与演进硬化**：`mimalloc v3`、`D1` 正交 `--role native|front|worker` 与 `lease_epoch` 单写者交接/只读排空中止（`d1_front_worker_handover` `2/2` + 5 租约负向）、`D2` 全量有序 Purge 保留 + `ORD1` + `cache_epoch` `CE-01..CE-11`（`ce_epoch_isolation` `6/6`、`ce_epoch_cluster_gates` `3/3`）+ 5 切点密钥环/快照落盘与 `oversize_isolated`（`d2_d3_d4_edge_gates` `3/3`），以及 `move.patch` Purge 所有权转移优化。
+- **关键实测数据**：`G4-retention-mem-261218`（`192` 子进程）`65,536` 水位线更新延迟 **`-43.04% / -41.28%`** 且内存非劣效；`G4.3` 单边缘 `303` `A' -> B' -> A'` 5 次修订 + 在途 `64 MiB` 反向换证 + 零写二次恢复；`G2.3` 实机 **`1,872/1,872`** 无损 `H1/H2/H3` 热切换（`9` 轮 `0` 错误）；`G5.2` `3 × 5 min` `edge303_worker` 峰值 RSS **`-42.8%`**（`256.4 MB -> 146.7 MB`），`data_p99 = 4.80 ms` (`A'`) / `4.28 ms` (`B'`)、`H2 = 1.99 ms`、`H3 = 2.14 ms`、`hot = 1.97 ms`、`range = 5.55 ms`、`64 MiB full = 150.95 ms`。
+- **诚实发布状态**：`G5.2` 剩余 `52/54`、`G5.3` `53/53`、`G1.2` `2h`、`G1.3` `24h` 及外部 `cargo-deny` 仍为待闭合前置项。详见 [docs/RELEASE_VERIFICATION_20261219.zh-CN.md](docs/RELEASE_VERIFICATION_20261219.zh-CN.md)。
+
+---
+
 ## 📄 License
 
 [MIT](LICENSE) © 2026 NozdormuCDN Contributors
