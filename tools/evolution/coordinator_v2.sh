@@ -117,7 +117,7 @@ replay_state() {
             checks=0; pending_intent=''; baseline_digest='-'; recheck_digest='-'; committed_writes=0
             if [[ $l_line =~ \"mono_s\":([0-9]+) ]]; then claim_start=${BASH_REMATCH[1]}; fi
         elif [[ $l_line == *'"event":"recover"'* ]]; then
-            checks=0; recheck_digest='-'
+            checks=0; pending_intent=''; recheck_digest='-'
         elif [[ $l_line == *'"event":"baseline"'* && $l_line =~ \"digest\":\"([0-9a-f]{64})\" ]]; then
             baseline_digest=${BASH_REMATCH[1]}
         elif [[ $l_line == *'"event":"recheck"'* && $l_line =~ \"digest\":\"([0-9a-f]{64})\" ]]; then
@@ -215,6 +215,7 @@ case ${1:-} in
         [[ $hb_ttl =~ ^[1-9][0-9]?$ && $hb_ttl -ge 1 && $hb_ttl -le 10 ]] || exit 2
         ((gen+=1))
         checks=0
+        pending_intent=''
         recheck_digest='-'
         phase=recovering
         append_event recover ",\"recovered_gen\":$((gen-1)),\"heartbeat_ttl\":$hb_ttl"

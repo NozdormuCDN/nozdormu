@@ -140,3 +140,61 @@ class CoordinatorV2Tests(unittest.TestCase):
             c2.verify_write_log_chain(log_path)
         bad_status = self.client.transport.run(['status'])
         self.assertNotEqual(bad_status.returncode, 0)
+
+    def test_recover_clears_dangling_pending_intent_after_crash_before_commit(self):
+        self.client.init(11, self.v1_sha)
+        d0 = _sha_hex('preimage-g43')
+        sess = self.client.claim('crash-intent-1', lease_s=120, max_events=1000, heartbeat_ttl_s=1)
+        sess.baseline(d0)
+        ticket, _ = sess.intent(1, 'edge_303', d0)
+        self.assertTrue(len(ticket) == 64)
+        # Crash immediately after intent (before commit)
+        sess.proc.stdin.close()
+        rc = sess.proc.wait(timeout=5)
+        sess.close()
+        self.assertEqual(rc, 3)
+
+        st = self.client.status()
+        self.assertEqual(st['exit_code'], 3)
+        self.assertEqual(st['phase'], 'isolated')
+
+        rec = self.client.recover('crash-intent-1', st['generation'], heartbeat_ttl_s=5)
+        try:
+            self.assertEqual(rec.generation, 2)
+            # Simulate second disconnect during recovering (tests replay_state on recover event too)
+            rec.proc.stdin.close()
+            rc2 = rec.proc.wait(timeout=5)
+            self.assertEqual(rc2, 3)
+        finally:
+            rec.close()
+
+        st2 = self.client.status()
+        self.assertEqual(st2['exit_code'], 3)
+        self.assertEqual(st2['phase'], 'isolated')
+
+        rec2 = self.client.recover('crash-intent-1', st2['generation'], heartbeat_ttl_s=5)
+        try:
+            self.assertEqual(rec2.generation, 3)
+            n1, _ = rec2.recheck(d0)
+            n2, _ = rec2.recheck(d0)
+            self.assertEqual((n1, n2), (1, 2))
+            rel = rec2.release()
+            self.assertEqual(rel['generation'], 3)
+        finally:
+            rec2.close()
+
+        st3 = self.client.status()
+        self.assertEqual(st3['exit_code'], 0)
+        self.assertEqual(st3['phase'], 'released')
+        self.assertIn('chain_ok', self.client.verify_chain())
+
+        # Subsequent claim succeeds cleanly
+        sess2 = self.client.claim('after-intent-recover-2', lease_s=120, max_events=1000, heartbeat_ttl_s=5)
+        try:
+            self.assertEqual(sess2.generation, 4)
+            sess2.recheck(d0)
+            sess2.recheck(d0)
+            sess2.release()
+        finally:
+            sess2.close()
+        self.assertEqual(self.client.status()['exit_code'], 0)
