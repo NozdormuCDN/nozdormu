@@ -553,7 +553,7 @@ async fn replay_keeps_independent_cache_invalidations() {
 async fn replay_rejects_oversize_before_publishing_revision() {
     let dir = tempfile::tempdir().unwrap();
     let (writer, tls) = Fixture::open(dir.path(), 8080);
-    let initial = snapshot(0, 8080);
+    let mut initial = snapshot(2, 8080);
     let rev = writer
         .agent
         .apply_full_snapshot(initial.clone())
@@ -561,22 +561,64 @@ async fn replay_rejects_oversize_before_publishing_revision() {
         .unwrap();
     let path = dir.path().join("snapshot.enc");
     let before = fs::read(&path).unwrap();
+    store(&writer.cache, "/old/3", &payload(1), 1000);
+    let meta = writer.cache.lookup_meta(&key("/old/3")).unwrap();
     let next = Revision::new(rev.as_u64() + 1);
-    let mut mark = purge(1);
-    mark.kind = PurgeKind::ExactUrl("x".repeat(nozdormu_proto::DEFAULT_MAX_FRAME_BYTES));
-    let event = EdgeRevisionEvent {
-        revision: next,
-        timestamp_ms: mark.issued_at_ms,
-        op: EdgeConfigDeltaOp::Purge(mark),
+    let mark = purge(3);
+    let mut large = initial.sites[0].clone();
+    large
+        .hosts
+        .push("x".repeat(nozdormu_proto::DEFAULT_MAX_FRAME_BYTES));
+    let change = |site| {
+        vec![
+            EdgeRevisionEvent {
+                revision: next,
+                timestamp_ms: mark.issued_at_ms,
+                op: EdgeConfigDeltaOp::Purge(mark.clone()),
+            },
+            EdgeRevisionEvent {
+                revision: Revision::new(next.as_u64() + 1),
+                timestamp_ms: mark.issued_at_ms,
+                op: EdgeConfigDeltaOp::UpsertSite(Box::new(site)),
+            },
+        ]
     };
-    let result = writer.agent.apply_delta_batch(rev, next, vec![event]).await;
+    let end = Revision::new(next.as_u64() + 1);
+    let result = writer
+        .agent
+        .apply_delta_batch(rev, end, change(large))
+        .await;
     assert!(matches!(
         result,
         Err(nozdormu_edge_agent::AgentError::Config(_))
     ));
     assert_eq!(writer.agent.current_revision().await, rev);
     assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(
+        writer.cipher.load_snapshot(&path).unwrap().as_ref(),
+        Some(&initial)
+    );
+    assert_eq!(
+        writer.cache.check_watermarks(&meta),
+        InvalidationState::Valid
+    );
+    initial.sites[0].cache_policy.default_ttl_secs += 1;
+    let retry = change(initial.sites[0].clone());
+    assert_eq!(
+        writer
+            .agent
+            .apply_delta_batch(rev, end, retry)
+            .await
+            .unwrap(),
+        end
+    );
+    initial.purge_watermarks.push(mark);
+    initial.revision = end;
     assert_eq!(writer.cipher.load_snapshot(&path).unwrap(), Some(initial));
+    assert_eq!(
+        writer.cache.check_watermarks(&meta),
+        InvalidationState::Deleted
+    );
     tls.shutdown().await;
 }
 

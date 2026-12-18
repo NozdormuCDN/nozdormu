@@ -401,16 +401,16 @@ impl ClusterStateApplier {
         if events.is_empty() {
             return Ok(current);
         }
-        // Keep the last saved base available across errors and cancellation.
-        let mut snap = guard.clone().unwrap_or_else(|| EdgeClusterSnapshot {
-            revision: from_rev,
-            sites: Vec::new(),
-            upstreams: Vec::new(),
-            waf_profiles: Vec::new(),
-            certificates: Vec::new(),
+        let base = guard.as_ref();
+        let mut snap = EdgeClusterSnapshot {
+            revision: to_rev,
+            sites: base.map_or_else(Vec::new, |s| s.sites.clone()),
+            upstreams: base.map_or_else(Vec::new, |s| s.upstreams.clone()),
+            waf_profiles: base.map_or_else(Vec::new, |s| s.waf_profiles.clone()),
+            certificates: base.map_or_else(Vec::new, |s| s.certificates.clone()),
             purge_watermarks: Vec::new(),
-            node_auth_epoch: 0,
-        });
+            node_auth_epoch: base.map_or(0, |s| s.node_auth_epoch),
+        };
 
         let mut upstreams = None;
         let mut profiles = None;
@@ -505,9 +505,24 @@ impl ClusterStateApplier {
         let certs = certs_dirty
             .then(|| CertRoutingTable::from_bundles(&snap.certificates, self.fallback_cert.clone()))
             .transpose()?;
-        snap.revision = to_rev;
-        self.snapshot_cipher
-            .save_snapshot(&self.snapshot_enc_path, &snap)?;
+        let previous_count = if let Some(current) = guard.as_mut() {
+            let count = current.purge_watermarks.len();
+            std::mem::swap(&mut current.purge_watermarks, &mut snap.purge_watermarks);
+            snap.purge_watermarks.append(&mut current.purge_watermarks);
+            count
+        } else {
+            0
+        };
+        if let Err(error) = self
+            .snapshot_cipher
+            .save_snapshot(&self.snapshot_enc_path, &snap)
+        {
+            if let Some(current) = guard.as_mut() {
+                snap.purge_watermarks.truncate(previous_count);
+                current.purge_watermarks = snap.purge_watermarks;
+            }
+            return Err(error);
+        }
         if let Some(profiles) = profiles {
             self.waf_pool.publish(profiles);
         }
