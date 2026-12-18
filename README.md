@@ -193,6 +193,14 @@ curl -s http://127.0.0.1:9153/healthz
 
 ---
 
+## 📋 发布演进与离线/实机核验摘要（2026-12-19）
+
+- **架构与演进硬化**：`mimalloc v3`（`125` 生产包 / `250` 激活包策略）、零拷贝线缆快路径与批量 UDP、DNS Agent 持久化线性化（`19` 项单测全通过）、`D2` 5 切点密钥环/快照落盘与 `64 MiB` 超限隔离（`d2_d3_d4_dns_gates` `2/2`）、`D3` 兼容门禁及 `D4` `/obs/{session_id}` 连续观测跟踪。
+- **关键实测数据**：`G4.2` 跨版本快照往返（`5/5` 进程）；`P2.4c` `CLOCK_MONOTONIC_RAW` `e_k = 0.346 ms`；`G5.2` 默认 `50k` RRL 下实机延迟（`DoH p99 = 1.055 ms`、`DoT p99 = 2.508 ms`、`TCP p99 = 1.519 ms`、`UDP DNSSEC cold/hot p99 = 1.136 / 1.228 ms`、`UDP GSLB p50 = 0.570 ms / p99 = 1.106 ms`、`UDP static p50 = 0.533 ms / p99 = 1.035 ms`、`dns` 峰值内存 `68.5 MB` / `65.4 MiB`）。
+- **诚实发布状态**：`G5.2` 剩余 `52/54`、`G5.3` `53/53`、`G1.2` `2h`、`G1.3` `24h` 及外部 `cargo-deny` 仍为待闭合前置项。详见 [docs/RELEASE_VERIFICATION_20261219.zh-CN.md](docs/RELEASE_VERIFICATION_20261219.zh-CN.md)。
+
+---
+
 ## 📄 License
 
 [MIT](LICENSE) © 2026 NozdormuCDN Contributors
