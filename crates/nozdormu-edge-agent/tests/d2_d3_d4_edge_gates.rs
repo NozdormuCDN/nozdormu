@@ -147,7 +147,7 @@ async fn d2_edge_5_cutpoint_keyring_and_snapshot_persistence_recovery() {
         Revision::new(1)
     );
 
-    // Cutpoint 2: AfterSnapshotWrittenBeforeRename (.tmp written, authoritative snapshot.enc untouched)
+    // Cutpoint 2a: AfterSnapshotWrittenBeforeRename (.tmp written, authoritative snapshot.enc untouched)
     assert!(
         cipher
             .rotate_key_and_save_snapshot_v2(
@@ -169,6 +169,28 @@ async fn d2_edge_5_cutpoint_keyring_and_snapshot_persistence_recovery() {
         Revision::new(1)
     );
 
+    // Cutpoint 2b: AfterRenameBeforeDirSync (renamed before dir.sync_all -> still decryptable!)
+    assert!(
+        cipher
+            .rotate_key_and_save_snapshot_v2(
+                &key_path,
+                &snap_path,
+                &v2,
+                PersistCutpoint::AfterRenameBeforeDirSync,
+            )
+            .is_err()
+    );
+    let reopened2b = SnapshotCipher::load_or_generate(&key_path).unwrap();
+    assert_eq!(
+        reopened2b
+            .load_snapshot_v2(&snap_path)
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .revision,
+        Revision::new(2)
+    );
+
     // Cutpoint 3: AfterNewSnapshotRenamedBeforePublish -> reconcile_disk_after_publish_failure reloads disk state!
     assert!(
         cipher
@@ -186,15 +208,31 @@ async fn d2_edge_5_cutpoint_keyring_and_snapshot_persistence_recovery() {
         .unwrap();
     assert_eq!(applier.current_revision().await, Revision::new(2));
 
-    // Cutpoint 4: Normal full completion (`PersistCutpoint::None`)
+    // Cutpoint 4: AfterPublishBeforeAck (disk & memory published at rev 3, interrupted before ACK)
     let v3 = EdgeClusterSnapshotV2 {
         cache_epoch: 2,
         earliest_valid_cache_epoch: 1,
         snapshot: sample_edge_snap(3, "v3.example.test"),
     };
-    cipher
-        .rotate_key_and_save_snapshot_v2(&key_path, &snap_path, &v3, PersistCutpoint::None)
+    assert!(
+        cipher
+            .rotate_key_and_save_snapshot_v2(
+                &key_path,
+                &snap_path,
+                &v3,
+                PersistCutpoint::AfterPublishBeforeAck,
+            )
+            .is_err()
+    );
+    cipher.set_cutpoint_hook(PersistCutpoint::AfterPublishBeforeAck);
+    applier
+        .apply_full_snapshot_v2(v3.clone(), true)
+        .await
         .unwrap();
+    assert_eq!(applier.current_revision().await, Revision::new(3));
+    assert!(applier.confirm_published_before_ack().is_err());
+    // Retry / idempotent ACK after reconnect succeeds cleanly without data loss:
+    applier.confirm_published_before_ack().unwrap();
     let k3 = cipher.active_key_id();
     assert_ne!(k3, k1);
 
@@ -348,12 +386,44 @@ async fn d4_edge_admin_observation_session_tracks_peaks_read_only() {
     let b0 = post_resp.into_body().collect().await.unwrap().to_bytes();
     let s0: ObservationSessionSnapshot = serde_json::from_slice(&b0).unwrap();
 
-    metrics
-        .requests_total
-        .fetch_add(7, std::sync::atomic::Ordering::Relaxed);
-    metrics
-        .active_connections
-        .store(3, std::sync::atomic::Ordering::Relaxed);
+    // Trigger transient spikes BETWEEN /obs/ polls and return gauges back to baseline (`0`)!
+    metrics.on_connection_open();
+    metrics.on_connection_open();
+    metrics.on_connection_open();
+    metrics.on_queue_enter();
+    metrics.on_queue_enter();
+    metrics.on_queue_exit();
+    metrics.on_queue_exit();
+    metrics.on_connection_close();
+    metrics.on_connection_close();
+    metrics.on_connection_close();
+    metrics.record_event(&nozdormu_edge_proxy::RequestTelemetryEvent {
+        site_id: SiteId::new("site-d4"),
+        host: "d4.example.test".to_owned(),
+        method: http::Method::GET,
+        path: "/spike".to_owned(),
+        status: http::StatusCode::OK,
+        cache_status: Some(nozdormu_edge_cache::CacheStatus::Hit),
+        cache_revalidated: false,
+        protocol: IngressProtocol::Http1,
+        client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        bytes_in: 64,
+        bytes_out: 128,
+        duration_us: 420,
+        outcome: nozdormu_edge_proxy::RequestOutcomeKind::Normal,
+    });
+    assert_eq!(
+        metrics
+            .active_connections
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    assert_eq!(
+        metrics
+            .queue_depth
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
 
     let get_resp = sender
         .send_request(
@@ -376,12 +446,26 @@ async fn d4_edge_admin_observation_session_tracks_peaks_read_only() {
         .find(|m| m.name == "requests_total")
         .unwrap();
     assert_eq!(req_m.baseline_val, 0);
-    assert_eq!(req_m.peak_val, 7);
+    assert_eq!(req_m.peak_val, 1);
+    let conn_m = s1
+        .metrics
+        .iter()
+        .find(|m| m.name == "active_connections")
+        .unwrap();
+    assert_eq!(conn_m.baseline_val, 0);
+    assert_eq!(conn_m.current_val, 0);
+    assert_eq!(conn_m.peak_val, 3);
+    let queue_m = s1.metrics.iter().find(|m| m.name == "queue_depth").unwrap();
+    assert_eq!(queue_m.baseline_val, 0);
+    assert_eq!(queue_m.current_val, 0);
+    assert_eq!(queue_m.peak_val, 2);
+    let fd_m = s1.metrics.iter().find(|m| m.name == "open_fds").unwrap();
+    assert!(fd_m.peak_val > 0);
     assert_eq!(
         metrics
             .requests_total
             .load(std::sync::atomic::Ordering::Relaxed),
-        7
+        1
     );
 
     let _ = sender

@@ -10,7 +10,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http::HeaderMap;
 use nozdormu_proto::{CachePolicyConfig, PrefetchRequest, PurgeRequest};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 
@@ -83,7 +83,7 @@ impl Default for CacheConfig {
 pub struct CacheEngine {
     config: CacheConfig,
     l1: ShardedS3Fifo,
-    l2: Option<NvmeRegionStore>,
+    l2: RwLock<Option<Arc<NvmeRegionStore>>>,
     locks: ChunkLockTable,
     predictor: UncacheablePredictor,
     vary_index: VaryIndex,
@@ -103,7 +103,7 @@ impl std::fmt::Debug for CacheEngine {
             .field("enabled", &self.config.enabled)
             .field("shards", &self.config.shards)
             .field("chunk_size", &self.config.chunk_size)
-            .field("l2_enabled", &self.l2.is_some())
+            .field("l2_enabled", &self.l2.read().is_some())
             .finish_non_exhaustive()
     }
 }
@@ -127,13 +127,13 @@ impl CacheEngine {
             config.l2_admission,
         );
         let l2 = if let Some(dir) = &config.cache_dir {
-            Some(NvmeRegionStore::open(NvmeConfig {
+            Some(Arc::new(NvmeRegionStore::open(NvmeConfig {
                 dir: dir.clone(),
                 shards,
                 region_size_bytes: config.l2_region_size_bytes,
                 max_total_bytes: config.l2_max_total_bytes,
                 write_buffer_bytes: config.l2_write_buffer_bytes,
-            })?)
+            })?))
         } else {
             None
         };
@@ -159,7 +159,7 @@ impl CacheEngine {
 
         Ok(Self {
             l1,
-            l2,
+            l2: RwLock::new(l2),
             locks: ChunkLockTable::new((shards * 4).max(32)),
             predictor: UncacheablePredictor::new(
                 shards.max(16),
@@ -177,6 +177,55 @@ impl CacheEngine {
             epoch_gate_lock: Mutex::new(()),
             config,
         })
+    }
+
+    /// Opens and attaches the L2 `NVMe` store at `dir` (only after holding exclusive L2 writer lock
+    /// on handover admission).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheError`] if opening or recovering L2 fails.
+    pub fn attach_l2(&self, dir: PathBuf) -> Result<(), CacheError> {
+        let _gate = self.epoch_gate_lock.lock();
+        let shards = self.config.shards.max(1);
+        let store = Arc::new(NvmeRegionStore::open(NvmeConfig {
+            dir,
+            shards,
+            region_size_bytes: self.config.l2_region_size_bytes,
+            max_total_bytes: self.config.l2_max_total_bytes,
+            write_buffer_bytes: self.config.l2_write_buffer_bytes,
+        })?);
+        let rep = store.recovery_report();
+        let verified = if self.config.enforce_l2_epoch_proof {
+            !rep.has_restored_checkpoints && !rep.mixed_cache_epochs
+        } else {
+            !rep.mixed_cache_epochs
+        };
+        self.l2_epoch_verified.store(verified, Ordering::Release);
+        *self.l2.write() = Some(store);
+        Ok(())
+    }
+
+    /// Flushes and checkpoints any attached L2 `NVMe` store, returning its checkpoint sequence and
+    /// detaching the writer handle before releasing the exclusive L2 writer lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheError`] if flushing or checkpoint persistence fails.
+    pub fn detach_l2(&self) -> Result<u64, CacheError> {
+        let l2_opt = self.l2.write().take();
+        if let Some(l2) = l2_opt {
+            l2.flush_and_checkpoint()?;
+            Ok(l2.checkpoint_seq())
+        } else {
+            Ok(0)
+        }
+    }
+
+    /// Returns the current L2 `checkpoint_seq` (or `0` when L2 is not attached).
+    #[must_use]
+    pub fn l2_checkpoint_seq(&self) -> u64 {
+        self.l2.read().as_ref().map_or(0, |l2| l2.checkpoint_seq())
     }
 
     /// Returns the active `cache_epoch` enforced across all reads and writes.
@@ -247,6 +296,42 @@ impl CacheEngine {
             })
     }
 
+    /// Stages an offline snapshot's `cache_epoch` during cold disk recovery without authorizing
+    /// L2 reads until `Ctrl` supplies the valid-epoch proof (`CE-06`, `CE-11`).
+    ///
+    /// Preserves an existing matching L2 store in an unverified state (so subsequent `WatchHub`
+    /// verification can reuse it) while immediately sealing any mismatched/corrupt L2 epoch.
+    pub fn stage_offline_snapshot_epoch(
+        &self,
+        snapshot_cache_epoch: u64,
+        earliest_valid_epoch: u64,
+    ) {
+        let _gate = self.epoch_gate_lock.lock();
+        self.active_cache_epoch
+            .store(snapshot_cache_epoch, Ordering::Release);
+        self.earliest_valid_cache_epoch
+            .store(earliest_valid_epoch, Ordering::Release);
+
+        let l2_opt = self.l2.read().as_ref().map(Arc::clone);
+        if let Some(l2) = l2_opt {
+            let rep = l2.recovery_report();
+            let mismatch = rep.has_restored_checkpoints
+                && (rep.mixed_cache_epochs
+                    || l2.cache_epoch() != snapshot_cache_epoch
+                    || snapshot_cache_epoch < earliest_valid_epoch);
+            if mismatch {
+                self.l1.clear();
+                self.vary_index.clear();
+                let _ = l2.seal_and_reset(snapshot_cache_epoch);
+            }
+            let verified = !self.config.enforce_l2_epoch_proof && !mismatch;
+            self.l2_epoch_verified.store(verified, Ordering::Release);
+        } else {
+            self.l2_epoch_verified
+                .store(!self.config.enforce_l2_epoch_proof, Ordering::Release);
+        }
+    }
+
     /// Verifies offline L2 reuse against `snapshot_cache_epoch` and `Ctrl`'s valid-epoch proof,
     /// sealing old L2 data into quarantine and starting a clean empty L2 if verification fails
     /// (`CE-06`, `CE-07`, `CE-10`).
@@ -275,7 +360,8 @@ impl CacheEngine {
             self.vary_index.clear();
         }
 
-        if let Some(l2) = &self.l2 {
+        let l2_opt = self.l2.read().as_ref().map(Arc::clone);
+        if let Some(l2) = l2_opt {
             let rep = l2.recovery_report();
             if !rep.has_restored_checkpoints && !rep.mixed_cache_epochs && prev_epoch == 0 {
                 l2.set_cache_epoch(snapshot_cache_epoch);
@@ -322,7 +408,8 @@ impl CacheEngine {
         self.active_cache_epoch.store(new_epoch, Ordering::Release);
         self.l1.clear();
         self.vary_index.clear();
-        if let Some(l2) = &self.l2 {
+        let l2_opt = self.l2.read().as_ref().map(Arc::clone);
+        if let Some(l2) = l2_opt {
             l2.seal_and_reset(new_epoch)?;
             self.l2_epoch_verified.store(true, Ordering::Release);
         }
@@ -414,7 +501,8 @@ impl CacheEngine {
         {
             return Some(meta);
         }
-        if let Some(l2) = &self.l2
+        let l2_opt = self.l2.read().as_ref().map(Arc::clone);
+        if let Some(l2) = l2_opt
             && self.l2_epoch_verified.load(Ordering::Acquire)
             && l2.cache_epoch() == active_epoch
             && let Some(meta) = l2.get_meta(key)
@@ -488,7 +576,8 @@ impl CacheEngine {
                 VarySpec::Headers(meta.vary_headers.clone()),
             );
         }
-        if let Some(l2) = &self.l2
+        let l2_opt = self.l2.read().as_ref().map(Arc::clone);
+        if let Some(l2) = l2_opt
             && let Err(err) = l2.put_meta_with_order(&meta, &self.watermarks.prior_purges(&meta))
         {
             tracing::warn!(error = %err, "failed to persist ObjectMeta to L2 NVMe");
@@ -503,7 +592,8 @@ impl CacheEngine {
         if let Some(bytes) = self.l1.get(key) {
             return Some(bytes);
         }
-        if let Some(l2) = &self.l2
+        let l2_opt = self.l2.read().as_ref().map(Arc::clone);
+        if let Some(l2) = l2_opt
             && self.l2_epoch_verified.load(Ordering::Acquire)
             && l2.cache_epoch() == self.active_cache_epoch()
             && let Some(bytes) = l2.get_chunk(key)
@@ -564,7 +654,8 @@ impl CacheEngine {
 
     fn put_chunk_inner(&self, key: ChunkKey, data: Bytes) {
         let admitted = self.l1.put(key, data);
-        if let Some(l2) = &self.l2 {
+        let l2_opt = self.l2.read().as_ref().map(Arc::clone);
+        if let Some(l2) = l2_opt {
             for (ak, adata) in admitted {
                 if let Err(err) = l2.put_chunk(ak, &adata) {
                     tracing::warn!(error = %err, "failed to write chunk to L2 NVMe");
@@ -601,7 +692,8 @@ impl CacheEngine {
     ///
     /// Returns [`CacheError`] if flushing or checkpoint persistence fails.
     pub fn flush_and_checkpoint(&self) -> Result<(), CacheError> {
-        if let Some(l2) = &self.l2 {
+        let l2_opt = self.l2.read().as_ref().map(Arc::clone);
+        if let Some(l2) = l2_opt {
             l2.flush_and_checkpoint()?;
         }
         Ok(())
@@ -616,12 +708,12 @@ impl CacheEngine {
     /// Returns the L2 `NVMe` startup recovery report if L2 is enabled.
     #[must_use]
     pub fn l2_recovery_report(&self) -> Option<NvmeRecoveryReport> {
-        self.l2.as_ref().map(NvmeRegionStore::recovery_report)
+        self.l2.read().as_ref().map(|l2| l2.recovery_report())
     }
 
     /// Returns the L2 [`NvmeRegionStore`] reference if L2 is enabled.
     #[must_use]
-    pub const fn l2_store(&self) -> Option<&NvmeRegionStore> {
-        self.l2.as_ref()
+    pub fn l2_store(&self) -> Option<Arc<NvmeRegionStore>> {
+        self.l2.read().as_ref().map(Arc::clone)
     }
 }

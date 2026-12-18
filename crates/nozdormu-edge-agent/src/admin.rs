@@ -57,7 +57,7 @@ pub struct AgentStatus {
     /// Candidate forward-execution witness (`D1.4`).
     pub witness: Mutex<ForwardExecutionWitness>,
     /// Per-run read-only `observation_session_id` high-water observers (`D4`).
-    pub obs: ObservationSessionRegistry,
+    pub obs: Arc<ObservationSessionRegistry>,
 }
 
 impl Default for AgentStatus {
@@ -76,7 +76,7 @@ impl Default for AgentStatus {
             data_plane_ready: AtomicBool::new(true),
             handover_json: Mutex::new(None),
             witness: Mutex::new(ForwardExecutionWitness::default()),
-            obs: ObservationSessionRegistry::new(),
+            obs: Arc::new(ObservationSessionRegistry::new()),
         }
     }
 }
@@ -113,6 +113,7 @@ pub async fn spawn_admin_server(
     metrics: Arc<MetricsRegistry>,
     status: Arc<AgentStatus>,
 ) -> Result<AdminServerHandle, AgentError> {
+    metrics.attach_obs(Arc::clone(&status.obs));
     let listener = TcpListener::bind(config.listen_addr).await?;
     let listen_addr = listener.local_addr()?;
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -186,9 +187,10 @@ fn handle_admin_request(
             "active_connections",
             metrics.active_connections.load(Ordering::Relaxed),
         ),
+        ("queue_depth", metrics.queue_depth.load(Ordering::Relaxed)),
+        ("open_fds", nozdormu_proto::current_open_fds()),
     ];
-    status.obs.observe("requests_total", gauges[3].1);
-    status.obs.observe("active_connections", gauges[4].1);
+    status.obs.observe_all(&gauges);
 
     let path = req.uri().path();
     if let Some(session_id) = path.strip_prefix("/obs/")

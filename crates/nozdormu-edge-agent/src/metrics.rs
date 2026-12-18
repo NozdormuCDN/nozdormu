@@ -2,15 +2,15 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwap;
 use nozdormu_edge_cache::CacheStatus;
 use nozdormu_edge_proxy::{
     IngressProtocol, ProxyTelemetry, RequestOutcomeKind, RequestTelemetryEvent,
 };
-use nozdormu_proto::{SiteId, SiteMetricsSummary};
+use nozdormu_proto::{ObservationSessionRegistry, SiteId, SiteMetricsSummary, current_open_fds};
 use parking_lot::Mutex;
 
 use crate::access_log::{AccessLogEntry, AccessLogWriter, unix_now_ms};
@@ -102,6 +102,8 @@ pub struct MetricsRegistry {
     pub upstream_errors_total: AtomicU64,
     /// Current active downstream connections.
     pub active_connections: AtomicU64,
+    /// Current queued requests/handover items waiting on readiness or upstream dispatch.
+    pub queue_depth: AtomicU64,
     /// Total access log entries dropped due to bounded queue saturation.
     pub access_log_drops_total: AtomicU64,
     /// Total ingress bytes.
@@ -112,6 +114,7 @@ pub struct MetricsRegistry {
     pub latency_sum_us: AtomicU64,
     /// Total latency observations.
     pub latency_count: AtomicU64,
+    obs: OnceLock<Arc<ObservationSessionRegistry>>,
     sites: ArcSwap<HashMap<SiteId, Arc<SiteCounters>>>,
     site_insert_lock: Mutex<()>,
 }
@@ -154,14 +157,57 @@ impl MetricsRegistry {
             url_auth_denied_total: AtomicU64::new(0),
             upstream_errors_total: AtomicU64::new(0),
             active_connections: AtomicU64::new(0),
+            queue_depth: AtomicU64::new(0),
             access_log_drops_total: AtomicU64::new(0),
             bytes_in_total: AtomicU64::new(0),
             bytes_out_total: AtomicU64::new(0),
             latency_sum_us: AtomicU64::new(0),
             latency_count: AtomicU64::new(0),
+            obs: OnceLock::new(),
             sites: ArcSwap::from_pointee(HashMap::new()),
             site_insert_lock: Mutex::new(()),
         }
+    }
+
+    /// Attaches the shared read-only `observation_session_id` registry (`D4`).
+    pub fn attach_obs(&self, obs: Arc<ObservationSessionRegistry>) {
+        let _ = self.obs.set(obs);
+    }
+
+    /// Pushes live data-plane metric values into any active observation sessions (`D4`).
+    pub fn observe_live_gauges(&self) {
+        if let Some(obs) = self.obs.get()
+            && obs.has_active()
+        {
+            obs.observe_all(&[
+                (
+                    "requests_total",
+                    self.requests_total.load(Ordering::Relaxed),
+                ),
+                (
+                    "active_connections",
+                    self.active_connections.load(Ordering::Relaxed),
+                ),
+                ("queue_depth", self.queue_depth.load(Ordering::Relaxed)),
+                ("open_fds", current_open_fds()),
+            ]);
+        }
+    }
+
+    /// Increments the queued work depth gauge and records any active session peak.
+    pub fn on_queue_enter(&self) {
+        self.queue_depth.fetch_add(1, Ordering::Relaxed);
+        self.observe_live_gauges();
+    }
+
+    /// Decrements the queued work depth gauge cleanly.
+    pub fn on_queue_exit(&self) {
+        let _ = self
+            .queue_depth
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                Some(v.saturating_sub(1))
+            });
+        self.observe_live_gauges();
     }
 
     /// Increments the dropped access log counter.
@@ -172,11 +218,17 @@ impl MetricsRegistry {
     /// Increments the active connections gauge.
     pub fn on_connection_open(&self) {
         self.active_connections.fetch_add(1, Ordering::Relaxed);
+        self.observe_live_gauges();
     }
 
     /// Decrements the active connections gauge.
     pub fn on_connection_close(&self) {
-        self.active_connections.fetch_sub(1, Ordering::Relaxed);
+        let _ = self
+            .active_connections
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                Some(v.saturating_sub(1))
+            });
+        self.observe_live_gauges();
     }
 
     /// Records a completed [`RequestTelemetryEvent`] using lock-free atomic increments.
@@ -270,6 +322,7 @@ impl MetricsRegistry {
             | RequestOutcomeKind::UnknownSite
             | RequestOutcomeKind::Http01Challenge => {}
         }
+        self.observe_live_gauges();
     }
 
     /// Returns a snapshot of per-site [`SiteMetricsSummary`] entries sorted by `site_id`

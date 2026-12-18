@@ -111,6 +111,9 @@ struct WorkerRuntimeState {
     tls_state: Arc<TlsIngressState>,
     cache: Arc<CacheEngine>,
     status: Arc<AgentStatus>,
+    metrics: Arc<MetricsRegistry>,
+    deferred_l2_dir: Option<PathBuf>,
+    l2_writer_lock: StdMutex<Option<fs::File>>,
     agent: Option<Arc<EdgeAgentHandle>>,
     retired_tx: watch::Sender<bool>,
     drain_timeout: Duration,
@@ -119,6 +122,7 @@ struct WorkerRuntimeState {
     h3_seal_senders: StdMutex<Vec<oneshot::Sender<()>>>,
     h3_tasks: tokio::sync::Mutex<Vec<JoinHandle<Result<u64, std::io::Error>>>>,
     tcp_idle_notify: Notify,
+    admit_notify: Notify,
 }
 
 /// Runtime launcher for `--role worker`.
@@ -147,6 +151,7 @@ impl WorkerRuntime {
         let shards = config.front_shards.max(4);
 
         let mut cache_cfg = config.cache.to_cache_config();
+        let deferred_l2_dir = cache_cfg.cache_dir.take();
         let (tls_state, upstreams, cache, metrics, access_log_handle, pipeline, agent_opt, status) =
             match config.mode {
                 EdgeMode::Standalone => {
@@ -263,6 +268,10 @@ impl WorkerRuntime {
             };
 
         "worker".clone_into(&mut status.role.lock());
+        metrics.attach_obs(Arc::clone(&status.obs));
+        // Defer L2 attachment and keep writes fenced until Front grants Admit lease (`D1`).
+        cache.set_draining_readonly(true);
+        status.draining_readonly.store(true, Ordering::Relaxed);
         status
             .worker_incarnation
             .store(incarnation, Ordering::Relaxed);
@@ -272,7 +281,8 @@ impl WorkerRuntime {
 
         let (admin_addr, admin_handle) = match config.admin.to_admin_server_config() {
             Some(admin_cfg) => {
-                let h = spawn_admin_server(admin_cfg, metrics, Arc::clone(&status)).await?;
+                let h = spawn_admin_server(admin_cfg, Arc::clone(&metrics), Arc::clone(&status))
+                    .await?;
                 (Some(h.listen_addr()), Some(h))
             }
             None => (None, None),
@@ -301,6 +311,9 @@ impl WorkerRuntime {
             tls_state,
             cache: Arc::clone(&cache),
             status: Arc::clone(&status),
+            metrics,
+            deferred_l2_dir,
+            l2_writer_lock: StdMutex::new(None),
             agent: None,
             retired_tx,
             drain_timeout: Duration::from_secs(config.drain_timeout_secs.max(1)),
@@ -309,6 +322,7 @@ impl WorkerRuntime {
             h3_seal_senders: StdMutex::new(Vec::new()),
             h3_tasks: tokio::sync::Mutex::new(Vec::new()),
             tcp_idle_notify: Notify::new(),
+            admit_notify: Notify::new(),
         });
         // Keep agent handle inside WorkerHandle so shutdown cleanly stops EdgeAgent.
         let _ = &state.agent;
@@ -387,10 +401,28 @@ async fn accept_handed_tcp(
                     let Ok(hdr) = TcpHandoffHeader::read_from(&mut unix).await else {
                         return;
                     };
-                    let min_epoch = state.lease_epoch.load(Ordering::Acquire);
-                    if hdr.worker_incarnation != state.incarnation || hdr.lease_epoch < min_epoch {
+                    if hdr.worker_incarnation != state.incarnation {
                         return;
                     }
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                    loop {
+                        let min_epoch = state.lease_epoch.load(Ordering::Acquire);
+                        if state.sealed.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if min_epoch >= hdr.lease_epoch {
+                            break;
+                        }
+                        if min_epoch > 0 {
+                            return;
+                        }
+                        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if rem.is_zero() {
+                            return;
+                        }
+                        let _ = tokio::time::timeout(rem, state.admit_notify.notified()).await;
+                    }
+                    state.metrics.on_connection_open();
                     if hdr.is_tls {
                         serve_https_stream(
                             unix,
@@ -411,6 +443,7 @@ async fn accept_handed_tcp(
                         )
                         .await;
                     }
+                    state.metrics.on_connection_close();
                     if state.pipeline.active_connections() == 0 {
                         state.tcp_idle_notify.notify_waiters();
                     }
@@ -543,9 +576,63 @@ async fn run_worker_ctrl(
                     }
                     FrontToWorkerMsg::Admit { op_id: _, lease_epoch } => {
                         let prev = state.lease_epoch.load(Ordering::Acquire);
-                        if lease_epoch >= prev {
+                        if lease_epoch >= prev && !state.sealed.load(Ordering::Acquire) {
+                            if let Some(l2_dir) = state.deferred_l2_dir.clone() {
+                                let has_lock = state
+                                    .l2_writer_lock
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .is_some();
+                                if !has_lock {
+                                    let lock_path = l2_dir.join("l2_writer.lock");
+                                    let acquired = tokio::task::spawn_blocking(move || {
+                                        fs::create_dir_all(&l2_dir)?;
+                                        let lock_file = fs::OpenOptions::new()
+                                            .create(true)
+                                            .truncate(false)
+                                            .read(true)
+                                            .write(true)
+                                            .open(&lock_path)?;
+                                        lock_file.lock()?;
+                                        Ok::<_, std::io::Error>((l2_dir, lock_file))
+                                    })
+                                    .await;
+                                    match acquired {
+                                        Ok(Ok((dir, lock_file))) => {
+                                            *state
+                                                .l2_writer_lock
+                                                .lock()
+                                                .unwrap_or_else(PoisonError::into_inner) =
+                                                Some(lock_file);
+                                            if let Err(err) = state.cache.attach_l2(dir) {
+                                                tracing::warn!(error = %err, "worker failed attaching L2 NVMe on Admit");
+                                            } else if let Some(app) = &applier {
+                                                let _ = state.cache.verify_or_reset_l2_epoch(
+                                                    app.cache_epoch(),
+                                                    app.earliest_valid_cache_epoch(),
+                                                    true,
+                                                );
+                                            } else if let Some(l2) = state.cache.l2_store() {
+                                                let ep = l2.cache_epoch();
+                                                let _ = state
+                                                    .cache
+                                                    .verify_or_reset_l2_epoch(ep, 0, true);
+                                            }
+                                        }
+                                        Ok(Err(err)) => {
+                                            tracing::warn!(error = %err, "worker failed acquiring L2 writer flock on Admit");
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(error = %err, "L2 writer flock task failed on Admit");
+                                        }
+                                    }
+                                }
+                            }
+                            state.cache.set_draining_readonly(false);
+                            state.status.draining_readonly.store(false, Ordering::Relaxed);
                             state.lease_epoch.store(lease_epoch, Ordering::Release);
                             state.status.lease_epoch.store(lease_epoch, Ordering::Relaxed);
+                            state.admit_notify.notify_waiters();
                         }
                     }
                     FrontToWorkerMsg::ReadonlySync { op_id, lease_epoch, snapshot_v2 } => {
@@ -556,18 +643,38 @@ async fn run_worker_ctrl(
                         {
                             let _ = app.apply_readonly_sync(v2).await;
                         }
+                        let l2_checkpoint_seq = match state.cache.detach_l2() {
+                            Ok(seq) => seq,
+                            Err(err) => {
+                                tracing::warn!(error = %err, "worker failed flushing L2 checkpoint during ReadonlySync");
+                                0
+                            }
+                        };
+                        let _ = state
+                            .l2_writer_lock
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .take();
                         let _ = tx.send(WorkerToFrontMsg::ReadonlySyncAck {
                             op_id,
                             lease_epoch,
                             incarnation: state.incarnation,
                             applied_rev: state.status.applied_rev.load(Ordering::Relaxed),
                             cache_epoch: state.cache.active_cache_epoch(),
+                            l2_checkpoint_seq,
                         }).await;
                     }
                     FrontToWorkerMsg::Seal { op_id: _, lease_epoch: _ } => {
                         state.sealed.store(true, Ordering::Release);
                         state.cache.set_draining_readonly(true);
                         state.status.draining_readonly.store(true, Ordering::Relaxed);
+                        let _ = state.cache.detach_l2();
+                        let _ = state
+                            .l2_writer_lock
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .take();
+                        state.admit_notify.notify_waiters();
                         let seals: Vec<_> = state
                             .h3_seal_senders
                             .lock()

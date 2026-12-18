@@ -3,15 +3,21 @@
 //! `T1 -> T4` watermark/epoch lock fencing, `ReadWatcher` isolation, and offline L2 reuse proof.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
 use nozdormu_edge_cache::{
     CacheConfig, CacheEngine, CacheKey, ChunkKey, L2AdmissionPolicy, LockOutcome, ObjectMeta,
-    PrimaryKey, VarianceKey, build_object_meta, unix_now_ms,
+    PrefetchFetcher, PrefetchFuture, PrefetchTask, PrimaryKey, VarianceKey, build_object_meta,
+    unix_now_ms,
 };
-use nozdormu_proto::{CachePolicyConfig, PurgeKind, PurgeMode, PurgeRequest, SiteId};
+use nozdormu_proto::{
+    CachePolicyConfig, PrefetchRequest, PurgeKind, PurgeMode, PurgeRequest, SiteId,
+};
 use tempfile::TempDir;
+use tokio::sync::{Notify, watch};
 
 fn sample_meta(engine: &CacheEngine, key: CacheKey, path: &str, epoch: u64) -> ObjectMeta {
     let mut meta = build_object_meta(
@@ -249,4 +255,176 @@ fn ce06_ce07_ce10_ce11_offline_l2_requires_epoch_match_and_ctrl_range_proof() {
     let mf = sample_meta(&e_fence, ck, "/fenced", ep);
     assert!(!e_fence.put_meta_for_epoch(mf, ep));
     assert!(e_fence.lookup_meta(&ck).is_none());
+}
+
+struct BarrierPrefetchFetcher {
+    engine: Arc<CacheEngine>,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+    rejected_after_advance: Arc<AtomicBool>,
+}
+
+impl PrefetchFetcher for BarrierPrefetchFetcher {
+    fn warm(&self, task: PrefetchTask) -> PrefetchFuture<'_> {
+        Box::pin(async move {
+            let (t1_epoch, t1_seq) = self.engine.current_t1_stamp();
+            self.entered.notify_waiters();
+            self.release.notified().await;
+            let ck = CacheKey::new(
+                PrimaryKey::compute(
+                    task.site_id.as_str(),
+                    "GET",
+                    "https",
+                    "example.com",
+                    &task.url,
+                ),
+                VarianceKey::NONE,
+            );
+            let meta = sample_meta(&self.engine, ck, &task.url, t1_epoch);
+            let chunk_ok = self.engine.put_chunk_for_t1(
+                ChunkKey::new(ck, 0),
+                Bytes::from_static(b"stale-prefetch-body"),
+                t1_epoch,
+                Some(t1_seq),
+                &meta,
+            );
+            let meta_ok = self.engine.put_meta_for_t1(meta, t1_epoch, Some(t1_seq));
+            if !chunk_ok && !meta_ok {
+                self.rejected_after_advance.store(true, Ordering::Release);
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn ce04_prefetch_queue_in_flight_rejected_when_epoch_advances_or_purged() {
+    let engine = Arc::new(CacheEngine::open(cache_cfg(None, false)).unwrap());
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let rejected = Arc::new(AtomicBool::new(false));
+    let fetcher = Arc::new(BarrierPrefetchFetcher {
+        engine: Arc::clone(&engine),
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        rejected_after_advance: Arc::clone(&rejected),
+    });
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let worker = engine
+        .start_prefetch_worker(fetcher, shutdown_rx)
+        .expect("prefetch worker enabled");
+
+    let enqueued = engine.enqueue_prefetch(&PrefetchRequest {
+        id: 41,
+        site_id: SiteId::new("site-ce"),
+        urls: vec!["/prefetch-stale.js".to_owned()],
+    });
+    assert_eq!(enqueued, 1);
+
+    tokio::time::timeout(Duration::from_secs(3), entered.notified())
+        .await
+        .expect("prefetch worker picked up task");
+    assert!(engine.advance_cache_epoch(5, 3).unwrap());
+    release.notify_waiters();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !rejected.load(Ordering::Acquire) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        rejected.load(Ordering::Acquire),
+        "CE-04: stale prefetch fill must be rejected at T4"
+    );
+    let ck = CacheKey::new(
+        PrimaryKey::compute(
+            "site-ce",
+            "GET",
+            "https",
+            "example.com",
+            "/prefetch-stale.js",
+        ),
+        VarianceKey::NONE,
+    );
+    assert!(engine.lookup_meta(&ck).is_none());
+    assert!(engine.get_chunk(&ChunkKey::new(ck, 0)).is_none());
+
+    let _ = shutdown_tx.send(true);
+    let _ = worker.await;
+}
+
+#[test]
+fn ce09_dual_generation_purge_watermarks_combined_with_cache_epoch() {
+    let dir = TempDir::new().unwrap();
+    let ck_old = CacheKey::new(
+        PrimaryKey::compute("site-ce", "GET", "https", "example.com", "/dual-gen/a"),
+        VarianceKey::NONE,
+    );
+    let ck_new = CacheKey::new(
+        PrimaryKey::compute("site-ce", "GET", "https", "example.com", "/dual-gen/b"),
+        VarianceKey::NONE,
+    );
+
+    {
+        let e1 = CacheEngine::open(cache_cfg(Some(dir.path().to_owned()), true)).unwrap();
+        assert!(e1.verify_or_reset_l2_epoch(2, 1, true).unwrap());
+        let (ep1, seq1) = e1.current_t1_stamp();
+        let m_old = sample_meta(&e1, ck_old, "/dual-gen/a", ep1);
+        assert!(e1.put_chunk_for_t1(
+            ChunkKey::new(ck_old, 0),
+            Bytes::from_static(b"gen2-old"),
+            ep1,
+            Some(seq1),
+            &m_old
+        ));
+        assert!(e1.put_meta_for_t1(m_old, ep1, Some(seq1)));
+
+        // Gen 1 purge (Expire), then populate another object under new watermark
+        e1.apply_purge(&PurgeRequest {
+            id: 901,
+            site_id: SiteId::new("site-ce"),
+            kind: PurgeKind::ExactUrl("/dual-gen/a".to_owned()),
+            mode: PurgeMode::Expire,
+            issued_at_ms: unix_now_ms(),
+        });
+        let m_old_probe = e1.lookup_meta(&ck_old).unwrap();
+        assert_eq!(
+            e1.check_watermarks(&m_old_probe),
+            nozdormu_edge_cache::InvalidationState::Expired
+        );
+
+        let (ep2, seq2) = e1.current_t1_stamp();
+        let m_new = sample_meta(&e1, ck_new, "/dual-gen/b", ep2);
+        assert!(e1.put_chunk_for_t1(
+            ChunkKey::new(ck_new, 0),
+            Bytes::from_static(b"gen2-new"),
+            ep2,
+            Some(seq2),
+            &m_new
+        ));
+        assert!(e1.put_meta_for_t1(m_new, ep2, Some(seq2)));
+        e1.flush_and_checkpoint().unwrap();
+    }
+
+    // Reopen at matching cache_epoch = 2 & earliest_valid = 2, then apply Delete purge -> Deleted!
+    let e2 = CacheEngine::open(cache_cfg(Some(dir.path().to_owned()), true)).unwrap();
+    assert!(e2.verify_or_reset_l2_epoch(2, 2, true).unwrap());
+    assert_eq!(
+        e2.get_chunk(&ChunkKey::new(ck_new, 0)),
+        Some(Bytes::from_static(b"gen2-new"))
+    );
+    e2.apply_purge(&PurgeRequest {
+        id: 902,
+        site_id: SiteId::new("site-ce"),
+        kind: PurgeKind::Prefix("/dual-gen/".to_owned()),
+        mode: PurgeMode::Delete,
+        issued_at_ms: unix_now_ms(),
+    });
+    let m_new_probe = e2.lookup_meta(&ck_new).unwrap();
+    assert_eq!(
+        e2.check_watermarks(&m_new_probe),
+        nozdormu_edge_cache::InvalidationState::Deleted
+    );
+
+    // Next epoch compaction seals old L2 completely (dual-gen clean transition)
+    assert!(e2.advance_cache_epoch(3, 3).unwrap());
+    assert!(e2.lookup_meta(&ck_new).is_none());
 }

@@ -14,6 +14,7 @@
 //! - All 5 lease-failure negatives (`not-ready`, `handover-interrupt`, `late-ACK`,
 //!   `WatchHub-register-fail`, `drain-timeout`).
 
+use std::convert::Infallible;
 use std::fs;
 use std::io::Write as _;
 use std::net::{
@@ -22,15 +23,35 @@ use std::net::{
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Duration;
 
 use bytes::{Buf as _, Bytes};
-use http::{Method, Request, StatusCode};
+use http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
+use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt as _, Full};
+use hyper::body::Incoming;
 use hyper::client::conn::http1;
-use hyper_util::rt::TokioIo;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto;
+use nozdormu_ctrl_acme::{AcmeManager, AcmeManagerConfig};
+use nozdormu_ctrl_api::{CtrlApiConfig, CtrlApiServer};
+use nozdormu_ctrl_hub::{
+    ChallengeQuorumPolicy, HubServer, HubServerConfig, HubTlsIdentity, WatchHub, WatchHubConfig,
+};
+use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig};
+use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore, SecretAad, sha256_bytes};
 use nozdormu_edge::ipc::{FrontToWorkerMsg, HandoverLogEntry, HandoverStage, WorkerToFrontMsg};
-use nozdormu_proto::ObservationSessionSnapshot;
+use nozdormu_proto::{
+    ApiTokenDto, ApiTokenRole, CachePolicyConfig, CompressionConfig, HealthCheckConfig,
+    IpAclConfig, LbPolicy, NodeId, ObservationSessionSnapshot, SecretText, SiteConfig, SiteId,
+    SiteWafBinding, TenantConfig, TenantId, UpstreamEndpoint, UpstreamPoolConfig, UpstreamPoolId,
+};
+use rcgen::{
+    CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose, PKCS_ML_DSA_65,
+};
 use rustls::ClientConfig;
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -39,6 +60,7 @@ use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_rustls::TlsConnector;
+use zeroize::Zeroizing;
 
 const HOST: &str = "front-worker.example.test";
 const TEST_LIMIT: Duration = Duration::from_secs(45);
@@ -634,6 +656,9 @@ async fn d1_dual_process_front_and_workers_cutover_4_shards_and_5_lease_negative
                 worker_incarnation: 77,
                 stage: HandoverStage::Prepare,
                 shard_count: 4,
+                final_revision: 0,
+                cache_epoch: 0,
+                l2_checkpoint_seq: 0,
                 ts_ns: 1,
                 detail: "simulated_crash".to_owned(),
             };
@@ -747,6 +772,556 @@ async fn d1_dual_process_front_and_workers_cutover_4_shards_and_5_lease_negative
         assert_eq!(held_fut.await.unwrap(), "slow-ok");
 
         let _ = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn d1_cluster_mode_l2_handover_and_readonly_sync_abort() {
+    timeout(Duration::from_secs(60), async {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn CtrlStore> = Arc::new(
+            RedbCtrlStore::open(dir.path().join("ctrl.redb"))
+                .await
+                .unwrap(),
+        );
+        let cipher = Arc::new(EnvelopeCipher::new(1, [0x44u8; 32]).unwrap());
+        let ca = Arc::new(
+            ClusterCa::load_or_init(
+                Arc::clone(&store),
+                Arc::clone(&cipher),
+                ClusterCaConfig::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        let admin_token = "noz_admin_d1_cluster_secret".to_owned();
+        store
+            .ensure_bootstrap_admin_token(
+                ApiTokenDto {
+                    id: "tok_admin".to_owned(),
+                    name: "d1-admin".to_owned(),
+                    role: ApiTokenRole::Admin,
+                    tenant_id: None,
+                    created_at_ms: 1_000,
+                    expires_at_ms: None,
+                },
+                sha256_bytes(admin_token.as_bytes()),
+                1_000,
+            )
+            .await
+            .unwrap();
+
+        let origin_hits = Arc::new(AtomicUsize::new(0));
+        let origin_hits_srv = Arc::clone(&origin_hits);
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let server = auto::Builder::new(TokioExecutor::new());
+            while let Ok((stream, _)) = origin_listener.accept().await {
+                let hits = Arc::clone(&origin_hits_srv);
+                let server = server.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let hits = Arc::clone(&hits);
+                        async move {
+                            let c = hits.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                            let body = format!("cluster-l2:{}:{c}", req.uri().path());
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "text/plain")
+                                    .header(CONTENT_LENGTH, body.len())
+                                    .header(CACHE_CONTROL, "public, max-age=120")
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = server.serve_connection(TokioIo::new(stream), svc).await;
+                });
+            }
+        });
+
+        let hub = WatchHub::new(
+            Arc::clone(&store),
+            Arc::clone(&cipher),
+            Arc::clone(&ca),
+            WatchHubConfig {
+                challenge_ack_timeout: Duration::from_secs(3),
+                revision_poll_interval: Duration::from_millis(25),
+                challenge_quorum: ChallengeQuorumPolicy::AllConnectedOrHttp01Fallback,
+                ..WatchHubConfig::default()
+            },
+        );
+        let ca_state = store.get_cluster_ca().await.unwrap().unwrap();
+        let ca_key_secret = cipher
+            .open_text(SecretAad::cluster_ca(), &ca_state.encrypted_ca_key)
+            .unwrap();
+        let ca_key = KeyPair::from_pem(ca_key_secret.expose_secret()).unwrap();
+        let issuer = Issuer::from_ca_cert_pem(&ca_state.ca_cert_pem, ca_key).unwrap();
+        let leaf_key = Zeroizing::new(KeyPair::generate_for(&PKCS_ML_DSA_65).unwrap());
+        let mut params =
+            CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()]).unwrap();
+        params.distinguished_name = DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "nozdormu-ctrl-hub");
+        params.is_ca = IsCa::NoCa;
+        params.key_usages = vec![
+            KeyUsagePurpose::DigitalSignature,
+            KeyUsagePurpose::KeyEncipherment,
+        ];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf_cert = params.signed_by(&*leaf_key, &issuer).unwrap();
+        let tls_identity = HubTlsIdentity::from_pem(
+            format!("{}\n{}", leaf_cert.pem(), ca_state.ca_cert_pem),
+            SecretText::new(leaf_key.serialize_pem()),
+        );
+        let hub_handle = HubServer::new(
+            hub.clone(),
+            HubServerConfig {
+                enroll_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                mtls_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                http01_addr: None,
+                tls_identity,
+                mtls_tls_identity: None,
+                provider: None,
+            },
+        )
+        .serve()
+        .await
+        .unwrap();
+        let acme = Arc::new(
+            AcmeManager::with_reqwest_transport(hub.clone(), AcmeManagerConfig::default()).unwrap(),
+        );
+        let api_handle = CtrlApiServer::new(
+            hub.clone(),
+            acme,
+            CtrlApiConfig {
+                listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                tls: None,
+                default_acme_directory_url: None,
+                max_body_bytes: 1024 * 1024,
+                provider: None,
+            },
+        )
+        .serve()
+        .await
+        .unwrap();
+
+        // Seed Tenant, Upstream, and Cacheable Site in CtrlStore
+        store
+            .upsert_tenant(TenantConfig {
+                id: TenantId::new("t-d1"),
+                name: "D1 Tenant".to_owned(),
+                enabled: true,
+                created_at_ms: 1_000,
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_upstream_pool(UpstreamPoolConfig {
+                id: UpstreamPoolId::new("u-d1"),
+                tenant_id: TenantId::new("t-d1"),
+                endpoints: vec![UpstreamEndpoint {
+                    addr: origin_addr.to_string(),
+                    weight: 1,
+                    tls: false,
+                }],
+                lb_policy: LbPolicy::P2cEwma,
+                health_check: HealthCheckConfig {
+                    enabled: false,
+                    ..HealthCheckConfig::default()
+                },
+                origin_sni: None,
+                origin_mtls: None,
+                pqc_strict: false,
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_site(SiteConfig {
+                id: SiteId::new("s-d1"),
+                tenant_id: TenantId::new("t-d1"),
+                hosts: vec![HOST.to_owned()],
+                upstream_pool: UpstreamPoolId::new("u-d1"),
+                origin_shield: None,
+                h3_alt_svc: false,
+                cache_policy: CachePolicyConfig {
+                    enabled: true,
+                    default_ttl_secs: 120,
+                    ..CachePolicyConfig::default()
+                },
+                rules: Vec::new(),
+                acl: IpAclConfig::default(),
+                rate_limit: None,
+                url_auth: None,
+                compression: CompressionConfig::default(),
+                waf: SiteWafBinding::default(),
+            })
+            .await
+            .unwrap();
+
+        store.set_migration_committed(true).await.unwrap();
+        let join_tok1 = ca
+            .issue_join_token(Some(NodeId::new("node-d1-w1")), 300)
+            .await
+            .unwrap()
+            .raw_token
+            .expose_secret()
+            .to_owned();
+        let join_tok2 = ca
+            .issue_join_token(Some(NodeId::new("node-d1-w2")), 300)
+            .await
+            .unwrap()
+            .raw_token
+            .expose_secret()
+            .to_owned();
+
+        let ipc_dir = dir.path().join("ipc");
+        let l2_dir = dir.path().join("shared_l2");
+        let ca_path = dir.path().join("ctrl_ca.pem");
+        fs::write(&ca_path, &ca_state.ca_cert_pem).unwrap();
+
+        let http_addr = free_tcp_addr();
+        let https_addr = free_tcp_addr();
+        let h3_addr = free_udp_addr();
+        let front_admin = free_tcp_addr();
+
+        let write_cluster_cfg = |cfg_path: &Path, node_id: &str, state_dir: &Path, tok: &str| {
+            let toml = format!(
+                r#"
+mode = "cluster"
+workers = 1
+drain_timeout_secs = 3
+reuse_port = false
+listeners_per_addr = 1
+front_shards = 4
+log_level = "warn"
+h3_listen_addrs = ["{h3_addr}"]
+
+[listeners]
+http = ["{http_addr}"]
+https = ["{https_addr}"]
+
+[cache]
+enabled = true
+cache_dir = "{l2}"
+l1_max_bytes = 262144
+l2_max_total_bytes = 2097152
+l2_region_size_bytes = 65536
+l2_write_buffer_bytes = 4096
+l2_admit_always = true
+
+[cluster]
+node_id = "{node_id}"
+state_dir = "{state}"
+enroll_url = "https://127.0.0.1:{enroll_port}"
+watch_url = "https://127.0.0.1:{mtls_port}"
+join_token = "{tok}"
+ctrl_ca_path = "{ca}"
+heartbeat_interval_ms = 100
+metrics_interval_ms = 100
+reconnect_base_delay_ms = 50
+reconnect_max_delay_ms = 250
+"#,
+                l2 = l2_dir.display(),
+                state = state_dir.display(),
+                enroll_port = hub_handle.enroll_addr().port(),
+                mtls_port = hub_handle.mtls_addr().port(),
+                ca = ca_path.display(),
+            );
+            fs::write(cfg_path, toml).unwrap();
+        };
+
+        let front_cfg = dir.path().join("front_cluster.toml");
+        write_cluster_cfg(
+            &front_cfg,
+            "node-d1-front",
+            &dir.path().join("state_front"),
+            &join_tok1,
+        );
+        let w1_cfg = dir.path().join("w1_cluster.toml");
+        write_cluster_cfg(
+            &w1_cfg,
+            "node-d1-w1",
+            &dir.path().join("state_w1"),
+            &join_tok1,
+        );
+        let w2_cfg = dir.path().join("w2_cluster.toml");
+        write_cluster_cfg(
+            &w2_cfg,
+            "node-d1-w2",
+            &dir.path().join("state_w2"),
+            &join_tok2,
+        );
+
+        let bin = env!("CARGO_BIN_EXE_nozdormu-edge");
+        let front = ChildGuard(Some(
+            Command::new(bin)
+                .args([
+                    "--config",
+                    front_cfg.to_str().unwrap(),
+                    "--role",
+                    "front",
+                    "--admin-bind",
+                    &front_admin.to_string(),
+                    "--front-ipc-dir",
+                    ipc_dir.to_str().unwrap(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        ));
+        wait_admin_ready(front_admin).await;
+
+        let w1_admin = free_tcp_addr();
+        let mut w1 = ChildGuard(Some(
+            Command::new(bin)
+                .args([
+                    "--config",
+                    w1_cfg.to_str().unwrap(),
+                    "--role",
+                    "worker",
+                    "--admin-bind",
+                    &w1_admin.to_string(),
+                    "--front-ipc-dir",
+                    ipc_dir.to_str().unwrap(),
+                    "--worker-incarnation",
+                    "1",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        ));
+        wait_admin_ready(w1_admin).await;
+        wait_handover_active(front_admin, 1).await;
+
+        // Wait until Worker 1 has applied WatchHub snapshot & data_plane_ready
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (_, hz) = http_get_json(w1_admin, "/healthz", Method::GET).await;
+            if hz["applied_rev"].as_u64().unwrap_or(0) >= 1 && hz["cache_epoch"].as_u64().is_some()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "w1 never applied WatchHub snapshot"
+            );
+            sleep(Duration::from_millis(50)).await;
+        }
+
+        // First request caches /cached.txt in Worker 1 L1+L2; second hits Worker 1 L1!
+        let b1 = http1_request(http_addr, "/cached.txt").await;
+        assert_eq!(b1, "cluster-l2:/cached.txt:1");
+        let b2 = http1_request(http_addr, "/cached.txt").await;
+        assert_eq!(b2, "cluster-l2:/cached.txt:1");
+        assert_eq!(origin_hits.load(AtomicOrdering::SeqCst), 1);
+
+        // Spawn Worker 2 sharing shared_l2 -> must NOT corrupt L2 before Seal, triggers ReadonlySync L2 flush + handover!
+        let w2_admin = free_tcp_addr();
+        let cluster_w2 = ChildGuard(Some(
+            Command::new(bin)
+                .args([
+                    "--config",
+                    w2_cfg.to_str().unwrap(),
+                    "--role",
+                    "worker",
+                    "--admin-bind",
+                    &w2_admin.to_string(),
+                    "--front-ipc-dir",
+                    ipc_dir.to_str().unwrap(),
+                    "--worker-incarnation",
+                    "2",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        ));
+        wait_admin_ready(w2_admin).await;
+        let ho2 = wait_handover_active(front_admin, 2).await;
+        assert!(ho2["lease_epoch"].as_u64().unwrap() >= 2);
+
+        // Wait for Worker 1 to retire cleanly (flush L2 + release l2_writer.lock)
+        let w1_child = w1.0.as_mut().unwrap();
+        let retire_deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            if let Some(st) = w1_child.try_wait().unwrap() {
+                assert!(st.success());
+                break;
+            }
+            assert!(
+                Instant::now() < retire_deadline,
+                "cluster Worker 1 did not retire cleanly"
+            );
+            sleep(Duration::from_millis(30)).await;
+        }
+        w1.0 = None;
+
+        // Verify handover.log recorded non-zero final_revision, cache_epoch, and l2_checkpoint_seq!
+        let log_raw = fs::read_to_string(ipc_dir.join("handover.log")).unwrap();
+        let entries: Vec<HandoverLogEntry> = log_raw
+            .lines()
+            .filter_map(|l| serde_json::from_str::<HandoverLogEntry>(l).ok())
+            .collect();
+        let admit2 = entries
+            .iter()
+            .find(|e| e.worker_incarnation == 2 && e.stage == HandoverStage::LeaseHandoverAndAdmit)
+            .expect("missing LeaseHandoverAndAdmit entry for Worker 2");
+        assert!(admit2.final_revision >= 1);
+        assert!(admit2.l2_checkpoint_seq >= 1);
+
+        // Verify ReadonlySync abort negative on a fresh isolated Front!
+        drop(front);
+        drop(cluster_w2);
+        let ipc2 = dir.path().join("ipc_sync_abort");
+        let abort_front_admin = free_tcp_addr();
+        let abort_cfg = dir.path().join("abort_front.toml");
+        let (cert_pem, key_pem, _) = gen_cert();
+        write_config(
+            &abort_cfg,
+            free_tcp_addr(),
+            free_tcp_addr(),
+            free_udp_addr(),
+            origin_addr,
+            &cert_pem,
+            &key_pem,
+            2,
+        );
+        let _front_abort = ChildGuard(Some(
+            Command::new(bin)
+                .args([
+                    "--config",
+                    abort_cfg.to_str().unwrap(),
+                    "--role",
+                    "front",
+                    "--admin-bind",
+                    &abort_front_admin.to_string(),
+                    "--front-ipc-dir",
+                    ipc2.to_str().unwrap(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        ));
+        wait_admin_ready(abort_front_admin).await;
+
+        let ctrl2 = ipc2.join("front_ctrl.sock");
+        // Connect mock worker 40 and become active!
+        let s40 = UnixStream::connect(&ctrl2).await.unwrap();
+        let (rd40, mut wr40) = s40.into_split();
+        let mut lines40 = BufReader::new(rd40).lines();
+        let hello40 = WorkerToFrontMsg::Hello {
+            incarnation: 40,
+            data_sock: ipc2.join("w40.sock"),
+            h3_dgram_paths: (0..4)
+                .map(|i| ipc2.join(format!("w40_s{i}.dgram")))
+                .collect(),
+            ready: true,
+            watchhub_registered: true,
+            applied_rev: 1,
+            cache_epoch: 1,
+            binary_sha256: "test".to_owned(),
+        };
+        wr40.write_all(format!("{}\n", serde_json::to_string(&hello40).unwrap()).as_bytes())
+            .await
+            .unwrap();
+        let prep40: FrontToWorkerMsg =
+            serde_json::from_str(&lines40.next_line().await.unwrap().unwrap()).unwrap();
+        let (op40, ep40) = match prep40 {
+            FrontToWorkerMsg::Prepare {
+                op_id, lease_epoch, ..
+            } => (op_id, lease_epoch),
+            other => panic!("expected Prepare, got {other:?}"),
+        };
+        let ack40 = WorkerToFrontMsg::PrepareAck {
+            op_id: op40,
+            lease_epoch: ep40,
+            incarnation: 40,
+            ready: true,
+            watchhub_registered: true,
+            snapshot_v2: None,
+        };
+        wr40.write_all(format!("{}\n", serde_json::to_string(&ack40).unwrap()).as_bytes())
+            .await
+            .unwrap();
+        let admit40: FrontToWorkerMsg =
+            serde_json::from_str(&lines40.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(matches!(admit40, FrontToWorkerMsg::Admit { .. }));
+        wait_handover_active(abort_front_admin, 40).await;
+
+        // Connect mock worker 41; when Front sends ReadonlySync to worker 40, DROP worker 40 without ReadonlySyncAck!
+        let s41 = UnixStream::connect(&ctrl2).await.unwrap();
+        let (rd41, mut wr41) = s41.into_split();
+        let mut lines41 = BufReader::new(rd41).lines();
+        let hello41 = WorkerToFrontMsg::Hello {
+            incarnation: 41,
+            data_sock: ipc2.join("w41.sock"),
+            h3_dgram_paths: (0..4)
+                .map(|i| ipc2.join(format!("w41_s{i}.dgram")))
+                .collect(),
+            ready: true,
+            watchhub_registered: true,
+            applied_rev: 1,
+            cache_epoch: 1,
+            binary_sha256: "test".to_owned(),
+        };
+        wr41.write_all(format!("{}\n", serde_json::to_string(&hello41).unwrap()).as_bytes())
+            .await
+            .unwrap();
+        let prep41: FrontToWorkerMsg =
+            serde_json::from_str(&lines41.next_line().await.unwrap().unwrap()).unwrap();
+        let (op41, ep41) = match prep41 {
+            FrontToWorkerMsg::Prepare {
+                op_id, lease_epoch, ..
+            } => (op_id, lease_epoch),
+            other => panic!("expected Prepare, got {other:?}"),
+        };
+        let ack41 = WorkerToFrontMsg::PrepareAck {
+            op_id: op41,
+            lease_epoch: ep41,
+            incarnation: 41,
+            ready: true,
+            watchhub_registered: true,
+            snapshot_v2: None,
+        };
+        wr41.write_all(format!("{}\n", serde_json::to_string(&ack41).unwrap()).as_bytes())
+            .await
+            .unwrap();
+        // Expect ReadonlySync on worker 40 -> immediately drop wr40/lines40 to fail ReadonlySync!
+        let sync40: FrontToWorkerMsg =
+            serde_json::from_str(&lines40.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(matches!(sync40, FrontToWorkerMsg::ReadonlySync { .. }));
+        drop(wr40);
+        drop(lines40);
+
+        // Worker 41 MUST receive Reject, NOT Admit; active_incarnation remains 40!
+        let reply41: FrontToWorkerMsg =
+            serde_json::from_str(&lines41.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(matches!(reply41, FrontToWorkerMsg::Reject { .. }));
+        let (_, ho_after) = http_get_json(abort_front_admin, "/front/handover", Method::GET).await;
+        assert_eq!(ho_after["active_incarnation"].as_u64(), Some(40));
+        let log2_raw = fs::read_to_string(ipc2.join("handover.log")).unwrap();
+        assert!(
+            log2_raw.lines().any(|l| {
+                serde_json::from_str::<HandoverLogEntry>(l).is_ok_and(|e| {
+                    e.worker_incarnation == 41
+                        && e.stage == HandoverStage::Rollback
+                        && e.detail.contains("readonly-sync aborted")
+                })
+            }),
+            "expected Rollback log entry for aborted ReadonlySync"
+        );
+
+        api_handle.shutdown().await;
+        hub_handle.shutdown().await;
     })
     .await
     .unwrap();

@@ -450,6 +450,15 @@ fn read_utf8_file(path: &Path) -> Result<String, AgentError> {
 ///
 /// Returns [`AgentError`] on I/O, CSPRNG, or permission failure.
 pub(crate) fn write_atomic(path: &Path, data: &[u8], mode_0600: bool) -> Result<(), AgentError> {
+    write_atomic_with_dir_sync(path, data, mode_0600, true)
+}
+
+pub(crate) fn write_atomic_with_dir_sync(
+    path: &Path,
+    data: &[u8],
+    mode_0600: bool,
+    sync_dir: bool,
+) -> Result<(), AgentError> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -515,7 +524,8 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8], mode_0600: bool) -> Result<
         path: path.to_path_buf(),
         source,
     })?;
-    if let Some(parent) = path.parent()
+    if sync_dir
+        && let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         let dir = fs::File::open(parent).map_err(|source| AgentError::IoPath {

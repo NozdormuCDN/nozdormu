@@ -188,6 +188,9 @@ pub enum WorkerToFrontMsg {
         applied_rev: u64,
         /// Cache epoch after sync.
         cache_epoch: u64,
+        /// Flushed & persisted L2 checkpoint sequence number (`0` when L2 disabled).
+        #[serde(default)]
+        l2_checkpoint_seq: u64,
     },
     /// Draining worker's completion acknowledgement after active drain.
     DrainAck {
@@ -312,6 +315,15 @@ pub struct HandoverLogEntry {
     pub stage: HandoverStage,
     /// Number of H3 router shards bound (`>= 4`).
     pub shard_count: usize,
+    /// Final applied cluster revision at this stage (`0` in standalone).
+    #[serde(default)]
+    pub final_revision: u64,
+    /// Active `cache_epoch` at this stage.
+    #[serde(default)]
+    pub cache_epoch: u64,
+    /// L2 `NVMe` checkpoint sequence number flushed/confirmed at this stage.
+    #[serde(default)]
+    pub l2_checkpoint_seq: u64,
     /// Timestamp in Unix nanoseconds.
     pub ts_ns: u64,
     /// Short diagnostic label.

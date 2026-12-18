@@ -145,9 +145,28 @@ struct FrontState {
     drain_timeouts: StdMutex<Vec<u64>>,
     rejected_reasons: StdMutex<Vec<String>>,
     admin_status: Arc<AgentStatus>,
+    metrics: Arc<MetricsRegistry>,
 }
 
 impl FrontState {
+    fn observe_admin_gauges(&self) {
+        self.admin_status.obs.observe_all(&[
+            (
+                "applied_rev",
+                self.admin_status.applied_rev.load(Ordering::Relaxed),
+            ),
+            (
+                "cache_epoch",
+                self.admin_status.cache_epoch.load(Ordering::Relaxed),
+            ),
+            (
+                "lease_epoch",
+                self.admin_status.lease_epoch.load(Ordering::Relaxed),
+            ),
+            ("open_fds", nozdormu_proto::current_open_fds()),
+        ]);
+    }
+
     fn sync_admin_json(&self) {
         let active = self
             .active_target
@@ -167,12 +186,16 @@ impl FrontState {
         *self.admin_status.handover_json.lock() = serde_json::to_string(&snapshot).ok();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn append_log(
         &self,
         op_id: u64,
         lease_epoch: u64,
         worker_incarnation: u64,
         stage: HandoverStage,
+        final_revision: u64,
+        cache_epoch: u64,
+        l2_checkpoint_seq: u64,
         detail: &str,
     ) -> Result<(), EdgeError> {
         let seq = self.log_seq.fetch_add(1, Ordering::AcqRel) + 1;
@@ -183,6 +206,9 @@ impl FrontState {
             worker_incarnation,
             stage,
             shard_count: self.shard_count,
+            final_revision,
+            cache_epoch,
+            l2_checkpoint_seq,
             ts_ns: unix_now_ns(),
             detail: detail.to_owned(),
         };
@@ -274,10 +300,15 @@ impl FrontRuntime {
         let admin_status = Arc::new(AgentStatus::default());
         "front".clone_into(&mut admin_status.role.lock());
         admin_status.connected.store(true, Ordering::Relaxed);
+        let metrics = Arc::new(MetricsRegistry::new());
+        metrics.attach_obs(Arc::clone(&admin_status.obs));
 
         if incomplete {
             lease_epoch = lease_epoch.saturating_add(1);
             log_seq += 1;
+            let (last_rev, last_ce, last_ckpt) = history.last().map_or((0, 0, 0), |e| {
+                (e.final_revision, e.cache_epoch, e.l2_checkpoint_seq)
+            });
             let rec = HandoverLogEntry {
                 seq: log_seq,
                 op_id,
@@ -285,6 +316,9 @@ impl FrontRuntime {
                 worker_incarnation: 0,
                 stage: HandoverStage::Recovery,
                 shard_count,
+                final_revision: last_rev,
+                cache_epoch: last_ce,
+                l2_checkpoint_seq: last_ckpt,
                 ts_ns: unix_now_ns(),
                 detail: "crash_recovery_fence_bump".to_owned(),
             };
@@ -321,6 +355,7 @@ impl FrontRuntime {
             drain_timeouts: StdMutex::new(Vec::new()),
             rejected_reasons: StdMutex::new(Vec::new()),
             admin_status: Arc::clone(&admin_status),
+            metrics: Arc::clone(&metrics),
         });
         state.sync_admin_json();
 
@@ -364,9 +399,7 @@ impl FrontRuntime {
 
         let (admin_addr, admin) = match config.admin.to_admin_server_config() {
             Some(admin_cfg) => {
-                let h =
-                    spawn_admin_server(admin_cfg, Arc::new(MetricsRegistry::new()), admin_status)
-                        .await?;
+                let h = spawn_admin_server(admin_cfg, Arc::clone(&metrics), admin_status).await?;
                 (Some(h.listen_addr()), Some(h))
             }
             None => (None, None),
@@ -417,24 +450,25 @@ async fn serve_front_tcp(
                 let local_addr = tcp.local_addr().unwrap_or(local_fallback);
                 let state = Arc::clone(&state);
                 tokio::spawn(async move {
+                    state.metrics.on_connection_open();
+                    state.metrics.on_queue_enter();
                     let target = wait_for_active_target(&state).await;
-                    let Some(target) = target else {
-                        return;
-                    };
-                    let Ok(mut unix) = UnixStream::connect(&target.data_sock).await else {
-                        return;
-                    };
-                    let hdr = TcpHandoffHeader {
-                        is_tls,
-                        client_addr,
-                        local_addr,
-                        lease_epoch: target.lease_epoch,
-                        worker_incarnation: target.incarnation,
-                    };
-                    if hdr.write_to(&mut unix).await.is_err() {
-                        return;
+                    state.metrics.on_queue_exit();
+                    if let Some(target) = target
+                        && let Ok(mut unix) = UnixStream::connect(&target.data_sock).await
+                    {
+                        let hdr = TcpHandoffHeader {
+                            is_tls,
+                            client_addr,
+                            local_addr,
+                            lease_epoch: target.lease_epoch,
+                            worker_incarnation: target.incarnation,
+                        };
+                        if hdr.write_to(&mut unix).await.is_ok() {
+                            let _ = tokio::io::copy_bidirectional(&mut tcp, &mut unix).await;
+                        }
                     }
-                    let _ = tokio::io::copy_bidirectional(&mut tcp, &mut unix).await;
+                    state.metrics.on_connection_close();
                 });
             }
         }
@@ -644,9 +678,48 @@ async fn dispatch_worker_msg(
                     .admin_status
                     .cache_epoch
                     .store(cache_epoch, Ordering::Relaxed);
+                state.observe_admin_gauges();
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn rollback_handover(
+    state: &FrontState,
+    new_worker: &WorkerConnEntry,
+    op_id: u64,
+    new_epoch: u64,
+    current_epoch: u64,
+    final_rev: u64,
+    cache_epoch: u64,
+    reason: &str,
+) {
+    for router in &state.h3_routers {
+        router.retire_worker_all(new_worker.incarnation);
+    }
+    state
+        .rejected_reasons
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(reason.to_owned());
+    let _ = new_worker
+        .out_tx
+        .send(FrontToWorkerMsg::Reject {
+            lease_epoch: current_epoch,
+            reason: reason.to_owned(),
+        })
+        .await;
+    let _ = state.append_log(
+        op_id,
+        new_epoch,
+        new_worker.incarnation,
+        HandoverStage::Rollback,
+        final_rev,
+        cache_epoch,
+        0,
+        reason,
+    );
 }
 
 #[allow(clippy::too_many_lines)]
@@ -670,6 +743,8 @@ async fn execute_handover(
 
     let op_id = state.op_id.fetch_add(1, Ordering::AcqRel) + 1;
     let new_epoch = state.lease_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut final_rev = applied_rev;
+    let mut final_cache_epoch = cache_epoch;
 
     let mut shard_bootstraps = Vec::with_capacity(state.shard_count);
     for shard_idx in 0..state.shard_count {
@@ -706,6 +781,9 @@ async fn execute_handover(
         new_epoch,
         new_worker.incarnation,
         HandoverStage::Prepare,
+        final_rev,
+        final_cache_epoch,
+        0,
         "prepare_new_worker",
     );
 
@@ -721,13 +799,17 @@ async fn execute_handover(
         .await
         .is_err()
     {
-        let _ = state.append_log(
+        rollback_handover(
+            &state,
+            &new_worker,
             op_id,
             new_epoch,
-            new_worker.incarnation,
-            HandoverStage::Rollback,
+            new_epoch,
+            final_rev,
+            final_cache_epoch,
             "handover-interrupt_send_prepare",
-        );
+        )
+        .await;
         return;
     }
 
@@ -740,20 +822,24 @@ async fn execute_handover(
         snapshot_v2,
     })) = tokio::time::timeout(Duration::from_secs(10), prep_rx).await
     else {
-        state
-            .rejected_reasons
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push("handover-interrupt: PrepareAck timeout/closed".to_owned());
-        let _ = state.append_log(
+        rollback_handover(
+            &state,
+            &new_worker,
             op_id,
             new_epoch,
-            new_worker.incarnation,
-            HandoverStage::Rollback,
-            "handover-interrupt",
-        );
+            new_epoch,
+            final_rev,
+            final_cache_epoch,
+            "handover-interrupt: PrepareAck timeout/closed",
+        )
+        .await;
         return;
     };
+
+    if let Some(v2) = &snapshot_v2 {
+        final_rev = final_rev.max(v2.snapshot.revision.as_u64());
+        final_cache_epoch = final_cache_epoch.max(v2.cache_epoch);
+    }
 
     let current_epoch = state.lease_epoch.load(Ordering::Acquire);
     if ack_op != op_id
@@ -764,25 +850,17 @@ async fn execute_handover(
         let reason = format!(
             "late-ACK rejected (got op={ack_op} epoch={ack_epoch}, expected op={op_id} epoch={new_epoch})"
         );
-        state
-            .rejected_reasons
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(reason.clone());
-        let _ = new_worker
-            .out_tx
-            .send(FrontToWorkerMsg::Reject {
-                lease_epoch: current_epoch,
-                reason,
-            })
-            .await;
-        let _ = state.append_log(
+        rollback_handover(
+            &state,
+            &new_worker,
             op_id,
             new_epoch,
-            new_worker.incarnation,
-            HandoverStage::Rollback,
-            "late-ACK",
-        );
+            current_epoch,
+            final_rev,
+            final_cache_epoch,
+            &reason,
+        )
+        .await;
         return;
     }
     if !ready || !watchhub_registered {
@@ -791,25 +869,17 @@ async fn execute_handover(
         } else {
             "not-ready during PrepareAck"
         };
-        state
-            .rejected_reasons
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(reason.to_owned());
-        let _ = new_worker
-            .out_tx
-            .send(FrontToWorkerMsg::Reject {
-                lease_epoch: current_epoch,
-                reason: reason.to_owned(),
-            })
-            .await;
-        let _ = state.append_log(
+        rollback_handover(
+            &state,
+            &new_worker,
             op_id,
             new_epoch,
-            new_worker.incarnation,
-            HandoverStage::Rollback,
+            current_epoch,
+            final_rev,
+            final_cache_epoch,
             reason,
-        );
+        )
+        .await;
         return;
     }
 
@@ -818,13 +888,24 @@ async fn execute_handover(
     }
 
     // Active -> Draining full read-only synchronization before lease cutover.
-    let prev_worker_opt = if let Some(prev) = &prev_target {
-        state.workers.lock().await.get(&prev.incarnation).cloned()
-    } else {
-        None
-    };
-
-    if let Some(prev_worker) = &prev_worker_opt {
+    let mut prev_worker_opt = None;
+    let mut synced_l2_ckpt_seq = 0u64;
+    if let Some(prev) = &prev_target {
+        let prev_worker = state.workers.lock().await.get(&prev.incarnation).cloned();
+        let Some(prev_worker) = prev_worker else {
+            rollback_handover(
+                &state,
+                &new_worker,
+                op_id,
+                new_epoch,
+                current_epoch,
+                final_rev,
+                final_cache_epoch,
+                "readonly-sync aborted: previous worker disconnected",
+            )
+            .await;
+            return;
+        };
         let (sync_tx, sync_rx) = oneshot::channel();
         *prev_worker.pending_sync.lock().await = Some(sync_tx);
         if prev_worker
@@ -835,9 +916,52 @@ async fn execute_handover(
                 snapshot_v2,
             })
             .await
-            .is_ok()
+            .is_err()
         {
-            let _ = tokio::time::timeout(Duration::from_secs(5), sync_rx).await;
+            rollback_handover(
+                &state,
+                &new_worker,
+                op_id,
+                new_epoch,
+                current_epoch,
+                final_rev,
+                final_cache_epoch,
+                "readonly-sync aborted: failed sending ReadonlySync",
+            )
+            .await;
+            return;
+        }
+        match tokio::time::timeout(Duration::from_secs(5), sync_rx).await {
+            Ok(Ok(WorkerToFrontMsg::ReadonlySyncAck {
+                op_id: sync_op,
+                lease_epoch: sync_lease_epoch,
+                incarnation: sync_inc,
+                applied_rev: prev_rev,
+                cache_epoch: prev_ce,
+                l2_checkpoint_seq,
+            })) if sync_op == op_id
+                && sync_lease_epoch == new_epoch
+                && sync_inc == prev.incarnation =>
+            {
+                final_rev = final_rev.max(prev_rev);
+                final_cache_epoch = final_cache_epoch.max(prev_ce);
+                synced_l2_ckpt_seq = l2_checkpoint_seq;
+                prev_worker_opt = Some(prev_worker);
+            }
+            _ => {
+                rollback_handover(
+                    &state,
+                    &new_worker,
+                    op_id,
+                    new_epoch,
+                    current_epoch,
+                    final_rev,
+                    final_cache_epoch,
+                    "readonly-sync aborted: ReadonlySyncAck failed or timed out",
+                )
+                .await;
+                return;
+            }
         }
     }
 
@@ -865,17 +989,21 @@ async fn execute_handover(
     state
         .admin_status
         .applied_rev
-        .store(applied_rev, Ordering::Relaxed);
+        .store(final_rev, Ordering::Relaxed);
     state
         .admin_status
         .cache_epoch
-        .store(cache_epoch, Ordering::Relaxed);
+        .store(final_cache_epoch, Ordering::Relaxed);
+    state.observe_admin_gauges();
 
     let _ = state.append_log(
         op_id,
         new_epoch,
         new_worker.incarnation,
         HandoverStage::LeaseHandoverAndAdmit,
+        final_rev,
+        final_cache_epoch,
+        synced_l2_ckpt_seq,
         "admitted_new_worker",
     );
     let _ = new_worker
@@ -890,7 +1018,16 @@ async fn execute_handover(
     if let (Some(prev), Some(prev_worker)) = (prev_target, prev_worker_opt) {
         let state_ret = Arc::clone(&state);
         tokio::spawn(async move {
-            retire_previous_worker(state_ret, prev, prev_worker, op_id).await;
+            retire_previous_worker(
+                state_ret,
+                prev,
+                prev_worker,
+                op_id,
+                final_rev,
+                final_cache_epoch,
+                synced_l2_ckpt_seq,
+            )
+            .await;
         });
     }
 }
@@ -900,6 +1037,9 @@ async fn retire_previous_worker(
     prev: ActiveWorkerTarget,
     prev_worker: Arc<WorkerConnEntry>,
     op_id: u64,
+    final_rev: u64,
+    cache_epoch: u64,
+    l2_checkpoint_seq: u64,
 ) {
     for router in &state.h3_routers {
         router.begin_drain_all(prev.incarnation);
@@ -909,6 +1049,9 @@ async fn retire_previous_worker(
         prev.lease_epoch,
         prev.incarnation,
         HandoverStage::Seal,
+        final_rev,
+        cache_epoch,
+        l2_checkpoint_seq,
         "seal_previous_worker",
     );
     let _ = prev_worker
@@ -924,6 +1067,9 @@ async fn retire_previous_worker(
         prev.lease_epoch,
         prev.incarnation,
         HandoverStage::Drain,
+        final_rev,
+        cache_epoch,
+        l2_checkpoint_seq,
         "drain_previous_worker",
     );
     let (drain_tx, drain_rx) = oneshot::channel();
@@ -969,6 +1115,9 @@ async fn retire_previous_worker(
             prev.lease_epoch,
             prev.incarnation,
             HandoverStage::Retire,
+            final_rev,
+            cache_epoch,
+            l2_checkpoint_seq,
             "retired_idle",
         );
     } else {
@@ -982,6 +1131,9 @@ async fn retire_previous_worker(
             prev.lease_epoch,
             prev.incarnation,
             HandoverStage::DrainTimeout,
+            final_rev,
+            cache_epoch,
+            l2_checkpoint_seq,
             "drain_timeout_retained_draining",
         );
     }

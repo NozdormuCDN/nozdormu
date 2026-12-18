@@ -150,6 +150,7 @@ impl EdgeAgent {
 
         let recovered_rev = applier.restore_from_disk().await?;
         let status = Arc::new(AgentStatus::default());
+        metrics.attach_obs(Arc::clone(&status.obs));
         status
             .cache_epoch
             .store(applier.cache_epoch(), Ordering::Relaxed);
@@ -587,6 +588,9 @@ async fn handle_ctrl_frame(
                     applier.set_compat_mode(false);
                     status.migration_committed.store(true, Ordering::Relaxed);
                     sync_applier_status(applier, status, rev);
+                    applier
+                        .confirm_published_before_ack()
+                        .map_err(|e| FrameControl::Disconnect(e.to_string()))?;
                     send_cache_epoch_ack(node_id, applier.cache_epoch(), rev, raw_tx).await?;
                     info!(
                         rev = rev.as_u64(),
@@ -653,6 +657,9 @@ async fn handle_ctrl_frame(
                     applier.set_compat_mode(false);
                     status.migration_committed.store(true, Ordering::Relaxed);
                     sync_applier_status(applier, status, rev);
+                    applier
+                        .confirm_published_before_ack()
+                        .map_err(|e| FrameControl::Disconnect(e.to_string()))?;
                     send_cache_epoch_ack(node_id, applier.cache_epoch(), rev, raw_tx).await?;
                     debug!(
                         from = from_rev.as_u64(),
@@ -694,6 +701,14 @@ async fn handle_ctrl_frame(
                 .earliest_valid_cache_epoch
                 .store(applier.earliest_valid_cache_epoch(), Ordering::Relaxed);
             *status.witness.lock() = applier.witness();
+            status.obs.observe_all(&[
+                ("applied_rev", rev.as_u64()),
+                ("cache_epoch", applier.cache_epoch()),
+                ("open_fds", nozdormu_proto::current_open_fds()),
+            ]);
+            applier
+                .confirm_published_before_ack()
+                .map_err(|e| FrameControl::Disconnect(e.to_string()))?;
             send_cache_epoch_ack(node_id, applier.cache_epoch(), rev, raw_tx).await?;
             Ok(false)
         }
@@ -742,6 +757,11 @@ fn sync_applier_status(applier: &ClusterStateApplier, status: &AgentStatus, rev:
         .data_plane_ready
         .store(!applier.is_oversize_isolated(), Ordering::Relaxed);
     *status.witness.lock() = applier.witness();
+    status.obs.observe_all(&[
+        ("applied_rev", rev.as_u64()),
+        ("cache_epoch", applier.cache_epoch()),
+        ("open_fds", nozdormu_proto::current_open_fds()),
+    ]);
 }
 
 fn is_oversize_error(err: &AgentError) -> bool {

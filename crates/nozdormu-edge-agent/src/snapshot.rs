@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 use zeroize::Zeroizing;
 
 use crate::error::AgentError;
-use crate::identity::write_atomic;
+use crate::identity::{write_atomic, write_atomic_with_dir_sync};
 
 const KEY_MAGIC_V1: &[u8; 8] = b"NOZKEMK1";
 const KEYRING_MAGIC_V1: &[u8; 8] = b"NOZKEMR1";
@@ -43,18 +43,22 @@ const SNAPSHOT_V3_AAD_LEN: usize =
     SNAPSHOT_MAGIC_V3.len() + KEY_ID_LEN + ML_KEM_1024_CT_LEN + HKDF_SALT_LEN;
 const SNAPSHOT_V3_HEADER_LEN: usize = SNAPSHOT_V3_AAD_LEN + NONCE_LEN;
 
-/// Five crash/interruption cutpoints for 2-phase key-ring & snapshot persistence (`D2`).
+/// Crash/interruption cutpoints for 2-phase key-ring & snapshot persistence (`D2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PersistCutpoint {
     /// Normal completion without simulated crash/interruption.
     None,
-    /// Fail right after persisting the new key into `snapshot.keyring`, before writing `snapshot.enc`.
+    /// Cutpoint 1: fail right after persisting the new key into `snapshot.keyring`, before writing `snapshot.enc`.
     AfterNewKeyWrittenBeforeSnapshot,
     /// Fail right after staging `snapshot.enc.tmp`, before atomic `rename` to `snapshot.enc`.
     AfterSnapshotWrittenBeforeRename,
-    /// Fail right after renaming new `snapshot.enc`, before publishing to runtime memory.
+    /// Cutpoint 2: fail right after atomic `rename` to `snapshot.enc`, before parent directory `fsync`.
+    AfterRenameBeforeDirSync,
+    /// Cutpoint 3: fail right after renaming/syncing new `snapshot.enc`, before publishing to runtime memory.
     AfterNewSnapshotRenamedBeforePublish,
-    /// Fail while garbage-collecting stale keys from `snapshot.keyring`.
+    /// Cutpoint 4: fail right after publishing to runtime memory, before `CacheEpochAck` is sent.
+    AfterPublishBeforeAck,
+    /// Cutpoint 5: fail while garbage-collecting stale keys from `snapshot.keyring`.
     DuringOldKeyGc,
 }
 
@@ -74,6 +78,7 @@ pub struct SnapshotCipher {
     pending_key_upgrade: Mutex<Option<PathBuf>>,
     active_key_id: AtomicU64,
     compat_mode: AtomicBool,
+    cutpoint_hook: Mutex<PersistCutpoint>,
     rng: SystemRandom,
 }
 
@@ -94,6 +99,30 @@ impl std::fmt::Debug for SnapshotCipher {
 }
 
 impl SnapshotCipher {
+    /// Sets an injectable crash/interruption cutpoint for testing (`D2`).
+    pub fn set_cutpoint_hook(&self, cutpoint: PersistCutpoint) {
+        *self.cutpoint_hook.lock() = cutpoint;
+    }
+
+    /// Checks and consumes an injected cutpoint hook if it matches `stage`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError::Config`] when `stage` matches the active cutpoint hook.
+    pub fn check_cutpoint(&self, stage: PersistCutpoint) -> Result<(), AgentError> {
+        if stage == PersistCutpoint::None {
+            return Ok(());
+        }
+        let mut guard = self.cutpoint_hook.lock();
+        if *guard == stage {
+            *guard = PersistCutpoint::None;
+            return Err(AgentError::Config(format!(
+                "injected crash cutpoint: {stage:?}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Sets `O <-> A'` compatibility mode (`D3`): while `true`, persisted snapshots use `O`'s
     /// `NOZSNAP2` format unless a non-zero `cache_epoch` forces `NOZSNAP3`.
     pub fn set_compat_mode(&self, compat: bool) {
@@ -132,6 +161,7 @@ impl SnapshotCipher {
             pending_key_upgrade: Mutex::new(None),
             active_key_id: AtomicU64::new(0),
             compat_mode: AtomicBool::new(true),
+            cutpoint_hook: Mutex::new(PersistCutpoint::None),
             rng: SystemRandom::new(),
         })
     }
@@ -188,6 +218,7 @@ impl SnapshotCipher {
                 pending_key_upgrade: Mutex::new(Some(key_path.to_path_buf())),
                 active_key_id: AtomicU64::new(1),
                 compat_mode: AtomicBool::new(true),
+                cutpoint_hook: Mutex::new(PersistCutpoint::None),
                 rng: SystemRandom::new(),
             });
         }
@@ -201,6 +232,7 @@ impl SnapshotCipher {
                 pending_key_upgrade: Mutex::new(None),
                 active_key_id: AtomicU64::new(0),
                 compat_mode: AtomicBool::new(true),
+                cutpoint_hook: Mutex::new(PersistCutpoint::None),
                 rng: SystemRandom::new(),
             };
             empty.load_keyring_if_exists(&ring_path)?;
@@ -221,6 +253,7 @@ impl SnapshotCipher {
             pending_key_upgrade: Mutex::new(None),
             active_key_id: AtomicU64::new(1),
             compat_mode: AtomicBool::new(true),
+            cutpoint_hook: Mutex::new(PersistCutpoint::None),
             rng: SystemRandom::new(),
         };
         Ok(cipher)
@@ -272,6 +305,7 @@ impl SnapshotCipher {
             pending_key_upgrade: Mutex::new(None),
             active_key_id: AtomicU64::new(1),
             compat_mode: AtomicBool::new(true),
+            cutpoint_hook: Mutex::new(PersistCutpoint::None),
             rng: SystemRandom::new(),
         })
     }
@@ -816,6 +850,12 @@ impl SnapshotCipher {
                 "injected crash cutpoint: after snapshot written before rename".into(),
             ));
         }
+        if cutpoint == PersistCutpoint::AfterRenameBeforeDirSync {
+            write_atomic_with_dir_sync(snapshot_path, &sealed, true, false)?;
+            return Err(AgentError::Config(
+                "injected crash cutpoint: after rename before dir sync".into(),
+            ));
+        }
         write_atomic(snapshot_path, &sealed, true)?;
         let encoded_active = encode_kem_key_v1(&new_pair.ek, &new_pair.dk)?;
         write_atomic(key_path, &encoded_active, true)?;
@@ -823,6 +863,11 @@ impl SnapshotCipher {
         if cutpoint == PersistCutpoint::AfterNewSnapshotRenamedBeforePublish {
             return Err(AgentError::Config(
                 "injected crash cutpoint: after new snapshot renamed before publish".into(),
+            ));
+        }
+        if cutpoint == PersistCutpoint::AfterPublishBeforeAck {
+            return Err(AgentError::Config(
+                "injected crash cutpoint: after publish before ack".into(),
             ));
         }
 

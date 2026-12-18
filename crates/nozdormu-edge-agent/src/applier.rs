@@ -22,7 +22,7 @@ use tokio::sync::Mutex;
 
 use crate::error::AgentError;
 use crate::identity::bytes_to_hex;
-use crate::snapshot::SnapshotCipher;
+use crate::snapshot::{PersistCutpoint, SnapshotCipher};
 
 /// Sanitized candidate forward-execution witness (`D1.4`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,11 +187,8 @@ impl ClusterStateApplier {
             return Ok(None);
         };
         let rev = v2.snapshot.revision;
-        let _ = self.cache.verify_or_reset_l2_epoch(
-            v2.cache_epoch,
-            v2.earliest_valid_cache_epoch,
-            false,
-        );
+        self.cache
+            .stage_offline_snapshot_epoch(v2.cache_epoch, v2.earliest_valid_cache_epoch);
         self.cache_epoch.store(v2.cache_epoch, Ordering::Release);
         self.earliest_valid_cache_epoch
             .store(v2.earliest_valid_cache_epoch, Ordering::Release);
@@ -598,6 +595,16 @@ impl ClusterStateApplier {
             .await
             .as_ref()
             .map_or(Revision::ZERO, |s| s.revision)
+    }
+
+    /// Triggers Cutpoint 4 (`AfterPublishBeforeAck`) if armed for persistence/ack testing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError`] when `AfterPublishBeforeAck` crash injection is armed.
+    pub fn confirm_published_before_ack(&self) -> Result<(), AgentError> {
+        self.snapshot_cipher
+            .check_cutpoint(PersistCutpoint::AfterPublishBeforeAck)
     }
 }
 
