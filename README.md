@@ -183,6 +183,14 @@ nozdormu-cli --endpoint https://127.0.0.1:8443 --ca-cert /etc/nozdormu/api-ca.cr
 
 ---
 
+## 📋 发布演进与离线/实机核验摘要（2026-12-19）
+
+- **架构与演进硬化**：`mimalloc v3`（`0.1.52 -> libmimalloc-sys 0.1.49`，`278` 个激活包策略）、GSLB `WatchHub` 流排序修复、`D2` `64 MiB` 三重帧长硬门禁与 `cache_epoch` 治理（`d2_d3_d4_gates` `3/3`）、`D3` `migration_committed` 兼容围栏、`D4` `/obs/{session_id}` 高水位观测，以及 `tools/evolution`（`458/458` 单测、`build_pair` `5/5` 逐字节一致双冷构建、`coordinator_v2`、`compat.py` `27/27`、`verify_evidence.py` v3 双复算、分层 `p99_us` SLA `100ms / 300ms / 1000ms / 5000ms`）。
+- **关键实测数据**：隔离 Docker `postgres:18.6-trixie --network none` `pg_live` `6/6`（`residuals=0`）；`G4.2` `27/27`（`81` 唯一标识）；7-VM `CLOCK_MONOTONIC_RAW` `e_k <= 0.373 ms < 20 ms`、看门狗自停 `2.25s`/`0.13s`；`G5.2` `3 × 5 min` 控制面遥测 `8/revision p99 = 144.97 ms`、`rotation` `2.47 s`。
+- **诚实发布状态**：`G5.2` 剩余 `52/54`、`G5.3` `53/53`、`G1.2` `2h`、`G1.3` `24h` 及外部 `cargo-deny` 仍为待闭合前置项。详见 [docs/RELEASE_VERIFICATION_20261219.zh-CN.md](docs/RELEASE_VERIFICATION_20261219.zh-CN.md)。
+
+---
+
 ## 📄 License
 
 [MIT](LICENSE) © 2026 NozdormuCDN Contributors
