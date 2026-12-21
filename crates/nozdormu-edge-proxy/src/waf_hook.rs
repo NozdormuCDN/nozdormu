@@ -32,45 +32,20 @@ pub(crate) async fn run_waf_phase2(
 
     if should_read_body {
         let limit = waf_tx.request_body_limit();
-        let size_hint = req
-            .body()
-            .size_hint()
-            .exact()
-            .or_else(|| {
-                req.headers()
-                    .get(http::header::CONTENT_LENGTH)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-            })
-            .unwrap_or_else(|| req.body().size_hint().lower());
-        if size_hint > 0 {
-            waf_tx.reserve_request_body(usize::try_from(size_hint).unwrap_or(limit));
-        }
         let mut body = std::mem::replace(req.body_mut(), empty_body());
         let mut frames: Vec<Bytes> = Vec::new();
-        let mut total_fed = 0usize;
+        let mut total_bytes = 0usize;
         let mut hit_limit = false;
 
         while let Some(frame_res) = body.frame().await {
             match frame_res {
                 Ok(frame) => {
                     if let Some(data) = frame.into_data().ok().filter(|d| !d.is_empty()) {
-                        frames.push(data.clone());
-                        match waf_tx.write_request_body(&data) {
-                            Ok((Some(intr), _)) => return Some(waf_interruption_response(&intr)),
-                            Ok((None, written)) => {
-                                total_fed = total_fed.saturating_add(written);
-                                if written < data.len() || total_fed >= limit {
-                                    hit_limit = true;
-                                    break;
-                                }
-                            }
-                            Err(_) => {
-                                return Some(waf_error_response(
-                                    StatusCode::BAD_REQUEST,
-                                    "malformed request body",
-                                ));
-                            }
+                        total_bytes = total_bytes.saturating_add(data.len());
+                        frames.push(data);
+                        if total_bytes > limit {
+                            hit_limit = true;
+                            break;
                         }
                     }
                 }
@@ -83,7 +58,7 @@ pub(crate) async fn run_waf_phase2(
             }
         }
 
-        match waf_tx.process_request_body() {
+        match waf_tx.process_request_body_chunks(&frames) {
             Ok(Some(intr)) => return Some(waf_interruption_response(&intr)),
             Ok(None) => {}
             Err(_) => {

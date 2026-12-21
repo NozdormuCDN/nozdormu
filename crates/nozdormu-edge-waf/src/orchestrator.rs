@@ -192,6 +192,26 @@ impl WafTransaction {
         Ok(self.tx.process_request_body()?)
     }
 
+    /// Phase 2 (single-copy chunks): evaluates Phase 2 rules directly against buffered request
+    /// body chunks (`Bytes`, `&[u8]`, etc.), avoiding the extra `req_body_buf` copy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WafError::Body`] if body processing fails.
+    pub fn process_request_body_chunks<B: AsRef<[u8]>>(
+        &mut self,
+        chunks: &[B],
+    ) -> Result<Option<WafInterruption>, WafError> {
+        Ok(self.tx.process_request_body_chunks(chunks)?)
+    }
+
+    /// Returns `true` when `SecRequestBodyLimitAction Reject` is active and rule engine is on.
+    #[must_use]
+    pub fn request_body_reject_on_limit(&self) -> bool {
+        self.tx.settings().request_body_limit_action == zephrys::BodyLimitAction::Reject
+            && !self.tx.is_rule_engine_off()
+    }
+
     /// Phase 3: feeds upstream response headers and status, then evaluates Phase 3 rules.
     ///
     /// Callers MUST skip Phase 3/4 on edge cache hits.
@@ -255,7 +275,8 @@ impl WafTransaction {
     /// Returns `true` if a rule matched in `DetectionOnly` mode.
     #[must_use]
     pub fn has_detection_match(&self) -> bool {
-        self.tx.detection_only_interruption().is_some() || !self.tx.matched_rules().is_empty()
+        self.tx.detection_only_interruption().is_some()
+            || self.tx.has_logged_or_disruptive_match()
     }
 
     /// Phase 5: runs `process_logging()` and, whenever rules matched or the transaction was
@@ -274,11 +295,7 @@ impl WafTransaction {
             return;
         }
 
-        let has_reportable_match = self
-            .tx
-            .matched_rules()
-            .iter()
-            .any(|mr| !mr.error_log.is_empty() || mr.disruptive.is_some());
+        let has_reportable_match = self.tx.has_logged_or_disruptive_match();
 
         if self.tx.is_interrupted()
             || self.tx.detection_only_interruption().is_some()
