@@ -35,6 +35,10 @@ pub enum UpstreamError {
     #[error("upstream HTTP error: {0}")]
     Hyper(#[from] hyper::Error),
 
+    /// HTTP/1.1 framing or header error on direct upstream transport.
+    #[error("upstream HTTP/1.1 protocol error: {0}")]
+    Protocol(String),
+
     /// Failed to construct an HTTP request or response.
     #[error("HTTP message build error: {0}")]
     Http(#[from] http::Error),

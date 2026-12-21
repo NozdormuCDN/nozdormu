@@ -1,7 +1,6 @@
 //! 5-phase WAF orchestration helpers bridging [`ProxyPipeline`](crate::ProxyPipeline) and
 //! `nozdormu-edge-waf`.
 
-use std::collections::VecDeque;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -33,6 +32,20 @@ pub(crate) async fn run_waf_phase2(
 
     if should_read_body {
         let limit = waf_tx.request_body_limit();
+        let size_hint = req
+            .body()
+            .size_hint()
+            .exact()
+            .or_else(|| {
+                req.headers()
+                    .get(http::header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+            })
+            .unwrap_or_else(|| req.body().size_hint().lower());
+        if size_hint > 0 {
+            waf_tx.reserve_request_body(usize::try_from(size_hint).unwrap_or(limit));
+        }
         let mut body = std::mem::replace(req.body_mut(), empty_body());
         let mut frames: Vec<Bytes> = Vec::new();
         let mut total_fed = 0usize;
@@ -248,37 +261,14 @@ fn frames_to_body(mut frames: Vec<Bytes>) -> BoxBody {
     if frames.len() == 1 {
         return full_body(frames.pop().unwrap_or_default());
     }
-    FramesBody {
-        frames: frames.into(),
-    }
-    .boxed()
-}
-
-struct FramesBody {
-    frames: VecDeque<Bytes>,
-}
-
-impl Body for FramesBody {
-    type Data = Bytes;
-    type Error = UpstreamError;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        match self.frames.pop_front() {
-            Some(bytes) => Poll::Ready(Some(Ok(Frame::data(bytes)))),
-            None => Poll::Ready(None),
-        }
-    }
+    BoxBody::frames(frames.into())
 }
 
 fn chain_frames_and_tail(prefix: Vec<Bytes>, tail: BoxBody) -> BoxBody {
-    ChainedFramesBody {
+    BoxBody::boxed(ChainedFramesBody {
         prefix: prefix.into(),
         tail,
-    }
-    .boxed()
+    })
 }
 
 struct ChainedFramesBody {

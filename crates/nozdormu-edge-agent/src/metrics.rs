@@ -1,8 +1,8 @@
 //! Lock-free atomic Prometheus metrics registry and `ProxyTelemetry` bridge.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwap;
@@ -12,11 +12,66 @@ use nozdormu_edge_proxy::{
 };
 use nozdormu_proto::{ObservationSessionRegistry, SiteId, SiteMetricsSummary, current_open_fds};
 use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 
 use crate::access_log::{AccessLogEntry, AccessLogWriter, unix_now_ms};
 
-/// Per-site lock-free atomic traffic, cache, and security counters.
+const METRIC_SHARDS: usize = 16;
+
+static NEXT_METRIC_SHARD: AtomicUsize = AtomicUsize::new(0);
+static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
+
+fn current_metric_shard() -> usize {
+    thread_local! {
+        static SHARD_IDX: usize = NEXT_METRIC_SHARD.fetch_add(1, Ordering::Relaxed) & (METRIC_SHARDS - 1);
+    }
+    SHARD_IDX.with(|&idx| idx)
+}
+
+#[repr(align(64))]
 #[derive(Debug, Default)]
+struct GlobalMetricShard {
+    requests_total: AtomicU64,
+    bytes_in_total: AtomicU64,
+    bytes_out_total: AtomicU64,
+    latency_sum_us: AtomicU64,
+    latency_count: AtomicU64,
+    cache_hits_total: AtomicU64,
+    cache_misses_total: AtomicU64,
+    cache_stale_total: AtomicU64,
+    cache_revalidated_total: AtomicU64,
+    waf_blocks_total: AtomicU64,
+    waf_detections_total: AtomicU64,
+    rate_limited_total: AtomicU64,
+    acl_denied_total: AtomicU64,
+    url_auth_denied_total: AtomicU64,
+    upstream_errors_total: AtomicU64,
+}
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct SiteMetricShard {
+    requests_total: AtomicU64,
+    cache_hits: AtomicU64,
+    cache_misses: AtomicU64,
+    cache_stale: AtomicU64,
+    cache_revalidated: AtomicU64,
+    bytes_in: AtomicU64,
+    bytes_out: AtomicU64,
+    status_2xx: AtomicU64,
+    status_3xx: AtomicU64,
+    status_4xx: AtomicU64,
+    status_5xx: AtomicU64,
+    waf_blocked: AtomicU64,
+    waf_detected: AtomicU64,
+    rate_limited: AtomicU64,
+    acl_denied: AtomicU64,
+    upstream_errors: AtomicU64,
+    latency_sum_us: AtomicU64,
+}
+
+/// Per-site lock-free atomic traffic, cache, and security counters.
+#[derive(Debug)]
 pub struct SiteCounters {
     /// Total requests handled for this site.
     pub requests_total: AtomicU64,
@@ -52,26 +107,92 @@ pub struct SiteCounters {
     pub upstream_errors: AtomicU64,
     /// Cumulative request latency in microseconds.
     pub latency_sum_us: AtomicU64,
+    shards: [SiteMetricShard; METRIC_SHARDS],
+}
+
+impl Default for SiteCounters {
+    fn default() -> Self {
+        Self {
+            requests_total: AtomicU64::new(0),
+            cache_hits: AtomicU64::new(0),
+            cache_misses: AtomicU64::new(0),
+            cache_stale: AtomicU64::new(0),
+            cache_revalidated: AtomicU64::new(0),
+            bytes_in: AtomicU64::new(0),
+            bytes_out: AtomicU64::new(0),
+            status_2xx: AtomicU64::new(0),
+            status_3xx: AtomicU64::new(0),
+            status_4xx: AtomicU64::new(0),
+            status_5xx: AtomicU64::new(0),
+            waf_blocked: AtomicU64::new(0),
+            waf_detected: AtomicU64::new(0),
+            rate_limited: AtomicU64::new(0),
+            acl_denied: AtomicU64::new(0),
+            upstream_errors: AtomicU64::new(0),
+            latency_sum_us: AtomicU64::new(0),
+            shards: std::array::from_fn(|_| SiteMetricShard::default()),
+        }
+    }
+}
+
+macro_rules! sum_site_field {
+    ($self:expr, $field:ident) => {{
+        let mut acc = $self.$field.load(Ordering::Relaxed);
+        for s in &$self.shards {
+            acc = acc.saturating_add(s.$field.load(Ordering::Relaxed));
+        }
+        acc
+    }};
 }
 
 impl SiteCounters {
+    /// Returns total requests handled for this site across all shards.
+    #[must_use]
+    pub fn total_requests(&self) -> u64 {
+        sum_site_field!(self, requests_total)
+    }
+
+    /// Returns total cache hits for this site across all shards.
+    #[must_use]
+    pub fn total_cache_hits(&self) -> u64 {
+        sum_site_field!(self, cache_hits)
+    }
+
+    /// Returns total cache misses for this site across all shards.
+    #[must_use]
+    pub fn total_cache_misses(&self) -> u64 {
+        sum_site_field!(self, cache_misses)
+    }
+
+    /// Returns total WAF blocks for this site across all shards.
+    #[must_use]
+    pub fn total_waf_blocked(&self) -> u64 {
+        sum_site_field!(self, waf_blocked)
+    }
+
+    /// Returns cumulative request latency in microseconds across all shards.
+    #[must_use]
+    pub fn total_latency_sum_us(&self) -> u64 {
+        sum_site_field!(self, latency_sum_us)
+    }
+
     fn to_summary(&self, site_id: &SiteId) -> SiteMetricsSummary {
         SiteMetricsSummary {
             site_id: site_id.clone(),
-            requests_total: self.requests_total.load(Ordering::Relaxed),
-            cache_hits: self.cache_hits.load(Ordering::Relaxed),
-            cache_misses: self.cache_misses.load(Ordering::Relaxed),
-            cache_revalidated: self.cache_revalidated.load(Ordering::Relaxed),
-            bytes_in: self.bytes_in.load(Ordering::Relaxed),
-            bytes_out: self.bytes_out.load(Ordering::Relaxed),
-            status_2xx: self.status_2xx.load(Ordering::Relaxed),
-            status_3xx: self.status_3xx.load(Ordering::Relaxed),
-            status_4xx: self.status_4xx.load(Ordering::Relaxed),
-            status_5xx: self.status_5xx.load(Ordering::Relaxed),
-            waf_blocked: self.waf_blocked.load(Ordering::Relaxed),
-            waf_detected: self.waf_detected.load(Ordering::Relaxed),
-            rate_limited: self.rate_limited.load(Ordering::Relaxed),
-            acl_denied: self.acl_denied.load(Ordering::Relaxed),
+            requests_total: sum_site_field!(self, requests_total),
+            cache_hits: sum_site_field!(self, cache_hits),
+            cache_misses: sum_site_field!(self, cache_misses),
+            cache_revalidated: sum_site_field!(self, cache_revalidated),
+            bytes_in: sum_site_field!(self, bytes_in),
+            bytes_out: sum_site_field!(self, bytes_out),
+            status_2xx: sum_site_field!(self, status_2xx),
+            status_3xx: sum_site_field!(self, status_3xx),
+            status_4xx: sum_site_field!(self, status_4xx),
+            status_5xx: sum_site_field!(self, status_5xx),
+            waf_blocked: sum_site_field!(self, waf_blocked),
+            waf_detected: sum_site_field!(self, waf_detected),
+            rate_limited: sum_site_field!(self, rate_limited),
+            acl_denied: sum_site_field!(self, acl_denied),
         }
     }
 }
@@ -115,17 +236,27 @@ pub struct MetricsRegistry {
     /// Total latency observations.
     pub latency_count: AtomicU64,
     obs: OnceLock<Arc<ObservationSessionRegistry>>,
-    sites: ArcSwap<HashMap<SiteId, Arc<SiteCounters>>>,
+    registry_id: u64,
+    sites_epoch: AtomicU64,
+    sites: ArcSwap<FxHashMap<SiteId, Arc<SiteCounters>>>,
     site_insert_lock: Mutex<()>,
+    shards: [GlobalMetricShard; METRIC_SHARDS],
+}
+
+macro_rules! sum_global_field {
+    ($self:expr, $field:ident) => {{
+        let mut acc = $self.$field.load(Ordering::Relaxed);
+        for s in &$self.shards {
+            acc = acc.saturating_add(s.$field.load(Ordering::Relaxed));
+        }
+        acc
+    }};
 }
 
 impl std::fmt::Debug for MetricsRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MetricsRegistry")
-            .field(
-                "requests_total",
-                &self.requests_total.load(Ordering::Relaxed),
-            )
+            .field("requests_total", &self.total_requests())
             .field(
                 "active_connections",
                 &self.active_connections.load(Ordering::Relaxed),
@@ -164,9 +295,102 @@ impl MetricsRegistry {
             latency_sum_us: AtomicU64::new(0),
             latency_count: AtomicU64::new(0),
             obs: OnceLock::new(),
-            sites: ArcSwap::from_pointee(HashMap::new()),
+            registry_id: NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed),
+            sites_epoch: AtomicU64::new(0),
+            sites: ArcSwap::from_pointee(FxHashMap::default()),
             site_insert_lock: Mutex::new(()),
+            shards: std::array::from_fn(|_| GlobalMetricShard::default()),
         }
+    }
+
+    /// Returns total requests handled across all shards.
+    #[must_use]
+    pub fn total_requests(&self) -> u64 {
+        sum_global_field!(self, requests_total)
+    }
+
+    /// Returns total cache hits across all shards.
+    #[must_use]
+    pub fn total_cache_hits(&self) -> u64 {
+        sum_global_field!(self, cache_hits_total)
+    }
+
+    /// Returns total cache misses across all shards.
+    #[must_use]
+    pub fn total_cache_misses(&self) -> u64 {
+        sum_global_field!(self, cache_misses_total)
+    }
+
+    /// Returns total stale cache responses across all shards.
+    #[must_use]
+    pub fn total_cache_stale(&self) -> u64 {
+        sum_global_field!(self, cache_stale_total)
+    }
+
+    /// Returns total conditional cache revalidations across all shards.
+    #[must_use]
+    pub fn total_cache_revalidated(&self) -> u64 {
+        sum_global_field!(self, cache_revalidated_total)
+    }
+
+    /// Returns total WAF blocks across all shards.
+    #[must_use]
+    pub fn total_waf_blocks(&self) -> u64 {
+        sum_global_field!(self, waf_blocks_total)
+    }
+
+    /// Returns total WAF detections across all shards.
+    #[must_use]
+    pub fn total_waf_detections(&self) -> u64 {
+        sum_global_field!(self, waf_detections_total)
+    }
+
+    /// Returns total rate-limited requests across all shards.
+    #[must_use]
+    pub fn total_rate_limited(&self) -> u64 {
+        sum_global_field!(self, rate_limited_total)
+    }
+
+    /// Returns total ACL-denied requests across all shards.
+    #[must_use]
+    pub fn total_acl_denied(&self) -> u64 {
+        sum_global_field!(self, acl_denied_total)
+    }
+
+    /// Returns total URL-auth-denied requests across all shards.
+    #[must_use]
+    pub fn total_url_auth_denied(&self) -> u64 {
+        sum_global_field!(self, url_auth_denied_total)
+    }
+
+    /// Returns total upstream errors across all shards.
+    #[must_use]
+    pub fn total_upstream_errors(&self) -> u64 {
+        sum_global_field!(self, upstream_errors_total)
+    }
+
+    /// Returns total ingress bytes across all shards.
+    #[must_use]
+    pub fn total_bytes_in(&self) -> u64 {
+        sum_global_field!(self, bytes_in_total)
+    }
+
+    /// Returns total egress bytes across all shards.
+    #[must_use]
+    pub fn total_bytes_out(&self) -> u64 {
+        sum_global_field!(self, bytes_out_total)
+    }
+
+    /// Returns cumulative request latency in microseconds across all shards.
+    #[must_use]
+    pub fn total_latency_sum_us(&self) -> u64 {
+        sum_global_field!(self, latency_sum_us)
+    }
+
+    /// Returns total latency observations across all shards.
+    #[must_use]
+    pub fn total_latency_count(&self) -> u64 {
+        sum_global_field!(self, latency_count)
     }
 
     /// Attaches the shared read-only `observation_session_id` registry (`D4`).
@@ -180,10 +404,7 @@ impl MetricsRegistry {
             && obs.has_active()
         {
             obs.observe_all(&[
-                (
-                    "requests_total",
-                    self.requests_total.load(Ordering::Relaxed),
-                ),
+                ("requests_total", self.total_requests()),
                 (
                     "active_connections",
                     self.active_connections.load(Ordering::Relaxed),
@@ -231,98 +452,126 @@ impl MetricsRegistry {
         self.observe_live_gauges();
     }
 
-    /// Records a completed [`RequestTelemetryEvent`] using lock-free atomic increments.
+    /// Records a completed [`RequestTelemetryEvent`] using cache-line-sharded atomic increments.
     pub fn record_event(&self, ev: &RequestTelemetryEvent) {
-        self.requests_total.fetch_add(1, Ordering::Relaxed);
-        self.bytes_in_total
-            .fetch_add(ev.bytes_in, Ordering::Relaxed);
-        self.bytes_out_total
-            .fetch_add(ev.bytes_out, Ordering::Relaxed);
-        self.latency_sum_us
-            .fetch_add(ev.duration_us, Ordering::Relaxed);
-        self.latency_count.fetch_add(1, Ordering::Relaxed);
+        self.record_borrowed(
+            &ev.site_id,
+            ev.status.as_u16(),
+            ev.cache_status,
+            ev.cache_revalidated,
+            ev.outcome,
+            ev.bytes_in,
+            ev.bytes_out,
+            ev.duration_us,
+        );
+    }
 
-        let site = self.get_or_create_site(&ev.site_id);
-        site.requests_total.fetch_add(1, Ordering::Relaxed);
-        site.bytes_in.fetch_add(ev.bytes_in, Ordering::Relaxed);
-        site.bytes_out.fetch_add(ev.bytes_out, Ordering::Relaxed);
-        site.latency_sum_us
-            .fetch_add(ev.duration_us, Ordering::Relaxed);
+    /// Records a completed request using borrowed metadata and cache-line-sharded atomics.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_borrowed(
+        &self,
+        site_id: &SiteId,
+        status_code: u16,
+        cache_status: Option<CacheStatus>,
+        cache_revalidated: bool,
+        outcome: RequestOutcomeKind,
+        bytes_in: u64,
+        bytes_out: u64,
+        duration_us: u64,
+    ) {
+        let shard_idx = current_metric_shard();
+        let g = &self.shards[shard_idx];
+        g.requests_total.fetch_add(1, Ordering::Relaxed);
+        g.bytes_in_total.fetch_add(bytes_in, Ordering::Relaxed);
+        g.bytes_out_total.fetch_add(bytes_out, Ordering::Relaxed);
+        g.latency_sum_us.fetch_add(duration_us, Ordering::Relaxed);
+        g.latency_count.fetch_add(1, Ordering::Relaxed);
 
-        match ev.status.as_u16() {
-            200..=299 => {
-                site.status_2xx.fetch_add(1, Ordering::Relaxed);
-            }
-            300..=399 => {
-                site.status_3xx.fetch_add(1, Ordering::Relaxed);
-            }
-            400..=499 => {
-                site.status_4xx.fetch_add(1, Ordering::Relaxed);
-            }
-            500..=599 => {
-                site.status_5xx.fetch_add(1, Ordering::Relaxed);
-            }
-            _ => {}
-        }
+        self.with_site_counters(site_id, |site| {
+            let s = &site.shards[shard_idx];
+            s.requests_total.fetch_add(1, Ordering::Relaxed);
+            s.bytes_in.fetch_add(bytes_in, Ordering::Relaxed);
+            s.bytes_out.fetch_add(bytes_out, Ordering::Relaxed);
+            s.latency_sum_us.fetch_add(duration_us, Ordering::Relaxed);
 
-        if let Some(cs) = ev.cache_status {
-            match cs {
-                CacheStatus::Hit => {
-                    self.cache_hits_total.fetch_add(1, Ordering::Relaxed);
-                    site.cache_hits.fetch_add(1, Ordering::Relaxed);
+            match status_code {
+                200..=299 => {
+                    s.status_2xx.fetch_add(1, Ordering::Relaxed);
                 }
-                CacheStatus::Miss => {
-                    self.cache_misses_total.fetch_add(1, Ordering::Relaxed);
-                    site.cache_misses.fetch_add(1, Ordering::Relaxed);
+                300..=399 => {
+                    s.status_3xx.fetch_add(1, Ordering::Relaxed);
                 }
-                CacheStatus::Stale => {
-                    self.cache_stale_total.fetch_add(1, Ordering::Relaxed);
-                    site.cache_stale.fetch_add(1, Ordering::Relaxed);
+                400..=499 => {
+                    s.status_4xx.fetch_add(1, Ordering::Relaxed);
                 }
-                CacheStatus::Expired => {
-                    if !ev.cache_revalidated {
-                        self.cache_misses_total.fetch_add(1, Ordering::Relaxed);
-                        site.cache_misses.fetch_add(1, Ordering::Relaxed);
+                500..=599 => {
+                    s.status_5xx.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+
+            if let Some(cs) = cache_status {
+                match cs {
+                    CacheStatus::Hit => {
+                        g.cache_hits_total.fetch_add(1, Ordering::Relaxed);
+                        s.cache_hits.fetch_add(1, Ordering::Relaxed);
                     }
+                    CacheStatus::Miss => {
+                        g.cache_misses_total.fetch_add(1, Ordering::Relaxed);
+                        s.cache_misses.fetch_add(1, Ordering::Relaxed);
+                    }
+                    CacheStatus::Stale => {
+                        g.cache_stale_total.fetch_add(1, Ordering::Relaxed);
+                        s.cache_stale.fetch_add(1, Ordering::Relaxed);
+                    }
+                    CacheStatus::Expired => {
+                        if !cache_revalidated {
+                            g.cache_misses_total.fetch_add(1, Ordering::Relaxed);
+                            s.cache_misses.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    CacheStatus::Bypass => {}
                 }
-                CacheStatus::Bypass => {}
             }
-        }
-        if ev.cache_revalidated {
-            self.cache_revalidated_total.fetch_add(1, Ordering::Relaxed);
-            site.cache_revalidated.fetch_add(1, Ordering::Relaxed);
-        }
+            if cache_revalidated {
+                g.cache_revalidated_total.fetch_add(1, Ordering::Relaxed);
+                s.cache_revalidated.fetch_add(1, Ordering::Relaxed);
+            }
 
-        match ev.outcome {
-            RequestOutcomeKind::WafBlocked => {
-                self.waf_blocks_total.fetch_add(1, Ordering::Relaxed);
-                site.waf_blocked.fetch_add(1, Ordering::Relaxed);
+            match outcome {
+                RequestOutcomeKind::WafBlocked => {
+                    g.waf_blocks_total.fetch_add(1, Ordering::Relaxed);
+                    s.waf_blocked.fetch_add(1, Ordering::Relaxed);
+                }
+                RequestOutcomeKind::WafDetected => {
+                    g.waf_detections_total.fetch_add(1, Ordering::Relaxed);
+                    s.waf_detected.fetch_add(1, Ordering::Relaxed);
+                }
+                RequestOutcomeKind::RateLimited => {
+                    g.rate_limited_total.fetch_add(1, Ordering::Relaxed);
+                    s.rate_limited.fetch_add(1, Ordering::Relaxed);
+                }
+                RequestOutcomeKind::AclDenied => {
+                    g.acl_denied_total.fetch_add(1, Ordering::Relaxed);
+                    s.acl_denied.fetch_add(1, Ordering::Relaxed);
+                }
+                RequestOutcomeKind::UrlAuthDenied => {
+                    g.url_auth_denied_total.fetch_add(1, Ordering::Relaxed);
+                }
+                RequestOutcomeKind::UpstreamError => {
+                    g.upstream_errors_total.fetch_add(1, Ordering::Relaxed);
+                    s.upstream_errors.fetch_add(1, Ordering::Relaxed);
+                }
+                RequestOutcomeKind::Normal
+                | RequestOutcomeKind::RuleRedirect
+                | RequestOutcomeKind::UnknownSite
+                | RequestOutcomeKind::Http01Challenge => {}
             }
-            RequestOutcomeKind::WafDetected => {
-                self.waf_detections_total.fetch_add(1, Ordering::Relaxed);
-                site.waf_detected.fetch_add(1, Ordering::Relaxed);
-            }
-            RequestOutcomeKind::RateLimited => {
-                self.rate_limited_total.fetch_add(1, Ordering::Relaxed);
-                site.rate_limited.fetch_add(1, Ordering::Relaxed);
-            }
-            RequestOutcomeKind::AclDenied => {
-                self.acl_denied_total.fetch_add(1, Ordering::Relaxed);
-                site.acl_denied.fetch_add(1, Ordering::Relaxed);
-            }
-            RequestOutcomeKind::UrlAuthDenied => {
-                self.url_auth_denied_total.fetch_add(1, Ordering::Relaxed);
-            }
-            RequestOutcomeKind::UpstreamError => {
-                self.upstream_errors_total.fetch_add(1, Ordering::Relaxed);
-                site.upstream_errors.fetch_add(1, Ordering::Relaxed);
-            }
-            RequestOutcomeKind::Normal
-            | RequestOutcomeKind::RuleRedirect
-            | RequestOutcomeKind::UnknownSite
-            | RequestOutcomeKind::Http01Challenge => {}
+        });
+
+        if self.obs.get().is_some_and(|obs| obs.has_active()) {
+            self.observe_live_gauges();
         }
-        self.observe_live_gauges();
     }
 
     /// Returns a snapshot of per-site [`SiteMetricsSummary`] entries sorted by `site_id`
@@ -349,67 +598,67 @@ impl MetricsRegistry {
             &mut out,
             "nozdormu_edge_requests_total",
             "Total HTTP/HTTPS/H3 requests handled by the edge node.",
-            self.requests_total.load(Ordering::Relaxed),
+            self.total_requests(),
         );
         write_counter(
             &mut out,
             "nozdormu_edge_cache_hits_total",
             "Total requests served directly from fresh edge cache.",
-            self.cache_hits_total.load(Ordering::Relaxed),
+            self.total_cache_hits(),
         );
         write_counter(
             &mut out,
             "nozdormu_edge_cache_misses_total",
             "Total cache misses fetched from origin.",
-            self.cache_misses_total.load(Ordering::Relaxed),
+            self.total_cache_misses(),
         );
         write_counter(
             &mut out,
             "nozdormu_edge_cache_stale_total",
             "Total stale cache responses served under SWR or SIE.",
-            self.cache_stale_total.load(Ordering::Relaxed),
+            self.total_cache_stale(),
         );
         write_counter(
             &mut out,
             "nozdormu_edge_cache_revalidated_total",
             "Total conditional 304 Not Modified cache revalidations.",
-            self.cache_revalidated_total.load(Ordering::Relaxed),
+            self.total_cache_revalidated(),
         );
         write_counter(
             &mut out,
             "nozdormu_edge_waf_blocks_total",
             "Total requests blocked by WAF.",
-            self.waf_blocks_total.load(Ordering::Relaxed),
+            self.total_waf_blocks(),
         );
         write_counter(
             &mut out,
             "nozdormu_edge_waf_detections_total",
             "Total requests flagged by WAF in DetectionOnly mode.",
-            self.waf_detections_total.load(Ordering::Relaxed),
+            self.total_waf_detections(),
         );
         write_counter(
             &mut out,
             "nozdormu_edge_rate_limited_total",
             "Total requests rejected by GCRA rate limiting.",
-            self.rate_limited_total.load(Ordering::Relaxed),
+            self.total_rate_limited(),
         );
         write_counter(
             &mut out,
             "nozdormu_edge_acl_denied_total",
             "Total requests denied by IP CIDR ACL.",
-            self.acl_denied_total.load(Ordering::Relaxed),
+            self.total_acl_denied(),
         );
         write_counter(
             &mut out,
             "nozdormu_edge_url_auth_denied_total",
             "Total requests rejected by URL Auth signature verification.",
-            self.url_auth_denied_total.load(Ordering::Relaxed),
+            self.total_url_auth_denied(),
         );
         write_counter(
             &mut out,
             "nozdormu_edge_upstream_errors_total",
             "Total upstream connection or pool failures.",
-            self.upstream_errors_total.load(Ordering::Relaxed),
+            self.total_upstream_errors(),
         );
         write_gauge(
             &mut out,
@@ -427,25 +676,25 @@ impl MetricsRegistry {
             &mut out,
             "nozdormu_edge_bytes_in_total",
             "Total ingress request payload bytes.",
-            self.bytes_in_total.load(Ordering::Relaxed),
+            self.total_bytes_in(),
         );
         write_counter(
             &mut out,
             "nozdormu_edge_bytes_out_total",
             "Total egress response payload bytes.",
-            self.bytes_out_total.load(Ordering::Relaxed),
+            self.total_bytes_out(),
         );
         write_counter(
             &mut out,
             "nozdormu_edge_request_duration_microseconds_sum",
             "Cumulative request processing latency in microseconds.",
-            self.latency_sum_us.load(Ordering::Relaxed),
+            self.total_latency_sum_us(),
         );
         write_counter(
             &mut out,
             "nozdormu_edge_request_duration_microseconds_count",
             "Total request latency observations.",
-            self.latency_count.load(Ordering::Relaxed),
+            self.total_latency_count(),
         );
 
         let guard = self.sites.load();
@@ -460,7 +709,7 @@ impl MetricsRegistry {
                 let _ = writeln!(
                     out,
                     "nozdormu_edge_site_requests_total{{site=\"{esc}\"}} {}",
-                    c.requests_total.load(Ordering::Relaxed)
+                    c.total_requests()
                 );
             }
 
@@ -471,7 +720,7 @@ impl MetricsRegistry {
                 let _ = writeln!(
                     out,
                     "nozdormu_edge_site_cache_hits_total{{site=\"{esc}\"}} {}",
-                    c.cache_hits.load(Ordering::Relaxed)
+                    c.total_cache_hits()
                 );
             }
 
@@ -484,7 +733,7 @@ impl MetricsRegistry {
                 let _ = writeln!(
                     out,
                     "nozdormu_edge_site_cache_misses_total{{site=\"{esc}\"}} {}",
-                    c.cache_misses.load(Ordering::Relaxed)
+                    c.total_cache_misses()
                 );
             }
 
@@ -495,7 +744,7 @@ impl MetricsRegistry {
                 let _ = writeln!(
                     out,
                     "nozdormu_edge_site_waf_blocks_total{{site=\"{esc}\"}} {}",
-                    c.waf_blocked.load(Ordering::Relaxed)
+                    c.total_waf_blocked()
                 );
             }
 
@@ -506,12 +755,43 @@ impl MetricsRegistry {
                 let _ = writeln!(
                     out,
                     "nozdormu_edge_site_request_duration_microseconds_sum{{site=\"{esc}\"}} {}",
-                    c.latency_sum_us.load(Ordering::Relaxed)
+                    c.total_latency_sum_us()
                 );
             }
         }
 
         out
+    }
+
+    fn with_site_counters(&self, site_id: &SiteId, f: impl FnOnce(&SiteCounters)) {
+        type SiteCache = (u64, u64, Arc<FxHashMap<SiteId, Arc<SiteCounters>>>);
+        thread_local! {
+            static TL_SITES: RefCell<Option<SiteCache>> = const { RefCell::new(None) };
+        }
+        let epoch = self.sites_epoch.load(Ordering::Acquire);
+        let cached = TL_SITES.with(|cell| {
+            let borrow = cell.borrow();
+            if let Some((reg_id, cached_epoch, map)) = borrow.as_ref()
+                && *reg_id == self.registry_id
+                && *cached_epoch == epoch
+            {
+                return Some(Arc::clone(map));
+            }
+            None
+        });
+        if let Some(map) = cached
+            && let Some(site) = map.get(site_id)
+        {
+            f(site);
+            return;
+        }
+        let site = self.get_or_create_site(site_id);
+        let fresh_epoch = self.sites_epoch.load(Ordering::Acquire);
+        let fresh_map = self.sites.load_full();
+        TL_SITES.with(|cell| {
+            *cell.borrow_mut() = Some((self.registry_id, fresh_epoch, fresh_map));
+        });
+        f(&site);
     }
 
     fn get_or_create_site(&self, site_id: &SiteId) -> Arc<SiteCounters> {
@@ -529,6 +809,7 @@ impl MetricsRegistry {
         let inserted = Arc::new(SiteCounters::default());
         next.insert(site_id.clone(), Arc::clone(&inserted));
         self.sites.store(Arc::new(next));
+        self.sites_epoch.fetch_add(1, Ordering::Release);
         inserted
     }
 }
@@ -553,6 +834,54 @@ impl EdgeTelemetrySink {
 }
 
 impl ProxyTelemetry for EdgeTelemetrySink {
+    fn needs_request_path(&self) -> bool {
+        self.access_log.is_some()
+    }
+
+    fn record_request_borrowed(
+        &self,
+        site_id: &SiteId,
+        client_ip: std::net::IpAddr,
+        method: &http::Method,
+        protocol: IngressProtocol,
+        status: http::StatusCode,
+        cache_status: Option<CacheStatus>,
+        cache_revalidated: bool,
+        outcome: RequestOutcomeKind,
+        bytes_in: u64,
+        bytes_out: u64,
+        duration_us: u64,
+    ) {
+        if self.access_log.is_none() {
+            self.metrics.record_borrowed(
+                site_id,
+                status.as_u16(),
+                cache_status,
+                cache_revalidated,
+                outcome,
+                bytes_in,
+                bytes_out,
+                duration_us,
+            );
+            return;
+        }
+        self.record_request(RequestTelemetryEvent {
+            site_id: site_id.clone(),
+            client_ip,
+            method: method.clone(),
+            host: String::new(),
+            path: String::new(),
+            protocol,
+            status,
+            cache_status,
+            cache_revalidated,
+            outcome,
+            bytes_in,
+            bytes_out,
+            duration_us,
+        });
+    }
+
     fn record_request(&self, event: RequestTelemetryEvent) {
         self.metrics.record_event(&event);
 

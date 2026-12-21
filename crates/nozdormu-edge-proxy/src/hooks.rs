@@ -75,8 +75,48 @@ pub struct RequestTelemetryEvent {
 
 /// Optional telemetry sink receiving per-request events and connection counts.
 pub trait ProxyTelemetry: Send + Sync {
+    /// Returns `true` when the sink consumes per-request `path` and `host` strings (e.g. access
+    /// logs). Returning `false` avoids per-request string allocations on metrics-only hot paths.
+    fn needs_request_path(&self) -> bool {
+        true
+    }
+
     /// Records a completed request event (must be lock-free / non-blocking).
     fn record_request(&self, _event: RequestTelemetryEvent) {}
+
+    /// Records a completed request event using borrowed identifiers to avoid per-request
+    /// `String` clones when [`Self::needs_request_path`] is `false`.
+    #[allow(clippy::too_many_arguments)]
+    fn record_request_borrowed(
+        &self,
+        site_id: &SiteId,
+        client_ip: IpAddr,
+        method: &Method,
+        protocol: IngressProtocol,
+        status: StatusCode,
+        cache_status: Option<CacheStatus>,
+        cache_revalidated: bool,
+        outcome: RequestOutcomeKind,
+        bytes_in: u64,
+        bytes_out: u64,
+        duration_us: u64,
+    ) {
+        self.record_request(RequestTelemetryEvent {
+            site_id: site_id.clone(),
+            client_ip,
+            method: method.clone(),
+            host: String::new(),
+            path: String::new(),
+            protocol,
+            status,
+            cache_status,
+            cache_revalidated,
+            outcome,
+            bytes_in,
+            bytes_out,
+            duration_us,
+        });
+    }
 
     /// Increments the active downstream connection gauge.
     fn on_connection_open(&self) {}

@@ -1,5 +1,6 @@
 //! Protocol-agnostic HTTP/WebSocket proxy pipeline.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -22,17 +23,19 @@ use nozdormu_edge_upstream::{
     BoxBody, SendOptions, UpstreamError, UpstreamPoolManager, empty_body, full_body,
 };
 use nozdormu_edge_waf::{WafAuditSink, WafConnInfo, WafProfilePool, noop_audit_sink};
-use nozdormu_proto::{EdgeSiteConfig, SiteId, UpstreamPoolId};
+use nozdormu_proto::{EdgeSiteConfig, SiteId, UpstreamPoolId, WafMode};
 
-use crate::cache_fsm::{PipelinePrefetchFetcher, SwrTracker, handle_cached_request};
+use crate::cache_fsm::{
+    PipelinePrefetchFetcher, SwrTracker, handle_cached_request, try_serve_l1_fresh_hit_sync,
+};
 use crate::compression::maybe_compress_response;
 use crate::headers::{
-    apply_forwarding_headers, clean_hop_by_hop_headers, extract_request_host, is_websocket_upgrade,
-    normalize_outbound_uri,
+    apply_forwarding_headers_with_xff, clean_hop_by_hop_headers, extract_request_host,
+    extract_request_host_fast, is_websocket_upgrade, normalize_outbound_uri_in_place,
 };
 use crate::hooks::{
-    HookDecision, Http01FallbackClient, NoopProxyHooks, PipelineContext, ProxyHooks,
-    ProxyTelemetry, RequestOutcomeKind, RequestTelemetryEvent,
+    HookDecision, Http01FallbackClient, PipelineContext, ProxyHooks, ProxyTelemetry,
+    RequestOutcomeKind, RequestTelemetryEvent,
 };
 use crate::site_table::SiteTable;
 use crate::waf_hook::{
@@ -43,6 +46,14 @@ use crate::waf_hook::{
 pub const SHIELD_HOP_HEADER: HeaderName = HeaderName::from_static("x-nozdormu-shield-hop");
 const WELL_KNOWN_PREFIX: &str = "/.well-known/acme-challenge/";
 const MAX_SHIELD_HOPS: u32 = 4;
+
+enum GovOutcome {
+    Allow,
+    AclDenied,
+    RateLimited(u64),
+    UrlAuthDenied,
+    Redirect(StatusCode, String),
+}
 
 /// Transport protocol used by the incoming client connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,8 +81,12 @@ pub struct ConnContext {
     pub protocol: IngressProtocol,
 }
 
+static NEXT_PIPELINE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Protocol-agnostic CDN proxy pipeline.
 pub struct ProxyPipeline {
+    pipeline_id: u64,
+    sites_epoch: AtomicU64,
     sites: ArcSwap<SiteTable>,
     governance: Arc<SiteGovernanceTable>,
     waf_pool: Option<Arc<WafProfilePool>>,
@@ -80,7 +95,7 @@ pub struct ProxyPipeline {
     http01_responder: Http01Responder,
     ctrl_http01_fallback: Option<Arc<dyn Http01FallbackClient>>,
     self_endpoints: ArcSwap<HashSet<String>>,
-    hooks: Arc<dyn ProxyHooks>,
+    hooks: Option<Arc<dyn ProxyHooks>>,
     cache: Option<Arc<CacheEngine>>,
     swr_tracker: Arc<SwrTracker>,
     h3_alt_svc_port: ArcSwap<Option<u16>>,
@@ -103,6 +118,8 @@ impl ProxyPipeline {
     #[must_use]
     pub fn new(upstreams: Arc<UpstreamPoolManager>, http01_responder: Http01Responder) -> Self {
         Self {
+            pipeline_id: NEXT_PIPELINE_ID.fetch_add(1, Ordering::Relaxed),
+            sites_epoch: AtomicU64::new(0),
             sites: ArcSwap::from_pointee(SiteTable::new()),
             governance: Arc::new(SiteGovernanceTable::new()),
             waf_pool: None,
@@ -111,7 +128,7 @@ impl ProxyPipeline {
             http01_responder,
             ctrl_http01_fallback: None,
             self_endpoints: ArcSwap::from_pointee(HashSet::new()),
-            hooks: Arc::new(NoopProxyHooks),
+            hooks: None,
             cache: None,
             swr_tracker: Arc::new(SwrTracker::default()),
             h3_alt_svc_port: ArcSwap::from_pointee(None),
@@ -190,7 +207,7 @@ impl ProxyPipeline {
     /// Attaches custom [`ProxyHooks`] (used by Stages 2 & 3 for Cache, Rules, WAF, Metrics).
     #[must_use]
     pub fn with_hooks(mut self, hooks: Arc<dyn ProxyHooks>) -> Self {
-        self.hooks = hooks;
+        self.hooks = Some(hooks);
         self
     }
 
@@ -234,6 +251,7 @@ impl ProxyPipeline {
     pub fn reload_sites(&self, table: SiteTable) {
         let sites = table.all_sites();
         self.sites.store(Arc::new(table));
+        self.sites_epoch.fetch_add(1, Ordering::Release);
         if let Err(err) = self.governance.reload_from_sites(&sites) {
             tracing::warn!(error = %err, "failed to compile governance rules during site reload");
         }
@@ -265,25 +283,66 @@ impl ProxyPipeline {
     /// Returns a snapshot of the active [`SiteTable`].
     #[must_use]
     pub fn sites_snapshot(&self) -> Arc<SiteTable> {
-        self.sites.load_full()
+        type SiteTableCache = (u64, u64, Arc<SiteTable>);
+        thread_local! {
+            static TL_SITE_TABLE: RefCell<Option<SiteTableCache>> = const { RefCell::new(None) };
+        }
+        let epoch = self.sites_epoch.load(Ordering::Acquire);
+        if let Some(table) = TL_SITE_TABLE.with(|cell| {
+            let borrow = cell.borrow();
+            let (pid, cached_epoch, table) = borrow.as_ref()?;
+            if *pid == self.pipeline_id && *cached_epoch == epoch {
+                Some(Arc::clone(table))
+            } else {
+                None
+            }
+        }) {
+            return table;
+        }
+        let fresh = self.sites.load_full();
+        let fresh_epoch = self.sites_epoch.load(Ordering::Acquire);
+        TL_SITE_TABLE.with(|cell| {
+            *cell.borrow_mut() = Some((self.pipeline_id, fresh_epoch, Arc::clone(&fresh)));
+        });
+        fresh
     }
 
-    /// Returns the attached [`ProxyHooks`].
+    /// Returns the attached [`ProxyHooks`], if configured.
     #[must_use]
-    pub(crate) fn hooks(&self) -> &Arc<dyn ProxyHooks> {
-        &self.hooks
+    pub(crate) fn hooks(&self) -> Option<&Arc<dyn ProxyHooks>> {
+        self.hooks.as_ref()
     }
 
     /// Handles a single HTTP request across any ingress protocol (H1, H2, or H3).
     #[allow(clippy::too_many_lines)]
     pub async fn handle(
         &self,
-        mut req: Request<BoxBody>,
+        req: Request<BoxBody>,
         conn_ctx: &ConnContext,
     ) -> Response<BoxBody> {
-        let start = Instant::now();
-        let bytes_in = estimate_request_bytes(&req);
-        let orig_path = if self.telemetry.is_some() {
+        self.handle_with_xff(req, conn_ctx, None).await
+    }
+
+    /// Handles a single HTTP request reusing a connection-invariant `X-Forwarded-For` header
+    /// value when available.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn handle_with_xff(
+        &self,
+        mut req: Request<BoxBody>,
+        conn_ctx: &ConnContext,
+        precomputed_xff: Option<&HeaderValue>,
+    ) -> Response<BoxBody> {
+        let needs_path = self
+            .telemetry
+            .as_ref()
+            .is_some_and(|t| t.needs_request_path());
+        let start = self.telemetry.is_some().then(Instant::now);
+        let bytes_in = if self.telemetry.is_some() {
+            estimate_request_bytes(&req)
+        } else {
+            0
+        };
+        let orig_path = if needs_path {
             req.uri()
                 .path_and_query()
                 .map_or("/", http::uri::PathAndQuery::as_str)
@@ -294,6 +353,7 @@ impl ProxyPipeline {
 
         // 1. ACME HTTP-01 challenge check (GET / HEAD on /.well-known/acme-challenge/<token>)
         if (req.method() == Method::GET || req.method() == Method::HEAD)
+            && req.uri().path().starts_with(WELL_KNOWN_PREFIX)
             && let Some(resp) = self.try_serve_http01(&req).await
         {
             self.emit_simple_telemetry(
@@ -320,12 +380,34 @@ impl ProxyPipeline {
             return resp;
         }
 
-        // 2. Site resolution
-        let host = extract_request_host(&req)
-            .or_else(|| conn_ctx.tls_sni.as_deref().map(str::to_ascii_lowercase))
-            .unwrap_or_default();
-
-        let Some(site) = self.sites.load().resolve(&host) else {
+        // 2. Site resolution (thread-local snapshot + zero-alloc host borrowing)
+        let site_table = self.sites_snapshot();
+        let host_borrow = extract_request_host_fast(&req);
+        let sni_borrow = if host_borrow.is_none() {
+            conn_ctx.tls_sni.as_deref()
+        } else {
+            None
+        };
+        let site_arc_fallback = if !site_table.is_wildcard_only() && host_borrow.is_none() {
+            sni_borrow.and_then(|sni| site_table.resolve(sni))
+        } else {
+            None
+        };
+        let site_opt = if site_arc_fallback.is_some() {
+            None
+        } else if site_table.is_wildcard_only() {
+            site_table.resolve_pre_normalized("")
+        } else if let Some(ref hb) = host_borrow {
+            site_table.resolve_pre_normalized(hb.as_str())
+        } else {
+            site_table.resolve_pre_normalized("")
+        };
+        let Some(site) = site_arc_fallback.as_ref().or(site_opt) else {
+            let host = host_borrow
+                .as_ref()
+                .map(|h| h.as_str().to_owned())
+                .or_else(|| sni_borrow.map(str::to_ascii_lowercase))
+                .unwrap_or_default();
             let resp = plain_error(StatusCode::NOT_FOUND, "unknown site");
             self.emit_simple_telemetry(
                 "_unknown",
@@ -342,8 +424,17 @@ impl ProxyPipeline {
         };
 
         // 3. Origin Shield loop detection before forwarding
-        let incoming_hop = parse_shield_hop(&req);
+        let incoming_hop = if req.headers().contains_key(&SHIELD_HOP_HEADER) {
+            parse_shield_hop(&req)
+        } else {
+            0
+        };
         if incoming_hop >= MAX_SHIELD_HOPS {
+            let host = host_borrow
+                .as_ref()
+                .map(|h| h.as_str().to_owned())
+                .or_else(|| sni_borrow.map(str::to_ascii_lowercase))
+                .unwrap_or_default();
             let resp = plain_error(
                 StatusCode::LOOP_DETECTED,
                 "origin shield hop limit exceeded",
@@ -362,8 +453,125 @@ impl ProxyPipeline {
             return resp;
         }
 
+        // Fast zero-context pass-through check: when hooks are absent, governance is a no-op,
+        // WAF is inactive for this site, cache is disabled, and the request is not a WebSocket
+        // upgrade, skip `PipelineContext`, `host: String`, and `SiteId`/`UpstreamPoolId` clones.
+        let waf_active = self.waf_pool.is_some()
+            && site.waf.mode != WafMode::Off
+            && site.waf.profile_id.is_some();
+        let cache_enabled = self.cache.as_ref().is_some_and(|c| c.is_enabled());
+        let is_ws = is_websocket_upgrade(&req);
+
+        if self.hooks.is_none() && !waf_active && !cache_enabled && !is_ws {
+            let gov_noop = self
+                .governance
+                .with_site(&site.id, |gov_opt| gov_opt.is_none_or(|g| g.is_noop));
+            if gov_noop && site.origin_shield.is_none() {
+                // Copy normalized host onto stack (<=256B) to release immutable borrow on `req`.
+                let mut host_stack = [0u8; 256];
+                let host_len;
+                let host_overflow: Option<String>;
+                let raw_host = host_borrow.as_ref().map_or("", headers_host_str);
+                if raw_host.len() <= host_stack.len() {
+                    host_stack[..raw_host.len()].copy_from_slice(raw_host.as_bytes());
+                    host_len = raw_host.len();
+                    host_overflow = None;
+                } else {
+                    host_len = 0;
+                    host_overflow = Some(raw_host.to_owned());
+                }
+                let host_owned_slice = host_overflow
+                    .as_deref()
+                    .unwrap_or_else(|| std::str::from_utf8(&host_stack[..host_len]).unwrap_or(""));
+                let _ = host_borrow;
+
+                let accepted = canonicalize_request_accept_encoding(req.headers_mut());
+                let req_version = req.version();
+                let req_method = req.method().clone();
+                clean_hop_by_hop_headers(req.headers_mut(), false);
+                apply_forwarding_headers_with_xff(
+                    req.headers_mut(),
+                    conn_ctx.client_addr.ip(),
+                    precomputed_xff,
+                    conn_ctx.is_tls,
+                    (!host_owned_slice.is_empty()).then_some(host_owned_slice),
+                    req_version,
+                );
+                normalize_outbound_uri_in_place(&mut req);
+                if req.version() == http::Version::HTTP_3 {
+                    *req.version_mut() = http::Version::HTTP_11;
+                }
+                let mut resp = match self
+                    .upstreams
+                    .send_request_fast(
+                        &site.upstream_pool,
+                        host_owned_slice,
+                        req,
+                        SendOptions {
+                            force_h1: false,
+                            connect_timeout: None,
+                        },
+                    )
+                    .await
+                {
+                    Ok(r) => {
+                        let mut r = r;
+                        clean_hop_by_hop_headers(r.headers_mut(), false);
+                        self.maybe_inject_alt_svc(site, conn_ctx, &mut r);
+                        if (site.compression.gzip || site.compression.brotli)
+                            && (accepted.br || accepted.gzip)
+                        {
+                            maybe_compress_response(
+                                &req_method,
+                                &site.compression,
+                                accepted,
+                                &mut r,
+                            )
+                            .await;
+                        }
+                        r
+                    }
+                    Err(err) => {
+                        let status = map_upstream_error(&err);
+                        let resp = plain_error(status, &err.to_string());
+                        self.emit_borrowed_or_full_telemetry(
+                            &site.id,
+                            conn_ctx,
+                            &req_method,
+                            host_owned_slice,
+                            orig_path,
+                            &resp,
+                            RequestOutcomeKind::UpstreamError,
+                            bytes_in,
+                            start,
+                        );
+                        return resp;
+                    }
+                };
+                self.emit_borrowed_or_full_telemetry(
+                    &site.id,
+                    conn_ctx,
+                    &req_method,
+                    host_owned_slice,
+                    orig_path,
+                    &resp,
+                    RequestOutcomeKind::Normal,
+                    bytes_in,
+                    start,
+                );
+                let _ = &mut resp;
+                return resp;
+            }
+        }
+
+        let host = host_borrow
+            .as_ref()
+            .map(|h| h.as_str().to_owned())
+            .or_else(|| sni_borrow.map(str::to_ascii_lowercase))
+            .unwrap_or_default();
+
         let mut ctx = PipelineContext {
-            site: &site,
+            site,
             conn: conn_ctx,
             host: host.clone(),
             client_ip: conn_ctx.client_addr.ip(),
@@ -378,63 +586,28 @@ impl ProxyPipeline {
         };
 
         // 4a. Stage 3 Governance: IPv4/IPv6 CIDR ACL, 64-shard GCRA, URL Auth, dredge Rules,
-        // and Accept-Encoding canonicalization.
-        if let Some(gov) = self.governance.get(&site.id) {
-            if !gov.acl.is_allowed(ctx.client_ip) {
-                let mut resp = plain_error(StatusCode::FORBIDDEN, "access denied by IP ACL");
-                self.maybe_inject_alt_svc(&site, conn_ctx, &mut resp);
-                self.hooks.on_finish(&ctx, resp.status()).await;
-                self.emit_ctx_telemetry(
-                    &ctx,
-                    orig_path,
-                    &resp,
-                    RequestOutcomeKind::AclDenied,
-                    bytes_in,
-                    start,
-                );
-                return resp;
+        // and Accept-Encoding canonicalization (evaluated synchronously under epoch-cached guard).
+        let gov_outcome = self.governance.with_site(&site.id, |gov_opt| {
+            let Some(gov) = gov_opt else {
+                return GovOutcome::Allow;
+            };
+            if gov.is_noop {
+                return GovOutcome::Allow;
             }
-
+            if !gov.acl.is_allowed(ctx.client_ip) {
+                return GovOutcome::AclDenied;
+            }
             if let Some(limiter) = &gov.rate_limiter
                 && let RateLimitDecision::Limited { retry_after } =
                     limiter.check(ctx.client_ip, req.headers())
             {
-                let mut resp = plain_error(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
-                let secs = retry_after.as_secs().max(1);
-                if let Ok(val) = HeaderValue::from_str(&secs.to_string()) {
-                    resp.headers_mut().insert(RETRY_AFTER, val);
-                }
-                self.maybe_inject_alt_svc(&site, conn_ctx, &mut resp);
-                self.hooks.on_finish(&ctx, resp.status()).await;
-                self.emit_ctx_telemetry(
-                    &ctx,
-                    orig_path,
-                    &resp,
-                    RequestOutcomeKind::RateLimited,
-                    bytes_in,
-                    start,
-                );
-                return resp;
+                return GovOutcome::RateLimited(retry_after.as_secs().max(1));
             }
-
             if let Some(url_auth) = &gov.url_auth
                 && url_auth.verify_uri(req.uri()) != nozdormu_edge_rules::UrlAuthDecision::Valid
             {
-                let mut resp =
-                    plain_error(StatusCode::FORBIDDEN, "invalid or expired URL signature");
-                self.maybe_inject_alt_svc(&site, conn_ctx, &mut resp);
-                self.hooks.on_finish(&ctx, resp.status()).await;
-                self.emit_ctx_telemetry(
-                    &ctx,
-                    orig_path,
-                    &resp,
-                    RequestOutcomeKind::UrlAuthDenied,
-                    bytes_in,
-                    start,
-                );
-                return resp;
+                return GovOutcome::UrlAuthDenied;
             }
-
             if !gov.rule_engine.is_empty() {
                 let outcome = gov.rule_engine.evaluate(&ctx.host, req.uri());
                 ctx.extra_response_headers
@@ -452,20 +625,81 @@ impl ProxyPipeline {
                     *req.uri_mut() = new_uri;
                 }
                 if let Some((status, location)) = outcome.redirect {
-                    let mut resp = redirect_response(status, &location);
-                    apply_extra_response_headers(&mut resp, &ctx.extra_response_headers);
-                    self.maybe_inject_alt_svc(&site, conn_ctx, &mut resp);
-                    self.hooks.on_finish(&ctx, resp.status()).await;
-                    self.emit_ctx_telemetry(
-                        &ctx,
-                        orig_path,
-                        &resp,
-                        RequestOutcomeKind::RuleRedirect,
-                        bytes_in,
-                        start,
-                    );
-                    return resp;
+                    return GovOutcome::Redirect(status, location);
                 }
+            }
+            GovOutcome::Allow
+        });
+        match gov_outcome {
+            GovOutcome::Allow => {}
+            GovOutcome::AclDenied => {
+                let mut resp = plain_error(StatusCode::FORBIDDEN, "access denied by IP ACL");
+                self.maybe_inject_alt_svc(site, conn_ctx, &mut resp);
+                if let Some(hooks) = &self.hooks {
+                    hooks.on_finish(&ctx, resp.status()).await;
+                }
+                self.emit_ctx_telemetry(
+                    &ctx,
+                    orig_path,
+                    &resp,
+                    RequestOutcomeKind::AclDenied,
+                    bytes_in,
+                    start,
+                );
+                return resp;
+            }
+            GovOutcome::RateLimited(secs) => {
+                let mut resp = plain_error(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
+                if let Ok(val) = HeaderValue::from_str(&secs.to_string()) {
+                    resp.headers_mut().insert(RETRY_AFTER, val);
+                }
+                self.maybe_inject_alt_svc(site, conn_ctx, &mut resp);
+                if let Some(hooks) = &self.hooks {
+                    hooks.on_finish(&ctx, resp.status()).await;
+                }
+                self.emit_ctx_telemetry(
+                    &ctx,
+                    orig_path,
+                    &resp,
+                    RequestOutcomeKind::RateLimited,
+                    bytes_in,
+                    start,
+                );
+                return resp;
+            }
+            GovOutcome::UrlAuthDenied => {
+                let mut resp =
+                    plain_error(StatusCode::FORBIDDEN, "invalid or expired URL signature");
+                self.maybe_inject_alt_svc(site, conn_ctx, &mut resp);
+                if let Some(hooks) = &self.hooks {
+                    hooks.on_finish(&ctx, resp.status()).await;
+                }
+                self.emit_ctx_telemetry(
+                    &ctx,
+                    orig_path,
+                    &resp,
+                    RequestOutcomeKind::UrlAuthDenied,
+                    bytes_in,
+                    start,
+                );
+                return resp;
+            }
+            GovOutcome::Redirect(status, location) => {
+                let mut resp = redirect_response(status, &location);
+                apply_extra_response_headers(&mut resp, &ctx.extra_response_headers);
+                self.maybe_inject_alt_svc(site, conn_ctx, &mut resp);
+                if let Some(hooks) = &self.hooks {
+                    hooks.on_finish(&ctx, resp.status()).await;
+                }
+                self.emit_ctx_telemetry(
+                    &ctx,
+                    orig_path,
+                    &resp,
+                    RequestOutcomeKind::RuleRedirect,
+                    bytes_in,
+                    start,
+                );
+                return resp;
             }
         }
 
@@ -491,8 +725,10 @@ impl ProxyPipeline {
                 let mut resp = waf_interruption_response(&intr);
                 finish_waf_phase5(&mut ctx);
                 apply_extra_response_headers(&mut resp, &ctx.extra_response_headers);
-                self.maybe_inject_alt_svc(&site, conn_ctx, &mut resp);
-                self.hooks.on_finish(&ctx, resp.status()).await;
+                self.maybe_inject_alt_svc(site, conn_ctx, &mut resp);
+                if let Some(hooks) = &self.hooks {
+                    hooks.on_finish(&ctx, resp.status()).await;
+                }
                 self.emit_ctx_telemetry(
                     &ctx,
                     orig_path,
@@ -507,44 +743,57 @@ impl ProxyPipeline {
         }
 
         // 4c. Pre-upstream extension hooks
-        if let HookDecision::Respond(mut resp) =
-            self.hooks.before_upstream(&mut ctx, &mut req).await
+        if let Some(hooks) = &self.hooks
+            && let HookDecision::Respond(mut resp) = hooks.before_upstream(&mut ctx, &mut req).await
         {
             finish_waf_phase5(&mut ctx);
             apply_extra_response_headers(&mut resp, &ctx.extra_response_headers);
-            self.maybe_inject_alt_svc(&site, conn_ctx, &mut resp);
-            self.hooks.on_finish(&ctx, resp.status()).await;
+            self.maybe_inject_alt_svc(site, conn_ctx, &mut resp);
+            hooks.on_finish(&ctx, resp.status()).await;
             let kind = classify_ctx_outcome(&ctx);
             self.emit_ctx_telemetry(&ctx, orig_path, &resp, kind, bytes_in, start);
             return resp;
         }
 
         // 5. Select target upstream pool (Origin Shield with loop prevention vs direct origin)
-        let (target_pool, next_hop) = self.select_target_pool(&site, conn_ctx, incoming_hop);
+        let (target_pool, next_hop) = self.select_target_pool(site, conn_ctx, incoming_hop);
 
         // 6. WebSocket Upgrade detection & client OnUpgrade capture
-        let is_ws = is_websocket_upgrade(&req);
         if !is_ws
             && let Some(cache) = &self.cache
             && cache.is_enabled()
         {
-            let mut resp = Box::pin(handle_cached_request(
-                self,
+            let mut resp = if let Some(hit) = try_serve_l1_fresh_hit_sync(
                 cache,
-                &self.swr_tracker,
-                &mut ctx,
-                req,
-                target_pool,
-                next_hop,
-            ))
-            .await;
+                site,
+                conn_ctx.is_tls,
+                &ctx.host,
+                &req,
+                ctx.bypass_cache,
+            ) {
+                hit
+            } else {
+                Box::pin(handle_cached_request(
+                    self,
+                    cache,
+                    &self.swr_tracker,
+                    &mut ctx,
+                    req,
+                    target_pool,
+                    next_hop,
+                ))
+                .await
+            };
             let waf_interrupted = ctx
                 .waf_tx
                 .as_ref()
                 .is_some_and(nozdormu_edge_waf::WafTransaction::is_interrupted);
             apply_extra_response_headers(&mut resp, &ctx.extra_response_headers);
-            self.maybe_inject_alt_svc(&site, conn_ctx, &mut resp);
-            if !waf_interrupted {
+            self.maybe_inject_alt_svc(site, conn_ctx, &mut resp);
+            if !waf_interrupted
+                && (site.compression.gzip || site.compression.brotli)
+                && (ctx.accepted_encodings.br || ctx.accepted_encodings.gzip)
+            {
                 maybe_compress_response(
                     &ctx.req_method,
                     &site.compression,
@@ -554,8 +803,10 @@ impl ProxyPipeline {
                 .await;
             }
             finish_waf_phase5(&mut ctx);
-            self.hooks.after_upstream(&mut ctx, &mut resp).await;
-            self.hooks.on_finish(&ctx, resp.status()).await;
+            if let Some(hooks) = &self.hooks {
+                hooks.after_upstream(&mut ctx, &mut resp).await;
+                hooks.on_finish(&ctx, resp.status()).await;
+            }
             let kind = classify_ctx_outcome(&ctx);
             self.emit_ctx_telemetry(&ctx, orig_path, &resp, kind, bytes_in, start);
             return resp;
@@ -565,9 +816,10 @@ impl ProxyPipeline {
         // 7. Header cleanup, forwarding headers, and shield hop header
         let req_version = req.version();
         clean_hop_by_hop_headers(req.headers_mut(), is_ws);
-        apply_forwarding_headers(
+        apply_forwarding_headers_with_xff(
             req.headers_mut(),
             conn_ctx.client_addr.ip(),
+            precomputed_xff,
             conn_ctx.is_tls,
             (!ctx.host.is_empty()).then_some(ctx.host.as_str()),
             req_version,
@@ -578,18 +830,21 @@ impl ProxyPipeline {
             req.headers_mut().insert(SHIELD_HOP_HEADER, val);
         }
 
-        let orig_uri = req.uri().clone();
-        let uri = normalize_outbound_uri(&orig_uri, req.headers_mut());
-        *req.uri_mut() = uri;
+        normalize_outbound_uri_in_place(&mut req);
         if req.version() == http::Version::HTTP_3 {
             *req.version_mut() = http::Version::HTTP_11;
         }
 
-        if !is_ws && let Some(mut resp) = Box::pin(run_waf_phase2(&mut ctx, &mut req)).await {
+        if !is_ws
+            && ctx.waf_tx.is_some()
+            && let Some(mut resp) = Box::pin(run_waf_phase2(&mut ctx, &mut req)).await
+        {
             finish_waf_phase5(&mut ctx);
             apply_extra_response_headers(&mut resp, &ctx.extra_response_headers);
-            self.maybe_inject_alt_svc(&site, conn_ctx, &mut resp);
-            self.hooks.on_finish(&ctx, resp.status()).await;
+            self.maybe_inject_alt_svc(site, conn_ctx, &mut resp);
+            if let Some(hooks) = &self.hooks {
+                hooks.on_finish(&ctx, resp.status()).await;
+            }
             self.emit_ctx_telemetry(
                 &ctx,
                 orig_path,
@@ -601,26 +856,27 @@ impl ProxyPipeline {
             return resp;
         }
 
-        if let Some(mut resp) = self.hooks.on_upstream_send(&mut ctx, &mut req).await {
+        if let Some(hooks) = &self.hooks
+            && let Some(mut resp) = hooks.on_upstream_send(&mut ctx, &mut req).await
+        {
             finish_waf_phase5(&mut ctx);
             apply_extra_response_headers(&mut resp, &ctx.extra_response_headers);
-            self.maybe_inject_alt_svc(&site, conn_ctx, &mut resp);
-            self.hooks.on_finish(&ctx, resp.status()).await;
+            self.maybe_inject_alt_svc(site, conn_ctx, &mut resp);
+            hooks.on_finish(&ctx, resp.status()).await;
             let kind = classify_ctx_outcome(&ctx);
             self.emit_ctx_telemetry(&ctx, orig_path, &resp, kind, bytes_in, start);
             return resp;
         }
 
         // 8. Dispatch to UpstreamPoolManager
-        let lb_key = format!("{}{}", ctx.host, req.uri());
         let send_opts = SendOptions {
             force_h1: is_ws,
             connect_timeout: None,
         };
 
-        let upstream_res = match self
+        let mut resp = match self
             .upstreams
-            .send_request(&target_pool, &lb_key, req, send_opts)
+            .send_request_fast(&target_pool, &ctx.host, req, send_opts)
             .await
         {
             Ok(res) => res,
@@ -628,7 +884,9 @@ impl ProxyPipeline {
                 let status = map_upstream_error(&err);
                 let resp = plain_error(status, &err.to_string());
                 finish_waf_phase5(&mut ctx);
-                self.hooks.on_finish(&ctx, status).await;
+                if let Some(hooks) = &self.hooks {
+                    hooks.on_finish(&ctx, status).await;
+                }
                 self.emit_ctx_telemetry(
                     &ctx,
                     orig_path,
@@ -641,15 +899,15 @@ impl ProxyPipeline {
             }
         };
 
-        let mut resp = upstream_res.response;
-
         // 9. Handle WebSocket 101 Switching Protocols bidirectional tunnel
         if is_ws && resp.status() == StatusCode::SWITCHING_PROTOCOLS {
             if let Some(client_on_upgrade) = client_upgrade {
                 spawn_websocket_tunnel(client_on_upgrade, hyper::upgrade::on(&mut resp));
             }
             finish_waf_phase5(&mut ctx);
-            self.hooks.on_finish(&ctx, resp.status()).await;
+            if let Some(hooks) = &self.hooks {
+                hooks.on_finish(&ctx, resp.status()).await;
+            }
             let kind = classify_ctx_outcome(&ctx);
             self.emit_ctx_telemetry(&ctx, orig_path, &resp, kind, bytes_in, start);
             return resp;
@@ -657,11 +915,15 @@ impl ProxyPipeline {
 
         // 10. Clean hop-by-hop response headers, run WAF Phase 3/4, compress, apply hooks & Alt-Svc
         clean_hop_by_hop_headers(resp.headers_mut(), false);
-        if let Some(mut blocked) = Box::pin(run_waf_phase3_and_4(&mut ctx, &mut resp)).await {
+        if ctx.waf_tx.is_some()
+            && let Some(mut blocked) = Box::pin(run_waf_phase3_and_4(&mut ctx, &mut resp)).await
+        {
             finish_waf_phase5(&mut ctx);
             apply_extra_response_headers(&mut blocked, &ctx.extra_response_headers);
-            self.maybe_inject_alt_svc(&site, conn_ctx, &mut blocked);
-            self.hooks.on_finish(&ctx, blocked.status()).await;
+            self.maybe_inject_alt_svc(site, conn_ctx, &mut blocked);
+            if let Some(hooks) = &self.hooks {
+                hooks.on_finish(&ctx, blocked.status()).await;
+            }
             self.emit_ctx_telemetry(
                 &ctx,
                 orig_path,
@@ -673,17 +935,23 @@ impl ProxyPipeline {
             return blocked;
         }
         apply_extra_response_headers(&mut resp, &ctx.extra_response_headers);
-        self.maybe_inject_alt_svc(&site, conn_ctx, &mut resp);
-        maybe_compress_response(
-            &ctx.req_method,
-            &site.compression,
-            ctx.accepted_encodings,
-            &mut resp,
-        )
-        .await;
+        self.maybe_inject_alt_svc(site, conn_ctx, &mut resp);
+        if (site.compression.gzip || site.compression.brotli)
+            && (ctx.accepted_encodings.br || ctx.accepted_encodings.gzip)
+        {
+            maybe_compress_response(
+                &ctx.req_method,
+                &site.compression,
+                ctx.accepted_encodings,
+                &mut resp,
+            )
+            .await;
+        }
         finish_waf_phase5(&mut ctx);
-        self.hooks.after_upstream(&mut ctx, &mut resp).await;
-        self.hooks.on_finish(&ctx, resp.status()).await;
+        if let Some(hooks) = &self.hooks {
+            hooks.after_upstream(&mut ctx, &mut resp).await;
+            hooks.on_finish(&ctx, resp.status()).await;
+        }
         let kind = classify_ctx_outcome(&ctx);
         self.emit_ctx_telemetry(&ctx, orig_path, &resp, kind, bytes_in, start);
         resp
@@ -778,12 +1046,13 @@ impl ProxyPipeline {
         resp: &Response<BoxBody>,
         outcome: RequestOutcomeKind,
         bytes_in: u64,
-        start: Instant,
+        start: Option<Instant>,
     ) {
         let Some(telemetry) = &self.telemetry else {
             return;
         };
-        let duration_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let duration_us = start
+            .map_or(0, |s| u64::try_from(s.elapsed().as_micros()).unwrap_or(u64::MAX));
         telemetry.record_request(RequestTelemetryEvent {
             site_id: SiteId::new(site_id),
             client_ip: conn_ctx.client_addr.ip(),
@@ -801,6 +1070,57 @@ impl ProxyPipeline {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn emit_borrowed_or_full_telemetry(
+        &self,
+        site_id: &SiteId,
+        conn_ctx: &ConnContext,
+        method: &Method,
+        host_slice: &str,
+        path: String,
+        resp: &Response<BoxBody>,
+        outcome: RequestOutcomeKind,
+        bytes_in: u64,
+        start: Option<Instant>,
+    ) {
+        let Some(telemetry) = &self.telemetry else {
+            return;
+        };
+        let duration_us = start
+            .map_or(0, |s| u64::try_from(s.elapsed().as_micros()).unwrap_or(u64::MAX));
+        if telemetry.needs_request_path() {
+            telemetry.record_request(RequestTelemetryEvent {
+                site_id: site_id.clone(),
+                client_ip: conn_ctx.client_addr.ip(),
+                method: method.clone(),
+                host: host_slice.to_owned(),
+                path,
+                protocol: conn_ctx.protocol,
+                status: resp.status(),
+                cache_status: parse_cache_status(resp),
+                cache_revalidated: false,
+                outcome,
+                bytes_in,
+                bytes_out: estimate_response_bytes(resp),
+                duration_us,
+            });
+            return;
+        }
+        telemetry.record_request_borrowed(
+            site_id,
+            conn_ctx.client_addr.ip(),
+            method,
+            conn_ctx.protocol,
+            resp.status(),
+            parse_cache_status(resp),
+            false,
+            outcome,
+            bytes_in,
+            estimate_response_bytes(resp),
+            duration_us,
+        );
+    }
+
     fn emit_ctx_telemetry(
         &self,
         ctx: &PipelineContext<'_>,
@@ -808,28 +1128,49 @@ impl ProxyPipeline {
         resp: &Response<BoxBody>,
         outcome: RequestOutcomeKind,
         bytes_in: u64,
-        start: Instant,
+        start: Option<Instant>,
     ) {
         let Some(telemetry) = &self.telemetry else {
             return;
         };
-        let duration_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
-        telemetry.record_request(RequestTelemetryEvent {
-            site_id: ctx.site.id.clone(),
-            client_ip: ctx.client_ip,
-            method: ctx.req_method.clone(),
-            host: ctx.host.clone(),
-            path,
-            protocol: ctx.conn.protocol,
-            status: resp.status(),
-            cache_status: parse_cache_status(resp),
-            cache_revalidated: ctx.cache_revalidated,
+        let duration_us = start
+            .map_or(0, |s| u64::try_from(s.elapsed().as_micros()).unwrap_or(u64::MAX));
+        if telemetry.needs_request_path() {
+            telemetry.record_request(RequestTelemetryEvent {
+                site_id: ctx.site.id.clone(),
+                client_ip: ctx.client_ip,
+                method: ctx.req_method.clone(),
+                host: ctx.host.clone(),
+                path,
+                protocol: ctx.conn.protocol,
+                status: resp.status(),
+                cache_status: parse_cache_status(resp),
+                cache_revalidated: ctx.cache_revalidated,
+                outcome,
+                bytes_in,
+                bytes_out: estimate_response_bytes(resp),
+                duration_us,
+            });
+            return;
+        }
+        telemetry.record_request_borrowed(
+            &ctx.site.id,
+            ctx.client_ip,
+            &ctx.req_method,
+            ctx.conn.protocol,
+            resp.status(),
+            parse_cache_status(resp),
+            ctx.cache_revalidated,
             outcome,
             bytes_in,
-            bytes_out: estimate_response_bytes(resp),
+            estimate_response_bytes(resp),
             duration_us,
-        });
+        );
     }
+}
+
+fn headers_host_str<'a>(hb: &'a crate::headers::HostBorrow<'a>) -> &'a str {
+    hb.as_str()
 }
 
 fn classify_ctx_outcome(ctx: &PipelineContext<'_>) -> RequestOutcomeKind {

@@ -1,7 +1,7 @@
 //! Load-balancing selectors: P2C-EWMA and consistent Ketama ring hashing.
 
+use std::cell::Cell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use aws_lc_rs::digest::{SHA256, digest};
@@ -9,43 +9,39 @@ use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
 
 use crate::pool::EndpointState;
 
-/// Lock-free xorshift64* PRNG seeded from `aws-lc-rs` CSPRNG for P2C pair selection.
-#[derive(Debug)]
-pub(crate) struct FastRand {
-    state: AtomicU64,
+fn thread_local_rand_u64() -> u64 {
+    thread_local! {
+        static TL_RNG: Cell<u64> = Cell::new({
+            let mut seed_bytes = [0u8; 8];
+            let rng = SystemRandom::new();
+            let _ = rng.fill(&mut seed_bytes);
+            let seed = u64::from_le_bytes(seed_bytes);
+            if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed }
+        });
+    }
+    TL_RNG.with(|cell| {
+        let mut x = cell.get();
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        let next = if x == 0 { 0x9e37_79b9_7f4a_7c15 } else { x };
+        cell.set(next);
+        next.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    })
 }
 
+/// Thread-local xorshift64* PRNG wrapper retained for API compatibility.
+#[derive(Debug, Default)]
+pub(crate) struct FastRand;
+
 impl FastRand {
-    pub(crate) fn new() -> Self {
-        let mut seed_bytes = [0u8; 8];
-        let rng = SystemRandom::new();
-        let _ = rng.fill(&mut seed_bytes);
-        let seed = u64::from_le_bytes(seed_bytes);
-        Self {
-            state: AtomicU64::new(if seed == 0 {
-                0x9e37_79b9_7f4a_7c15
-            } else {
-                seed
-            }),
-        }
+    pub(crate) const fn new() -> Self {
+        Self
     }
 
+    #[allow(clippy::unused_self)]
     pub(crate) fn next_u64(&self) -> u64 {
-        loop {
-            let cur = self.state.load(Ordering::Relaxed);
-            let mut x = cur;
-            x ^= x >> 12;
-            x ^= x << 25;
-            x ^= x >> 27;
-            let next = if x == 0 { 0x9e37_79b9_7f4a_7c15 } else { x };
-            if self
-                .state
-                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-            {
-                return next.wrapping_mul(0x2545_f491_4f6c_dd1d);
-            }
-        }
+        thread_local_rand_u64()
     }
 }
 
@@ -118,43 +114,47 @@ impl KetamaRing {
     }
 }
 
-/// Power-of-two-choices selector scored by `ewma_ns * (inflight + 1) / weight`.
+/// Zero-allocation Power-of-two-choices selector scored by `ewma_ns * (inflight + 1) / weight`.
 pub(crate) fn select_p2c_ewma<'a>(
     endpoints: &'a [Arc<EndpointState>],
     rand: &FastRand,
-    now: Instant,
+    now: Option<Instant>,
 ) -> Option<&'a Arc<EndpointState>> {
-    let available: Vec<&Arc<EndpointState>> =
-        endpoints.iter().filter(|ep| ep.is_candidate(now)).collect();
-
-    match available.len() {
+    match endpoints.len() {
         0 => None,
-        1 => available[0]
-            .try_acquire_circuit(now)
-            .then_some(available[0]),
-        count => {
+        1 => endpoints[0]
+            .try_acquire_circuit_fast(now)
+            .then_some(&endpoints[0]),
+        len => {
             let idx_a =
-                usize::try_from(rand.next_u64() % u64::try_from(count).unwrap_or(1)).unwrap_or(0);
+                usize::try_from(rand.next_u64() % u64::try_from(len).unwrap_or(1)).unwrap_or(0);
             let mut idx_b =
-                usize::try_from(rand.next_u64() % u64::try_from(count - 1).unwrap_or(1))
-                    .unwrap_or(0);
+                usize::try_from(rand.next_u64() % u64::try_from(len - 1).unwrap_or(1)).unwrap_or(0);
             if idx_b >= idx_a {
                 idx_b += 1;
             }
-            let cand_a = available[idx_a];
-            let cand_b = available[idx_b];
-            let (first, second) = if cand_a.p2c_score() <= cand_b.p2c_score() {
-                (cand_a, cand_b)
-            } else {
-                (cand_b, cand_a)
-            };
-            if first.try_acquire_circuit(now) {
-                Some(first)
-            } else if second.try_acquire_circuit(now) {
-                Some(second)
-            } else {
-                available.into_iter().find(|ep| ep.try_acquire_circuit(now))
+            let cand_a = &endpoints[idx_a];
+            let cand_b = &endpoints[idx_b];
+            let a_ok = cand_a.is_candidate_fast(now);
+            let b_ok = cand_b.is_candidate_fast(now);
+            if a_ok && b_ok {
+                let (first, second) = if cand_a.p2c_score() <= cand_b.p2c_score() {
+                    (cand_a, cand_b)
+                } else {
+                    (cand_b, cand_a)
+                };
+                if first.try_acquire_circuit_fast(now) {
+                    return Some(first);
+                }
+                if second.try_acquire_circuit_fast(now) {
+                    return Some(second);
+                }
+            } else if a_ok && cand_a.try_acquire_circuit_fast(now) {
+                return Some(cand_a);
+            } else if b_ok && cand_b.try_acquire_circuit_fast(now) {
+                return Some(cand_b);
             }
+            endpoints.iter().find(|ep| ep.try_acquire_circuit_fast(now))
         }
     }
 }
@@ -215,7 +215,7 @@ mod tests {
         let now = Instant::now();
 
         for _ in 0..10 {
-            let chosen = select_p2c_ewma(&eps, &rand, now).expect("ep");
+            let chosen = select_p2c_ewma(&eps, &rand, Some(now)).expect("ep");
             assert_eq!(chosen.addr, eps[1].addr);
         }
     }

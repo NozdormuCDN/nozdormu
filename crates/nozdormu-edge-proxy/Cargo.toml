@@ -23,6 +23,7 @@ nozdormu-edge-upstream.workspace = true
 nozdormu-edge-waf.workspace = true
 nozdormu-proto.workspace = true
 parking_lot.workspace = true
+rustc-hash.workspace = true
 lers-solver.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }

@@ -40,6 +40,16 @@ impl CircuitBreaker {
         }
     }
 
+    /// Returns `true` when the breaker is in its healthy `Closed` state with zero failures.
+    pub(crate) const fn is_clean_closed(&self) -> bool {
+        matches!(
+            self.phase,
+            BreakerPhase::Closed {
+                consecutive_failures: 0
+            }
+        )
+    }
+
     /// Returns `true` if this endpoint is eligible to be considered for selection (does NOT mutate).
     pub(crate) fn is_selectable(&self, now: Instant) -> bool {
         match &self.phase {

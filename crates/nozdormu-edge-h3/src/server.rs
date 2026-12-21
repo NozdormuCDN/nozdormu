@@ -334,7 +334,7 @@ async fn handle_h3_request(
 
     let (mut send_stream, recv_stream) = req_stream.split();
     let (parts, ()) = req_head.into_parts();
-    let body: BoxBody = H3RecvBody::new(recv_stream).boxed();
+    let body: BoxBody = BoxBody::boxed(H3RecvBody::new(recv_stream));
     let req = Request::from_parts(parts, body);
 
     let resp = pipeline.handle(req, &conn_ctx).await;

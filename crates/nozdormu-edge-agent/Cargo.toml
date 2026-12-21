@@ -24,6 +24,7 @@ nozdormu-edge-waf.workspace = true
 nozdormu-proto = { workspace = true, features = ["tls"] }
 parking_lot.workspace = true
 postcard.workspace = true
+rustc-hash.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true

@@ -1,16 +1,16 @@
 //! Hot-reloadable host-to-site lookup table supporting exact and single-label wildcards.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use nozdormu_proto::{EdgeSiteConfig, SiteId};
+use rustc_hash::FxHashMap;
 
 /// Immutable site routing snapshot held inside `ArcSwap` by [`ProxyPipeline`](crate::ProxyPipeline).
 #[derive(Debug, Default, Clone)]
 pub struct SiteTable {
-    exact: HashMap<String, Arc<EdgeSiteConfig>>,
-    wildcard: HashMap<String, Arc<EdgeSiteConfig>>,
-    by_id: HashMap<String, Arc<EdgeSiteConfig>>,
+    exact: FxHashMap<String, Arc<EdgeSiteConfig>>,
+    wildcard: FxHashMap<String, Arc<EdgeSiteConfig>>,
+    by_id: FxHashMap<String, Arc<EdgeSiteConfig>>,
     default_site: Option<Arc<EdgeSiteConfig>>,
 }
 
@@ -59,20 +59,44 @@ impl SiteTable {
         }
     }
 
-    /// Resolves a site by normalized host (`exact` -> single-label `wildcard` -> `default_site`).
+    /// Returns `true` when this table contains only a catch-all `*` default site.
     #[must_use]
-    pub fn resolve(&self, host: &str) -> Option<Arc<EdgeSiteConfig>> {
-        let normalized = normalize_host(host);
-        if let Some(site) = self.exact.get(&normalized) {
-            return Some(Arc::clone(site));
+    pub fn is_wildcard_only(&self) -> bool {
+        self.exact.is_empty() && self.wildcard.is_empty()
+    }
+
+    /// Resolves a pre-normalized (trimmed, lowercased, no trailing dot) host without allocating
+    /// a `String` or cloning the `Arc`.
+    #[must_use]
+    pub fn resolve_pre_normalized(&self, normalized_host: &str) -> Option<&Arc<EdgeSiteConfig>> {
+        if self.is_wildcard_only() {
+            return self.default_site.as_ref();
         }
-        if let Some((label, parent)) = normalized.split_once('.')
+        if let Some(site) = self.exact.get(normalized_host) {
+            return Some(site);
+        }
+        if let Some((label, parent)) = normalized_host.split_once('.')
             && !label.is_empty()
             && let Some(site) = self.wildcard.get(parent)
         {
-            return Some(Arc::clone(site));
+            return Some(site);
         }
-        self.default_site.as_ref().map(Arc::clone)
+        self.default_site.as_ref()
+    }
+
+    /// Resolves a site by normalized host (`exact` -> single-label `wildcard` -> `default_site`).
+    #[must_use]
+    pub fn resolve(&self, host: &str) -> Option<Arc<EdgeSiteConfig>> {
+        if self.is_wildcard_only() {
+            return self.default_site.as_ref().map(Arc::clone);
+        }
+        let trimmed = host.trim();
+        let no_dot = trimmed.strip_suffix('.').unwrap_or(trimmed);
+        if !no_dot.bytes().any(|b| b.is_ascii_uppercase()) {
+            return self.resolve_pre_normalized(no_dot).map(Arc::clone);
+        }
+        let normalized = no_dot.to_ascii_lowercase();
+        self.resolve_pre_normalized(&normalized).map(Arc::clone)
     }
 
     /// Looks up a registered site by its [`SiteId`].

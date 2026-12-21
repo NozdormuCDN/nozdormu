@@ -1,17 +1,21 @@
 //! `ArcSwap`-backed per-site governance bundle combining ACL, GCRA rate limiter, URL Auth,
 //! `dredge` multi-pattern rules, and compression settings.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use arc_swap::ArcSwap;
 use nozdormu_proto::{CompressionConfig, EdgeSiteConfig, SiteId};
+use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use crate::acl::IpCidrAcl;
 use crate::error::RulesError;
 use crate::rate_limit::GcraRateLimiter;
 use crate::rules::EdgeRuleEngine;
 use crate::url_auth::UrlAuthVerifier;
+
+static NEXT_GOV_TABLE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Compiled governance bundle for a single [`EdgeSiteConfig`].
 #[derive(Debug)]
@@ -26,6 +30,8 @@ pub struct CompiledSiteGovernance {
     pub rule_engine: EdgeRuleEngine,
     /// Pure-Rust Gzip/Brotli compression configuration.
     pub compression: CompressionConfig,
+    /// `true` when ACL allows all and no rate limiter, URL auth, or edge rules are configured.
+    pub is_noop: bool,
 }
 
 impl CompiledSiteGovernance {
@@ -53,20 +59,37 @@ impl CompiledSiteGovernance {
         });
         let url_auth = site.url_auth.as_ref().map(UrlAuthVerifier::new);
         let rule_engine = EdgeRuleEngine::compile(&site.rules)?;
+        let is_noop = acl.is_allow_all()
+            && rate_limiter.is_none()
+            && url_auth.is_none()
+            && rule_engine.is_empty();
         Ok(Self {
             acl,
             rate_limiter,
             url_auth,
             rule_engine,
             compression: site.compression.clone(),
+            is_noop,
         })
     }
 }
 
 /// Lock-free, hot-reloadable mapping from [`SiteId`] to [`CompiledSiteGovernance`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SiteGovernanceTable {
-    inner: ArcSwap<HashMap<SiteId, Arc<CompiledSiteGovernance>>>,
+    table_id: u64,
+    epoch: AtomicU64,
+    inner: ArcSwap<FxHashMap<SiteId, Arc<CompiledSiteGovernance>>>,
+}
+
+impl Default for SiteGovernanceTable {
+    fn default() -> Self {
+        Self {
+            table_id: NEXT_GOV_TABLE_ID.fetch_add(1, Ordering::Relaxed),
+            epoch: AtomicU64::new(0),
+            inner: ArcSwap::from_pointee(FxHashMap::default()),
+        }
+    }
 }
 
 impl SiteGovernanceTable {
@@ -84,13 +107,14 @@ impl SiteGovernanceTable {
     /// previously active snapshot remains untouched.
     pub fn reload_from_sites(&self, sites: &[EdgeSiteConfig]) -> Result<(), RulesError> {
         let current = self.inner.load();
-        let mut next = HashMap::with_capacity(sites.len());
+        let mut next = FxHashMap::with_capacity_and_hasher(sites.len(), FxBuildHasher);
         for site in sites {
             let existing = current.get(&site.id);
             let compiled = CompiledSiteGovernance::compile_preserving_limiter(site, existing)?;
             next.insert(site.id.clone(), Arc::new(compiled));
         }
         self.inner.store(Arc::new(next));
+        self.epoch.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -105,6 +129,7 @@ impl SiteGovernanceTable {
         let mut next = (**current).clone();
         next.insert(site.id.clone(), compiled);
         self.inner.store(Arc::new(next));
+        self.epoch.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -117,12 +142,47 @@ impl SiteGovernanceTable {
         let mut next = (**current).clone();
         next.remove(site_id);
         self.inner.store(Arc::new(next));
+        self.epoch.fetch_add(1, Ordering::Release);
     }
 
     /// Looks up the compiled governance bundle for `site_id`.
     #[must_use]
     pub fn get(&self, site_id: &SiteId) -> Option<Arc<CompiledSiteGovernance>> {
         self.inner.load().get(site_id).map(Arc::clone)
+    }
+
+    /// Borrows the compiled governance bundle for `site_id` using a thread-local epoch cache
+    /// without cloning the `Arc` or hitting `ArcSwap` debt slots on steady-state requests.
+    pub fn with_site<R>(
+        &self,
+        site_id: &SiteId,
+        f: impl FnOnce(Option<&CompiledSiteGovernance>) -> R,
+    ) -> R {
+        type GovCache = (u64, u64, Arc<FxHashMap<SiteId, Arc<CompiledSiteGovernance>>>);
+        thread_local! {
+            static TL_GOV: RefCell<Option<GovCache>> = const { RefCell::new(None) };
+        }
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let cached = TL_GOV.with(|cell| {
+            let borrow = cell.borrow();
+            if let Some((tid, cached_epoch, map)) = borrow.as_ref()
+                && *tid == self.table_id
+                && *cached_epoch == epoch
+            {
+                return Some(Arc::clone(map));
+            }
+            None
+        });
+        if let Some(map) = cached {
+            return f(map.get(site_id).map(std::ops::Deref::deref));
+        }
+        let fresh = self.inner.load_full();
+        let fresh_epoch = self.epoch.load(Ordering::Acquire);
+        let res = f(fresh.get(site_id).map(std::ops::Deref::deref));
+        TL_GOV.with(|cell| {
+            *cell.borrow_mut() = Some((self.table_id, fresh_epoch, fresh));
+        });
+        res
     }
 }
 

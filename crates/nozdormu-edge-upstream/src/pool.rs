@@ -1,9 +1,12 @@
 //! Upstream pool implementation with H1 LIFO idle pooling, H2 multiplexing, Origin SNI,
 //! Origin mTLS, and per-endpoint telemetry.
 
+use std::cell::Cell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash as _, Hasher as _};
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use http::{Request, Response, StatusCode};
@@ -14,6 +17,7 @@ use nozdormu_proto::{
     EdgeOriginMtls, EdgeUpstreamPoolConfig, HealthCheckConfig, LbPolicy, UpstreamEndpoint,
     UpstreamPoolId,
 };
+use parking_lot::Mutex;
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
@@ -22,15 +26,47 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio_rustls::TlsConnector;
 use zeroize::Zeroizing;
 
-use crate::body::{BoxBody, ReclaimH1Body};
+use crate::body::BoxBody;
 use crate::circuit_breaker::CircuitBreaker;
+use crate::direct_h1::{is_direct_h1_eligible, send_direct_h1};
 use crate::error::UpstreamError;
 use crate::lb::{FastRand, KetamaRing, select_p2c_ewma};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_CIRCUIT_OPEN_DURATION: Duration = Duration::from_secs(10);
 const INITIAL_EWMA_NS: u64 = 1_000_000; // 1 ms baseline
-const MAX_H1_IDLE_CONNS: usize = 32;
+const H1_POOL_SHARDS: usize = 16;
+const MAX_H1_IDLE_PER_SHARD: usize = 16;
+
+static NEXT_ENDPOINT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn should_sample_ewma() -> bool {
+    thread_local! {
+        static TL_EWMA_CTR: Cell<u32> = const { Cell::new(0) };
+    }
+    TL_EWMA_CTR.with(|c| {
+        let v = c.get();
+        c.set(v.wrapping_add(1));
+        v.is_multiple_of(32)
+    })
+}
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct H1IdleShard {
+    conns: Mutex<Vec<http1::SendRequest<BoxBody>>>,
+}
+
+fn current_thread_shard() -> usize {
+    thread_local! {
+        static SHARD_IDX: usize = {
+            let mut hasher = DefaultHasher::new();
+            std::thread::current().id().hash(&mut hasher);
+            usize::try_from(hasher.finish() & ((H1_POOL_SHARDS as u64) - 1)).unwrap_or(0)
+        };
+    }
+    SHARD_IDX.with(|&idx| idx)
+}
 
 /// Options controlling how a request is dispatched to an upstream pool.
 #[derive(Debug, Clone, Copy, Default)]
@@ -54,6 +90,7 @@ pub struct UpstreamResponse {
 
 #[derive(Debug)]
 pub(crate) struct EndpointState {
+    pub(crate) endpoint_id: u64,
     pub(crate) addr: String,
     pub(crate) host: String,
     pub(crate) weight: u32,
@@ -61,10 +98,11 @@ pub(crate) struct EndpointState {
     inflight: AtomicUsize,
     ewma_ns: AtomicU64,
     active_healthy: AtomicBool,
+    breaker_clean: AtomicBool,
     probe_consecutive_failures: AtomicU32,
     probe_consecutive_successes: AtomicU32,
     breaker: Mutex<CircuitBreaker>,
-    h1_idle: Mutex<Vec<http1::SendRequest<BoxBody>>>,
+    h1_idle: [H1IdleShard; H1_POOL_SHARDS],
     h2_conn: AsyncMutex<Option<http2::SendRequest<BoxBody>>>,
 }
 
@@ -80,6 +118,7 @@ impl EndpointState {
             reason: "expected `host:port` or `[ipv6]:port`",
         })?;
         Ok(Self {
+            endpoint_id: NEXT_ENDPOINT_ID.fetch_add(1, Ordering::Relaxed),
             addr: ep.addr.clone(),
             host,
             weight: ep.weight.max(1),
@@ -87,6 +126,7 @@ impl EndpointState {
             inflight: AtomicUsize::new(0),
             ewma_ns: AtomicU64::new(INITIAL_EWMA_NS),
             active_healthy: AtomicBool::new(true),
+            breaker_clean: AtomicBool::new(true),
             probe_consecutive_failures: AtomicU32::new(0),
             probe_consecutive_successes: AtomicU32::new(0),
             breaker: Mutex::new(CircuitBreaker::new(
@@ -94,27 +134,44 @@ impl EndpointState {
                 healthy_threshold,
                 open_duration,
             )),
-            h1_idle: Mutex::new(Vec::new()),
+            h1_idle: std::array::from_fn(|_| H1IdleShard::default()),
             h2_conn: AsyncMutex::new(None),
         })
     }
 
-    pub(crate) fn is_candidate(&self, now: Instant) -> bool {
+    pub(crate) fn is_candidate_fast(&self, now: Option<Instant>) -> bool {
         if !self.active_healthy.load(Ordering::Relaxed) {
             return false;
         }
-        self.breaker
-            .lock()
-            .is_ok_and(|guard| guard.is_selectable(now))
+        if self.breaker_clean.load(Ordering::Relaxed) {
+            return true;
+        }
+        let ts = now.unwrap_or_else(Instant::now);
+        self.breaker.lock().is_selectable(ts)
     }
 
-    pub(crate) fn try_acquire_circuit(&self, now: Instant) -> bool {
+    pub(crate) fn is_candidate(&self, now: Instant) -> bool {
+        self.is_candidate_fast(Some(now))
+    }
+
+    pub(crate) fn try_acquire_circuit_fast(&self, now: Option<Instant>) -> bool {
         if !self.active_healthy.load(Ordering::Relaxed) {
             return false;
         }
-        self.breaker
-            .lock()
-            .is_ok_and(|mut guard| guard.allow_request(now))
+        if self.breaker_clean.load(Ordering::Relaxed) {
+            return true;
+        }
+        let ts = now.unwrap_or_else(Instant::now);
+        let mut guard = self.breaker.lock();
+        let ok = guard.allow_request(ts);
+        self.breaker_clean
+            .store(guard.is_clean_closed(), Ordering::Relaxed);
+        ok
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn try_acquire_circuit(&self, now: Instant) -> bool {
+        self.try_acquire_circuit_fast(Some(now))
     }
 
     pub(crate) fn is_active_healthy(&self) -> bool {
@@ -123,13 +180,14 @@ impl EndpointState {
 
     pub(crate) fn set_active_healthy(&self, healthy: bool) {
         self.active_healthy.store(healthy, Ordering::Relaxed);
-        if let Ok(mut guard) = self.breaker.lock() {
-            if healthy {
-                guard.reset_closed();
-            } else {
-                guard.force_open(Instant::now());
-            }
+        let mut guard = self.breaker.lock();
+        if healthy {
+            guard.reset_closed();
+        } else {
+            guard.force_open(Instant::now());
         }
+        self.breaker_clean
+            .store(guard.is_clean_closed(), Ordering::Relaxed);
     }
 
     pub(crate) fn record_probe_result(
@@ -157,17 +215,23 @@ impl EndpointState {
         }
     }
 
-    pub(crate) fn record_success(&self, elapsed: Duration) {
-        self.record_latency(elapsed);
-        if let Ok(mut guard) = self.breaker.lock() {
-            guard.record_success();
+    pub(crate) fn record_success_fast(&self, elapsed: Option<Duration>) {
+        if let Some(d) = elapsed {
+            self.record_latency(d);
         }
+        if self.breaker_clean.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut guard = self.breaker.lock();
+        guard.record_success();
+        self.breaker_clean
+            .store(guard.is_clean_closed(), Ordering::Relaxed);
     }
 
     pub(crate) fn record_failure(&self) {
-        if let Ok(mut guard) = self.breaker.lock() {
-            guard.record_failure(Instant::now());
-        }
+        let mut guard = self.breaker.lock();
+        guard.record_failure(Instant::now());
+        self.breaker_clean.store(false, Ordering::Relaxed);
     }
 
     pub(crate) fn record_latency(&self, elapsed: Duration) {
@@ -187,10 +251,24 @@ impl EndpointState {
     }
 
     pub(crate) fn pop_h1_idle(&self) -> Option<http1::SendRequest<BoxBody>> {
-        let mut guard = self.h1_idle.lock().ok()?;
-        while let Some(sender) = guard.pop() {
-            if !sender.is_closed() {
-                return Some(sender);
+        let start = current_thread_shard();
+        {
+            let mut guard = self.h1_idle[start].conns.lock();
+            while let Some(sender) = guard.pop() {
+                if !sender.is_closed() {
+                    return Some(sender);
+                }
+            }
+        }
+        // Work-stealing pass with `try_lock` to avoid cross-core stalls.
+        for offset in 1..H1_POOL_SHARDS {
+            let idx = (start + offset) & (H1_POOL_SHARDS - 1);
+            if let Some(mut guard) = self.h1_idle[idx].conns.try_lock() {
+                while let Some(sender) = guard.pop() {
+                    if !sender.is_closed() {
+                        return Some(sender);
+                    }
+                }
             }
         }
         None
@@ -200,16 +278,15 @@ impl EndpointState {
         if sender.is_closed() {
             return;
         }
-        if let Ok(mut guard) = self.h1_idle.lock() {
-            guard.retain(|s| !s.is_closed());
-            if guard.len() < MAX_H1_IDLE_CONNS {
-                guard.push(sender);
-            }
+        let start = current_thread_shard();
+        let mut guard = self.h1_idle[start].conns.lock();
+        if guard.len() < MAX_H1_IDLE_PER_SHARD {
+            guard.push(sender);
         }
     }
 
     pub(crate) fn is_circuit_open(&self) -> bool {
-        self.breaker.lock().is_ok_and(|guard| guard.is_open())
+        self.breaker.lock().is_open()
     }
 }
 
@@ -303,6 +380,12 @@ impl UpstreamPool {
         &self.id
     }
 
+    /// Returns the configured load-balancing policy.
+    #[must_use]
+    pub const fn lb_policy(&self) -> LbPolicy {
+        self.lb_policy
+    }
+
     /// Returns whether strict post-quantum key exchange (`pqc_strict`) is enabled for origin TLS.
     #[must_use]
     pub fn pqc_strict(&self) -> bool {
@@ -342,28 +425,62 @@ impl UpstreamPool {
         req: Request<BoxBody>,
         options: SendOptions,
     ) -> Result<UpstreamResponse, UpstreamError> {
-        let now = Instant::now();
+        let (endpoint, response, is_h2) = self.send_inner(lb_key, req, options).await?;
+        Ok(UpstreamResponse {
+            response,
+            endpoint_addr: endpoint.addr.clone(),
+            is_h2,
+        })
+    }
+
+    /// Low-overhead variant of [`Self::send_request`] that skips cloning `endpoint_addr`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UpstreamError::NoHealthyEndpoints`] if all endpoints are down or open-circuit, or
+    /// transport/TLS/HTTP errors from the selected endpoint.
+    pub async fn send_request_fast(
+        &self,
+        lb_key: &str,
+        req: Request<BoxBody>,
+        options: SendOptions,
+    ) -> Result<Response<BoxBody>, UpstreamError> {
+        let (_, response, _) = self.send_inner(lb_key, req, options).await?;
+        Ok(response)
+    }
+
+    async fn send_inner(
+        &self,
+        lb_key: &str,
+        req: Request<BoxBody>,
+        options: SendOptions,
+    ) -> Result<(&Arc<EndpointState>, Response<BoxBody>, bool), UpstreamError> {
+        let single_ep = self.endpoints.len() == 1;
         let endpoint = match self.lb_policy {
-            LbPolicy::P2cEwma => select_p2c_ewma(&self.endpoints, &self.rand, now),
+            LbPolicy::P2cEwma => select_p2c_ewma(&self.endpoints, &self.rand, None),
             LbPolicy::KetamaHash => self
                 .ketama
                 .as_ref()
-                .and_then(|ring| ring.select(lb_key, &self.endpoints, now)),
+                .and_then(|ring| ring.select(lb_key, &self.endpoints, Instant::now())),
         }
         .ok_or_else(|| UpstreamError::NoHealthyEndpoints(self.id.clone()))?;
 
-        let started = Instant::now();
-        endpoint.inflight.fetch_add(1, Ordering::Relaxed);
-        let _inflight_guard = InflightGuard(endpoint);
+        let started = if !single_ep || should_sample_ewma() {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        let _inflight_guard = if single_ep {
+            None
+        } else {
+            endpoint.inflight.fetch_add(1, Ordering::Relaxed);
+            Some(InflightGuard(endpoint))
+        };
 
         match self.dispatch_to_endpoint(endpoint, req, options).await {
             Ok((response, is_h2)) => {
-                endpoint.record_success(started.elapsed());
-                Ok(UpstreamResponse {
-                    response,
-                    endpoint_addr: endpoint.addr.clone(),
-                    is_h2,
-                })
+                endpoint.record_success_fast(started.map(|s| s.elapsed()));
+                Ok((endpoint, response, is_h2))
             }
             Err(err) => {
                 endpoint.record_failure();
@@ -445,8 +562,7 @@ impl UpstreamPool {
             match h2_sender.send_request(req).await {
                 Ok(resp) => {
                     let (parts, incoming) = resp.into_parts();
-                    let body = incoming.map_err(UpstreamError::Hyper).boxed();
-                    return Ok((Response::from_parts(parts, body), true));
+                    return Ok((Response::from_parts(parts, BoxBody::incoming(incoming)), true));
                 }
                 Err(err) => {
                     // Clear stale H2 slot and report failure.
@@ -455,6 +571,14 @@ impl UpstreamPool {
                     return Err(UpstreamError::Hyper(err));
                 }
             }
+        }
+
+        // 1b. Inline zero-channel direct HTTP/1.1 transport for plain-TCP keep-alive requests.
+        if is_direct_h1_eligible(ep.tls, options.force_h1, &req)
+            && let Ok(rt_handle) = tokio::runtime::Handle::try_current()
+        {
+            let resp = send_direct_h1(ep, rt_handle.id(), req, timeout).await?;
+            return Ok((resp, false));
         }
 
         // 2. Try LIFO idle HTTP/1.1 connection.
@@ -494,8 +618,7 @@ impl UpstreamPool {
                 h2_sender.ready().await?;
                 let resp = h2_sender.send_request(req).await?;
                 let (parts, incoming) = resp.into_parts();
-                let body = incoming.map_err(UpstreamError::Hyper).boxed();
-                return Ok((Response::from_parts(parts, body), true));
+                return Ok((Response::from_parts(parts, BoxBody::incoming(incoming)), true));
             }
 
             let (mut h1_sender, conn) = http1::handshake(TokioIo::new(tls_stream)).await?;
@@ -552,14 +675,13 @@ async fn send_via_h1(
     let resp = sender.send_request(req).await?;
     let status = resp.status();
     let (parts, incoming) = resp.into_parts();
-    let boxed_incoming = incoming.map_err(UpstreamError::Hyper).boxed();
 
     if status == StatusCode::SWITCHING_PROTOCOLS {
         // Upgraded sockets (e.g. WebSocket) cannot return to the idle pool.
-        return Ok((Response::from_parts(parts, boxed_incoming), false));
+        return Ok((Response::from_parts(parts, BoxBody::incoming(incoming)), false));
     }
 
-    let reclaim_body = ReclaimH1Body::new(boxed_incoming, sender, Arc::clone(ep)).boxed();
+    let reclaim_body = BoxBody::reclaim_h1(incoming, sender, Arc::clone(ep));
     Ok((Response::from_parts(parts, reclaim_body), false))
 }
 

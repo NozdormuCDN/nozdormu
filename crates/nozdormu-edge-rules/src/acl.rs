@@ -133,6 +133,16 @@ impl IpCidrAcl {
         Ok(())
     }
 
+    /// Returns `true` when this ACL unconditionally allows every IP address.
+    #[must_use]
+    pub fn is_allow_all(&self) -> bool {
+        self.default_allow
+            && self.v4.nodes.len() == 1
+            && self.v6.nodes.len() == 1
+            && self.v4.nodes[0].decision != Some(AclAction::Deny)
+            && self.v6.nodes[0].decision != Some(AclAction::Deny)
+    }
+
     /// Evaluates the client `ip` using longest-prefix match, falling back to `default_allow`.
     ///
     /// Returns `true` when the request is permitted, or `false` when denied.

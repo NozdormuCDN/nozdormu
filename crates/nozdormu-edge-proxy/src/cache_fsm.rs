@@ -30,7 +30,10 @@ use nozdormu_edge_upstream::{
 use nozdormu_proto::{EdgeSiteConfig, UpstreamPoolId};
 use parking_lot::Mutex;
 
-use crate::headers::{apply_forwarding_headers, clean_hop_by_hop_headers, normalize_outbound_uri};
+use crate::headers::{
+    apply_forwarding_headers, clean_hop_by_hop_headers, normalize_outbound_uri,
+    normalize_outbound_uri_in_place,
+};
 use crate::hooks::PipelineContext;
 use crate::pipeline::{ConnContext, IngressProtocol, ProxyPipeline, SHIELD_HOP_HEADER};
 use crate::waf_hook::{run_waf_phase2, run_waf_phase3, run_waf_phase3_and_4, run_waf_phase4};
@@ -105,6 +108,91 @@ pub(crate) struct CacheRequestMeta {
     pub(crate) is_head: bool,
     pub(crate) t1_epoch: u64,
     pub(crate) t1_purge_seq: u64,
+}
+
+/// Synchronously serves a fresh L1 RAM cache hit (`0`-byte or single-chunk `<= 1 MiB`) without
+/// allocating `String` keys or boxing an async state machine.
+pub(crate) fn try_serve_l1_fresh_hit_sync(
+    cache: &CacheEngine,
+    site: &EdgeSiteConfig,
+    is_tls: bool,
+    host: &str,
+    req: &Request<BoxBody>,
+    bypass_cache: bool,
+) -> Option<Response<BoxBody>> {
+    let method = req.method();
+    let is_head = *method == Method::HEAD;
+    if !site.cache_policy.enabled
+        || bypass_cache
+        || (*method != Method::GET && !is_head)
+        || (!is_head && req.headers().contains_key(RANGE))
+        || request_matches_bypass_cookie(req.headers(), &site.cache_policy.bypass_cookies)
+        || parse_cache_control(req.headers()).no_store
+    {
+        return None;
+    }
+
+    let scheme = if is_tls { "https" } else { "http" };
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map_or("/", http::uri::PathAndQuery::as_str);
+    let primary_key = PrimaryKey::compute(
+        site.id.as_str(),
+        method.as_str(),
+        scheme,
+        host,
+        path_and_query,
+    );
+    let cache_key = cache.resolve_cache_key(primary_key, req.headers(), &site.cache_policy)?;
+    let meta = cache.lookup_meta(&cache_key)?;
+    if cache.check_watermarks(&meta) != InvalidationState::Valid {
+        return None;
+    }
+    if meta.ttl_state(unix_now_ms()) != TtlState::Fresh {
+        return None;
+    }
+
+    if is_head {
+        let mut resp = build_response_from_meta(&meta, empty_body());
+        if let Some(len) = meta.content_length
+            && let Ok(val) = HeaderValue::from_str(&len.to_string())
+        {
+            resp.headers_mut().insert(CONTENT_LENGTH, val);
+        }
+        resp.headers_mut()
+            .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        inject_xcache(&mut resp, CacheStatus::Hit);
+        return Some(resp);
+    }
+
+    if meta.total_chunks == Some(0) {
+        let mut resp = build_response_from_meta(&meta, empty_body());
+        resp.headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+        resp.headers_mut()
+            .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        inject_xcache(&mut resp, CacheStatus::Hit);
+        return Some(resp);
+    }
+
+    if meta.total_chunks == Some(1)
+        && meta.has_chunk(0)
+        && let Some(chunk0) = cache.get_chunk(&ChunkKey::new(meta.cache_key, 0))
+    {
+        let mut resp = build_response_from_meta(&meta, full_body(chunk0));
+        if let Some(len) = meta.content_length
+            && let Ok(val) = HeaderValue::from_str(&len.to_string())
+        {
+            resp.headers_mut().insert(CONTENT_LENGTH, val);
+        }
+        resp.headers_mut()
+            .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        inject_xcache(&mut resp, CacheStatus::Hit);
+        return Some(resp);
+    }
+
+    None
 }
 
 /// Executes the Stage 2 Cache FSM for a cache-eligible request.
@@ -378,21 +466,21 @@ async fn handle_cold_full_miss(
                     inject_xcache(&mut resp, CacheStatus::Bypass);
                     return resp;
                 }
-                if let Some(mut resp) = pipeline.hooks().on_upstream_send(ctx, &mut outbound).await
+                if let Some(hooks) = pipeline.hooks()
+                    && let Some(mut resp) = hooks.on_upstream_send(ctx, &mut outbound).await
                 {
                     permit.abort_uncacheable();
                     inject_xcache(&mut resp, CacheStatus::Bypass);
                     return resp;
                 }
 
-                let lb_key = format!("{}{}", ctx.host, outbound.uri());
                 let send_opts = SendOptions {
                     force_h1: false,
                     connect_timeout: None,
                 };
                 let upstream_res = match pipeline
                     .upstreams()
-                    .send_request(&req_meta.target_pool, &lb_key, outbound, send_opts)
+                    .send_request_with_host(&req_meta.target_pool, &ctx.host, outbound, send_opts)
                     .await
                 {
                     Ok(res) => res,
@@ -524,7 +612,7 @@ async fn handle_cold_full_miss(
                     permit,
                     ctx.site.cache_policy.max_object_bytes,
                 );
-                let mut out_resp = Response::from_parts(parts, fill_body.boxed());
+                let mut out_resp = Response::from_parts(parts, BoxBody::boxed(fill_body));
                 inject_xcache(&mut out_resp, CacheStatus::Miss);
                 return out_resp;
             }
@@ -765,7 +853,7 @@ async fn handle_expired_revalidation(
         permit,
         ctx.site.cache_policy.max_object_bytes,
     );
-    let mut out_resp = Response::from_parts(parts, fill_body.boxed());
+    let mut out_resp = Response::from_parts(parts, BoxBody::boxed(fill_body));
     inject_xcache(&mut out_resp, CacheStatus::Expired);
     let _ = req.body_mut();
     out_resp
@@ -993,7 +1081,7 @@ async fn serve_cached_meta(
         .await;
     });
 
-    let mut resp = build_response_from_meta(meta, ChannelBody::new(rx).boxed());
+    let mut resp = build_response_from_meta(meta, BoxBody::boxed(ChannelBody::new(rx)));
     if let Some(len) = meta.content_length
         && let Ok(val) = HeaderValue::from_str(&len.to_string())
     {
@@ -1072,7 +1160,7 @@ async fn serve_range_from_cache_or_origin(
         for slice in slices {
             let _ = tx.try_send(Ok(Frame::data(slice)));
         }
-        ChannelBody::new(rx).boxed()
+        BoxBody::boxed(ChannelBody::new(rx))
     };
 
     let mut resp = build_response_from_meta(meta, body);
@@ -1614,7 +1702,7 @@ fn stream_from_watcher(
         .await;
     });
 
-    let mut resp = build_response_from_meta(meta, ChannelBody::new(rx).boxed());
+    let mut resp = build_response_from_meta(meta, BoxBody::boxed(ChannelBody::new(rx)));
     if let Some(len) = meta.content_length
         && let Ok(val) = HeaderValue::from_str(&len.to_string())
     {
@@ -1835,20 +1923,21 @@ async fn forward_bypass(
         }
         return resp;
     }
-    if let Some(mut resp) = pipeline.hooks().on_upstream_send(ctx, &mut req).await {
+    if let Some(hooks) = pipeline.hooks()
+        && let Some(mut resp) = hooks.on_upstream_send(ctx, &mut req).await
+    {
         if mark_xcache {
             inject_xcache(&mut resp, CacheStatus::Bypass);
         }
         return resp;
     }
-    let lb_key = format!("{}{}", ctx.host, req.uri());
     let send_opts = SendOptions {
         force_h1: false,
         connect_timeout: None,
     };
     let upstream_res = match pipeline
         .upstreams()
-        .send_request(target_pool, &lb_key, req, send_opts)
+        .send_request_with_host(target_pool, &ctx.host, req, send_opts)
         .await
     {
         Ok(res) => res,
@@ -1887,9 +1976,7 @@ fn prepare_outbound_request(
     {
         req.headers_mut().insert(SHIELD_HOP_HEADER, val);
     }
-    let orig_uri = req.uri().clone();
-    let uri = normalize_outbound_uri(&orig_uri, req.headers_mut());
-    *req.uri_mut() = uri;
+    normalize_outbound_uri_in_place(req);
     if req.version() == http::Version::HTTP_3 {
         *req.version_mut() = http::Version::HTTP_11;
     }

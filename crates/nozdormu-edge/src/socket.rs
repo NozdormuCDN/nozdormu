@@ -7,13 +7,16 @@ use tokio::net::TcpListener;
 
 use crate::error::EdgeError;
 
-/// Creates and binds a non-blocking [`TcpListener`] via `socket2` with `SO_REUSEADDR` and
-/// optional `SO_REUSEPORT` (on Unix platforms).
+/// Creates and binds a non-blocking [`std::net::TcpListener`] via `socket2` with `SO_REUSEADDR`
+/// and optional `SO_REUSEPORT` (on Unix platforms), ready to register on any Tokio runtime.
 ///
 /// # Errors
 ///
 /// Returns [`EdgeError::Io`] if socket creation, option setting, binding, or listening fails.
-pub fn bind_tcp_listener(addr: SocketAddr, reuse_port: bool) -> Result<TcpListener, EdgeError> {
+pub fn bind_std_tcp_listener(
+    addr: SocketAddr,
+    reuse_port: bool,
+) -> Result<std::net::TcpListener, EdgeError> {
     let domain = Domain::for_address(addr);
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
     socket.set_reuse_address(true)?;
@@ -26,10 +29,21 @@ pub fn bind_tcp_listener(addr: SocketAddr, reuse_port: bool) -> Result<TcpListen
 
     socket.set_nonblocking(true)?;
     socket.bind(&SockAddr::from(addr))?;
-    socket.listen(1024)?;
+    socket.listen(4096)?;
 
-    let std_listener: std::net::TcpListener = socket.into();
-    Ok(TcpListener::from_std(std_listener)?)
+    Ok(socket.into())
+}
+
+/// Creates and binds a non-blocking [`TcpListener`] via `socket2` with `SO_REUSEADDR` and
+/// optional `SO_REUSEPORT` (on Unix platforms).
+///
+/// # Errors
+///
+/// Returns [`EdgeError::Io`] if socket creation, option setting, binding, or listening fails.
+pub fn bind_tcp_listener(addr: SocketAddr, reuse_port: bool) -> Result<TcpListener, EdgeError> {
+    Ok(TcpListener::from_std(bind_std_tcp_listener(
+        addr, reuse_port,
+    )?)?)
 }
 
 /// Creates and binds a non-blocking [`std::net::UdpSocket`] via `socket2` with `SO_REUSEADDR` and

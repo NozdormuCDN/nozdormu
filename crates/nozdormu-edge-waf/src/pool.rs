@@ -7,9 +7,9 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use aws_lc_rs::digest::{Context, SHA256};
 use nozdormu_proto::{WafProfileConfig, WafProfileId};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use tokio::sync::watch;
-use zephrys::{HotReloadableWaf, MemoryFs, Waf, WafBuilder};
+use zephrys::{CompiledExemptionOverlay, HotReloadableWaf, MemoryFs, Waf, WafBuilder};
 
 use crate::error::WafError;
 
@@ -28,6 +28,8 @@ struct PoolInner {
     inflight: HashMap<[u8; 32], CompileSlotRx>,
 }
 
+type OverlayCacheKey = (WafProfileId, Vec<u32>, Vec<(u32, u32)>, Vec<String>);
+
 /// Shared, content-addressed pool of compiled [`HotReloadableWaf`] instances.
 ///
 /// Two [`WafProfileConfig`] entries with identical `content_sha256` share the exact same
@@ -36,6 +38,7 @@ struct PoolInner {
 pub struct WafProfilePool {
     state: Mutex<PoolInner>,
     snapshot: ArcSwap<HashMap<WafProfileId, Arc<HotReloadableWaf>>>,
+    overlay_cache: RwLock<HashMap<OverlayCacheKey, Arc<CompiledExemptionOverlay>>>,
 }
 
 impl std::fmt::Debug for WafProfilePool {
@@ -61,6 +64,7 @@ impl WafProfilePool {
         Self {
             state: Mutex::new(PoolInner::default()),
             snapshot: ArcSwap::from_pointee(HashMap::new()),
+            overlay_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -75,6 +79,7 @@ impl WafProfilePool {
                 inflight: HashMap::new(),
             }),
             snapshot: ArcSwap::from(self.snapshot.load_full()),
+            overlay_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -85,12 +90,52 @@ impl WafProfilePool {
         state.by_sha = next.by_sha;
         state.by_id = next.by_id;
         self.snapshot.store(staged.snapshot.into_inner());
+        self.overlay_cache.write().clear();
     }
 
     /// Lock-free lookup of a compiled [`HotReloadableWaf`] by [`WafProfileId`].
     #[must_use]
     pub fn get(&self, id: &WafProfileId) -> Option<Arc<HotReloadableWaf>> {
         self.snapshot.load().get(id).map(Arc::clone)
+    }
+
+    pub(crate) fn with_profile<R>(
+        &self,
+        id: &WafProfileId,
+        f: impl FnOnce(&HotReloadableWaf) -> R,
+    ) -> Option<R> {
+        let guard = self.snapshot.load();
+        guard.get(id).map(|waf| f(waf))
+    }
+
+    pub(crate) fn get_or_compile_overlay(
+        &self,
+        profile_id: &WafProfileId,
+        waf: &HotReloadableWaf,
+        disabled_ids: &[u32],
+        disabled_ranges: &[(u32, u32)],
+        disabled_tags: &[String],
+    ) -> Arc<CompiledExemptionOverlay> {
+        {
+            let guard = self.overlay_cache.read();
+            if let Some((_, existing)) = guard.iter().find(|(k, _)| {
+                &k.0 == profile_id
+                    && k.1.as_slice() == disabled_ids
+                    && k.2.as_slice() == disabled_ranges
+                    && k.3.as_slice() == disabled_tags
+            }) {
+                return Arc::clone(existing);
+            }
+        }
+        let compiled = waf.compile_exemption_overlay(disabled_ids, disabled_ranges, disabled_tags);
+        let key = (
+            profile_id.clone(),
+            disabled_ids.to_vec(),
+            disabled_ranges.to_vec(),
+            disabled_tags.to_vec(),
+        );
+        let mut guard = self.overlay_cache.write();
+        Arc::clone(guard.entry(key).or_insert(compiled))
     }
 
     /// Returns the number of distinct compiled WAF instances deduplicated by SHA-256.
@@ -300,6 +345,7 @@ impl WafProfilePool {
             }
         }
         self.snapshot.store(Arc::new(next));
+        self.overlay_cache.write().clear();
     }
 }
 

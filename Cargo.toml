@@ -65,6 +65,7 @@ h3 = "0.0.9"
 h3-quinn = "0.0.12"
 http = "1.4"
 http-body-util = "0.1.5"
+httparse = "1.10"
 hyper = { version = "1.13", default-features = false, features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1.21", default-features = false, features = ["http1", "http2", "server", "server-auto", "server-graceful", "tokio"] }
 quinn = { version = "0.11", default-features = false, features = ["rustls-aws-lc-rs", "runtime-tokio", "bloom"] }

@@ -66,9 +66,24 @@ impl WafProfilePool {
             return None;
         }
         let profile_id = binding.profile_id.as_ref()?;
-        let waf = self.get(profile_id)?;
-        let mut tx = waf.new_transaction();
-        apply_site_overlay(&mut tx, binding);
+        let has_exemptions = !binding.disabled_rule_ids.is_empty()
+            || !binding.disabled_rule_ranges.is_empty()
+            || !binding.disabled_tags.is_empty();
+        let tx = self.with_profile(profile_id, |waf| {
+            let mut tx = waf.new_transaction();
+            tx.set_rule_engine(map_waf_mode(binding.mode));
+            if has_exemptions {
+                let overlay = self.get_or_compile_overlay(
+                    profile_id,
+                    waf,
+                    &binding.disabled_rule_ids,
+                    &binding.disabled_rule_ranges,
+                    &binding.disabled_tags,
+                );
+                tx.set_exemption_overlay(overlay);
+            }
+            tx
+        })?;
         Some(WafTransaction {
             site_id: site_id.clone(),
             tx,
@@ -111,12 +126,14 @@ impl WafTransaction {
         version: Version,
         headers: &HeaderMap,
     ) -> Option<WafInterruption> {
-        let client_ip = conn.client_addr.ip().to_string();
-        let server_ip = conn.local_addr.ip().to_string();
+        let mut client_buf = [0u8; 48];
+        let mut server_buf = [0u8; 48];
+        let client_ip = format_ip_stack(conn.client_addr.ip(), &mut client_buf);
+        let server_ip = format_ip_stack(conn.local_addr.ip(), &mut server_buf);
         self.tx.process_connection(
-            &client_ip,
+            client_ip,
             conn.client_addr.port(),
-            &server_ip,
+            server_ip,
             conn.local_addr.port(),
         );
 
@@ -135,6 +152,11 @@ impl WafTransaction {
         }
 
         self.tx.process_request_headers()
+    }
+
+    /// Pre-reserves request body buffer capacity (capped by `SecRequestBodyLimit`).
+    pub fn reserve_request_body(&mut self, hint: usize) {
+        self.tx.reserve_request_body(hint);
     }
 
     /// Returns `true` when `SecRequestBodyAccess On` is active for this WAF profile.
@@ -248,6 +270,10 @@ impl WafTransaction {
         self.phase5_done = true;
         self.tx.process_logging();
 
+        if !self.sink.is_enabled() {
+            return;
+        }
+
         let has_reportable_match = self
             .tx
             .matched_rules()
@@ -256,7 +282,7 @@ impl WafTransaction {
 
         if self.tx.is_interrupted()
             || self.tx.detection_only_interruption().is_some()
-            || has_reportable_match
+            || (!self.tx.is_audit_suppressed_explicitly() && has_reportable_match)
         {
             let log = self.tx.audit_log();
             match OcsfAuditFormatter.format(&log, AuditLogParts::default()) {
@@ -269,6 +295,14 @@ impl WafTransaction {
             }
         }
     }
+}
+
+fn format_ip_stack(ip: std::net::IpAddr, buf: &mut [u8; 48]) -> &str {
+    use std::io::Write as _;
+    let mut cursor = std::io::Cursor::new(&mut buf[..]);
+    let _ = write!(cursor, "{ip}");
+    let len = usize::try_from(cursor.position()).unwrap_or(0);
+    std::str::from_utf8(&buf[..len]).unwrap_or("")
 }
 
 impl Drop for WafTransaction {

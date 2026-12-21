@@ -150,10 +150,11 @@ pub fn canonicalize_accept_encoding_str(raw: &str) -> CanonicalEncoding {
 /// normalizes an existing `Accept-Encoding` header to its canonical single token (`br` / `gzip` /
 /// `identity`) so cache `Vary: Accept-Encoding` keys remain compact.
 pub fn canonicalize_request_accept_encoding(headers: &mut HeaderMap) -> AcceptedEncodings {
-    let parsed = parse_accept_encoding(headers);
-    if headers.contains_key(ACCEPT_ENCODING) {
-        headers.insert(ACCEPT_ENCODING, parsed.canonical().as_header_value());
+    if !headers.contains_key(ACCEPT_ENCODING) {
+        return AcceptedEncodings::default();
     }
+    let parsed = parse_accept_encoding(headers);
+    headers.insert(ACCEPT_ENCODING, parsed.canonical().as_header_value());
     parsed
 }
 

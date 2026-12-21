@@ -1,21 +1,37 @@
 //! Hot-reloadable [`UpstreamPoolManager`] backed by `ArcSwap`.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use http::Request;
+use http::{Request, Response};
 use nozdormu_proto::{EdgeUpstreamPoolConfig, UpstreamPoolId};
+use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use crate::body::BoxBody;
 use crate::error::UpstreamError;
 use crate::pool::{SendOptions, UpstreamPool, UpstreamResponse};
 
+static NEXT_MANAGER_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Thread-safe, lock-free reloadable registry of [`UpstreamPool`] instances.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct UpstreamPoolManager {
-    pools: ArcSwap<HashMap<UpstreamPoolId, Arc<UpstreamPool>>>,
+    manager_id: u64,
+    epoch: AtomicU64,
+    pools: ArcSwap<FxHashMap<UpstreamPoolId, Arc<UpstreamPool>>>,
+}
+
+impl Default for UpstreamPoolManager {
+    fn default() -> Self {
+        Self {
+            manager_id: NEXT_MANAGER_ID.fetch_add(1, Ordering::Relaxed),
+            epoch: AtomicU64::new(0),
+            pools: ArcSwap::from_pointee(FxHashMap::default()),
+        }
+    }
 }
 
 impl UpstreamPoolManager {
@@ -29,6 +45,8 @@ impl UpstreamPoolManager {
     #[must_use]
     pub fn staged_copy(&self) -> Self {
         Self {
+            manager_id: NEXT_MANAGER_ID.fetch_add(1, Ordering::Relaxed),
+            epoch: AtomicU64::new(0),
             pools: ArcSwap::from(self.pools.load_full()),
         }
     }
@@ -36,6 +54,7 @@ impl UpstreamPoolManager {
     /// Publishes a prepared registry. The caller serializes configuration writers.
     pub fn publish(&self, staged: Self) {
         self.pools.store(staged.pools.into_inner());
+        self.epoch.fetch_add(1, Ordering::Release);
     }
 
     /// Constructs a manager populated from initial pool configurations.
@@ -56,12 +75,13 @@ impl UpstreamPoolManager {
     /// Returns [`UpstreamError`] if any pool fails validation; existing pools remain active on
     /// error.
     pub fn reload(&self, configs: &[EdgeUpstreamPoolConfig]) -> Result<(), UpstreamError> {
-        let mut next = HashMap::with_capacity(configs.len());
+        let mut next = FxHashMap::with_capacity_and_hasher(configs.len(), FxBuildHasher);
         for cfg in configs {
             let pool = Arc::new(UpstreamPool::from_config(cfg)?);
             next.insert(cfg.id.clone(), pool);
         }
         self.pools.store(Arc::new(next));
+        self.epoch.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -75,7 +95,7 @@ impl UpstreamPoolManager {
         configs: &[EdgeUpstreamPoolConfig],
         circuit_open_duration: Duration,
     ) -> Result<(), UpstreamError> {
-        let mut next = HashMap::with_capacity(configs.len());
+        let mut next = FxHashMap::with_capacity_and_hasher(configs.len(), FxBuildHasher);
         for cfg in configs {
             let pool = Arc::new(UpstreamPool::from_config_with_breaker_cooldown(
                 cfg,
@@ -84,6 +104,7 @@ impl UpstreamPoolManager {
             next.insert(cfg.id.clone(), pool);
         }
         self.pools.store(Arc::new(next));
+        self.epoch.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -93,6 +114,7 @@ impl UpstreamPoolManager {
         let mut next = (**current).clone();
         next.insert(pool.id().clone(), pool);
         self.pools.store(Arc::new(next));
+        self.epoch.fetch_add(1, Ordering::Release);
     }
 
     /// Removes a pool by identifier.
@@ -104,12 +126,35 @@ impl UpstreamPoolManager {
         let mut next = (**current).clone();
         next.remove(id);
         self.pools.store(Arc::new(next));
+        self.epoch.fetch_add(1, Ordering::Release);
     }
 
-    /// Looks up a pool by identifier.
+    /// Looks up a pool by identifier using a thread-local epoch cache.
     #[must_use]
     pub fn get(&self, id: &UpstreamPoolId) -> Option<Arc<UpstreamPool>> {
-        self.pools.load().get(id).map(Arc::clone)
+        type PoolCache = (u64, u64, Arc<FxHashMap<UpstreamPoolId, Arc<UpstreamPool>>>);
+        thread_local! {
+            static TL_POOLS: RefCell<Option<PoolCache>> = const { RefCell::new(None) };
+        }
+        let epoch = self.epoch.load(Ordering::Acquire);
+        if let Some(found) = TL_POOLS.with(|cell| {
+            let borrow = cell.borrow();
+            let (mid, cached_epoch, map) = borrow.as_ref()?;
+            if *mid == self.manager_id && *cached_epoch == epoch {
+                Some(map.get(id).map(Arc::clone))
+            } else {
+                None
+            }
+        }) {
+            return found;
+        }
+        let fresh = self.pools.load_full();
+        let fresh_epoch = self.epoch.load(Ordering::Acquire);
+        let result = fresh.get(id).map(Arc::clone);
+        TL_POOLS.with(|cell| {
+            *cell.borrow_mut() = Some((self.manager_id, fresh_epoch, fresh));
+        });
+        result
     }
 
     /// Returns a snapshot of all currently registered pools.
@@ -135,5 +180,54 @@ impl UpstreamPoolManager {
             .get(pool_id)
             .ok_or_else(|| UpstreamError::PoolNotFound(pool_id.clone()))?;
         pool.send_request(lb_key, req, options).await
+    }
+
+    /// Dispatches a request to `pool_id`, computing the `KetamaHash` key lazily only when the
+    /// pool uses consistent hashing (avoiding per-request `String` allocation under `P2cEwma`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UpstreamError::PoolNotFound`] if `pool_id` does not exist, or errors from
+    /// [`UpstreamPool::send_request`].
+    pub async fn send_request_with_host(
+        &self,
+        pool_id: &UpstreamPoolId,
+        host: &str,
+        req: Request<BoxBody>,
+        options: SendOptions,
+    ) -> Result<UpstreamResponse, UpstreamError> {
+        let pool = self
+            .get(pool_id)
+            .ok_or_else(|| UpstreamError::PoolNotFound(pool_id.clone()))?;
+        if pool.lb_policy() == nozdormu_proto::LbPolicy::KetamaHash {
+            let lb_key = format!("{host}{}", req.uri());
+            pool.send_request(&lb_key, req, options).await
+        } else {
+            pool.send_request("", req, options).await
+        }
+    }
+
+    /// Low-overhead dispatch skipping `endpoint_addr` cloning on the proxy hot path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UpstreamError::PoolNotFound`] if `pool_id` does not exist, or errors from
+    /// [`UpstreamPool::send_request_fast`].
+    pub async fn send_request_fast(
+        &self,
+        pool_id: &UpstreamPoolId,
+        host: &str,
+        req: Request<BoxBody>,
+        options: SendOptions,
+    ) -> Result<Response<BoxBody>, UpstreamError> {
+        let pool = self
+            .get(pool_id)
+            .ok_or_else(|| UpstreamError::PoolNotFound(pool_id.clone()))?;
+        if pool.lb_policy() == nozdormu_proto::LbPolicy::KetamaHash {
+            let lb_key = format!("{host}{}", req.uri());
+            pool.send_request_fast(&lb_key, req, options).await
+        } else {
+            pool.send_request_fast("", req, options).await
+        }
     }
 }

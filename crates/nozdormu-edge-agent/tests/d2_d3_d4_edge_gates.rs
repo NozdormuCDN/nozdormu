@@ -461,12 +461,7 @@ async fn d4_edge_admin_observation_session_tracks_peaks_read_only() {
     assert_eq!(queue_m.peak_val, 2);
     let fd_m = s1.metrics.iter().find(|m| m.name == "open_fds").unwrap();
     assert!(fd_m.peak_val > 0);
-    assert_eq!(
-        metrics
-            .requests_total
-            .load(std::sync::atomic::Ordering::Relaxed),
-        1
-    );
+    assert_eq!(metrics.total_requests(), 1);
 
     let _ = sender
         .send_request(

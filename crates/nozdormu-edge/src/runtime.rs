@@ -27,7 +27,7 @@ use tokio::task::JoinHandle;
 use crate::config::{EdgeConfig, EdgeMode, EdgeRole};
 use crate::error::EdgeError;
 use crate::front::{FrontHandle, FrontRuntime};
-use crate::socket::{bind_tcp_listener, bind_udp_socket};
+use crate::socket::{bind_std_tcp_listener, bind_tcp_listener, bind_udp_socket};
 use crate::worker::{WorkerHandle, WorkerRuntime};
 
 /// Running edge server handle exposing bound addresses, subsystem accessors, and graceful drain.
@@ -244,9 +244,7 @@ impl EdgeRuntime {
             sni_router,
             config.tls.pqc_strict,
         )?);
-        let mut cache_cfg = config.cache.to_cache_config();
-        cache_cfg.enforce_l2_epoch_proof = true;
-        let cache = Arc::new(CacheEngine::open(cache_cfg)?);
+        let cache = Arc::new(CacheEngine::open(config.cache.to_cache_config())?);
         let waf_pool = Arc::new(WafProfilePool::new());
         waf_pool.reload_profiles_sync(&compiled.waf_profiles)?;
 
@@ -493,6 +491,7 @@ type ListenerSpawnTuple = (
     Vec<JoinHandle<()>>,
 );
 
+#[allow(clippy::too_many_lines)]
 fn spawn_listeners_and_workers(
     config: &EdgeConfig,
     pipeline: &Arc<ProxyPipeline>,
@@ -512,50 +511,160 @@ fn spawn_listeners_and_workers(
     let mut self_endpoints = HashSet::new();
     let mut tasks = Vec::new();
 
-    for &addr in &config.listeners.http {
-        let primary = bind_tcp_listener(addr, config.reuse_port)?;
-        let bound_addr = primary.local_addr()?;
-        plain_addrs.push(bound_addr);
-        self_endpoints.insert(bound_addr.to_string());
+    let use_dedicated_io = config.reuse_port
+        && shards > 1
+        && (!config.listeners.http.is_empty() || !config.listeners.https.is_empty());
 
-        let mut listeners = Vec::with_capacity(shards);
-        listeners.push(primary);
-        if config.reuse_port && shards > 1 {
-            for _ in 1..shards {
-                listeners.push(bind_tcp_listener(bound_addr, true)?);
+    if use_dedicated_io {
+        let mut worker_http: Vec<Vec<std::net::TcpListener>> =
+            (0..shards).map(|_| Vec::new()).collect();
+        let mut worker_https: Vec<Vec<std::net::TcpListener>> =
+            (0..shards).map(|_| Vec::new()).collect();
+
+        for &addr in &config.listeners.http {
+            let primary = bind_std_tcp_listener(addr, true)?;
+            let bound_addr = primary.local_addr()?;
+            plain_addrs.push(bound_addr);
+            self_endpoints.insert(bound_addr.to_string());
+            worker_http[0].push(primary);
+            for slot in worker_http.iter_mut().skip(1) {
+                slot.push(bind_std_tcp_listener(bound_addr, true)?);
             }
         }
 
-        for listener in listeners {
+        for &addr in &config.listeners.https {
+            let primary = bind_std_tcp_listener(addr, true)?;
+            let bound_addr = primary.local_addr()?;
+            tls_addrs.push(bound_addr);
+            self_endpoints.insert(bound_addr.to_string());
+            worker_https[0].push(primary);
+            for slot in worker_https.iter_mut().skip(1) {
+                slot.push(bind_std_tcp_listener(bound_addr, true)?);
+            }
+        }
+
+        for (worker_idx, (http_listeners, https_listeners)) in worker_http
+            .into_iter()
+            .zip(worker_https)
+            .enumerate()
+        {
             let p = Arc::clone(pipeline);
-            let rx = shutdown_rx.clone();
-            tasks.push(tokio::spawn(async move {
-                serve_http_listener(listener, p, rx, drain).await;
-            }));
-        }
-    }
-
-    for &addr in &config.listeners.https {
-        let primary = bind_tcp_listener(addr, config.reuse_port)?;
-        let bound_addr = primary.local_addr()?;
-        tls_addrs.push(bound_addr);
-        self_endpoints.insert(bound_addr.to_string());
-
-        let mut listeners = Vec::with_capacity(shards);
-        listeners.push(primary);
-        if config.reuse_port && shards > 1 {
-            for _ in 1..shards {
-                listeners.push(bind_tcp_listener(bound_addr, true)?);
-            }
-        }
-
-        for listener in listeners {
             let t = Arc::clone(tls_state);
-            let p = Arc::clone(pipeline);
             let rx = shutdown_rx.clone();
-            tasks.push(tokio::spawn(async move {
-                serve_https_listener(listener, t, p, rx, drain).await;
+            let join_handle = std::thread::Builder::new()
+                .name(format!("nozdormu-io-{worker_idx}"))
+                .spawn(move || {
+                    let rt = match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(rt) => rt,
+                        Err(err) => {
+                            tracing::error!(
+                                error = %err,
+                                worker_idx,
+                                "failed to build dedicated IO worker runtime"
+                            );
+                            return;
+                        }
+                    };
+                    rt.block_on(async move {
+                        let mut local_tasks =
+                            Vec::with_capacity(http_listeners.len() + https_listeners.len());
+                        for std_listener in http_listeners {
+                            match tokio::net::TcpListener::from_std(std_listener) {
+                                Ok(listener) => {
+                                    let p_l = Arc::clone(&p);
+                                    let rx_l = rx.clone();
+                                    local_tasks.push(tokio::spawn(async move {
+                                        serve_http_listener(listener, p_l, rx_l, drain).await;
+                                    }));
+                                }
+                                Err(err) => {
+                                    tracing::error!(
+                                        error = %err,
+                                        worker_idx,
+                                        "failed to register HTTP listener on IO worker"
+                                    );
+                                }
+                            }
+                        }
+                        for std_listener in https_listeners {
+                            match tokio::net::TcpListener::from_std(std_listener) {
+                                Ok(listener) => {
+                                    let t_l = Arc::clone(&t);
+                                    let p_l = Arc::clone(&p);
+                                    let rx_l = rx.clone();
+                                    local_tasks.push(tokio::spawn(async move {
+                                        serve_https_listener(listener, t_l, p_l, rx_l, drain).await;
+                                    }));
+                                }
+                                Err(err) => {
+                                    tracing::error!(
+                                        error = %err,
+                                        worker_idx,
+                                        "failed to register HTTPS listener on IO worker"
+                                    );
+                                }
+                            }
+                        }
+                        for task in local_tasks {
+                            let _ = task.await;
+                        }
+                        nozdormu_edge_upstream::clear_thread_local_h1_pool();
+                    });
+                })?;
+
+            tasks.push(tokio::task::spawn_blocking(move || {
+                let _ = join_handle.join();
             }));
+        }
+    } else {
+        for &addr in &config.listeners.http {
+            let primary = bind_tcp_listener(addr, config.reuse_port)?;
+            let bound_addr = primary.local_addr()?;
+            plain_addrs.push(bound_addr);
+            self_endpoints.insert(bound_addr.to_string());
+
+            let mut listeners = Vec::with_capacity(shards);
+            listeners.push(primary);
+            if config.reuse_port && shards > 1 {
+                for _ in 1..shards {
+                    listeners.push(bind_tcp_listener(bound_addr, true)?);
+                }
+            }
+
+            for listener in listeners {
+                let p = Arc::clone(pipeline);
+                let rx = shutdown_rx.clone();
+                tasks.push(tokio::spawn(async move {
+                    serve_http_listener(listener, p, rx, drain).await;
+                }));
+            }
+        }
+
+        for &addr in &config.listeners.https {
+            let primary = bind_tcp_listener(addr, config.reuse_port)?;
+            let bound_addr = primary.local_addr()?;
+            tls_addrs.push(bound_addr);
+            self_endpoints.insert(bound_addr.to_string());
+
+            let mut listeners = Vec::with_capacity(shards);
+            listeners.push(primary);
+            if config.reuse_port && shards > 1 {
+                for _ in 1..shards {
+                    listeners.push(bind_tcp_listener(bound_addr, true)?);
+                }
+            }
+
+            for listener in listeners {
+                let t = Arc::clone(tls_state);
+                let p = Arc::clone(pipeline);
+                let rx = shutdown_rx.clone();
+                tasks.push(tokio::spawn(async move {
+                    serve_https_listener(listener, t, p, rx, drain).await;
+                }));
+            }
         }
     }
 

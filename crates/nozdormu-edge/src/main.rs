@@ -111,10 +111,19 @@ fn run_cli(cli: &Cli) -> Result<(), EdgeError> {
     let workers = cfg.workers.unwrap_or_else(|| {
         std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get)
     });
+    let dedicated_io = cfg.role == EdgeRole::Native
+        && cfg.reuse_port
+        && cfg.listeners_per_addr > 1
+        && (!cfg.listeners.http.is_empty() || !cfg.listeners.https.is_empty());
+    let (ctrl_threads, thread_name) = if dedicated_io {
+        (workers.clamp(1, 2), "nozdormu-edge-ctrl")
+    } else {
+        (workers.max(1), "nozdormu-edge-worker")
+    };
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(workers.max(1))
-        .thread_name("nozdormu-edge-worker")
+        .worker_threads(ctrl_threads)
+        .thread_name(thread_name)
         .enable_all()
         .build()?;
 

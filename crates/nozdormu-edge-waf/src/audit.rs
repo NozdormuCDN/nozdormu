@@ -9,6 +9,12 @@ use tokio::sync::mpsc;
 
 /// Sink receiving formatted OCSF (`class_uid: 4002`) JSON audit records from Phase 5 logging.
 pub trait WafAuditSink: Send + Sync + std::fmt::Debug {
+    /// Returns `false` when the sink discards all records, allowing callers to skip Phase 5
+    /// snapshot and JSON serialization entirely.
+    fn is_enabled(&self) -> bool {
+        true
+    }
+
     /// Pushes a single OCSF JSON line (must be non-blocking and bounded).
     fn push_ocsf(&self, site_id: &SiteId, ocsf_json: Vec<u8>);
 }
@@ -18,6 +24,10 @@ pub trait WafAuditSink: Send + Sync + std::fmt::Debug {
 pub struct NoopWafAuditSink;
 
 impl WafAuditSink for NoopWafAuditSink {
+    fn is_enabled(&self) -> bool {
+        false
+    }
+
     fn push_ocsf(&self, _site_id: &SiteId, _ocsf_json: Vec<u8>) {}
 }
 
@@ -107,5 +117,7 @@ impl WafAuditSink for MemoryWafAuditSink {
 /// Returns a shared [`NoopWafAuditSink`].
 #[must_use]
 pub fn noop_audit_sink() -> Arc<dyn WafAuditSink> {
-    Arc::new(NoopWafAuditSink)
+    static NOOP: std::sync::LazyLock<Arc<dyn WafAuditSink>> =
+        std::sync::LazyLock::new(|| Arc::new(NoopWafAuditSink));
+    Arc::clone(&NOOP)
 }

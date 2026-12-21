@@ -51,11 +51,10 @@ pub(crate) async fn maybe_compress_response(
             }
             Some(Err(err)) => {
                 resp.headers_mut().remove(CONTENT_LENGTH);
-                *resp.body_mut() = PrefixThenErrorBody {
+                *resp.body_mut() = BoxBody::boxed(PrefixThenErrorBody {
                     prefix: (!prefix.is_empty()).then(|| prefix.freeze()),
                     err: Some(err),
-                }
-                .boxed();
+                });
                 return;
             }
             None => {
@@ -124,7 +123,7 @@ pub(crate) async fn maybe_compress_response(
         }
     });
 
-    *resp.body_mut() = CompressedStreamBody { rx }.boxed();
+    *resp.body_mut() = BoxBody::boxed(CompressedStreamBody { rx });
 }
 
 fn is_response_eligible(
@@ -395,7 +394,7 @@ mod tests {
             .await
             .unwrap();
         drop(tx_test);
-        let stream_body = CompressedStreamBody { rx: rx_test }.boxed();
+        let stream_body = BoxBody::boxed(CompressedStreamBody { rx: rx_test });
         let mut resp_gz = Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_LENGTH, payload.len())
@@ -453,7 +452,7 @@ mod tests {
         let mut resp = Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_LENGTH, 2048)
-            .body(CompressedStreamBody { rx }.boxed())
+            .body(BoxBody::boxed(CompressedStreamBody { rx }))
             .unwrap();
         maybe_compress_response(&Method::GET, &cfg, accepted, &mut resp).await;
 

@@ -181,7 +181,7 @@ fn handle_admin_request(
         ("lease_epoch", status.lease_epoch.load(Ordering::Relaxed)),
         (
             "requests_total",
-            metrics.requests_total.load(Ordering::Relaxed),
+            metrics.total_requests(),
         ),
         (
             "active_connections",
