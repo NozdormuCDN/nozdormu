@@ -123,6 +123,7 @@ fn run_cli(cli: &Cli) -> Result<(), EdgeError> {
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(ctrl_threads)
+        .max_blocking_threads(workers.clamp(4, 16))
         .thread_name(thread_name)
         .enable_all()
         .build()?;

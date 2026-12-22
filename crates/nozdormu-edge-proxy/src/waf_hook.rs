@@ -5,13 +5,17 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
-use http::header::{CONTENT_TYPE, LOCATION};
+use http::header::{CONTENT_LENGTH, CONTENT_TYPE, LOCATION, TRANSFER_ENCODING};
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::BodyExt as _;
 use hyper::body::{Body, Frame};
 use nozdormu_edge_upstream::{BoxBody, UpstreamError, empty_body, full_body};
 use nozdormu_edge_waf::{WafInterruption, WafInterruptionAction};
 
+use crate::body_spool::{
+    CutThroughWafBody, SPOOL_IO_BATCH_BYTES, SpooledFileBody, WafOverflowMode,
+    open_and_write_spool, write_spool_batch,
+};
 use crate::hooks::PipelineContext;
 
 /// Returns `true` when Phase 2 must asynchronously buffer and inspect the request body.
@@ -42,11 +46,17 @@ pub(crate) fn run_waf_phase2_no_body(ctx: &mut PipelineContext<'_>) -> Option<Re
     }
 }
 
-/// Executes WAF Phase 2 on `req` before forwarding to origin.
+/// Executes 3-tier adaptive WAF Phase 2 on `req` before forwarding to origin.
 ///
-/// When `SecRequestBodyAccess` is enabled and the request carries a body, streams chunks into
-/// `tx.write_request_body` up to `request_body_limit` while preserving refcounted `Bytes` frames
-/// (and chaining any unbuffered tail if `ProcessPartial` exceeded the limit).
+/// - **Tier 1 (`<= 64 KiB`) & Tier 2 (`64 KiB ..= in_memory_limit_bytes`)**: streams chunks
+///   incrementally into `waf_tx.write_request_body` while holding a single refcounted `Vec<Bytes>`.
+/// - **Tier 3a (`WafOverflowMode::TempFile`, default)**: flushes overflowing bodies to an unlinked
+///   temporary file via `spawn_blocking`, immediately drops the `Vec<Bytes>` RAM buffer, inspects
+///   the entire remaining body (returning `403` with **0 bytes to origin** on block), and replays
+///   the file in `64 KiB` chunks with exact `Content-Length` on allow.
+/// - **Tier 3b (`WafOverflowMode::CutThrough`, opt-in)**: streams chunks to origin strictly after
+///   each chunk passes WAF inspection, aborting the upstream stream on mid-stream block.
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn run_waf_phase2(
     ctx: &mut PipelineContext<'_>,
     req: &mut Request<BoxBody>,
@@ -54,35 +64,257 @@ pub(crate) async fn run_waf_phase2(
     if !should_read_waf_request_body(ctx, req) {
         return run_waf_phase2_no_body(ctx);
     }
-    let waf_tx = ctx.waf_tx.as_mut()?;
-    let limit = waf_tx.request_body_limit();
+
+    let (limit, reject_on_limit) = {
+        let waf_tx = ctx.waf_tx.as_ref()?;
+        (
+            waf_tx.request_body_limit(),
+            waf_tx.request_body_reject_on_limit(),
+        )
+    };
+
+    if reject_on_limit
+        && let Some(cl) = req
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        && cl > limit as u64
+    {
+        return Some(waf_error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request body exceeds SecRequestBodyLimit",
+        ));
+    }
+
+    let spool_gov = std::sync::Arc::clone(ctx.waf_spool);
+    let in_mem_limit = spool_gov.config().in_memory_limit_bytes;
+    let overflow_mode = spool_gov.config().overflow_mode;
     let mut body = std::mem::replace(req.body_mut(), empty_body());
     let mut frames: Vec<Bytes> = Vec::new();
     let mut total_bytes = 0usize;
     let mut hit_limit = false;
+    let mut overflowed = false;
 
     while let Some(frame_res) = body.frame().await {
-        match frame_res {
-            Ok(frame) => {
-                if let Some(data) = frame.into_data().ok().filter(|d| !d.is_empty()) {
-                    total_bytes = total_bytes.saturating_add(data.len());
-                    frames.push(data);
-                    if total_bytes > limit {
-                        hit_limit = true;
-                        break;
+        let Ok(frame) = frame_res else {
+            return Some(waf_error_response(
+                StatusCode::BAD_REQUEST,
+                "request body stream error",
+            ));
+        };
+        let Some(data) = frame.into_data().ok().filter(|d| !d.is_empty()) else {
+            continue;
+        };
+        let next_total = total_bytes.saturating_add(data.len());
+        if next_total > limit {
+            if reject_on_limit {
+                return Some(waf_error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body exceeds SecRequestBodyLimit",
+                ));
+            }
+            let rem = limit.saturating_sub(total_bytes);
+            if rem > 0 {
+                let waf_tx = ctx.waf_tx.as_mut()?;
+                match waf_tx.write_request_body(&data[..rem]) {
+                    Ok((Some(intr), _)) => return Some(waf_interruption_response(&intr)),
+                    Ok((None, _)) => {}
+                    Err(_) => {
+                        return Some(waf_error_response(
+                            StatusCode::BAD_REQUEST,
+                            "request body inspection failed",
+                        ));
                     }
                 }
             }
+            frames.push(data);
+            total_bytes = next_total;
+            hit_limit = true;
+            break;
+        }
+
+        let waf_tx = ctx.waf_tx.as_mut()?;
+        match waf_tx.write_request_body(&data) {
+            Ok((Some(intr), _)) => return Some(waf_interruption_response(&intr)),
+            Ok((None, _)) => {}
             Err(_) => {
                 return Some(waf_error_response(
                     StatusCode::BAD_REQUEST,
-                    "request body stream error",
+                    "request body inspection failed",
                 ));
             }
         }
+        frames.push(data);
+        total_bytes = next_total;
+        if total_bytes > in_mem_limit {
+            overflowed = true;
+            break;
+        }
     }
 
-    match waf_tx.process_request_body_chunks(&frames) {
+    if !overflowed {
+        let waf_tx = ctx.waf_tx.as_mut()?;
+        match waf_tx.process_request_body() {
+            Ok(Some(intr)) => return Some(waf_interruption_response(&intr)),
+            Ok(None) => {}
+            Err(_) => {
+                return Some(waf_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "request body inspection failed",
+                ));
+            }
+        }
+        *req.body_mut() = if hit_limit && !body.is_end_stream() {
+            chain_frames_and_tail(frames, body)
+        } else {
+            frames_to_body(frames)
+        };
+        return None;
+    }
+
+    // Tier 3b: Opt-in cut-through streaming mode.
+    if overflow_mode == WafOverflowMode::CutThrough {
+        let waf_tx = ctx.waf_tx.take()?;
+        let cut_body = CutThroughWafBody::spawn(frames, body, waf_tx, total_bytes, limit);
+        *req.body_mut() = BoxBody::boxed(cut_body);
+        return None;
+    }
+
+    // Tier 3a (default): TempFile spooling (boxed so Tier 1/2 hot-path futures stay small).
+    Box::pin(run_waf_phase2_tempfile(
+        ctx,
+        req,
+        spool_gov,
+        body,
+        frames,
+        total_bytes,
+        limit,
+        reject_on_limit,
+        hit_limit,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn run_waf_phase2_tempfile(
+    ctx: &mut PipelineContext<'_>,
+    req: &mut Request<BoxBody>,
+    spool_gov: std::sync::Arc<crate::body_spool::WafSpoolGovernor>,
+    mut body: BoxBody,
+    frames: Vec<Bytes>,
+    mut total_bytes: usize,
+    limit: usize,
+    reject_on_limit: bool,
+    mut hit_limit: bool,
+) -> Option<Response<BoxBody>> {
+    let Some(mut guard) = spool_gov.try_begin_spool(total_bytes as u64) else {
+        return Some(waf_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "WAF spool quota exhausted",
+        ));
+    };
+    let Ok(mut file) = open_and_write_spool(spool_gov.spool_dir().to_path_buf(), frames).await
+    else {
+        return Some(waf_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "failed to open WAF spool file",
+        ));
+    };
+    // `frames` was moved into `open_and_write_spool` and dropped immediately after flush.
+
+    let mut batch: Vec<Bytes> = Vec::new();
+    let mut batch_bytes = 0usize;
+    while let Some(frame_res) = body.frame().await {
+        let Ok(frame) = frame_res else {
+            return Some(waf_error_response(
+                StatusCode::BAD_REQUEST,
+                "request body stream error",
+            ));
+        };
+        let Some(data) = frame.into_data().ok().filter(|d| !d.is_empty()) else {
+            continue;
+        };
+        let next_total = total_bytes.saturating_add(data.len());
+        if next_total > limit {
+            if reject_on_limit {
+                return Some(waf_error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body exceeds SecRequestBodyLimit",
+                ));
+            }
+            let rem = limit.saturating_sub(total_bytes);
+            if rem > 0 {
+                let waf_tx = ctx.waf_tx.as_mut()?;
+                match waf_tx.write_request_body(&data[..rem]) {
+                    Ok((Some(intr), _)) => return Some(waf_interruption_response(&intr)),
+                    Ok((None, _)) => {}
+                    Err(_) => {
+                        return Some(waf_error_response(
+                            StatusCode::BAD_REQUEST,
+                            "request body inspection failed",
+                        ));
+                    }
+                }
+            }
+            if !guard.try_add_bytes(data.len() as u64) {
+                return Some(waf_error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "WAF spool byte quota exhausted",
+                ));
+            }
+            batch.push(data);
+            total_bytes = next_total;
+            hit_limit = true;
+            break;
+        }
+
+        let waf_tx = ctx.waf_tx.as_mut()?;
+        match waf_tx.write_request_body(&data) {
+            Ok((Some(intr), _)) => return Some(waf_interruption_response(&intr)),
+            Ok((None, _)) => {}
+            Err(_) => {
+                return Some(waf_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "request body inspection failed",
+                ));
+            }
+        }
+        if !guard.try_add_bytes(data.len() as u64) {
+            return Some(waf_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "WAF spool byte quota exhausted",
+            ));
+        }
+        batch_bytes = batch_bytes.saturating_add(data.len());
+        batch.push(data);
+        total_bytes = next_total;
+
+        if batch_bytes >= SPOOL_IO_BATCH_BYTES {
+            let flush_batch = std::mem::take(&mut batch);
+            batch_bytes = 0;
+            let Ok(updated) = write_spool_batch(file, flush_batch).await else {
+                return Some(waf_error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "failed to write WAF spool file",
+                ));
+            };
+            file = updated;
+        }
+    }
+
+    if !batch.is_empty() {
+        let Ok(updated) = write_spool_batch(file, batch).await else {
+            return Some(waf_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "failed to flush WAF spool file",
+            ));
+        };
+        file = updated;
+    }
+
+    let waf_tx = ctx.waf_tx.as_mut()?;
+    match waf_tx.process_request_body() {
         Ok(Some(intr)) => return Some(waf_interruption_response(&intr)),
         Ok(None) => {}
         Err(_) => {
@@ -93,13 +325,42 @@ pub(crate) async fn run_waf_phase2(
         }
     }
 
-    *req.body_mut() = if hit_limit && !body.is_end_stream() {
-        chain_frames_and_tail(frames, body)
+    if hit_limit && !body.is_end_stream() {
+        let spooled = BoxBody::boxed(SpooledFileBody::spawn(file, total_bytes as u64, guard));
+        *req.body_mut() = BoxBody::boxed(ChainedTailBody {
+            prefix: spooled,
+            tail: body,
+        });
     } else {
-        frames_to_body(frames)
-    };
+        req.headers_mut().remove(TRANSFER_ENCODING);
+        if let Ok(val) = HeaderValue::from_str(&total_bytes.to_string()) {
+            req.headers_mut().insert(CONTENT_LENGTH, val);
+        }
+        *req.body_mut() = BoxBody::boxed(SpooledFileBody::spawn(file, total_bytes as u64, guard));
+    }
 
     None
+}
+
+struct ChainedTailBody {
+    prefix: BoxBody,
+    tail: BoxBody,
+}
+
+impl Body for ChainedTailBody {
+    type Data = Bytes;
+    type Error = UpstreamError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match Pin::new(&mut self.prefix).poll_frame(cx) {
+            Poll::Ready(Some(res)) => Poll::Ready(Some(res)),
+            Poll::Ready(None) => Pin::new(&mut self.tail).poll_frame(cx),
+            Poll::Pending => Poll::Pending,
+        }
+    }
 }
 
 /// Outcome of synchronous WAF Phase 3 + Phase 4 evaluation.

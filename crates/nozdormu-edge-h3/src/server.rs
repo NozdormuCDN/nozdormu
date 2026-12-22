@@ -305,7 +305,7 @@ async fn serve_quic_connection(
                         active_requests.fetch_add(1, Ordering::AcqRel);
                         tokio::spawn(async move {
                             let _req_guard = RequestGuard::new(active_requests, drain_notify);
-                            handle_h3_request(resolver, pipeline, conn_ctx).await;
+                            Box::pin(handle_h3_request(resolver, pipeline, conn_ctx)).await;
                         });
                     }
                     Ok(None) => break,

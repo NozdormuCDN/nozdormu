@@ -1875,6 +1875,8 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "rustls-pki-types",
+ "serde",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-rustls",
@@ -3531,6 +3533,7 @@ dependencies = [
  "smallvec",
  "thiserror",
  "zephrys-injection",
+ "zephrys-semantic",
 ]
 
 [[package]]
@@ -3538,6 +3541,15 @@ name = "zephrys-injection"
 version = "0.1.0"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "zephrys-semantic"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "memchr",
+ "smallvec",
 ]
 
 [[package]]

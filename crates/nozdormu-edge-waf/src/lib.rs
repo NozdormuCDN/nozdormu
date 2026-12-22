@@ -12,8 +12,8 @@ pub use audit::{
     ChannelWafAuditSink, MemoryWafAuditSink, NoopWafAuditSink, WafAuditSink, noop_audit_sink,
 };
 pub use builtin::{
-    BUILTIN_FAST_SEMANTIC_ALIAS, BUILTIN_FAST_SEMANTIC_PROFILE_ID, get_builtin_profile,
-    is_builtin_profile,
+    BUILTIN_FAST_SEMANTIC_ALIAS, BUILTIN_FAST_SEMANTIC_PROFILE_ID, BUILTIN_SEMANTIC_ALIAS,
+    BUILTIN_SEMANTIC_PROFILE_ID, get_builtin_profile, is_builtin_profile,
 };
 pub use error::WafError;
 pub use orchestrator::{

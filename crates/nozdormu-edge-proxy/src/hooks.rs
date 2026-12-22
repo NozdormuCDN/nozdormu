@@ -12,6 +12,7 @@ use nozdormu_edge_upstream::BoxBody;
 use nozdormu_edge_waf::WafTransaction;
 use nozdormu_proto::{EdgeSiteConfig, SiteId};
 
+use crate::body_spool::WafSpoolGovernor;
 use crate::pipeline::{ConnContext, IngressProtocol};
 
 /// Boxed future alias used by object-safe [`ProxyHooks`] and [`Http01FallbackClient`].
@@ -148,6 +149,8 @@ pub struct PipelineContext<'a> {
     pub(crate) accepted_encodings: AcceptedEncodings,
     /// Active per-request `zephrys` WAF transaction (when WAF mode is `On` or `DetectionOnly`).
     pub(crate) waf_tx: Option<WafTransaction>,
+    /// Shared 3-tier WAF Phase 2 request-body spooling governor.
+    pub(crate) waf_spool: &'a std::sync::Arc<WafSpoolGovernor>,
     /// Set to `true` when conditional `304 Not Modified` cache revalidation occurred.
     pub(crate) cache_revalidated: bool,
     /// Set to `true` when an upstream failure occurred inside cache FSM.

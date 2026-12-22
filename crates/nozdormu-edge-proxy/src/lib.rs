@@ -12,6 +12,7 @@
 //!    bidirectional byte tunneling.
 //! 6. Streaming forwarding via [`UpstreamPoolManager`](nozdormu_edge_upstream::UpstreamPoolManager).
 
+mod body_spool;
 mod cache_fsm;
 mod compression;
 mod headers;
@@ -20,6 +21,12 @@ mod pipeline;
 mod server;
 mod site_table;
 mod waf_hook;
+
+pub use body_spool::{
+    DEFAULT_MAX_CONCURRENT_SPOOLS, DEFAULT_MAX_TOTAL_SPOOL_BYTES,
+    DEFAULT_WAF_IN_MEMORY_LIMIT_BYTES, DEFAULT_WAF_SPOOL_DIR, WafOverflowMode, WafSpoolConfig,
+    WafSpoolGovernor,
+};
 
 pub use hooks::{
     BoxFuture, HookDecision, Http01FallbackClient, NoopProxyHooks, PipelineContext, ProxyHooks,

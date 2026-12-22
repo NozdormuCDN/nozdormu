@@ -187,6 +187,7 @@ impl WorkerRuntime {
                         .with_governance(Arc::new(compiled.governance_table))
                         .with_waf_pool(waf_pool)
                         .with_waf_audit_sink(noop_audit_sink())
+                        .with_waf_spool_config(config.waf_spool.clone())
                         .with_telemetry(tel),
                     );
                     pipeline.reload_sites(compiled.site_table);
@@ -236,6 +237,7 @@ impl WorkerRuntime {
                     .with_governance(governance)
                     .with_waf_pool(Arc::clone(&waf_pool))
                     .with_waf_audit_sink(waf_audit_sink)
+                    .with_waf_spool_config(config.waf_spool.clone())
                     .with_telemetry(tel);
                     if let Some(fb_url) = &cluster_cfg.http01_fallback_url {
                         let ca_pem = cluster_cfg.resolve_ctrl_ca_pem()?;

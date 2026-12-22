@@ -667,7 +667,7 @@ async fn state_compat() {
     assert_eq!(rev, (before != 0).then(|| snapshot(before, port).revision));
     let mut result = json!({"stage":stage, "metas":report.restored_metas, "chunks":report.restored_chunks, "restored_revision":rev.map(Revision::as_u64)});
     if stage.starts_with("order-") {
-        result["order"] = f.order(&stage).await;
+        result["order"] = Box::pin(f.order(&stage)).await;
     } else if cold {
         assert!(f.cache.lookup_meta(&key("/media/1")).is_none());
         let addr = ([127, 0, 0, 1], 40001).into();
@@ -698,12 +698,12 @@ async fn state_compat() {
         result["created_seq"] = json!(old.created_seq);
     } else {
         if before != 0 {
-            result["read"] = f.verify(before).await;
+            result["read"] = Box::pin(f.verify(before)).await;
             assert_eq!(f.cache.l1_stats().entries, 3 * objects);
         }
         if after != before {
             f.advance(after, stage == "tie-seed").await;
-            result["write"] = f.verify(after).await;
+            result["write"] = Box::pin(f.verify(after)).await;
         }
     }
     result["l1_after"] = json!(f.cache.l1_stats().entries);

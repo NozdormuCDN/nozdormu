@@ -269,6 +269,7 @@ impl EdgeRuntime {
                 .with_governance(Arc::new(compiled.governance_table))
                 .with_waf_pool(Arc::clone(&waf_pool))
                 .with_waf_audit_sink(waf_audit_sink)
+                .with_waf_spool_config(config.waf_spool.clone())
                 .with_telemetry(telemetry),
         );
         pipeline.reload_sites(compiled.site_table);
@@ -421,6 +422,7 @@ impl EdgeRuntime {
                 .with_governance(governance)
                 .with_waf_pool(Arc::clone(&waf_pool))
                 .with_waf_audit_sink(waf_audit_sink)
+                .with_waf_spool_config(config.waf_spool.clone())
                 .with_telemetry(telemetry);
 
         if let Some(fallback_url) = &cluster_cfg.http01_fallback_url {
@@ -557,6 +559,7 @@ fn spawn_listeners_and_workers(
                 .name(format!("nozdormu-io-{worker_idx}"))
                 .spawn(move || {
                     let rt = match tokio::runtime::Builder::new_current_thread()
+                        .max_blocking_threads(4)
                         .enable_all()
                         .build()
                     {

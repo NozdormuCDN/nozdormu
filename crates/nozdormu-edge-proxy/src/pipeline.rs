@@ -25,6 +25,7 @@ use nozdormu_edge_upstream::{
 use nozdormu_edge_waf::{WafAuditSink, WafConnInfo, WafProfilePool, noop_audit_sink};
 use nozdormu_proto::{EdgeSiteConfig, SiteId, UpstreamPoolId, WafMode};
 
+use crate::body_spool::{WafSpoolConfig, WafSpoolGovernor};
 use crate::cache_fsm::{
     PipelinePrefetchFetcher, SwrTracker, handle_cached_request, try_serve_l1_fresh_hit_sync,
 };
@@ -92,6 +93,7 @@ pub struct ProxyPipeline {
     governance: Arc<SiteGovernanceTable>,
     waf_pool: Option<Arc<WafProfilePool>>,
     waf_audit_sink: Arc<dyn WafAuditSink>,
+    waf_spool: Arc<WafSpoolGovernor>,
     upstreams: Arc<UpstreamPoolManager>,
     http01_responder: Http01Responder,
     ctrl_http01_fallback: Option<Arc<dyn Http01FallbackClient>>,
@@ -126,6 +128,7 @@ impl ProxyPipeline {
             governance: Arc::new(SiteGovernanceTable::new()),
             waf_pool: None,
             waf_audit_sink: noop_audit_sink(),
+            waf_spool: Arc::new(WafSpoolGovernor::new(WafSpoolConfig::default())),
             upstreams,
             http01_responder,
             ctrl_http01_fallback: None,
@@ -196,6 +199,19 @@ impl ProxyPipeline {
     pub fn with_waf_audit_sink(mut self, sink: Arc<dyn WafAuditSink>) -> Self {
         self.waf_audit_sink = sink;
         self
+    }
+
+    /// Configures the 3-tier adaptive WAF Phase 2 request-body spooling governor.
+    #[must_use]
+    pub fn with_waf_spool_config(mut self, config: WafSpoolConfig) -> Self {
+        self.waf_spool = Arc::new(WafSpoolGovernor::new(config));
+        self
+    }
+
+    /// Returns the active [`WafSpoolGovernor`].
+    #[must_use]
+    pub fn waf_spool_governor(&self) -> &Arc<WafSpoolGovernor> {
+        &self.waf_spool
     }
 
     /// Attaches a multi-tier [`CacheEngine`] to this pipeline (Stage 2).
@@ -596,6 +612,7 @@ impl ProxyPipeline {
             req_method: req.method().clone(),
             accepted_encodings: AcceptedEncodings::default(),
             waf_tx: None,
+            waf_spool: &self.waf_spool,
             cache_revalidated: false,
             upstream_error: false,
         };

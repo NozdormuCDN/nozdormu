@@ -10,7 +10,7 @@ use nozdormu_edge_agent::{AccessLogConfig, AdminServerConfig, AgentConfig};
 use nozdormu_edge_cache::{
     CacheConfig, DEFAULT_CHUNK_SIZE, DEFAULT_REGION_SIZE_BYTES, L2AdmissionPolicy,
 };
-use nozdormu_edge_proxy::SiteTable;
+use nozdormu_edge_proxy::{SiteTable, WafSpoolConfig};
 use nozdormu_edge_rules::SiteGovernanceTable;
 use nozdormu_edge_tls::{CertRoutingTable, certified_key_from_pem_strs};
 use nozdormu_edge_waf::compute_bundle_sha256;
@@ -97,6 +97,9 @@ pub struct EdgeConfig {
     /// Multi-tier edge cache engine configuration (`[cache]`).
     #[serde(default)]
     pub cache: StandaloneCacheConfig,
+    /// 3-tier adaptive WAF Phase 2 request-body spooling configuration (`[waf_spool]`).
+    #[serde(default)]
+    pub waf_spool: WafSpoolConfig,
     /// Standalone upstream pool definitions.
     #[serde(default)]
     pub upstreams: Vec<StandaloneUpstreamConfig>,
