@@ -477,6 +477,7 @@ SecRule REQUEST_URI "@contains /admin/sql" "id:6001,phase:1,deny,status:403,log,
             content_sha256: Some(waf_sha),
             directives: Some(waf_directives.to_owned()),
             files: Vec::new(),
+            ..Default::default()
         }],
         sites: vec![
             StandaloneSiteConfig {

@@ -39,7 +39,8 @@ use crate::hooks::{
 };
 use crate::site_table::SiteTable;
 use crate::waf_hook::{
-    finish_waf_phase5, run_waf_phase2, run_waf_phase3_and_4, waf_interruption_response,
+    Phase34SyncOutcome, finish_waf_phase5, run_waf_phase2, run_waf_phase2_no_body, run_waf_phase4,
+    should_read_waf_request_body, try_run_waf_phase3_and_4_sync, waf_interruption_response,
 };
 
 /// Header used to prevent infinite Origin Shield forwarding loops.
@@ -102,6 +103,7 @@ pub struct ProxyPipeline {
     telemetry: Option<Arc<dyn ProxyTelemetry>>,
     active_conns: AtomicU64,
     data_plane_ready: AtomicBool,
+    skip_waf_on_cache_hit: AtomicBool,
 }
 
 impl std::fmt::Debug for ProxyPipeline {
@@ -135,7 +137,20 @@ impl ProxyPipeline {
             telemetry: None,
             active_conns: AtomicU64::new(0),
             data_plane_ready: AtomicBool::new(true),
+            skip_waf_on_cache_hit: AtomicBool::new(false),
         }
+    }
+
+    /// Configures whether fresh L1 cache hits on safe `GET`/`HEAD` requests bypass WAF Phase 1..4.
+    #[must_use]
+    pub fn with_skip_waf_on_cache_hit(self, enabled: bool) -> Self {
+        self.skip_waf_on_cache_hit.store(enabled, Ordering::Release);
+        self
+    }
+
+    /// Updates `skip_waf_on_cache_hit` dynamically at runtime.
+    pub fn set_skip_waf_on_cache_hit(&self, enabled: bool) {
+        self.skip_waf_on_cache_hit.store(enabled, Ordering::Release);
     }
 
     /// Toggles data-plane readiness; when `false` (`oversize_isolated` or pre-sync), business
@@ -705,6 +720,43 @@ impl ProxyPipeline {
 
         ctx.accepted_encodings = canonicalize_request_accept_encoding(req.headers_mut());
 
+        // 4a-bis. Optional CDN L1 cache hit fast bypass (safe GET/HEAD before WAF transaction).
+        if self.skip_waf_on_cache_hit.load(Ordering::Acquire)
+            && !is_ws
+            && (req.method() == Method::GET || req.method() == Method::HEAD)
+            && let Some(cache) = &self.cache
+            && cache.is_enabled()
+            && let Some(mut hit) = try_serve_l1_fresh_hit_sync(
+                cache,
+                site,
+                conn_ctx.is_tls,
+                &ctx.host,
+                &req,
+                ctx.bypass_cache,
+            )
+        {
+            apply_extra_response_headers(&mut hit, &ctx.extra_response_headers);
+            self.maybe_inject_alt_svc(site, conn_ctx, &mut hit);
+            if (site.compression.gzip || site.compression.brotli)
+                && (ctx.accepted_encodings.br || ctx.accepted_encodings.gzip)
+            {
+                maybe_compress_response(
+                    &ctx.req_method,
+                    &site.compression,
+                    ctx.accepted_encodings,
+                    &mut hit,
+                )
+                .await;
+            }
+            if let Some(hooks) = &self.hooks {
+                hooks.after_upstream(&mut ctx, &mut hit).await;
+                hooks.on_finish(&ctx, hit.status()).await;
+            }
+            let kind = classify_ctx_outcome(&ctx);
+            self.emit_ctx_telemetry(&ctx, orig_path, &hit, kind, bytes_in, start);
+            return hit;
+        }
+
         // 4b. Zephrys WAF Phase 1 (request line + headers + per-site exemption overlay)
         if let Some(pool) = &self.waf_pool
             && let Some(mut waf_tx) =
@@ -835,25 +887,29 @@ impl ProxyPipeline {
             *req.version_mut() = http::Version::HTTP_11;
         }
 
-        if !is_ws
-            && ctx.waf_tx.is_some()
-            && let Some(mut resp) = Box::pin(run_waf_phase2(&mut ctx, &mut req)).await
-        {
-            finish_waf_phase5(&mut ctx);
-            apply_extra_response_headers(&mut resp, &ctx.extra_response_headers);
-            self.maybe_inject_alt_svc(site, conn_ctx, &mut resp);
-            if let Some(hooks) = &self.hooks {
-                hooks.on_finish(&ctx, resp.status()).await;
+        if !is_ws && ctx.waf_tx.is_some() {
+            let blocked_opt = if should_read_waf_request_body(&ctx, &req) {
+                Box::pin(run_waf_phase2(&mut ctx, &mut req)).await
+            } else {
+                run_waf_phase2_no_body(&mut ctx)
+            };
+            if let Some(mut resp) = blocked_opt {
+                finish_waf_phase5(&mut ctx);
+                apply_extra_response_headers(&mut resp, &ctx.extra_response_headers);
+                self.maybe_inject_alt_svc(site, conn_ctx, &mut resp);
+                if let Some(hooks) = &self.hooks {
+                    hooks.on_finish(&ctx, resp.status()).await;
+                }
+                self.emit_ctx_telemetry(
+                    &ctx,
+                    orig_path,
+                    &resp,
+                    RequestOutcomeKind::WafBlocked,
+                    bytes_in,
+                    start,
+                );
+                return resp;
             }
-            self.emit_ctx_telemetry(
-                &ctx,
-                orig_path,
-                &resp,
-                RequestOutcomeKind::WafBlocked,
-                bytes_in,
-                start,
-            );
-            return resp;
         }
 
         if let Some(hooks) = &self.hooks
@@ -915,24 +971,31 @@ impl ProxyPipeline {
 
         // 10. Clean hop-by-hop response headers, run WAF Phase 3/4, compress, apply hooks & Alt-Svc
         clean_hop_by_hop_headers(resp.headers_mut(), false);
-        if ctx.waf_tx.is_some()
-            && let Some(mut blocked) = Box::pin(run_waf_phase3_and_4(&mut ctx, &mut resp)).await
-        {
-            finish_waf_phase5(&mut ctx);
-            apply_extra_response_headers(&mut blocked, &ctx.extra_response_headers);
-            self.maybe_inject_alt_svc(site, conn_ctx, &mut blocked);
-            if let Some(hooks) = &self.hooks {
-                hooks.on_finish(&ctx, blocked.status()).await;
+        if ctx.waf_tx.is_some() {
+            let blocked_opt = match try_run_waf_phase3_and_4_sync(&mut ctx, &resp) {
+                Phase34SyncOutcome::AllowDone => None,
+                Phase34SyncOutcome::Blocked(b) => Some(b),
+                Phase34SyncOutcome::NeedAsyncBody => {
+                    Box::pin(run_waf_phase4(&mut ctx, &mut resp)).await
+                }
+            };
+            if let Some(mut blocked) = blocked_opt {
+                finish_waf_phase5(&mut ctx);
+                apply_extra_response_headers(&mut blocked, &ctx.extra_response_headers);
+                self.maybe_inject_alt_svc(site, conn_ctx, &mut blocked);
+                if let Some(hooks) = &self.hooks {
+                    hooks.on_finish(&ctx, blocked.status()).await;
+                }
+                self.emit_ctx_telemetry(
+                    &ctx,
+                    orig_path,
+                    &blocked,
+                    RequestOutcomeKind::WafBlocked,
+                    bytes_in,
+                    start,
+                );
+                return blocked;
             }
-            self.emit_ctx_telemetry(
-                &ctx,
-                orig_path,
-                &blocked,
-                RequestOutcomeKind::WafBlocked,
-                bytes_in,
-                start,
-            );
-            return blocked;
         }
         apply_extra_response_headers(&mut resp, &ctx.extra_response_headers);
         self.maybe_inject_alt_svc(site, conn_ctx, &mut resp);

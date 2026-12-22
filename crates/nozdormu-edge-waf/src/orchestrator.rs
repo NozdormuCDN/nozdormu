@@ -32,16 +32,16 @@ pub struct WafConnInfo {
 
 /// Active per-request `zephrys::Transaction` bound to a site's exemption overlay and OCSF sink.
 pub struct WafTransaction {
-    site_id: SiteId,
+    site_id: Option<SiteId>,
     tx: Transaction,
-    sink: Arc<dyn WafAuditSink>,
+    sink: Option<Arc<dyn WafAuditSink>>,
     phase5_done: bool,
 }
 
 impl std::fmt::Debug for WafTransaction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WafTransaction")
-            .field("site_id", &self.site_id)
+            .field("site_id", &self.site_id.as_ref().map(SiteId::as_str))
             .field("tx_id", &self.tx.id())
             .field("interrupted", &self.tx.is_interrupted())
             .field("matched_rules", &self.tx.matched_rules().len())
@@ -84,10 +84,11 @@ impl WafProfilePool {
             }
             tx
         })?;
+        let sink_enabled = sink.is_enabled();
         Some(WafTransaction {
-            site_id: site_id.clone(),
+            site_id: sink_enabled.then(|| site_id.clone()),
             tx,
-            sink,
+            sink: sink_enabled.then_some(sink),
             phase5_done: false,
         })
     }
@@ -291,9 +292,9 @@ impl WafTransaction {
         self.phase5_done = true;
         self.tx.process_logging();
 
-        if !self.sink.is_enabled() {
+        let Some(sink) = self.sink.as_ref() else {
             return;
-        }
+        };
 
         let has_reportable_match = self.tx.has_logged_or_disruptive_match();
 
@@ -302,12 +303,16 @@ impl WafTransaction {
             || (!self.tx.is_audit_suppressed_explicitly() && has_reportable_match)
         {
             let log = self.tx.audit_log();
+            let site_id = self.site_id.as_ref();
             match OcsfAuditFormatter.format(&log, AuditLogParts::default()) {
                 Ok(ocsf_bytes) => {
-                    self.sink.push_ocsf(&self.site_id, ocsf_bytes);
+                    if let Some(sid) = site_id {
+                        sink.push_ocsf(sid, ocsf_bytes);
+                    }
                 }
                 Err(err) => {
-                    tracing::warn!(site = %self.site_id, error = %err, "failed to format OCSF WAF audit log");
+                    let site_name = site_id.map_or("", SiteId::as_str);
+                    tracing::warn!(site = %site_name, error = %err, "failed to format OCSF WAF audit log");
                 }
             }
         }

@@ -183,6 +183,7 @@ impl WorkerRuntime {
                             tls_state.http01_responder().clone(),
                         )
                         .with_cache(Arc::clone(&cache))
+                        .with_skip_waf_on_cache_hit(config.cache.skip_waf_on_cache_hit)
                         .with_governance(Arc::new(compiled.governance_table))
                         .with_waf_pool(waf_pool)
                         .with_waf_audit_sink(noop_audit_sink())
@@ -231,6 +232,7 @@ impl WorkerRuntime {
                         tls_state.http01_responder().clone(),
                     )
                     .with_cache(Arc::clone(&cache))
+                    .with_skip_waf_on_cache_hit(config.cache.skip_waf_on_cache_hit)
                     .with_governance(governance)
                     .with_waf_pool(Arc::clone(&waf_pool))
                     .with_waf_audit_sink(waf_audit_sink)

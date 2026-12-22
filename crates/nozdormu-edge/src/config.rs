@@ -559,6 +559,9 @@ pub struct StandaloneCacheConfig {
     /// Maximum concurrent background prefetch fetches.
     #[serde(default = "default_prefetch_concurrency")]
     pub prefetch_concurrency: usize,
+    /// When `true`, fresh L1 cache hits on `GET`/`HEAD` requests bypass WAF Phase 1..4.
+    #[serde(default)]
+    pub skip_waf_on_cache_hit: bool,
 }
 
 impl Default for StandaloneCacheConfig {
@@ -577,6 +580,7 @@ impl Default for StandaloneCacheConfig {
             uncacheable_ttl_secs: default_uncacheable_ttl_secs(),
             prefetch_queue_capacity: default_prefetch_queue_capacity(),
             prefetch_concurrency: default_prefetch_concurrency(),
+            skip_waf_on_cache_hit: false,
         }
     }
 }
@@ -694,6 +698,12 @@ pub struct StandaloneWafProfileConfig {
     /// Virtual filesystem `.conf` / `.data` files mounted in `zephrys::MemoryFs`.
     #[serde(default)]
     pub files: Vec<StandaloneWafFile>,
+    /// When `true`, appends `SecResponseBodyAccess Off` to skip Phase 4 response body buffering.
+    #[serde(default)]
+    pub inbound_only: bool,
+    /// Optional request body inspection window in bytes (`ProcessPartial` streaming past limit).
+    #[serde(default)]
+    pub request_body_inspect_limit: Option<usize>,
 }
 
 /// Standalone URL Auth configuration (`[site_governance.url_auth]`).
@@ -1090,6 +1100,20 @@ fn compile_waf_profiles(
                 }
             };
             bundle.push((file.path.clone(), bytes));
+        }
+
+        if profile.inbound_only || profile.request_body_inspect_limit.is_some() {
+            let mut tuning = String::new();
+            if profile.inbound_only {
+                tuning.push_str("SecResponseBodyAccess Off\n");
+            }
+            if let Some(limit) = profile.request_body_inspect_limit {
+                use std::fmt::Write as _;
+                let _ = writeln!(tuning, "SecRequestBodyLimit {limit}");
+                let _ = writeln!(tuning, "SecRequestBodyInMemoryLimit {limit}");
+                tuning.push_str("SecRequestBodyLimitAction ProcessPartial\n");
+            }
+            bundle.push(("/__nozdormu_tuning.conf".to_owned(), tuning.into_bytes()));
         }
 
         let sha = profile

@@ -265,6 +265,7 @@ impl EdgeRuntime {
         let pipeline = Arc::new(
             ProxyPipeline::new(Arc::clone(&upstreams), tls_state.http01_responder().clone())
                 .with_cache(Arc::clone(&cache))
+                .with_skip_waf_on_cache_hit(config.cache.skip_waf_on_cache_hit)
                 .with_governance(Arc::new(compiled.governance_table))
                 .with_waf_pool(Arc::clone(&waf_pool))
                 .with_waf_audit_sink(waf_audit_sink)
@@ -416,6 +417,7 @@ impl EdgeRuntime {
         let mut pipeline_builder =
             ProxyPipeline::new(Arc::clone(&upstreams), tls_state.http01_responder().clone())
                 .with_cache(Arc::clone(&cache))
+                .with_skip_waf_on_cache_hit(config.cache.skip_waf_on_cache_hit)
                 .with_governance(governance)
                 .with_waf_pool(Arc::clone(&waf_pool))
                 .with_waf_audit_sink(waf_audit_sink)

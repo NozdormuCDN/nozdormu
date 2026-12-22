@@ -14,6 +14,34 @@ use nozdormu_edge_waf::{WafInterruption, WafInterruptionAction};
 
 use crate::hooks::PipelineContext;
 
+/// Returns `true` when Phase 2 must asynchronously buffer and inspect the request body.
+#[inline]
+pub(crate) fn should_read_waf_request_body(
+    ctx: &PipelineContext<'_>,
+    req: &Request<BoxBody>,
+) -> bool {
+    ctx.waf_tx.as_ref().is_some_and(|waf_tx| {
+        waf_tx.is_request_body_accessible()
+            && *req.method() != Method::GET
+            && *req.method() != Method::HEAD
+            && !req.body().is_end_stream()
+    })
+}
+
+/// Synchronous zero-allocation WAF Phase 2 fast path when no request body needs buffering.
+#[inline]
+pub(crate) fn run_waf_phase2_no_body(ctx: &mut PipelineContext<'_>) -> Option<Response<BoxBody>> {
+    let waf_tx = ctx.waf_tx.as_mut()?;
+    match waf_tx.process_request_body() {
+        Ok(Some(intr)) => Some(waf_interruption_response(&intr)),
+        Ok(None) => None,
+        Err(_) => Some(waf_error_response(
+            StatusCode::BAD_REQUEST,
+            "request phase 2 inspection failed",
+        )),
+    }
+}
+
 /// Executes WAF Phase 2 on `req` before forwarding to origin.
 ///
 /// When `SecRequestBodyAccess` is enabled and the request carries a body, streams chunks into
@@ -23,74 +51,92 @@ pub(crate) async fn run_waf_phase2(
     ctx: &mut PipelineContext<'_>,
     req: &mut Request<BoxBody>,
 ) -> Option<Response<BoxBody>> {
+    if !should_read_waf_request_body(ctx, req) {
+        return run_waf_phase2_no_body(ctx);
+    }
     let waf_tx = ctx.waf_tx.as_mut()?;
+    let limit = waf_tx.request_body_limit();
+    let mut body = std::mem::replace(req.body_mut(), empty_body());
+    let mut frames: Vec<Bytes> = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut hit_limit = false;
 
-    let should_read_body = waf_tx.is_request_body_accessible()
-        && *req.method() != Method::GET
-        && *req.method() != Method::HEAD
-        && !req.body().is_end_stream();
-
-    if should_read_body {
-        let limit = waf_tx.request_body_limit();
-        let mut body = std::mem::replace(req.body_mut(), empty_body());
-        let mut frames: Vec<Bytes> = Vec::new();
-        let mut total_bytes = 0usize;
-        let mut hit_limit = false;
-
-        while let Some(frame_res) = body.frame().await {
-            match frame_res {
-                Ok(frame) => {
-                    if let Some(data) = frame.into_data().ok().filter(|d| !d.is_empty()) {
-                        total_bytes = total_bytes.saturating_add(data.len());
-                        frames.push(data);
-                        if total_bytes > limit {
-                            hit_limit = true;
-                            break;
-                        }
+    while let Some(frame_res) = body.frame().await {
+        match frame_res {
+            Ok(frame) => {
+                if let Some(data) = frame.into_data().ok().filter(|d| !d.is_empty()) {
+                    total_bytes = total_bytes.saturating_add(data.len());
+                    frames.push(data);
+                    if total_bytes > limit {
+                        hit_limit = true;
+                        break;
                     }
                 }
-                Err(_) => {
-                    return Some(waf_error_response(
-                        StatusCode::BAD_REQUEST,
-                        "request body stream error",
-                    ));
-                }
             }
-        }
-
-        match waf_tx.process_request_body_chunks(&frames) {
-            Ok(Some(intr)) => return Some(waf_interruption_response(&intr)),
-            Ok(None) => {}
             Err(_) => {
                 return Some(waf_error_response(
                     StatusCode::BAD_REQUEST,
-                    "request body inspection failed",
-                ));
-            }
-        }
-
-        *req.body_mut() = if hit_limit && !body.is_end_stream() {
-            chain_frames_and_tail(frames, body)
-        } else {
-            frames_to_body(frames)
-        };
-    } else {
-        match waf_tx.process_request_body() {
-            Ok(Some(intr)) => return Some(waf_interruption_response(&intr)),
-            Ok(None) => {}
-            Err(_) => {
-                return Some(waf_error_response(
-                    StatusCode::BAD_REQUEST,
-                    "request phase 2 inspection failed",
+                    "request body stream error",
                 ));
             }
         }
     }
 
+    match waf_tx.process_request_body_chunks(&frames) {
+        Ok(Some(intr)) => return Some(waf_interruption_response(&intr)),
+        Ok(None) => {}
+        Err(_) => {
+            return Some(waf_error_response(
+                StatusCode::BAD_REQUEST,
+                "request body inspection failed",
+            ));
+        }
+    }
+
+    *req.body_mut() = if hit_limit && !body.is_end_stream() {
+        chain_frames_and_tail(frames, body)
+    } else {
+        frames_to_body(frames)
+    };
+
     None
 }
 
+/// Outcome of synchronous WAF Phase 3 + Phase 4 evaluation.
+pub(crate) enum Phase34SyncOutcome {
+    AllowDone,
+    Blocked(Response<BoxBody>),
+    NeedAsyncBody,
+}
+
+/// Evaluates WAF Phase 3 (and Phase 4 synchronously when the response body is absent or not
+/// processable), avoiding `Box::pin` heap allocation on non-inspected responses.
+#[inline]
+pub(crate) fn try_run_waf_phase3_and_4_sync(
+    ctx: &mut PipelineContext<'_>,
+    resp: &Response<BoxBody>,
+) -> Phase34SyncOutcome {
+    let Some(waf_tx) = ctx.waf_tx.as_mut() else {
+        return Phase34SyncOutcome::AllowDone;
+    };
+    if let Some(intr) = waf_tx.eval_phase3(resp.status(), resp.version(), resp.headers()) {
+        return Phase34SyncOutcome::Blocked(waf_interruption_response(&intr));
+    }
+    if !waf_tx.is_response_body_processable() || resp.body().is_end_stream() {
+        return match waf_tx.process_response_body() {
+            Ok(Some(intr)) => Phase34SyncOutcome::Blocked(waf_interruption_response(&intr)),
+            Ok(None) => Phase34SyncOutcome::AllowDone,
+            Err(_) => Phase34SyncOutcome::Blocked(waf_error_response(
+                StatusCode::BAD_GATEWAY,
+                "response phase 4 inspection failed",
+            )),
+        };
+    }
+    Phase34SyncOutcome::NeedAsyncBody
+}
+
 /// Executes WAF Phase 3 (response headers) ONLY.
+#[allow(dead_code)]
 pub(crate) fn run_waf_phase3(
     ctx: &mut PipelineContext<'_>,
     resp: &Response<BoxBody>,

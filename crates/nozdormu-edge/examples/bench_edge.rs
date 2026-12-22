@@ -397,6 +397,7 @@ SecRule REQUEST_URI "@contains /blocked-attack" "id:7001,phase:1,deny,status:403
             content_sha256: Some(waf_sha),
             directives: Some(waf_directives.to_owned()),
             files: Vec::new(),
+            ..Default::default()
         }],
         sites: vec![
             StandaloneSiteConfig {

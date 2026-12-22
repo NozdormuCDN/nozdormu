@@ -93,10 +93,15 @@ impl WafProfilePool {
         self.overlay_cache.write().clear();
     }
 
-    /// Lock-free lookup of a compiled [`HotReloadableWaf`] by [`WafProfileId`].
+    /// Lock-free lookup of a compiled [`HotReloadableWaf`] by [`WafProfileId`], falling back to
+    /// built-in profiles (e.g. `zephrys-fast-semantic`) when not explicitly overridden.
     #[must_use]
     pub fn get(&self, id: &WafProfileId) -> Option<Arc<HotReloadableWaf>> {
-        self.snapshot.load().get(id).map(Arc::clone)
+        self.snapshot
+            .load()
+            .get(id)
+            .map(Arc::clone)
+            .or_else(|| crate::builtin::get_builtin_profile(id.as_str()))
     }
 
     pub(crate) fn with_profile<R>(
@@ -105,7 +110,11 @@ impl WafProfilePool {
         f: impl FnOnce(&HotReloadableWaf) -> R,
     ) -> Option<R> {
         let guard = self.snapshot.load();
-        guard.get(id).map(|waf| f(waf))
+        if let Some(waf) = guard.get(id) {
+            return Some(f(waf));
+        }
+        drop(guard);
+        crate::builtin::get_builtin_profile(id.as_str()).map(|waf| f(&waf))
     }
 
     pub(crate) fn get_or_compile_overlay(

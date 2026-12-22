@@ -671,12 +671,14 @@ SecRule RESPONSE_BODY "@rx forbidden-leak" "id:9401,phase:4,deny,log,status:502,
                 content_sha256: Some(shared_sha),
                 directives: Some(directives.to_owned()),
                 files: Vec::new(),
+                ..Default::default()
             },
             StandaloneWafProfileConfig {
                 id: "waf-b".to_owned(),
                 content_sha256: Some(shared_sha),
                 directives: Some(directives.to_owned()),
                 files: Vec::new(),
+                ..Default::default()
             },
         ],
         sites: vec![
@@ -859,6 +861,158 @@ SecRule RESPONSE_BODY "@rx forbidden-leak" "id:9401,phase:4,deny,log,status:502,
             .unwrap();
         assert_ne!(ids.len(), 0);
     }
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn stage3_skip_waf_on_cache_hit_bypasses_waf_only_on_fresh_l1_hits() {
+    let origin_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&origin_hits);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let hits = Arc::clone(&hits_clone);
+            tokio::spawn(async move {
+                let svc = service_fn(move |_req: Request<Incoming>| {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "text/plain")
+                                .header("cache-control", "public, max-age=60")
+                                .body(Full::new(Bytes::from_static(b"cached-ok")))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = auto::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let ruleset = r#"
+SecRuleEngine On
+SecRequestBodyAccess On
+SecResponseBodyAccess Off
+SecRule REQUEST_HEADERS:Content-Type "^application/json" "id:9200,phase:1,t:lowercase,pass,nolog,ctl:requestBodyProcessor=JSON"
+SecRule REQUEST_HEADERS:x-waf-block "@streq evil" "id:9201,phase:1,deny,status:403,log,tag:'p1'"
+SecRule ARGS|REQUEST_BODY "@contains union select" "id:9202,phase:2,deny,status:403,log,tag:'sqli'"
+"#;
+    let ruleset_sha =
+        compute_bundle_sha256(&[("/waf.conf".to_owned(), ruleset.as_bytes().to_vec())]);
+
+    let cfg = EdgeConfig {
+        mode: EdgeMode::Standalone,
+        listeners: ListenersConfig {
+            http: vec!["127.0.0.1:0".parse().unwrap()],
+            https: vec![],
+        },
+        cache: StandaloneCacheConfig {
+            enabled: true,
+            l1_max_bytes: 4 * 1024 * 1024,
+            skip_waf_on_cache_hit: true,
+            ..Default::default()
+        },
+        upstreams: vec![base_upstream(origin_addr)],
+        sites: vec![StandaloneSiteConfig {
+            id: "site-fast".to_owned(),
+            hosts: vec!["fast.waf.example.com".to_owned()],
+            upstream_pool: "origin".to_owned(),
+            origin_shield: None,
+            h3_alt_svc: false,
+            cache_policy: Some(StandaloneSiteCachePolicy::default()),
+        }],
+        waf_profiles: vec![StandaloneWafProfileConfig {
+            id: "p-fast".to_owned(),
+            content_sha256: Some(ruleset_sha),
+            directives: Some(ruleset.to_owned()),
+            files: Vec::new(),
+            ..Default::default()
+        }],
+        site_governance: vec![StandaloneSiteGovernanceConfig {
+            site_id: "site-fast".to_owned(),
+            waf: SiteWafBinding {
+                mode: WafMode::On,
+                profile_id: Some(WafProfileId::new("p-fast")),
+                disabled_rule_ids: Vec::new(),
+                disabled_rule_ranges: Vec::new(),
+                disabled_tags: Vec::new(),
+            },
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let handle = EdgeRuntime::start(&cfg).unwrap();
+    let edge_addr = handle.http_addrs()[0];
+
+    // 1. Prime L1 cache with a benign GET (MISS -> 200 OK).
+    let (st_miss, hdrs_miss, body_miss) = send_h1_empty(
+        edge_addr,
+        Request::builder()
+            .uri("/static.txt")
+            .header(HOST, "fast.waf.example.com")
+            .body(Empty::new())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_miss, StatusCode::OK);
+    assert_eq!(hdrs_miss.get(X_CACHE_HEADER).unwrap(), "MISS");
+    assert_eq!(body_miss.as_ref(), b"cached-ok");
+    let hits_after_prime = origin_hits.load(Ordering::SeqCst);
+
+    // 2. Fresh L1 cache HIT bypasses WAF Phase 1 (even with x-waf-block: evil).
+    let (st_hit, hdrs_hit, body_hit) = send_h1_empty(
+        edge_addr,
+        Request::builder()
+            .uri("/static.txt")
+            .header(HOST, "fast.waf.example.com")
+            .header("x-waf-block", "evil")
+            .body(Empty::new())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_hit, StatusCode::OK);
+    assert_eq!(hdrs_hit.get(X_CACHE_HEADER).unwrap(), "HIT");
+    assert_eq!(body_hit.as_ref(), b"cached-ok");
+    assert_eq!(origin_hits.load(Ordering::SeqCst), hits_after_prime);
+
+    // 3. Cache MISS still passes through WAF Phase 1 -> 403 Forbidden.
+    let (st_miss_block, _, _) = send_h1_empty(
+        edge_addr,
+        Request::builder()
+            .uri("/uncached.txt")
+            .header(HOST, "fast.waf.example.com")
+            .header("x-waf-block", "evil")
+            .body(Empty::new())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_miss_block, StatusCode::FORBIDDEN);
+
+    // 4. POST to cached URI still passes through WAF Phase 2 -> 403 Forbidden.
+    let (st_post_block, _, _) = send_h1_full(
+        edge_addr,
+        Request::builder()
+            .method("POST")
+            .uri("/static.txt")
+            .header(HOST, "fast.waf.example.com")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(b"{\"q\":\"union select 1\"}")))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_post_block, StatusCode::FORBIDDEN);
 
     handle.shutdown().await;
 }
