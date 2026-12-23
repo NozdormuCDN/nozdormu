@@ -45,8 +45,9 @@ SecRule REQUEST_HEADERS:Content-Type "@rx ^(?:application/(?:vnd\.api\+json|json
 SecRule REQUEST_HEADERS:Content-Type "@rx ^(?:text/xml|application/(?:xml|soap\+xml|[^;]+\+xml))(?:\s*;.*)?$" \
     "id:100011,phase:1,pass,nolog,noauditlog,t:none,t:lowercase,ctl:requestBodyProcessor=XML,ctl:forceRequestBodyVariable=On"
 # Exclude raw binary multipart bodies from REQUEST_BODY raw rules (ARGS_POST/ARGS_NAMES/FILES/FILES_NAMES are still 100% scanned!)
+# Enable forceRequestBodyVariable so rule 100221 (`<?php`) inspects uploaded file payloads.
 SecRule REQUEST_HEADERS:Content-Type "@beginsWith multipart/form-data" \
-    "id:100012,phase:1,pass,nolog,noauditlog,t:none,t:lowercase,ctl:ruleRemoveById=100210-100215"
+    "id:100012,phase:1,pass,nolog,noauditlog,t:none,t:lowercase,ctl:ruleRemoveById=100210-100215,ctl:forceRequestBodyVariable=On"
 # Populate REQUEST_BODY as RAW when Content-Type is omitted (avoids mis-parsing JSON/raw payloads as UrlEncoded)
 SecRule &REQUEST_HEADERS:Content-Type "@eq 0" \
     "id:100013,phase:1,pass,nolog,noauditlog,ctl:requestBodyProcessor=RAW"
@@ -74,6 +75,8 @@ SecRule REQUEST_FILENAME|REQUEST_HEADERS|!REQUEST_HEADERS:Cookie|!REQUEST_HEADER
     "id:100106,phase:1,deny,status:403,log,msg:'SQLi in URI/headers',tag:'attack-sqli',severity:'CRITICAL'"
 SecRule REQUEST_URI "@rx (?i)\.(?:php[34578]?|phtml|phar|jspx?)\.(?:jpe?g|png|gif|bmp|webp|svg|txt|pdf)(?:$|\?)" \
     "id:100107,phase:1,deny,status:403,log,msg:'Double-extension webshell URI',tag:'attack-rce',severity:'CRITICAL'"
+SecRule REQUEST_URI_RAW "@rx (?i)(?:[$%]\{#(?:context|request|application|session|attr|response|_memberAccess|servletContext)\b|[$%]\{#[a-z_][a-z0-9_]*\s*=|%24%7b%23|%25%7b%23)" \
+    "id:100108,phase:1,deny,status:403,log,msg:'OGNL/EL expression in URI',tag:'attack-rce',severity:'CRITICAL'"
 
 # Phase 1: semantic analyzers on query args, arg names & cookies
 SecRule ARGS_GET|ARGS_GET_NAMES|REQUEST_COOKIES "@detectXSSSemantic" \
@@ -114,8 +117,12 @@ SecRule REQUEST_BODY "@detectXSSSemantic" \
     "id:100214,phase:2,deny,status:403,log,msg:'XSS in raw body',tag:'attack-xss',severity:'CRITICAL'"
 SecRule REQUEST_BODY "@detectSQLiSemantic 100" \
     "id:100215,phase:2,deny,status:403,log,msg:'SQLi in raw body',tag:'attack-sqli',severity:'CRITICAL'"
-SecRule FILES|FILES_NAMES "@rx (?i)(?:\.\.[/\\]|\.(?:php[34578]?|phtml|phar|jspx?|aspx?|ashx|war|htaccess)(?:\s*\.|\s*$))" \
+SecRule FILES|FILES_NAMES "@rx (?i)(?:\.\.[/\\]|\.(?:php[34578]?|phtml|phar|jspx?|aspx?|ashx|war|htaccess)(?:%00|\x00|;|\s*\.|\s*$))" \
     "id:100220,phase:2,deny,status:403,log,msg:'Malicious upload filename',tag:'attack-rce',severity:'CRITICAL'"
+SecRule REQUEST_BODY "@rx (?i)<\?php\b" \
+    "id:100221,phase:2,deny,status:403,log,msg:'PHP webshell tag in body',tag:'attack-rce',severity:'CRITICAL'"
+SecRule ARGS_GET|REQUEST_COOKIES "@rx (?i)(?:\*\s*\)\s*\(\s*\(?\s*\||\)\s*\(\s*\|\s*\(?\s*[a-z_][a-z0-9_-]*\s*=\s*\*)" \
+    "id:100116,phase:1,deny,status:403,log,msg:'LDAP filter injection',tag:'attack-ldap',severity:'CRITICAL'"
 "#;
 
 static FAST_SEMANTIC_WAF: OnceLock<Option<Arc<HotReloadableWaf>>> = OnceLock::new();
