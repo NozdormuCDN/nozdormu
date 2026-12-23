@@ -596,6 +596,8 @@ dependencies = [
 [[package]]
 name = "dredge-chimera"
 version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5561f072c3da64a0613bb8f5a15954d67425d4732a7c62de979995255b55344c"
 dependencies = [
  "dredge-ng",
  "dredge-syntax",
@@ -607,6 +609,8 @@ dependencies = [
 [[package]]
 name = "dredge-ng"
 version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5feee22fe01e1ff80eb92e8a2671671c3babfcf4002a026982ec6893dbf3afaf"
 dependencies = [
  "bitflags",
  "bytemuck",
@@ -625,6 +629,8 @@ dependencies = [
 [[package]]
 name = "dredge-simd"
 version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0d92ad281b017eacf34da4b010502a66b51f93f0298977b75b9d285248c481b3"
 dependencies = [
  "bytemuck",
  "memchr",
@@ -633,6 +639,8 @@ dependencies = [
 [[package]]
 name = "dredge-syntax"
 version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3129b23f90689c5e197c8886f6f5362f6e44536600150b859cacc0931be65281"
 dependencies = [
  "bitflags",
  "regex-syntax",
@@ -3510,7 +3518,9 @@ dependencies = [
 
 [[package]]
 name = "zephrys"
-version = "0.1.0"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "833501f1eb5991c342b098fbbdbe0316760b9917d3dd96cc203e32fd77e7e855"
 dependencies = [
  "aho-corasick",
  "arc-swap",
@@ -3538,14 +3548,18 @@ dependencies = [
 
 [[package]]
 name = "zephrys-injection"
-version = "0.1.0"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab491073b6d7e95de9694ba74063366c5fd69c04732ef412f6c03d3695e9c56b"
 dependencies = [
  "memchr",
 ]
 
 [[package]]
 name = "zephrys-semantic"
-version = "0.1.0"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "52c3e412e0a8dc1bc0ddb2b06a079c8e1241e570c3fae494579cca9a66634d0c"
 dependencies = [
  "base64 0.22.1",
  "memchr",

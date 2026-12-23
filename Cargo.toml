@@ -26,9 +26,9 @@ nozdormu-proto = { path = "../nozdormu-ctrl/crates/nozdormu-proto" }
 lers-proto = { path = "../lers/crates/lers-proto" }
 lers-crypto = { path = "../lers/crates/lers-crypto", features = ["ml-dsa"] }
 lers-solver = { path = "../lers/crates/lers-solver" }
-dredge = { package = "dredge-ng", path = "../dredge/crates/dredge" }
-dredge-chimera = { path = "../dredge/crates/dredge-chimera" }
-zephrys = { path = "../zephrys/crates/zephrys" }
+dredge = { package = "dredge-ng", version = "0.9.0" }
+dredge-chimera = "0.9.0"
+zephrys = "0.3.0"
 
 # Workspace crates
 nozdormu-edge-tls = { path = "crates/nozdormu-edge-tls" }
