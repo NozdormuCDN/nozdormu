@@ -594,8 +594,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "dredge"
-version = "0.1.0"
+name = "dredge-chimera"
+version = "0.9.0"
+dependencies = [
+ "dredge-ng",
+ "dredge-syntax",
+ "fancy-regex",
+ "regex-automata",
+ "thiserror",
+]
+
+[[package]]
+name = "dredge-ng"
+version = "0.9.0"
 dependencies = [
  "bitflags",
  "bytemuck",
@@ -612,19 +623,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "dredge-chimera"
-version = "0.1.0"
-dependencies = [
- "dredge",
- "dredge-syntax",
- "fancy-regex",
- "regex-automata",
- "thiserror",
-]
-
-[[package]]
 name = "dredge-simd"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "bytemuck",
  "memchr",
@@ -632,7 +632,7 @@ dependencies = [
 
 [[package]]
 name = "dredge-syntax"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "bitflags",
  "regex-syntax",
@@ -1890,8 +1890,8 @@ dependencies = [
  "arc-swap",
  "aws-lc-rs",
  "base64 0.22.1",
- "dredge",
  "dredge-chimera",
+ "dredge-ng",
  "http",
  "memchr",
  "nozdormu-proto",
@@ -3516,7 +3516,7 @@ dependencies = [
  "arc-swap",
  "base64 0.22.1",
  "bitflags",
- "dredge",
+ "dredge-ng",
  "dredge-simd",
  "dredge-syntax",
  "fancy-regex",
