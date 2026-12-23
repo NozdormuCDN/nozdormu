@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use arc_swap::ArcSwap;
 use aws_lc_rs::digest::{Context, SHA256};
@@ -23,7 +24,7 @@ enum UpsertAction {
 
 #[derive(Default)]
 struct PoolInner {
-    by_sha: HashMap<[u8; 32], Arc<HotReloadableWaf>>,
+    by_sha: HashMap<[u8; 32], (Arc<HotReloadableWaf>, bool)>,
     by_id: HashMap<WafProfileId, [u8; 32]>,
     inflight: HashMap<[u8; 32], CompileSlotRx>,
 }
@@ -36,8 +37,9 @@ type OverlayCacheKey = (WafProfileId, Vec<u32>, Vec<(u32, u32)>, Vec<String>);
 /// `Arc<HotReloadableWaf>` in memory without redundant CRS compilation, and concurrent compile
 /// requests for the same SHA-256 digest coalesce onto a single `spawn_blocking` task.
 pub struct WafProfilePool {
+    epoch: AtomicU64,
     state: Mutex<PoolInner>,
-    snapshot: ArcSwap<HashMap<WafProfileId, Arc<HotReloadableWaf>>>,
+    snapshot: ArcSwap<HashMap<WafProfileId, (Arc<HotReloadableWaf>, bool)>>,
     overlay_cache: RwLock<HashMap<OverlayCacheKey, Arc<CompiledExemptionOverlay>>>,
 }
 
@@ -62,10 +64,17 @@ impl WafProfilePool {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            epoch: AtomicU64::new(0),
             state: Mutex::new(PoolInner::default()),
             snapshot: ArcSwap::from_pointee(HashMap::new()),
             overlay_cache: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Monotonic configuration epoch incremented on every profile publication or removal.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
     }
 
     /// Stages profile bindings, sharing compiled instances but not compilation jobs.
@@ -73,6 +82,7 @@ impl WafProfilePool {
     pub fn staged_copy(&self) -> Self {
         let state = self.state.lock();
         Self {
+            epoch: AtomicU64::new(self.epoch.load(Ordering::Acquire)),
             state: Mutex::new(PoolInner {
                 by_sha: state.by_sha.clone(),
                 by_id: state.by_id.clone(),
@@ -91,6 +101,19 @@ impl WafProfilePool {
         state.by_id = next.by_id;
         self.snapshot.store(staged.snapshot.into_inner());
         self.overlay_cache.write().clear();
+        self.epoch.fetch_add(1, Ordering::Release);
+    }
+
+    /// Returns `true` when `id` resolves to a strictly inbound-only WAF profile
+    /// (`SecResponseBodyAccess Off` and no Phase 3/4 response rules).
+    #[must_use]
+    pub fn is_inbound_only_profile(&self, id: &WafProfileId) -> bool {
+        let guard = self.snapshot.load();
+        if let Some((_, inbound_only)) = guard.get(id) {
+            return *inbound_only;
+        }
+        drop(guard);
+        crate::builtin::is_builtin_profile(id.as_str())
     }
 
     /// Lock-free lookup of a compiled [`HotReloadableWaf`] by [`WafProfileId`], falling back to
@@ -100,7 +123,7 @@ impl WafProfilePool {
         self.snapshot
             .load()
             .get(id)
-            .map(Arc::clone)
+            .map(|(waf, _)| Arc::clone(waf))
             .or_else(|| crate::builtin::get_builtin_profile(id.as_str()))
     }
 
@@ -110,7 +133,7 @@ impl WafProfilePool {
         f: impl FnOnce(&HotReloadableWaf) -> R,
     ) -> Option<R> {
         let guard = self.snapshot.load();
-        if let Some(waf) = guard.get(id) {
+        if let Some((waf, _)) = guard.get(id) {
             return Some(f(waf));
         }
         drop(guard);
@@ -176,7 +199,8 @@ impl WafProfilePool {
 
         let action = {
             let mut guard = self.state.lock();
-            if let Some(existing) = guard.by_sha.get(&sha).map(Arc::clone) {
+            if let Some((existing, _)) = guard.by_sha.get(&sha) {
+                let existing = Arc::clone(existing);
                 guard.by_id.insert(config.id.clone(), sha);
                 self.publish_snapshot_locked(&guard);
                 UpsertAction::Hit(existing)
@@ -195,8 +219,12 @@ impl WafProfilePool {
                 if let Some(result) = rx.borrow_and_update().clone() {
                     return match result {
                         Ok(waf) => {
+                            let inbound_only = !bundle_has_response_phase_rules(&config.directives_bundle);
                             let mut guard = self.state.lock();
-                            guard.by_sha.entry(sha).or_insert_with(|| Arc::clone(&waf));
+                            guard
+                                .by_sha
+                                .entry(sha)
+                                .or_insert_with(|| (Arc::clone(&waf), inbound_only));
                             guard.by_id.insert(config.id, sha);
                             self.publish_snapshot_locked(&guard);
                             Ok(waf)
@@ -217,18 +245,23 @@ impl WafProfilePool {
             UpsertAction::Compile(tx) => {
                 let profile_id_str = config.id.as_str().to_owned();
                 let bundle = config.directives_bundle;
-                let join_res =
-                    tokio::task::spawn_blocking(move || compile_waf_from_bundle(&bundle)).await;
+                let join_res = tokio::task::spawn_blocking(move || {
+                    let has_resp_rules = bundle_has_response_phase_rules(&bundle);
+                    let waf = compile_waf_from_bundle(&bundle)?;
+                    let inbound_only = !waf.settings().response_body_access && !has_resp_rules;
+                    Ok::<_, String>((waf, inbound_only))
+                })
+                .await;
 
                 match join_res {
-                    Ok(Ok(waf)) => {
+                    Ok(Ok((waf, inbound_only))) => {
                         let mut guard = self.state.lock();
                         guard.inflight.remove(&sha);
                         let arc = Arc::new(HotReloadableWaf::new(waf));
-                        let shared = guard
+                        let (shared, _) = guard
                             .by_sha
                             .entry(sha)
-                            .or_insert_with(|| Arc::clone(&arc))
+                            .or_insert_with(|| (Arc::clone(&arc), inbound_only))
                             .clone();
                         guard.by_id.insert(config.id, sha);
                         self.publish_snapshot_locked(&guard);
@@ -276,25 +309,28 @@ impl WafProfilePool {
         let sha = effective_sha256(config);
         {
             let mut guard = self.state.lock();
-            if let Some(existing) = guard.by_sha.get(&sha).map(Arc::clone) {
+            if let Some((existing, _)) = guard.by_sha.get(&sha) {
+                let existing = Arc::clone(existing);
                 guard.by_id.insert(config.id.clone(), sha);
                 self.publish_snapshot_locked(&guard);
                 return Ok(existing);
             }
         }
 
+        let has_resp_rules = bundle_has_response_phase_rules(&config.directives_bundle);
         let waf = compile_waf_from_bundle(&config.directives_bundle).map_err(|reason| {
             WafError::Compile {
                 profile_id: config.id.as_str().to_owned(),
                 reason,
             }
         })?;
+        let inbound_only = !waf.settings().response_body_access && !has_resp_rules;
         let arc = Arc::new(HotReloadableWaf::new(waf));
         let mut guard = self.state.lock();
-        let shared = guard
+        let (shared, _) = guard
             .by_sha
             .entry(sha)
-            .or_insert_with(|| Arc::clone(&arc))
+            .or_insert_with(|| (Arc::clone(&arc), inbound_only))
             .clone();
         guard.by_id.insert(config.id.clone(), sha);
         self.publish_snapshot_locked(&guard);
@@ -349,12 +385,13 @@ impl WafProfilePool {
     fn publish_snapshot_locked(&self, guard: &PoolInner) {
         let mut next = HashMap::with_capacity(guard.by_id.len());
         for (id, sha) in &guard.by_id {
-            if let Some(waf) = guard.by_sha.get(sha) {
-                next.insert(id.clone(), Arc::clone(waf));
+            if let Some((waf, inbound_only)) = guard.by_sha.get(sha) {
+                next.insert(id.clone(), (Arc::clone(waf), *inbound_only));
             }
         }
         self.snapshot.store(Arc::new(next));
         self.overlay_cache.write().clear();
+        self.epoch.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -385,6 +422,41 @@ fn effective_sha256(config: &WafProfileConfig) -> [u8; 32] {
 fn gc_unreferenced_sha(guard: &mut PoolInner) {
     let referenced: std::collections::HashSet<[u8; 32]> = guard.by_id.values().copied().collect();
     guard.by_sha.retain(|sha, _| referenced.contains(sha));
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
+fn bundle_has_response_phase_rules(bundle: &[(String, Vec<u8>)]) -> bool {
+    const MARKERS: &[&[u8]] = &[
+        b"phase:3",
+        b"phase:4",
+        b"phase:'3'",
+        b"phase:'4'",
+        b"phase:\"3\"",
+        b"phase:\"4\"",
+        b"phase:response",
+        b"secresponsebodyaccess",
+        b"ctl:responsebodyaccess",
+    ];
+    for (_, bytes) in bundle {
+        for line in bytes.split(|&b| b == b'\n') {
+            let trimmed = line.trim_ascii_start();
+            if trimmed.is_empty() || trimmed.starts_with(b"#") {
+                continue;
+            }
+            if MARKERS.iter().any(|m| contains_ascii_ci(trimmed, m)) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn compile_waf_from_bundle(bundle: &[(String, Vec<u8>)]) -> Result<Waf, String> {
@@ -455,5 +527,64 @@ mod tests {
         assert!(Arc::ptr_eq(&w1, &w2));
         assert_eq!(pool.unique_compiled_count(), 1);
         assert_eq!(pool.registered_id_count(), 2);
+    }
+
+    #[test]
+    fn classifies_inbound_only_profiles_and_bumps_epoch() {
+        let pool = WafProfilePool::new();
+        let e0 = pool.epoch();
+        assert!(pool.is_inbound_only_profile(&WafProfileId::new(
+            crate::builtin::BUILTIN_SEMANTIC_PROFILE_ID
+        )));
+        assert!(pool.is_inbound_only_profile(&WafProfileId::new(
+            crate::builtin::BUILTIN_FAST_SEMANTIC_PROFILE_ID
+        )));
+        assert!(!pool.is_inbound_only_profile(&WafProfileId::new("nonexistent-custom")));
+
+        let inbound_bundle = vec![(
+            "/in.conf".to_owned(),
+            b"SecRuleEngine On\nSecRequestBodyAccess On\nSecRule ARGS:q \"@streq bad\" \"id:201,phase:2,deny,status:403\"".to_vec(),
+        )];
+        let inbound_cfg = WafProfileConfig {
+            id: WafProfileId::new("custom-inbound"),
+            tenant_id: None,
+            content_sha256: compute_bundle_sha256(&inbound_bundle),
+            directives_bundle: inbound_bundle,
+        };
+        pool.upsert_profile_sync(&inbound_cfg).unwrap();
+        let e1 = pool.epoch();
+        assert!(e1 > e0);
+        assert!(pool.is_inbound_only_profile(&inbound_cfg.id));
+
+        let resp_phase_bundle = vec![(
+            "/out.conf".to_owned(),
+            b"SecRuleEngine On\nSecRule RESPONSE_STATUS \"@streq 500\" \"id:202,phase:3,deny,status:502\"".to_vec(),
+        )];
+        let resp_phase_cfg = WafProfileConfig {
+            id: WafProfileId::new("custom-phase3"),
+            tenant_id: None,
+            content_sha256: compute_bundle_sha256(&resp_phase_bundle),
+            directives_bundle: resp_phase_bundle,
+        };
+        pool.upsert_profile_sync(&resp_phase_cfg).unwrap();
+        let e2 = pool.epoch();
+        assert!(e2 > e1);
+        assert!(!pool.is_inbound_only_profile(&resp_phase_cfg.id));
+
+        let resp_body_bundle = vec![(
+            "/outbody.conf".to_owned(),
+            b"SecRuleEngine On\nSecResponseBodyAccess On\n".to_vec(),
+        )];
+        let resp_body_cfg = WafProfileConfig {
+            id: WafProfileId::new("custom-respbody"),
+            tenant_id: None,
+            content_sha256: compute_bundle_sha256(&resp_body_bundle),
+            directives_bundle: resp_body_bundle,
+        };
+        pool.upsert_profile_sync(&resp_body_cfg).unwrap();
+        assert!(!pool.is_inbound_only_profile(&resp_body_cfg.id));
+
+        pool.remove_profile(&resp_body_cfg.id);
+        assert!(pool.epoch() > e2);
     }
 }

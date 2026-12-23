@@ -17,6 +17,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
+use crate::direct_ingress_h1::serve_direct_h1_connection;
 use crate::headers::format_ip_header_value;
 use crate::pipeline::{ConnContext, IngressProtocol, ProxyPipeline};
 
@@ -68,8 +69,21 @@ pub async fn serve_http_listener(
                         } else {
                             local_addr
                         };
-                        let client_xff = format_ip_header_value(client_addr.ip());
                         let conn_guard = ConnGuard::new(Arc::clone(&pipeline));
+                        let conn_drain_rx = drain_tx.subscribe();
+                        if pipeline.is_direct_h1_eligible() {
+                            let pipeline_direct = Arc::clone(&pipeline);
+                            tokio::spawn(serve_direct_h1_connection(
+                                stream,
+                                client_addr,
+                                conn_local,
+                                pipeline_direct,
+                                conn_drain_rx,
+                                conn_guard,
+                            ));
+                            continue;
+                        }
+                        let client_xff = format_ip_header_value(client_addr.ip());
                         let pipeline_svc = Arc::clone(&pipeline);
                         let svc = service_fn(move |req: Request<Incoming>| {
                             let pipeline = Arc::clone(&pipeline_svc);
@@ -94,7 +108,7 @@ pub async fn serve_http_listener(
                         let conn = h1
                             .serve_connection(TokioIo::new(stream), svc)
                             .with_upgrades();
-                        let mut conn_drain_rx = drain_tx.subscribe();
+                        let mut conn_drain_rx = conn_drain_rx;
                         tokio::spawn(async move {
                             let _guard = conn_guard;
                             let mut conn = std::pin::pin!(conn);

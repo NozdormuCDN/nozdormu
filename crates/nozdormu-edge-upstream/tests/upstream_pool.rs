@@ -658,3 +658,235 @@ async fn upstream_pqc_strict_rejects_classical_only_origin_and_permissive_falls_
         "reloaded strict pool must reject classical origin"
     );
 }
+
+#[test]
+fn global_bounded_direct_h1_pool_prevents_overflow_across_workers() {
+    use nozdormu_edge_upstream::DirectH1PoolLimits;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    const MAX_CONNS: usize = 16;
+    const WORKERS: usize = 4;
+    const CONNS_PER_WORKER: usize = 16; // 64 total concurrent requests > 16 max_conns
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let (origin_addr, max_active, rejected_503, total_conns, stop_tx) = rt.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let rejected = Arc::new(AtomicUsize::new(0));
+        let total_conns = Arc::new(AtomicUsize::new(0));
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+
+        let a_srv = Arc::clone(&active);
+        let m_srv = Arc::clone(&max_active);
+        let r_srv = Arc::clone(&rejected);
+        let t_srv = Arc::clone(&total_conns);
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    acc = listener.accept() => {
+                        let Ok((mut stream, _)) = acc else { break };
+                        t_srv.fetch_add(1, Ordering::Relaxed);
+                        let cur = a_srv.fetch_add(1, Ordering::AcqRel) + 1;
+                        let mut prev = m_srv.load(Ordering::Relaxed);
+                        while cur > prev {
+                            match m_srv.compare_exchange_weak(
+                                prev,
+                                cur,
+                                Ordering::AcqRel,
+                                Ordering::Relaxed,
+                            ) {
+                                Ok(_) => break,
+                                Err(p) => prev = p,
+                            }
+                        }
+                        let over_limit = cur > MAX_CONNS;
+                        if over_limit {
+                            r_srv.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let a_conn = Arc::clone(&a_srv);
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 4096];
+                            loop {
+                                match stream.read(&mut buf).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) => {
+                                        tokio::time::sleep(Duration::from_millis(2)).await;
+                                        let resp: &[u8] = if over_limit {
+                                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy"
+                                        } else {
+                                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+                                        };
+                                        if stream.write_all(resp).await.is_err() {
+                                            break;
+                                        }
+                                        if over_limit {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            a_conn.fetch_sub(1, Ordering::AcqRel);
+                        });
+                    }
+                }
+            }
+        });
+
+        (addr, max_active, rejected, total_conns, stop_tx)
+    });
+
+    let cfg = EdgeUpstreamPoolConfig {
+        id: UpstreamPoolId::new("bounded-pool"),
+        endpoints: vec![UpstreamEndpoint {
+            addr: origin_addr.to_string(),
+            weight: 1,
+            tls: false,
+        }],
+        lb_policy: LbPolicy::P2cEwma,
+        health_check: HealthCheckConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        origin_sni: None,
+        origin_mtls: None,
+        pqc_strict: false,
+    };
+
+    let pool = Arc::new(
+        UpstreamPool::from_config_with_limits(
+            &cfg,
+            Duration::from_secs(10),
+            DirectH1PoolLimits {
+                max_conns_per_endpoint: MAX_CONNS,
+                max_conn_body_bytes: 2 * 1024 * 1024 * 1024,
+            },
+        )
+        .unwrap(),
+    );
+
+    let mut threads = Vec::with_capacity(WORKERS);
+    for _ in 0..WORKERS {
+        let pool = Arc::clone(&pool);
+        threads.push(std::thread::spawn(move || {
+            let worker_rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            worker_rt.block_on(async move {
+                let mut tasks = Vec::with_capacity(CONNS_PER_WORKER);
+                for _ in 0..CONNS_PER_WORKER {
+                    let p = Arc::clone(&pool);
+                    tasks.push(tokio::spawn(async move {
+                        for _ in 0..4 {
+                            let req = Request::builder()
+                                .uri("/")
+                                .header(http::header::HOST, "origin.local")
+                                .body(empty_body())
+                                .unwrap();
+                            let resp = p
+                                .send_request_fast("k", req, SendOptions::default())
+                                .await
+                                .expect("bounded pool request must succeed");
+                            assert_eq!(resp.status(), StatusCode::OK);
+                            let body = resp.into_body().collect().await.unwrap().to_bytes();
+                            assert_eq!(body.as_ref(), b"ok");
+                        }
+                    }));
+                }
+                for t in tasks {
+                    t.await.unwrap();
+                }
+                nozdormu_edge_upstream::clear_thread_local_h1_pool();
+            });
+        }));
+    }
+
+    for th in threads {
+        th.join().unwrap();
+    }
+    let _ = stop_tx.send(true);
+
+    assert_eq!(
+        rejected_503.load(Ordering::Relaxed),
+        0,
+        "origin must never see > {MAX_CONNS} simultaneous connections"
+    );
+    assert!(
+        max_active.load(Ordering::Relaxed) <= MAX_CONNS,
+        "max_active={} exceeded MAX_CONNS={MAX_CONNS}",
+        max_active.load(Ordering::Relaxed)
+    );
+    assert!(
+        total_conns.load(Ordering::Relaxed) <= MAX_CONNS,
+        "total_conns={} exceeded MAX_CONNS={MAX_CONNS}",
+        total_conns.load(Ordering::Relaxed)
+    );
+}
+
+#[tokio::test]
+async fn direct_h1_soft_recycles_connection_after_body_byte_budget() {
+    use nozdormu_edge_upstream::{DirectH1PoolLimits, full_body};
+
+    let healthy = Arc::new(AtomicBool::new(true));
+    let reqs = Arc::new(AtomicUsize::new(0));
+    let conns = Arc::new(AtomicUsize::new(0));
+    let addr = spawn_http_backend(healthy, reqs.clone(), conns.clone(), Duration::ZERO, "r").await;
+
+    let cfg = EdgeUpstreamPoolConfig {
+        id: UpstreamPoolId::new("recycle-pool"),
+        endpoints: vec![UpstreamEndpoint {
+            addr: addr.to_string(),
+            weight: 1,
+            tls: false,
+        }],
+        lb_policy: LbPolicy::P2cEwma,
+        health_check: HealthCheckConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        origin_sni: None,
+        origin_mtls: None,
+        pqc_strict: false,
+    };
+
+    let pool = UpstreamPool::from_config_with_limits(
+        &cfg,
+        Duration::from_secs(10),
+        DirectH1PoolLimits {
+            max_conns_per_endpoint: 16,
+            max_conn_body_bytes: 100,
+        },
+    )
+    .unwrap();
+
+    for _ in 0..3 {
+        let req = Request::builder()
+            .method(http::Method::POST)
+            .uri("/upload")
+            .header(http::header::HOST, "origin.local")
+            .body(full_body(vec![b'a'; 128]))
+            .unwrap();
+        let resp = pool
+            .send_request_fast("k", req, SendOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = resp.into_body().collect().await.unwrap();
+    }
+
+    assert_eq!(reqs.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        conns.load(Ordering::Relaxed),
+        3,
+        "each >100B POST must recycle the connection cleanly after response"
+    );
+}

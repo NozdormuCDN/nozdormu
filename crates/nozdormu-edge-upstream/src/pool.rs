@@ -28,7 +28,10 @@ use zeroize::Zeroizing;
 
 use crate::body::BoxBody;
 use crate::circuit_breaker::CircuitBreaker;
-use crate::direct_h1::{is_direct_h1_eligible, send_direct_h1};
+use crate::direct_h1::{
+    DirectH1GlobalPool, DirectH1Lease, DirectH1PoolLimits, acquire_lease_for_endpoint,
+    is_direct_h1_eligible, send_direct_h1,
+};
 use crate::error::UpstreamError;
 use crate::lb::{FastRand, KetamaRing, select_p2c_ewma};
 
@@ -95,23 +98,41 @@ pub(crate) struct EndpointState {
     pub(crate) host: String,
     pub(crate) weight: u32,
     pub(crate) tls: bool,
-    inflight: AtomicUsize,
+    pub(crate) inflight: AtomicUsize,
     ewma_ns: AtomicU64,
     active_healthy: AtomicBool,
     breaker_clean: AtomicBool,
     probe_consecutive_failures: AtomicU32,
     probe_consecutive_successes: AtomicU32,
     breaker: Mutex<CircuitBreaker>,
+    pub(crate) direct_pool: DirectH1GlobalPool,
     h1_idle: [H1IdleShard; H1_POOL_SHARDS],
     h2_conn: AsyncMutex<Option<http2::SendRequest<BoxBody>>>,
 }
 
 impl EndpointState {
+    #[cfg(test)]
     pub(crate) fn new(
         ep: &UpstreamEndpoint,
         unhealthy_threshold: u32,
         healthy_threshold: u32,
         open_duration: Duration,
+    ) -> Result<Self, UpstreamError> {
+        Self::new_with_limits(
+            ep,
+            unhealthy_threshold,
+            healthy_threshold,
+            open_duration,
+            DirectH1PoolLimits::production_defaults(),
+        )
+    }
+
+    pub(crate) fn new_with_limits(
+        ep: &UpstreamEndpoint,
+        unhealthy_threshold: u32,
+        healthy_threshold: u32,
+        open_duration: Duration,
+        limits: DirectH1PoolLimits,
     ) -> Result<Self, UpstreamError> {
         let host = extract_host(&ep.addr).ok_or_else(|| UpstreamError::InvalidEndpoint {
             addr: ep.addr.clone(),
@@ -134,6 +155,7 @@ impl EndpointState {
                 healthy_threshold,
                 open_duration,
             )),
+            direct_pool: DirectH1GlobalPool::new(limits),
             h1_idle: std::array::from_fn(|_| H1IdleShard::default()),
             h2_conn: AsyncMutex::new(None),
         })
@@ -344,15 +366,34 @@ impl UpstreamPool {
         config: &EdgeUpstreamPoolConfig,
         circuit_open_duration: Duration,
     ) -> Result<Self, UpstreamError> {
+        Self::from_config_with_limits(
+            config,
+            circuit_open_duration,
+            DirectH1PoolLimits::production_defaults(),
+        )
+    }
+
+    /// Builds an [`UpstreamPool`] with explicit direct HTTP/1.1 global pool limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UpstreamError`] if any endpoint address is invalid or TLS/mTLS credentials fail
+    /// validation.
+    pub fn from_config_with_limits(
+        config: &EdgeUpstreamPoolConfig,
+        circuit_open_duration: Duration,
+        limits: DirectH1PoolLimits,
+    ) -> Result<Self, UpstreamError> {
         let unhealthy_threshold = config.health_check.unhealthy_threshold.max(1);
         let healthy_threshold = config.health_check.healthy_threshold.max(1);
         let mut endpoints = Vec::with_capacity(config.endpoints.len());
         for ep in &config.endpoints {
-            endpoints.push(Arc::new(EndpointState::new(
+            endpoints.push(Arc::new(EndpointState::new_with_limits(
                 ep,
                 unhealthy_threshold,
                 healthy_threshold,
                 circuit_open_duration,
+                limits,
             )?));
         }
 
@@ -431,6 +472,95 @@ impl UpstreamPool {
             endpoint_addr: endpoint.addr.clone(),
             is_h2,
         })
+    }
+
+    /// Returns `true` when every endpoint in this pool uses plain TCP (non-TLS), making it
+    /// eligible for the zero-`HeaderMap` direct HTTP/1.1 ingress splice path.
+    #[must_use]
+    pub fn is_plain_tcp_only(&self) -> bool {
+        !self.endpoints.is_empty() && self.endpoints.iter().all(|e| !e.tls)
+    }
+
+    /// Acquires a [`DirectH1Lease`] for a plain-TCP endpoint using the configured LB policy and
+    /// two-tier global-bounded pool.
+    ///
+    /// Returns `Ok(None)` if the selected endpoint uses TLS (caller should fall back to the
+    /// standard `http::Request` pipeline).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UpstreamError::NoHealthyEndpoints`] if no healthy endpoint is available, or
+    /// connect/timeout errors when dialing fails.
+    pub async fn acquire_direct_h1(
+        &self,
+        lb_key: &str,
+        connect_timeout: Option<Duration>,
+        must_probe: bool,
+        prefer_fresh: bool,
+    ) -> Result<Option<DirectH1Lease>, UpstreamError> {
+        let single_ep = self.endpoints.len() == 1;
+        let endpoint = match self.lb_policy {
+            LbPolicy::P2cEwma => select_p2c_ewma(&self.endpoints, &self.rand, None),
+            LbPolicy::KetamaHash => self
+                .ketama
+                .as_ref()
+                .and_then(|ring| ring.select(lb_key, &self.endpoints, Instant::now())),
+        }
+        .ok_or_else(|| UpstreamError::NoHealthyEndpoints(self.id.clone()))?;
+
+        if endpoint.tls {
+            return Ok(None);
+        }
+
+        let Ok(rt_handle) = tokio::runtime::Handle::try_current() else {
+            return Ok(None);
+        };
+        let started = if !single_ep || should_sample_ewma() {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        let track_inflight = !single_ep;
+        if track_inflight {
+            endpoint.inflight.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let timeout = connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT);
+        match acquire_lease_for_endpoint(
+            endpoint,
+            rt_handle.id(),
+            timeout,
+            must_probe,
+            prefer_fresh,
+            started,
+            track_inflight,
+        )
+        .await
+        {
+            Ok(lease) => Ok(Some(lease)),
+            Err(err) => {
+                if track_inflight {
+                    endpoint.inflight.fetch_sub(1, Ordering::Relaxed);
+                }
+                endpoint.record_failure();
+                Err(err)
+            }
+        }
+    }
+
+    /// Re-acquires a [`DirectH1Lease`] for retrying a replayable request after a stale pooled
+    /// EOF on the same pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UpstreamError`] if no healthy plain-TCP endpoint is available or dialing fails.
+    pub async fn retry_direct_h1(
+        &self,
+        lb_key: &str,
+        connect_timeout: Option<Duration>,
+    ) -> Result<Option<DirectH1Lease>, UpstreamError> {
+        self.acquire_direct_h1(lb_key, connect_timeout, true, true)
+            .await
     }
 
     /// Low-overhead variant of [`Self::send_request`] that skips cloning `endpoint_addr`.

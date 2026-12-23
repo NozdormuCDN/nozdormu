@@ -163,26 +163,35 @@ impl SiteGovernanceTable {
             static TL_GOV: RefCell<Option<GovCache>> = const { RefCell::new(None) };
         }
         let epoch = self.epoch.load(Ordering::Acquire);
-        let cached = TL_GOV.with(|cell| {
+        let mut f_opt = Some(f);
+        let hit: Option<R> = TL_GOV.with(|cell| {
             let borrow = cell.borrow();
-            if let Some((tid, cached_epoch, map)) = borrow.as_ref()
-                && *tid == self.table_id
-                && *cached_epoch == epoch
-            {
-                return Some(Arc::clone(map));
+            let (tid, cached_epoch, map) = borrow.as_ref()?;
+            if *tid == self.table_id && *cached_epoch == epoch {
+                let func = f_opt.take()?;
+                Some(func(map.get(site_id).map(std::ops::Deref::deref)))
+            } else {
+                None
             }
-            None
         });
-        if let Some(map) = cached {
-            return f(map.get(site_id).map(std::ops::Deref::deref));
+        if let Some(res) = hit {
+            return res;
         }
         let fresh = self.inner.load_full();
         let fresh_epoch = self.epoch.load(Ordering::Acquire);
-        let res = f(fresh.get(site_id).map(std::ops::Deref::deref));
         TL_GOV.with(|cell| {
             *cell.borrow_mut() = Some((self.table_id, fresh_epoch, fresh));
         });
-        res
+        if let Some(func) = f_opt {
+            TL_GOV.with(|cell| {
+                let borrow = cell.borrow();
+                let map = borrow.as_ref().map(|(_, _, m)| m);
+                func(map.and_then(|m| m.get(site_id)).map(std::ops::Deref::deref))
+            })
+        } else {
+            // `f_opt` is guaranteed `Some` on cache miss; fallback only satisfies exhaustiveness.
+            unreachable!("TL_GOV miss left closure consumed")
+        }
     }
 }
 

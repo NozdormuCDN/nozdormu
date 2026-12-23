@@ -11,6 +11,7 @@ use nozdormu_proto::{EdgeUpstreamPoolConfig, UpstreamPoolId};
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use crate::body::BoxBody;
+use crate::direct_h1::DirectH1Lease;
 use crate::error::UpstreamError;
 use crate::pool::{SendOptions, UpstreamPool, UpstreamResponse};
 
@@ -129,32 +130,58 @@ impl UpstreamPoolManager {
         self.epoch.fetch_add(1, Ordering::Release);
     }
 
-    /// Looks up a pool by identifier using a thread-local epoch cache.
+    /// Returns the monotonically increasing reload epoch for connection-local pool caching.
     #[must_use]
-    pub fn get(&self, id: &UpstreamPoolId) -> Option<Arc<UpstreamPool>> {
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    /// Borrows a pool by identifier directly inside the thread-local epoch cache without cloning
+    /// the outer map `Arc` or hitting `ArcSwap` debt slots on steady-state requests.
+    pub fn with_pool<R>(
+        &self,
+        id: &UpstreamPoolId,
+        f: impl FnOnce(Option<&Arc<UpstreamPool>>) -> R,
+    ) -> R {
         type PoolCache = (u64, u64, Arc<FxHashMap<UpstreamPoolId, Arc<UpstreamPool>>>);
         thread_local! {
             static TL_POOLS: RefCell<Option<PoolCache>> = const { RefCell::new(None) };
         }
         let epoch = self.epoch.load(Ordering::Acquire);
-        if let Some(found) = TL_POOLS.with(|cell| {
+        let mut f_opt = Some(f);
+        let hit: Option<R> = TL_POOLS.with(|cell| {
             let borrow = cell.borrow();
             let (mid, cached_epoch, map) = borrow.as_ref()?;
             if *mid == self.manager_id && *cached_epoch == epoch {
-                Some(map.get(id).map(Arc::clone))
+                let func = f_opt.take()?;
+                Some(func(map.get(id)))
             } else {
                 None
             }
-        }) {
-            return found;
+        });
+        if let Some(val) = hit {
+            return val;
         }
         let fresh = self.pools.load_full();
         let fresh_epoch = self.epoch.load(Ordering::Acquire);
-        let result = fresh.get(id).map(Arc::clone);
         TL_POOLS.with(|cell| {
             *cell.borrow_mut() = Some((self.manager_id, fresh_epoch, fresh));
         });
-        result
+        if let Some(func) = f_opt {
+            TL_POOLS.with(|cell| {
+                let borrow = cell.borrow();
+                let map = borrow.as_ref().map(|(_, _, m)| m);
+                func(map.and_then(|m| m.get(id)))
+            })
+        } else {
+            unreachable!("TL_POOLS miss left closure consumed")
+        }
+    }
+
+    /// Looks up a pool by identifier using a thread-local epoch cache.
+    #[must_use]
+    pub fn get(&self, id: &UpstreamPoolId) -> Option<Arc<UpstreamPool>> {
+        self.with_pool(id, |opt| opt.map(Arc::clone))
     }
 
     /// Returns a snapshot of all currently registered pools.
@@ -205,6 +232,27 @@ impl UpstreamPoolManager {
         } else {
             pool.send_request("", req, options).await
         }
+    }
+
+    /// Acquires a [`DirectH1Lease`] for `pool_id` using the thread-local epoch cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UpstreamError::PoolNotFound`] if `pool_id` does not exist, or errors from
+    /// [`UpstreamPool::acquire_direct_h1`].
+    pub async fn acquire_direct_h1_for_pool(
+        &self,
+        pool_id: &UpstreamPoolId,
+        lb_key: &str,
+        connect_timeout: Option<Duration>,
+        must_probe: bool,
+        prefer_fresh: bool,
+    ) -> Result<Option<DirectH1Lease>, UpstreamError> {
+        let pool = self
+            .get(pool_id)
+            .ok_or_else(|| UpstreamError::PoolNotFound(pool_id.clone()))?;
+        pool.acquire_direct_h1(lb_key, connect_timeout, must_probe, prefer_fresh)
+            .await
     }
 
     /// Low-overhead dispatch skipping `endpoint_addr` cloning on the proxy hot path.

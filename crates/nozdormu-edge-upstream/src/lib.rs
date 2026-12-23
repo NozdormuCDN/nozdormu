@@ -12,7 +12,10 @@ mod pool;
 mod prober;
 
 pub use body::{BoxBody, EdgeBody, empty_body, full_body};
-pub use direct_h1::clear_thread_local_h1_pool;
+pub use direct_h1::{
+    DEFAULT_MAX_CONN_BODY_BYTES, DEFAULT_MAX_CONNS_PER_ENDPOINT, DirectH1Lease,
+    DirectH1PoolLimits, clear_thread_local_h1_pool,
+};
 pub use error::UpstreamError;
 pub use manager::UpstreamPoolManager;
 pub use pool::{SendOptions, UpstreamPool, UpstreamResponse};

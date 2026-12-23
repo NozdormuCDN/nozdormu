@@ -17,6 +17,7 @@ pub use builtin::{
 };
 pub use error::WafError;
 pub use orchestrator::{
-    WafConnInfo, WafInterruption, WafInterruptionAction, WafTransaction, apply_site_overlay,
+    InboundWafHandle, WafConnInfo, WafInterruption, WafInterruptionAction, WafTransaction,
+    apply_site_overlay,
 };
 pub use pool::{WafProfilePool, compute_bundle_sha256};

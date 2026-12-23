@@ -119,6 +119,38 @@ pub trait ProxyTelemetry: Send + Sync {
         });
     }
 
+    /// Records a completed request event using borrowed identifiers and optional sampled latency
+    /// observation (`None` skips latency counters while keeping request/byte/status totals exact).
+    #[allow(clippy::too_many_arguments)]
+    fn record_request_borrowed_sampled(
+        &self,
+        site_id: &SiteId,
+        client_ip: IpAddr,
+        method: &Method,
+        protocol: IngressProtocol,
+        status: StatusCode,
+        cache_status: Option<CacheStatus>,
+        cache_revalidated: bool,
+        outcome: RequestOutcomeKind,
+        bytes_in: u64,
+        bytes_out: u64,
+        duration_us: Option<u64>,
+    ) {
+        self.record_request_borrowed(
+            site_id,
+            client_ip,
+            method,
+            protocol,
+            status,
+            cache_status,
+            cache_revalidated,
+            outcome,
+            bytes_in,
+            bytes_out,
+            duration_us.unwrap_or(0),
+        );
+    }
+
     /// Increments the active downstream connection gauge.
     fn on_connection_open(&self) {}
 

@@ -1,13 +1,15 @@
-//! Inline zero-channel, reusable-buffer HTTP/1.1 upstream transport with a worker-local LIFO
-//! connection pool.
+//! Inline zero-channel, reusable-buffer HTTP/1.1 upstream transport with a two-tier
+//! (worker-local L1 + global cross-reactor L2) global-bounded connection pool.
 //!
 //! Avoids spawning a background `hyper::client::conn::http1` driver task and eliminates the
-//! per-request dispatch/oneshot/`Incoming` channel hops on plain-TCP reverse-proxy requests.
+//! per-request dispatch/oneshot/`Incoming` channel hops on plain-TCP reverse-proxy requests while
+//! strictly bounding simultaneous connections per endpoint across all worker threads.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::{self, IoSlice};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -17,9 +19,11 @@ use http::header::{CONNECTION, CONTENT_LENGTH, HeaderName, HeaderValue, TRANSFER
 use http::{Method, Request, Response, StatusCode, Version};
 use http_body_util::BodyExt as _;
 use hyper::body::{Body, Frame, SizeHint};
+use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::body::{BoxBody, EdgeBody};
 use crate::error::UpstreamError;
@@ -29,11 +33,166 @@ const INITIAL_BUF_CAP: usize = 16 * 1024;
 const MAX_RETAINED_BUF_CAP: usize = 256 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_TRAILER_BYTES: usize = 64 * 1024;
-const MAX_LOCAL_IDLE_PER_EP: usize = 32;
+const MAX_LOCAL_IDLE_PER_EP: usize = 8;
+const L1_MIN_GLOBAL_CAP: usize = 64;
 const IDLE_LIVENESS_THRESHOLD: Duration = Duration::from_millis(200);
 const PRUNE_INTERVAL: u32 = 256;
 
-struct DirectH1Conn {
+/// Default maximum simultaneous direct HTTP/1.1 upstream connections per endpoint across all
+/// worker threads.
+pub const DEFAULT_MAX_CONNS_PER_ENDPOINT: usize = 256;
+
+/// Default soft per-connection outbound request-body byte limit (`2 GiB`) before recycling an
+/// idle upstream connection cleanly after a response completes.
+pub const DEFAULT_MAX_CONN_BODY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Configuration limits for the two-tier global-bounded direct HTTP/1.1 upstream pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectH1PoolLimits {
+    /// Maximum simultaneous open TCP connections per endpoint across all workers.
+    pub max_conns_per_endpoint: usize,
+    /// Soft outbound request-body byte budget per connection before graceful recycle.
+    pub max_conn_body_bytes: u64,
+}
+
+impl Default for DirectH1PoolLimits {
+    fn default() -> Self {
+        Self {
+            max_conns_per_endpoint: DEFAULT_MAX_CONNS_PER_ENDPOINT,
+            max_conn_body_bytes: DEFAULT_MAX_CONN_BODY_BYTES,
+        }
+    }
+}
+
+impl DirectH1PoolLimits {
+    /// Returns the production default global limits for the direct HTTP/1.1 upstream pool.
+    #[must_use]
+    pub const fn production_defaults() -> Self {
+        Self {
+            max_conns_per_endpoint: DEFAULT_MAX_CONNS_PER_ENDPOINT,
+            max_conn_body_bytes: DEFAULT_MAX_CONN_BODY_BYTES,
+        }
+    }
+}
+
+/// Cross-reactor global connection bound and L2 idle pool owned by an [`EndpointState`].
+pub(crate) struct DirectH1GlobalPool {
+    max_conns: usize,
+    max_conn_body_bytes: u64,
+    conns_sem: Arc<Semaphore>,
+    waiters: AtomicUsize,
+    idle_l2: Mutex<Vec<DetachedH1Conn>>,
+    idle_notify: Notify,
+}
+
+impl std::fmt::Debug for DirectH1GlobalPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectH1GlobalPool")
+            .field("max_conns", &self.max_conns)
+            .field("max_conn_body_bytes", &self.max_conn_body_bytes)
+            .field("available_permits", &self.conns_sem.available_permits())
+            .field("waiters", &self.waiters.load(Ordering::Relaxed))
+            .field("idle_l2_len", &self.idle_l2.lock().len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DirectH1GlobalPool {
+    pub(crate) fn new(limits: DirectH1PoolLimits) -> Self {
+        let max_conns = limits.max_conns_per_endpoint.max(1);
+        Self {
+            max_conns,
+            max_conn_body_bytes: limits.max_conn_body_bytes.max(1),
+            conns_sem: Arc::new(Semaphore::new(max_conns)),
+            waiters: AtomicUsize::new(0),
+            idle_l2: Mutex::new(Vec::with_capacity(max_conns.min(64))),
+            idle_notify: Notify::new(),
+        }
+    }
+
+    #[inline]
+    fn is_high_pressure(&self) -> bool {
+        self.max_conns < L1_MIN_GLOBAL_CAP
+            || self.waiters.load(Ordering::Relaxed) > 0
+            || self.conns_sem.available_permits() <= (self.max_conns / 2)
+    }
+
+    #[inline]
+    fn pop_l2(&self) -> Option<DetachedH1Conn> {
+        let mut guard = self.idle_l2.lock();
+        guard.pop()
+    }
+
+    #[inline]
+    fn push_l2(&self, conn: DetachedH1Conn) {
+        {
+            let mut guard = self.idle_l2.lock();
+            guard.push(conn);
+        }
+        self.idle_notify.notify_one();
+    }
+
+    fn push_l2_batch(&self, batch: Vec<DetachedH1Conn>) {
+        if batch.is_empty() {
+            return;
+        }
+        let count = batch.len();
+        {
+            let mut guard = self.idle_l2.lock();
+            guard.extend(batch);
+        }
+        if count == 1 {
+            self.idle_notify.notify_one();
+        } else {
+            self.idle_notify.notify_waiters();
+        }
+    }
+}
+
+struct WaiterGuard<'a>(&'a AtomicUsize);
+
+impl<'a> WaiterGuard<'a> {
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) struct DetachedH1Conn {
+    std_stream: std::net::TcpStream,
+    read_buf: BytesMut,
+    write_buf: BytesMut,
+    endpoint_id: u64,
+    weak_ep: Weak<EndpointState>,
+    returned_at: Instant,
+    body_bytes_sent: u64,
+    permit: OwnedSemaphorePermit,
+}
+
+impl DetachedH1Conn {
+    fn into_direct(self, rt_id: tokio::runtime::Id) -> Option<DirectH1Conn> {
+        let stream = TcpStream::from_std(self.std_stream).ok()?;
+        Some(DirectH1Conn {
+            stream,
+            read_buf: self.read_buf,
+            write_buf: self.write_buf,
+            runtime_id: rt_id,
+            endpoint_id: self.endpoint_id,
+            weak_ep: self.weak_ep,
+            returned_at: self.returned_at,
+            body_bytes_sent: self.body_bytes_sent,
+            permit: self.permit,
+        })
+    }
+}
+
+pub(crate) struct DirectH1Conn {
     stream: TcpStream,
     read_buf: BytesMut,
     write_buf: BytesMut,
@@ -41,6 +200,35 @@ struct DirectH1Conn {
     endpoint_id: u64,
     weak_ep: Weak<EndpointState>,
     returned_at: Instant,
+    body_bytes_sent: u64,
+    permit: OwnedSemaphorePermit,
+}
+
+impl DirectH1Conn {
+    fn into_detached(self) -> Option<DetachedH1Conn> {
+        let std_stream = self.stream.into_std().ok()?;
+        let _ = std_stream.set_nonblocking(true);
+        Some(DetachedH1Conn {
+            std_stream,
+            read_buf: self.read_buf,
+            write_buf: self.write_buf,
+            endpoint_id: self.endpoint_id,
+            weak_ep: self.weak_ep,
+            returned_at: self.returned_at,
+            body_bytes_sent: self.body_bytes_sent,
+            permit: self.permit,
+        })
+    }
+}
+
+fn prepare_conn_for_pool(conn: &mut DirectH1Conn) {
+    if conn.read_buf.capacity() > MAX_RETAINED_BUF_CAP {
+        conn.read_buf = BytesMut::with_capacity(INITIAL_BUF_CAP);
+    }
+    if conn.write_buf.capacity() > MAX_RETAINED_BUF_CAP {
+        conn.write_buf = BytesMut::with_capacity(INITIAL_BUF_CAP);
+    }
+    conn.returned_at = Instant::now();
 }
 
 struct EndpointBucket {
@@ -75,39 +263,40 @@ impl LocalH1Pool {
     fn pop(&mut self, cur_rt: tokio::runtime::Id, endpoint_id: u64) -> Option<DirectH1Conn> {
         self.sync_runtime(cur_rt);
         self.maybe_prune();
-        let conn = self.buckets.get_mut(&endpoint_id)?.conns.pop()?;
-        Some(conn)
+        self.buckets.get_mut(&endpoint_id)?.conns.pop()
     }
 
-    fn push(&mut self, mut conn: DirectH1Conn) {
+    fn drain_endpoint(&mut self, cur_rt: tokio::runtime::Id, endpoint_id: u64) -> Vec<DirectH1Conn> {
+        self.sync_runtime(cur_rt);
+        self.buckets
+            .remove(&endpoint_id)
+            .map(|b| b.conns)
+            .unwrap_or_default()
+    }
+
+    fn push(&mut self, mut conn: DirectH1Conn) -> Option<DirectH1Conn> {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
+            return Some(conn);
         };
         let cur_rt = handle.id();
         if conn.runtime_id != cur_rt {
-            return;
+            return Some(conn);
         }
         self.sync_runtime(cur_rt);
-        if !conn.read_buf.is_empty() {
-            return;
-        }
-        if conn.read_buf.capacity() > MAX_RETAINED_BUF_CAP {
-            conn.read_buf = BytesMut::with_capacity(INITIAL_BUF_CAP);
-        }
-        if conn.write_buf.capacity() > MAX_RETAINED_BUF_CAP {
-            conn.write_buf = BytesMut::with_capacity(INITIAL_BUF_CAP);
-        }
-        conn.returned_at = Instant::now();
+        prepare_conn_for_pool(&mut conn);
         let ep_id = conn.endpoint_id;
         let bucket = self
             .buckets
             .entry(ep_id)
             .or_insert_with(|| EndpointBucket {
                 weak_ep: Weak::clone(&conn.weak_ep),
-                conns: Vec::with_capacity(4),
+                conns: Vec::with_capacity(MAX_LOCAL_IDLE_PER_EP),
             });
         if bucket.conns.len() < MAX_LOCAL_IDLE_PER_EP {
             bucket.conns.push(conn);
+            None
+        } else {
+            Some(conn)
         }
     }
 
@@ -132,8 +321,80 @@ fn pop_local_conn(rt_id: tokio::runtime::Id, endpoint_id: u64) -> Option<DirectH
     LOCAL_H1_POOL.with(|cell| cell.borrow_mut().pop(rt_id, endpoint_id))
 }
 
-fn push_local_conn(conn: DirectH1Conn) {
-    LOCAL_H1_POOL.with(|cell| cell.borrow_mut().push(conn));
+fn drain_local_endpoint(rt_id: tokio::runtime::Id, endpoint_id: u64) -> Vec<DirectH1Conn> {
+    LOCAL_H1_POOL.with(|cell| cell.borrow_mut().drain_endpoint(rt_id, endpoint_id))
+}
+
+fn push_local_conn(conn: DirectH1Conn) -> Option<DirectH1Conn> {
+    LOCAL_H1_POOL.with(|cell| cell.borrow_mut().push(conn))
+}
+
+fn return_conn_to_pool(conn: DirectH1Conn) {
+    let Some(ep) = conn.weak_ep.upgrade() else {
+        // Endpoint dropped; closing `conn` drops permit cleanly.
+        return;
+    };
+    let global = &ep.direct_pool;
+
+    if !conn.read_buf.is_empty() || conn.body_bytes_sent >= global.max_conn_body_bytes {
+        // Close dirty or soft-aged connection immediately, releasing its semaphore permit.
+        drop(conn);
+        global.idle_notify.notify_one();
+        return;
+    }
+
+    let rt_id = conn.runtime_id;
+    let cur_rt = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
+    if cur_rt == Some(rt_id) && !global.is_high_pressure() {
+        if let Some(overflow) = push_local_conn(conn)
+            && let Some(detached) = overflow.into_detached()
+        {
+            global.push_l2(detached);
+        } else {
+            // Wake any waiter if pressure flipped concurrently during push.
+            if global.is_high_pressure() {
+                let drained = drain_local_endpoint(rt_id, ep.endpoint_id);
+                let mut detached_batch = Vec::with_capacity(drained.len());
+                for c in drained {
+                    if let Some(d) = c.into_detached() {
+                        detached_batch.push(d);
+                    }
+                }
+                if !detached_batch.is_empty() {
+                    global.push_l2_batch(detached_batch);
+                }
+            }
+        }
+        return;
+    }
+
+    // High pressure or cross-runtime return: flush any L1 conns for this endpoint into L2 too.
+    let mut detached_batch = Vec::new();
+    if cur_rt == Some(rt_id) {
+        for c in drain_local_endpoint(rt_id, ep.endpoint_id) {
+            if let Some(d) = c.into_detached() {
+                detached_batch.push(d);
+            }
+        }
+    }
+    let mut conn = conn;
+    prepare_conn_for_pool(&mut conn);
+    if let Some(d) = conn.into_detached() {
+        detached_batch.push(d);
+    }
+    if detached_batch.is_empty() {
+        global.idle_notify.notify_one();
+    } else {
+        global.push_l2_batch(detached_batch);
+    }
+}
+
+fn discard_conn(conn: DirectH1Conn) {
+    let ep_opt = conn.weak_ep.upgrade();
+    drop(conn);
+    if let Some(ep) = ep_opt {
+        ep.direct_pool.idle_notify.notify_one();
+    }
 }
 
 /// Returns `true` when `req` is eligible for the inline direct HTTP/1.1 transport.
@@ -146,12 +407,13 @@ pub(crate) fn is_direct_h1_eligible(ep_tls: bool, force_h1: bool, req: &Request<
         && !req.headers().contains_key(http::header::UPGRADE)
 }
 
-async fn dial_conn(
+async fn dial_conn_with_permit(
     ep: &Arc<EndpointState>,
     rt_id: tokio::runtime::Id,
-    connect_timeout: Duration,
+    deadline: tokio::time::Instant,
+    permit: OwnedSemaphorePermit,
 ) -> Result<DirectH1Conn, UpstreamError> {
-    let stream = tokio::time::timeout(connect_timeout, TcpStream::connect(&ep.addr))
+    let stream = tokio::time::timeout_at(deadline, TcpStream::connect(&ep.addr))
         .await
         .map_err(|_| UpstreamError::Timeout)??;
     let _ = stream.set_nodelay(true);
@@ -163,6 +425,8 @@ async fn dial_conn(
         endpoint_id: ep.endpoint_id,
         weak_ep: Arc::downgrade(ep),
         returned_at: Instant::now(),
+        body_bytes_sent: 0,
+        permit,
     })
 }
 
@@ -179,17 +443,285 @@ fn is_conn_alive_for_reuse(conn: &mut DirectH1Conn, must_probe: bool) -> bool {
     true
 }
 
-fn pop_valid_local_conn(
+fn pop_valid_local_or_spill_l2(
+    ep: &Arc<EndpointState>,
     rt_id: tokio::runtime::Id,
-    endpoint_id: u64,
     must_probe: bool,
 ) -> Option<DirectH1Conn> {
-    while let Some(mut conn) = pop_local_conn(rt_id, endpoint_id) {
+    let global = &ep.direct_pool;
+    if global.is_high_pressure() {
+        let mut drained = drain_local_endpoint(rt_id, ep.endpoint_id);
+        let mut chosen: Option<DirectH1Conn> = None;
+        let mut spill = Vec::new();
+        while let Some(mut c) = drained.pop() {
+            if c.body_bytes_sent >= global.max_conn_body_bytes {
+                discard_conn(c);
+                continue;
+            }
+            if chosen.is_none() && is_conn_alive_for_reuse(&mut c, must_probe) {
+                chosen = Some(c);
+            } else if c.read_buf.is_empty() {
+                if let Some(d) = c.into_detached() {
+                    spill.push(d);
+                }
+            } else {
+                discard_conn(c);
+            }
+        }
+        if !spill.is_empty() {
+            global.push_l2_batch(spill);
+        }
+        return chosen;
+    }
+
+    while let Some(mut conn) = pop_local_conn(rt_id, ep.endpoint_id) {
+        if conn.body_bytes_sent >= global.max_conn_body_bytes {
+            discard_conn(conn);
+            continue;
+        }
         if is_conn_alive_for_reuse(&mut conn, must_probe) {
             return Some(conn);
         }
+        discard_conn(conn);
     }
     None
+}
+
+fn pop_valid_l2(
+    ep: &Arc<EndpointState>,
+    rt_id: tokio::runtime::Id,
+    must_probe: bool,
+) -> Option<DirectH1Conn> {
+    let global = &ep.direct_pool;
+    while let Some(detached) = global.pop_l2() {
+        if detached.body_bytes_sent >= global.max_conn_body_bytes {
+            drop(detached);
+            continue;
+        }
+        if let Some(mut conn) = detached.into_direct(rt_id) {
+            if is_conn_alive_for_reuse(&mut conn, must_probe) {
+                return Some(conn);
+            }
+            discard_conn(conn);
+        }
+    }
+    None
+}
+
+async fn acquire_direct_h1_conn(
+    ep: &Arc<EndpointState>,
+    rt_id: tokio::runtime::Id,
+    connect_timeout: Duration,
+    must_probe: bool,
+    prefer_fresh: bool,
+) -> Result<(DirectH1Conn, bool), UpstreamError> {
+    let global = &ep.direct_pool;
+    let deadline = tokio::time::Instant::now() + connect_timeout;
+
+    if !prefer_fresh {
+        if let Some(conn) = pop_valid_local_or_spill_l2(ep, rt_id, must_probe) {
+            return Ok((conn, true));
+        }
+        if let Some(conn) = pop_valid_l2(ep, rt_id, must_probe) {
+            return Ok((conn, true));
+        }
+    }
+
+    // Try opening a fresh connection within the global per-endpoint bound.
+    if let Ok(permit) = Arc::clone(&global.conns_sem).try_acquire_owned() {
+        let conn = dial_conn_with_permit(ep, rt_id, deadline, permit).await?;
+        return Ok((conn, false));
+    }
+
+    // Global connection cap reached: coordinate across workers via L2 pool + Notify.
+    let _waiter_guard = WaiterGuard::enter(&global.waiters);
+    if let Some(conn) = pop_valid_local_or_spill_l2(ep, rt_id, must_probe) {
+        return Ok((conn, true));
+    }
+
+    loop {
+        let notified = global.idle_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        if let Some(conn) = pop_valid_l2(ep, rt_id, must_probe) {
+            return Ok((conn, true));
+        }
+        if let Ok(permit) = Arc::clone(&global.conns_sem).try_acquire_owned() {
+            let conn = dial_conn_with_permit(ep, rt_id, deadline, permit).await?;
+            return Ok((conn, false));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(UpstreamError::Timeout);
+        }
+
+        tokio::select! {
+            biased;
+            res = Arc::clone(&global.conns_sem).acquire_owned() => {
+                if let Ok(permit) = res {
+                    let conn = dial_conn_with_permit(ep, rt_id, deadline, permit).await?;
+                    return Ok((conn, false));
+                }
+                return Err(UpstreamError::Timeout);
+            }
+            () = &mut notified => {}
+            () = tokio::time::sleep_until(deadline) => {
+                return Err(UpstreamError::Timeout);
+            }
+        }
+    }
+}
+
+/// Leased direct HTTP/1.1 upstream connection backed by the two-tier global-bounded pool.
+///
+/// Used by `nozdormu-edge-proxy`'s zero-`HeaderMap` HTTP/1.1 ingress fast path so both paths
+/// share identical connection bounds, circuit breakers, EWMA sampling, and soft body recycling.
+pub struct DirectH1Lease {
+    conn: Option<DirectH1Conn>,
+    endpoint: Arc<EndpointState>,
+    from_pool: bool,
+    started: Option<Instant>,
+    track_inflight: bool,
+}
+
+impl std::fmt::Debug for DirectH1Lease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectH1Lease")
+            .field("endpoint_addr", &self.endpoint.addr)
+            .field("from_pool", &self.from_pool)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DirectH1Lease {
+    pub(crate) fn new(
+        conn: DirectH1Conn,
+        endpoint: Arc<EndpointState>,
+        from_pool: bool,
+        started: Option<Instant>,
+        track_inflight: bool,
+    ) -> Self {
+        Self {
+            conn: Some(conn),
+            endpoint,
+            from_pool,
+            started,
+            track_inflight,
+        }
+    }
+
+    /// Returns `true` if this connection was reused from the L1 or L2 idle pool.
+    #[must_use]
+    pub const fn is_from_pool(&self) -> bool {
+        self.from_pool
+    }
+
+    /// Returns mutable references to the TCP stream, read buffer, and write buffer simultaneously.
+    ///
+    /// # Returns
+    ///
+    /// `None` only if the lease has already been consumed.
+    pub fn split_parts(&mut self) -> Option<(&mut TcpStream, &mut BytesMut, &mut BytesMut)> {
+        let c = self.conn.as_mut()?;
+        Some((&mut c.stream, &mut c.read_buf, &mut c.write_buf))
+    }
+
+    /// Returns a mutable reference to the reusable outbound request write buffer.
+    pub fn write_buf_mut(&mut self) -> Option<&mut BytesMut> {
+        self.conn.as_mut().map(|c| &mut c.write_buf)
+    }
+
+    /// Returns a mutable reference to the reusable inbound response read buffer.
+    pub fn read_buf_mut(&mut self) -> Option<&mut BytesMut> {
+        self.conn.as_mut().map(|c| &mut c.read_buf)
+    }
+
+    /// Returns a mutable reference to the underlying TCP stream.
+    pub fn stream_mut(&mut self) -> Option<&mut TcpStream> {
+        self.conn.as_mut().map(|c| &mut c.stream)
+    }
+
+    /// Accounts outbound request body bytes for soft connection recycling.
+    pub fn add_body_bytes_sent(&mut self, bytes: u64) {
+        if let Some(c) = self.conn.as_mut() {
+            c.body_bytes_sent = c.body_bytes_sent.saturating_add(bytes);
+        }
+    }
+
+    /// Returns `true` when this connection should be closed cleanly after the current response
+    /// completes due to soft per-connection body-byte recycling.
+    #[must_use]
+    pub fn should_recycle_after_response(&self) -> bool {
+        self.conn
+            .as_ref()
+            .is_some_and(|c| c.body_bytes_sent >= self.endpoint.direct_pool.max_conn_body_bytes)
+    }
+
+    /// Returns the connection to the two-tier pool and records a successful request completion.
+    pub fn return_to_pool(mut self) {
+        self.endpoint
+            .record_success_fast(self.started.map(|s| s.elapsed()));
+        if let Some(c) = self.conn.take() {
+            return_conn_to_pool(c);
+        }
+    }
+
+    /// Closes the connection cleanly without tripping the circuit breaker (e.g. `Connection: close`
+    /// or soft recycling), and records a successful request completion.
+    pub fn finish_close(mut self) {
+        self.endpoint
+            .record_success_fast(self.started.map(|s| s.elapsed()));
+        if let Some(c) = self.conn.take() {
+            discard_conn(c);
+        }
+    }
+
+    /// Closes the connection and records a transport failure on the endpoint circuit breaker.
+    pub fn discard_on_error(mut self) {
+        self.endpoint.record_failure();
+        if let Some(c) = self.conn.take() {
+            discard_conn(c);
+        }
+    }
+
+    /// Closes a stale pooled connection silently without recording a failure (used prior to a
+    /// transparent 1-shot retry on a fresh connection).
+    pub fn discard_stale(mut self) {
+        if let Some(c) = self.conn.take() {
+            discard_conn(c);
+        }
+    }
+}
+
+impl Drop for DirectH1Lease {
+    fn drop(&mut self) {
+        if let Some(c) = self.conn.take() {
+            discard_conn(c);
+        }
+        if self.track_inflight {
+            self.endpoint.inflight.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+pub(crate) async fn acquire_lease_for_endpoint(
+    ep: &Arc<EndpointState>,
+    rt_id: tokio::runtime::Id,
+    connect_timeout: Duration,
+    must_probe: bool,
+    prefer_fresh: bool,
+    started: Option<Instant>,
+    track_inflight: bool,
+) -> Result<DirectH1Lease, UpstreamError> {
+    let (conn, from_pool) =
+        acquire_direct_h1_conn(ep, rt_id, connect_timeout, must_probe, prefer_fresh).await?;
+    Ok(DirectH1Lease::new(
+        conn,
+        Arc::clone(ep),
+        from_pool,
+        started,
+        track_inflight,
+    ))
 }
 
 /// Executes a plain-TCP HTTP/1.1 request inline on the current worker thread without spawning a
@@ -203,21 +735,16 @@ pub(crate) async fn send_direct_h1(
     let req_is_head = *req.method() == Method::HEAD;
     let is_replayable = matches!(req.body(), EdgeBody::Empty | EdgeBody::Full(_));
 
-    let mut conn = match pop_valid_local_conn(rt_id, ep.endpoint_id, !is_replayable) {
-        Some(c) => (c, true),
-        None => (dial_conn(ep, rt_id, connect_timeout).await?, false),
-    };
+    let mut conn =
+        acquire_direct_h1_conn(ep, rt_id, connect_timeout, !is_replayable, false).await?;
 
     loop {
         let (mut c, from_pool) = conn;
         let send_res = write_request_head_and_body(&mut c, &mut req, is_replayable).await;
         if let Err(err) = send_res {
+            discard_conn(c);
             if from_pool && is_replayable {
-                let next = match pop_valid_local_conn(rt_id, ep.endpoint_id, true) {
-                    Some(nc) => (nc, true),
-                    None => (dial_conn(ep, rt_id, connect_timeout).await?, false),
-                };
-                conn = next;
+                conn = acquire_direct_h1_conn(ep, rt_id, connect_timeout, true, false).await?;
                 continue;
             }
             return Err(err);
@@ -226,11 +753,7 @@ pub(crate) async fn send_direct_h1(
         match read_response_head(c, req_is_head).await {
             Ok(resp) => return Ok(resp),
             Err(ReadHeadError::StaleEof) if from_pool && is_replayable => {
-                let next = match pop_valid_local_conn(rt_id, ep.endpoint_id, true) {
-                    Some(nc) => (nc, true),
-                    None => (dial_conn(ep, rt_id, connect_timeout).await?, false),
-                };
-                conn = next;
+                conn = acquire_direct_h1_conn(ep, rt_id, connect_timeout, true, false).await?;
             }
             Err(ReadHeadError::StaleEof) => {
                 return Err(UpstreamError::Connect(io::Error::new(
@@ -328,6 +851,7 @@ async fn write_request_head_and_body(
             } else {
                 write_vectored_pair(&mut conn.stream, &conn.write_buf, bytes).await?;
             }
+            conn.body_bytes_sent = conn.body_bytes_sent.saturating_add(bytes.len() as u64);
             return Ok(());
         }
         conn.stream.write_all(&conn.write_buf).await?;
@@ -347,6 +871,7 @@ async fn write_request_head_and_body(
                     write_vectored_pair(&mut conn.stream, &conn.write_buf, data).await?;
                     wrote_head = true;
                 }
+                conn.body_bytes_sent = conn.body_bytes_sent.saturating_add(data.len() as u64);
             }
         }
         if !wrote_head {
@@ -365,6 +890,7 @@ async fn write_request_head_and_body(
                 let mut hdr = [0u8; 20];
                 let hdr_slice = format_hex_crlf(&mut hdr, data.len());
                 write_vectored_triple(&mut conn.stream, hdr_slice, data, b"\r\n").await?;
+                conn.body_bytes_sent = conn.body_bytes_sent.saturating_add(data.len() as u64);
             }
         }
         conn.stream.write_all(b"0\r\n\r\n").await?;
@@ -567,30 +1093,35 @@ async fn read_response_head(
                 }
                 Ok(None) => {
                     if conn.read_buf.len() > MAX_HEADER_BYTES {
+                        discard_conn(conn);
                         return Err(ReadHeadError::Other(UpstreamError::Protocol(
                             "response headers exceed 64 KiB limit".to_owned(),
                         )));
                     }
                 }
-                Err(err) => return Err(ReadHeadError::Other(err)),
+                Err(err) => {
+                    discard_conn(conn);
+                    return Err(ReadHeadError::Other(err));
+                }
             }
         }
 
         if conn.read_buf.capacity() - conn.read_buf.len() < 2048 {
             conn.read_buf.reserve(INITIAL_BUF_CAP);
         }
-        let n = conn
-            .stream
-            .read_buf(&mut conn.read_buf)
-            .await
-            .map_err(|e| {
-                if ever_read {
+        let n = match conn.stream.read_buf(&mut conn.read_buf).await {
+            Ok(n) => n,
+            Err(e) => {
+                discard_conn(conn);
+                return Err(if ever_read {
                     ReadHeadError::Other(UpstreamError::Connect(e))
                 } else {
                     ReadHeadError::StaleEof
-                }
-            })?;
+                });
+            }
+        };
         if n == 0 {
+            discard_conn(conn);
             if !ever_read {
                 return Err(ReadHeadError::StaleEof);
             }
@@ -615,7 +1146,9 @@ async fn read_response_head(
         || meta.status == StatusCode::NOT_MODIFIED
     {
         if meta.keep_alive && conn.read_buf.is_empty() {
-            push_local_conn(conn);
+            return_conn_to_pool(conn);
+        } else {
+            discard_conn(conn);
         }
         return Ok(Response::from_parts(parts, EdgeBody::Empty));
     }
@@ -627,7 +1160,9 @@ async fn read_response_head(
         match decoder.decode(&mut conn.read_buf, &mut ready_chunks) {
             Ok(true) => {
                 if meta.keep_alive && conn.read_buf.is_empty() {
-                    push_local_conn(conn);
+                    return_conn_to_pool(conn);
+                } else {
+                    discard_conn(conn);
                 }
                 let body = match ready_chunks.len() {
                     0 => EdgeBody::Empty,
@@ -647,7 +1182,10 @@ async fn read_response_head(
                 }));
                 return Ok(Response::from_parts(parts, body));
             }
-            Err(err) => return Err(ReadHeadError::Other(err)),
+            Err(err) => {
+                discard_conn(conn);
+                return Err(ReadHeadError::Other(err));
+            }
         }
     }
 
@@ -657,7 +1195,9 @@ async fn read_response_head(
     {
         if cl == 0 {
             if meta.keep_alive && conn.read_buf.is_empty() {
-                push_local_conn(conn);
+                return_conn_to_pool(conn);
+            } else {
+                discard_conn(conn);
             }
             return Ok(Response::from_parts(parts, EdgeBody::Empty));
         }
@@ -666,7 +1206,9 @@ async fn read_response_head(
         {
             let data = conn.read_buf.split_to(cl_usize).freeze();
             if meta.keep_alive && conn.read_buf.is_empty() {
-                push_local_conn(conn);
+                return_conn_to_pool(conn);
+            } else {
+                discard_conn(conn);
             }
             return Ok(Response::from_parts(parts, EdgeBody::Full(Some(data))));
         }
@@ -689,8 +1231,8 @@ async fn read_response_head(
     Ok(Response::from_parts(parts, body))
 }
 
-/// Streaming body backed by a [`DirectH1Conn`] that returns its socket to the worker-local LIFO
-/// pool upon clean EOF.
+/// Streaming body backed by a [`DirectH1Conn`] that returns its socket to the two-tier
+/// global-bounded pool upon clean EOF.
 pub struct DirectH1Body {
     conn: Option<DirectH1Conn>,
     framing: BodyFraming,
@@ -706,12 +1248,25 @@ enum BodyFraming {
 
 impl DirectH1Body {
     fn finish_conn(&mut self) {
-        if let Some(conn) = self.conn.take()
-            && self.keep_alive
-            && conn.read_buf.is_empty()
-        {
-            push_local_conn(conn);
+        if let Some(conn) = self.conn.take() {
+            if self.keep_alive && conn.read_buf.is_empty() {
+                return_conn_to_pool(conn);
+            } else {
+                discard_conn(conn);
+            }
         }
+    }
+
+    fn abort_conn(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            discard_conn(conn);
+        }
+    }
+}
+
+impl Drop for DirectH1Body {
+    fn drop(&mut self) {
+        self.abort_conn();
     }
 }
 
@@ -766,7 +1321,7 @@ impl Body for DirectH1Body {
                             }
                         }
                         Err(err) => {
-                            this.conn = None;
+                            this.abort_conn();
                             return Poll::Ready(Some(Err(err)));
                         }
                     }
@@ -786,13 +1341,13 @@ impl Body for DirectH1Body {
             match conn.stream.poll_read_ready(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(err)) => {
-                    this.conn = None;
+                    this.abort_conn();
                     return Poll::Ready(Some(Err(UpstreamError::Connect(err))));
                 }
                 Poll::Ready(Ok(())) => match conn.stream.try_read_buf(&mut conn.read_buf) {
                     Ok(0) => match this.framing {
                         BodyFraming::CloseDelimited => {
-                            this.conn = None;
+                            this.abort_conn();
                             return Poll::Ready(None);
                         }
                         BodyFraming::Fixed { remaining: 0 } => {
@@ -800,7 +1355,7 @@ impl Body for DirectH1Body {
                             return Poll::Ready(None);
                         }
                         _ => {
-                            this.conn = None;
+                            this.abort_conn();
                             return Poll::Ready(Some(Err(UpstreamError::Connect(io::Error::new(
                                 io::ErrorKind::UnexpectedEof,
                                 "upstream closed connection before response body completed",
@@ -810,7 +1365,7 @@ impl Body for DirectH1Body {
                     Ok(_) => {}
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
                     Err(err) => {
-                        this.conn = None;
+                        this.abort_conn();
                         return Poll::Ready(Some(Err(UpstreamError::Connect(err))));
                     }
                 },
@@ -861,16 +1416,15 @@ impl ChunkDecoder {
                 ChunkState::ReadSize => {
                     let Some(lf_pos) = buf.iter().position(|&b| b == b'\n') else {
                         if buf.len() > MAX_HEADER_BYTES {
-                            return Err(UpstreamError::Protocol("chunk size line too long".to_owned()));
+                            return Err(UpstreamError::Protocol(
+                                "chunk size line too long".to_owned(),
+                            ));
                         }
                         return Ok(false);
                     };
                     let line = &buf[..lf_pos];
                     let line = line.strip_suffix(b"\r").unwrap_or(line);
-                    let hex_part = line
-                        .split(|&b| b == b';')
-                        .next()
-                        .unwrap_or(line);
+                    let hex_part = line.split(|&b| b == b';').next().unwrap_or(line);
                     let hex_str = std::str::from_utf8(hex_part)
                         .map_err(|_| UpstreamError::Protocol("invalid chunk size".to_owned()))?
                         .trim();

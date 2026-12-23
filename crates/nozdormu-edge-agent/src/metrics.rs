@@ -479,20 +479,51 @@ impl MetricsRegistry {
         bytes_out: u64,
         duration_us: u64,
     ) {
+        self.record_borrowed_sampled(
+            site_id,
+            status_code,
+            cache_status,
+            cache_revalidated,
+            outcome,
+            bytes_in,
+            bytes_out,
+            Some(duration_us),
+        );
+    }
+
+    /// Records a completed request with optional sampled latency observation (`Some(us)` updates
+    /// `latency_sum_us` and `latency_count`; `None` skips latency counters while keeping request,
+    /// byte, and status counters 100% exact).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_borrowed_sampled(
+        &self,
+        site_id: &SiteId,
+        status_code: u16,
+        cache_status: Option<CacheStatus>,
+        cache_revalidated: bool,
+        outcome: RequestOutcomeKind,
+        bytes_in: u64,
+        bytes_out: u64,
+        duration_us: Option<u64>,
+    ) {
         let shard_idx = current_metric_shard();
         let g = &self.shards[shard_idx];
         g.requests_total.fetch_add(1, Ordering::Relaxed);
         g.bytes_in_total.fetch_add(bytes_in, Ordering::Relaxed);
         g.bytes_out_total.fetch_add(bytes_out, Ordering::Relaxed);
-        g.latency_sum_us.fetch_add(duration_us, Ordering::Relaxed);
-        g.latency_count.fetch_add(1, Ordering::Relaxed);
+        if let Some(us) = duration_us {
+            g.latency_sum_us.fetch_add(us, Ordering::Relaxed);
+            g.latency_count.fetch_add(1, Ordering::Relaxed);
+        }
 
         self.with_site_counters(site_id, |site| {
             let s = &site.shards[shard_idx];
             s.requests_total.fetch_add(1, Ordering::Relaxed);
             s.bytes_in.fetch_add(bytes_in, Ordering::Relaxed);
             s.bytes_out.fetch_add(bytes_out, Ordering::Relaxed);
-            s.latency_sum_us.fetch_add(duration_us, Ordering::Relaxed);
+            if let Some(us) = duration_us {
+                s.latency_sum_us.fetch_add(us, Ordering::Relaxed);
+            }
 
             match status_code {
                 200..=299 => {
@@ -769,20 +800,23 @@ impl MetricsRegistry {
             static TL_SITES: RefCell<Option<SiteCache>> = const { RefCell::new(None) };
         }
         let epoch = self.sites_epoch.load(Ordering::Acquire);
-        let cached = TL_SITES.with(|cell| {
+        let mut f_opt = Some(f);
+        let hit = TL_SITES.with(|cell| {
             let borrow = cell.borrow();
-            if let Some((reg_id, cached_epoch, map)) = borrow.as_ref()
-                && *reg_id == self.registry_id
+            let Some((reg_id, cached_epoch, map)) = borrow.as_ref() else {
+                return false;
+            };
+            if *reg_id == self.registry_id
                 && *cached_epoch == epoch
+                && let Some(site) = map.get(site_id)
+                && let Some(func) = f_opt.take()
             {
-                return Some(Arc::clone(map));
+                func(site);
+                return true;
             }
-            None
+            false
         });
-        if let Some(map) = cached
-            && let Some(site) = map.get(site_id)
-        {
-            f(site);
+        if hit {
             return;
         }
         let site = self.get_or_create_site(site_id);
@@ -791,7 +825,9 @@ impl MetricsRegistry {
         TL_SITES.with(|cell| {
             *cell.borrow_mut() = Some((self.registry_id, fresh_epoch, fresh_map));
         });
-        f(&site);
+        if let Some(func) = f_opt {
+            func(&site);
+        }
     }
 
     fn get_or_create_site(&self, site_id: &SiteId) -> Arc<SiteCounters> {
@@ -838,7 +874,7 @@ impl ProxyTelemetry for EdgeTelemetrySink {
         self.access_log.is_some()
     }
 
-    fn record_request_borrowed(
+    fn record_request_borrowed_sampled(
         &self,
         site_id: &SiteId,
         client_ip: std::net::IpAddr,
@@ -850,10 +886,10 @@ impl ProxyTelemetry for EdgeTelemetrySink {
         outcome: RequestOutcomeKind,
         bytes_in: u64,
         bytes_out: u64,
-        duration_us: u64,
+        duration_us: Option<u64>,
     ) {
         if self.access_log.is_none() {
-            self.metrics.record_borrowed(
+            self.metrics.record_borrowed_sampled(
                 site_id,
                 status.as_u16(),
                 cache_status,
@@ -878,8 +914,37 @@ impl ProxyTelemetry for EdgeTelemetrySink {
             outcome,
             bytes_in,
             bytes_out,
-            duration_us,
+            duration_us: duration_us.unwrap_or(0),
         });
+    }
+
+    fn record_request_borrowed(
+        &self,
+        site_id: &SiteId,
+        client_ip: std::net::IpAddr,
+        method: &http::Method,
+        protocol: IngressProtocol,
+        status: http::StatusCode,
+        cache_status: Option<CacheStatus>,
+        cache_revalidated: bool,
+        outcome: RequestOutcomeKind,
+        bytes_in: u64,
+        bytes_out: u64,
+        duration_us: u64,
+    ) {
+        self.record_request_borrowed_sampled(
+            site_id,
+            client_ip,
+            method,
+            protocol,
+            status,
+            cache_status,
+            cache_revalidated,
+            outcome,
+            bytes_in,
+            bytes_out,
+            Some(duration_us),
+        );
     }
 
     fn record_request(&self, event: RequestTelemetryEvent) {

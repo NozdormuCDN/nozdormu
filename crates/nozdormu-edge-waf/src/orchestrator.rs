@@ -7,8 +7,8 @@ use std::sync::Arc;
 use http::{HeaderMap, Method, StatusCode, Uri, Version};
 use nozdormu_proto::{SiteId, SiteWafBinding, WafMode};
 use zephrys::{
-    AuditFormatter, AuditLogParts, Interruption, InterruptionAction, OcsfAuditFormatter,
-    RuleEngineMode, Transaction,
+    AuditFormatter, AuditLogParts, CompiledExemptionOverlay, HotReloadableWaf, Interruption,
+    InterruptionAction, OcsfAuditFormatter, RuleEngineMode, Transaction,
 };
 
 use crate::audit::WafAuditSink;
@@ -36,6 +36,47 @@ pub struct WafTransaction {
     tx: Transaction,
     sink: Option<Arc<dyn WafAuditSink>>,
     phase5_done: bool,
+}
+
+/// Connection-cacheable fast handle for strictly inbound-only WAF profiles.
+///
+/// Eliminates per-request `ArcSwap` + `HashMap` lookups, `Arc<HotReloadableWaf>` clones,
+/// and exemption-overlay lookups on steady-state keep-alive connections.
+#[derive(Clone)]
+pub struct InboundWafHandle {
+    site_id: Option<SiteId>,
+    waf: Arc<HotReloadableWaf>,
+    mode: RuleEngineMode,
+    overlay: Option<Arc<CompiledExemptionOverlay>>,
+    sink: Option<Arc<dyn WafAuditSink>>,
+}
+
+impl std::fmt::Debug for InboundWafHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InboundWafHandle")
+            .field("site_id", &self.site_id.as_ref().map(SiteId::as_str))
+            .field("mode", &self.mode)
+            .field("has_overlay", &self.overlay.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl InboundWafHandle {
+    /// Begins a fresh per-request [`WafTransaction`] from the cached profile and overlay.
+    #[must_use]
+    pub fn begin_transaction(&self) -> WafTransaction {
+        let mut tx = self.waf.new_transaction();
+        tx.set_rule_engine(self.mode);
+        if let Some(overlay) = &self.overlay {
+            tx.set_exemption_overlay(Arc::clone(overlay));
+        }
+        WafTransaction {
+            site_id: self.site_id.clone(),
+            tx,
+            sink: self.sink.clone(),
+            phase5_done: false,
+        }
+    }
 }
 
 impl std::fmt::Debug for WafTransaction {
@@ -90,6 +131,45 @@ impl WafProfilePool {
             tx,
             sink: sink_enabled.then_some(sink),
             phase5_done: false,
+        })
+    }
+
+    /// Resolves a connection-cacheable [`InboundWafHandle`] when `binding` is active and points
+    /// to a strictly inbound-only WAF profile (`SecResponseBodyAccess Off`, no Phase 3/4 rules).
+    #[must_use]
+    pub fn resolve_inbound_fast_handle(
+        &self,
+        site_id: &SiteId,
+        binding: &SiteWafBinding,
+        sink: Arc<dyn WafAuditSink>,
+    ) -> Option<InboundWafHandle> {
+        if binding.mode == WafMode::Off {
+            return None;
+        }
+        let profile_id = binding.profile_id.as_ref()?;
+        if !self.is_inbound_only_profile(profile_id) {
+            return None;
+        }
+        let waf = self.get(profile_id)?;
+        let has_exemptions = !binding.disabled_rule_ids.is_empty()
+            || !binding.disabled_rule_ranges.is_empty()
+            || !binding.disabled_tags.is_empty();
+        let overlay = has_exemptions.then(|| {
+            self.get_or_compile_overlay(
+                profile_id,
+                &waf,
+                &binding.disabled_rule_ids,
+                &binding.disabled_rule_ranges,
+                &binding.disabled_tags,
+            )
+        });
+        let sink_enabled = sink.is_enabled();
+        Some(InboundWafHandle {
+            site_id: sink_enabled.then(|| site_id.clone()),
+            waf,
+            mode: map_waf_mode(binding.mode),
+            overlay,
+            sink: sink_enabled.then_some(sink),
         })
     }
 }
@@ -152,6 +232,28 @@ impl WafTransaction {
                 .add_request_header_bytes(name.as_str().as_bytes(), val.as_bytes());
         }
 
+        self.tx.process_request_headers()
+    }
+
+    /// Zero-`HeaderMap`, zero-IP-format Phase 1 evaluation fed directly from pre-sliced bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_phase1_raw<'a>(
+        &mut self,
+        client_ip: &str,
+        client_port: u16,
+        server_ip: &str,
+        server_port: u16,
+        uri: &[u8],
+        method: &[u8],
+        http_version: &[u8],
+        headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
+    ) -> Option<WafInterruption> {
+        self.tx
+            .process_connection(client_ip, client_port, server_ip, server_port);
+        self.tx.process_uri_bytes(uri, method, http_version);
+        for (name, val) in headers {
+            self.tx.add_request_header_bytes(name, val);
+        }
         self.tx.process_request_headers()
     }
 
@@ -456,5 +558,107 @@ SecRule ARGS:q "@rx attack" "id:9001,phase:2,deny,status:403,tag:'sqli',msg:'SQL
         assert_eq!(events[0].0, SiteId::new("site-a"));
         let val: serde_json::Value = serde_json::from_slice(&events[0].1).unwrap();
         assert_eq!(val["class_uid"], 4002);
+    }
+
+    #[test]
+    fn inbound_fast_handle_matches_header_map_eval_phase1() {
+        let pool = WafProfilePool::new();
+        let binding = SiteWafBinding {
+            profile_id: Some(WafProfileId::new(
+                crate::builtin::BUILTIN_SEMANTIC_PROFILE_ID,
+            )),
+            mode: WafMode::On,
+            ..Default::default()
+        };
+        let handle = pool
+            .resolve_inbound_fast_handle(
+                &SiteId::new("site-fast"),
+                &binding,
+                crate::audit::noop_audit_sink(),
+            )
+            .expect("built-in semantic profile must yield inbound fast handle");
+
+        let cases: &[(&[u8], &[u8], &[(&[u8], &[u8])], Option<&[u8]>, bool)] = &[
+            (b"GET", b"/", &[(b"Host", b"127.0.0.1:8080")], None, false),
+            (
+                b"GET",
+                b"/?id=1%27%20or%201=1--",
+                &[(b"Host", b"example.com")],
+                None,
+                true,
+            ),
+            (
+                b"POST",
+                b"/api/item",
+                &[
+                    (b"Host", b"example.com"),
+                    (b"Content-Type", b"application/json"),
+                ],
+                Some(br#"{"ok":true}"#),
+                false,
+            ),
+            (
+                b"POST",
+                b"/api/item",
+                &[
+                    (b"Host", b"example.com"),
+                    (b"Content-Type", b"application/x-www-form-urlencoded"),
+                ],
+                Some(b"q=%3Cscript%3Ealert(1)%3C/script%3E"),
+                true,
+            ),
+        ];
+
+        for &(method, uri, hdrs, body, expect_block) in cases {
+            let mut tx = handle.begin_transaction();
+            let p1 = tx.eval_phase1_raw(
+                "127.0.0.1",
+                50000,
+                "127.0.0.1",
+                8080,
+                uri,
+                method,
+                b"HTTP/1.1",
+                hdrs.iter().copied(),
+            );
+            let blocked = if p1.is_some() {
+                true
+            } else if let Some(b) = body {
+                tx.process_request_body_chunks(&[b]).unwrap().is_some()
+            } else {
+                tx.process_request_body().unwrap().is_some()
+            };
+            assert_eq!(blocked, expect_block, "mismatch for {uri:?}");
+            tx.finish_logging();
+        }
+
+        // Exempting rule 100111 suppresses SQLi in query on cached overlay handle.
+        let exempt_binding = SiteWafBinding {
+            profile_id: Some(WafProfileId::new(
+                crate::builtin::BUILTIN_SEMANTIC_PROFILE_ID,
+            )),
+            mode: WafMode::On,
+            disabled_rule_ids: vec![100_111],
+            ..Default::default()
+        };
+        let exempt_handle = pool
+            .resolve_inbound_fast_handle(
+                &SiteId::new("site-exempt"),
+                &exempt_binding,
+                crate::audit::noop_audit_sink(),
+            )
+            .unwrap();
+        let mut tx = exempt_handle.begin_transaction();
+        let p1 = tx.eval_phase1_raw(
+            "127.0.0.1",
+            50000,
+            "127.0.0.1",
+            8080,
+            b"/?id=1%27%20or%201=1--",
+            b"GET",
+            b"HTTP/1.1",
+            [(b"Host".as_slice(), b"example.com".as_slice())],
+        );
+        assert!(p1.is_none());
     }
 }

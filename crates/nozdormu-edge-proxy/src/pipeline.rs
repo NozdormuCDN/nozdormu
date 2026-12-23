@@ -1,6 +1,6 @@
 //! Protocol-agnostic HTTP/WebSocket proxy pipeline.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -85,6 +85,18 @@ pub struct ConnContext {
 
 static NEXT_PIPELINE_ID: AtomicU64 = AtomicU64::new(1);
 
+#[inline]
+pub(crate) fn should_sample_latency() -> bool {
+    thread_local! {
+        static TL_LAT_CTR: Cell<u32> = const { Cell::new(0) };
+    }
+    TL_LAT_CTR.with(|c| {
+        let v = c.get();
+        c.set(v.wrapping_add(1));
+        v.is_multiple_of(32)
+    })
+}
+
 /// Protocol-agnostic CDN proxy pipeline.
 pub struct ProxyPipeline {
     pipeline_id: u64,
@@ -106,6 +118,8 @@ pub struct ProxyPipeline {
     active_conns: AtomicU64,
     data_plane_ready: AtomicBool,
     skip_waf_on_cache_hit: AtomicBool,
+    pure_passthrough_mode: AtomicBool,
+    direct_h1_eligible: AtomicBool,
 }
 
 impl std::fmt::Debug for ProxyPipeline {
@@ -141,7 +155,41 @@ impl ProxyPipeline {
             active_conns: AtomicU64::new(0),
             data_plane_ready: AtomicBool::new(true),
             skip_waf_on_cache_hit: AtomicBool::new(false),
+            pure_passthrough_mode: AtomicBool::new(false),
+            direct_h1_eligible: AtomicBool::new(false),
         }
+    }
+
+    /// Returns `true` when this pipeline is in pure zero-overhead HTTP/1.1 passthrough mode
+    /// (no hooks, no cache, no access-log path, and every loaded site has WAF off, no-op
+    /// governance, no Origin Shield, and no compression).
+    #[must_use]
+    pub fn is_pure_passthrough_mode(&self) -> bool {
+        self.pure_passthrough_mode.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when plain-TCP HTTP/1.1 connections may enter the direct zero-`HeaderMap`
+    /// ingress engine (pure passthrough sites OR sites using strictly inbound-only WAF profiles).
+    #[must_use]
+    pub fn is_direct_h1_eligible(&self) -> bool {
+        self.direct_h1_eligible.load(Ordering::Acquire)
+    }
+
+    fn recompute_pure_passthrough(&self, table: &SiteTable) {
+        let hooks_none = self.hooks.is_none();
+        let cache_off = !self.cache.as_ref().is_some_and(|c| c.is_enabled());
+        let no_path_log = !self
+            .telemetry
+            .as_ref()
+            .is_some_and(|t| t.needs_request_path());
+        let sites = table.all_sites();
+        let base_ok = hooks_none && cache_off && no_path_log && !sites.is_empty();
+        let all_plain_sites = base_ok && sites.iter().all(|s| self.is_site_pure_passthrough(s));
+        let all_direct_h1_sites = base_ok && sites.iter().all(|s| self.is_site_direct_h1_eligible(s));
+        self.pure_passthrough_mode
+            .store(all_plain_sites, Ordering::Release);
+        self.direct_h1_eligible
+            .store(all_direct_h1_sites, Ordering::Release);
     }
 
     /// Configures whether fresh L1 cache hits on safe `GET`/`HEAD` requests bypass WAF Phase 1..4.
@@ -172,6 +220,8 @@ impl ProxyPipeline {
     #[must_use]
     pub fn with_governance(mut self, governance: Arc<SiteGovernanceTable>) -> Self {
         self.governance = governance;
+        let t = self.sites.load();
+        self.recompute_pure_passthrough(&t);
         self
     }
 
@@ -185,6 +235,8 @@ impl ProxyPipeline {
     #[must_use]
     pub fn with_waf_pool(mut self, waf_pool: Arc<WafProfilePool>) -> Self {
         self.waf_pool = Some(waf_pool);
+        let t = self.sites.load();
+        self.recompute_pure_passthrough(&t);
         self
     }
 
@@ -218,6 +270,8 @@ impl ProxyPipeline {
     #[must_use]
     pub fn with_cache(mut self, cache: Arc<CacheEngine>) -> Self {
         self.cache = Some(cache);
+        let t = self.sites.load();
+        self.recompute_pure_passthrough(&t);
         self
     }
 
@@ -239,6 +293,8 @@ impl ProxyPipeline {
     #[must_use]
     pub fn with_hooks(mut self, hooks: Arc<dyn ProxyHooks>) -> Self {
         self.hooks = Some(hooks);
+        let t = self.sites.load();
+        self.recompute_pure_passthrough(&t);
         self
     }
 
@@ -253,7 +309,62 @@ impl ProxyPipeline {
     #[must_use]
     pub fn with_telemetry(mut self, telemetry: Arc<dyn ProxyTelemetry>) -> Self {
         self.telemetry = Some(telemetry);
+        let t = self.sites.load();
+        self.recompute_pure_passthrough(&t);
         self
+    }
+
+    #[must_use]
+    pub(crate) fn sites_epoch(&self) -> u64 {
+        self.sites_epoch.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub(crate) fn telemetry(&self) -> Option<&Arc<dyn ProxyTelemetry>> {
+        self.telemetry.as_ref()
+    }
+
+    #[must_use]
+    pub(crate) fn is_site_pure_passthrough(&self, site: &EdgeSiteConfig) -> bool {
+        let waf_off = self.waf_pool.is_none()
+            || site.waf.mode == WafMode::Off
+            || site.waf.profile_id.is_none();
+        waf_off
+            && site.origin_shield.is_none()
+            && !site.compression.gzip
+            && !site.compression.brotli
+            && self
+                .governance
+                .with_site(&site.id, |gov| gov.is_none_or(|g| g.is_noop))
+    }
+
+    #[must_use]
+    pub(crate) fn is_site_direct_h1_eligible(&self, site: &EdgeSiteConfig) -> bool {
+        let waf_ok = self.waf_pool.as_ref().is_none_or(|pool| {
+            site.waf.mode == WafMode::Off
+                || site
+                    .waf
+                    .profile_id
+                    .as_ref()
+                    .is_none_or(|id| pool.is_inbound_only_profile(id))
+        });
+        waf_ok
+            && site.origin_shield.is_none()
+            && !site.compression.gzip
+            && !site.compression.brotli
+            && self
+                .governance
+                .with_site(&site.id, |gov| gov.is_none_or(|g| g.is_noop))
+    }
+
+    #[must_use]
+    pub(crate) fn waf_audit_sink(&self) -> &Arc<dyn WafAuditSink> {
+        &self.waf_audit_sink
+    }
+
+    #[must_use]
+    pub(crate) fn waf_epoch(&self) -> u64 {
+        self.waf_pool.as_deref().map_or(0, WafProfilePool::epoch)
     }
 
     /// Returns the current number of active downstream connections.
@@ -281,11 +392,13 @@ impl ProxyPipeline {
     /// Atomically replaces the active [`SiteTable`] and reloads per-site governance rules.
     pub fn reload_sites(&self, table: SiteTable) {
         let sites = table.all_sites();
-        self.sites.store(Arc::new(table));
-        self.sites_epoch.fetch_add(1, Ordering::Release);
+        let table_arc = Arc::new(table);
         if let Err(err) = self.governance.reload_from_sites(&sites) {
             tracing::warn!(error = %err, "failed to compile governance rules during site reload");
         }
+        self.recompute_pure_passthrough(&table_arc);
+        self.sites.store(table_arc);
+        self.sites_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// Atomically replaces the set of local node endpoint strings (`ip:port`) used for
@@ -311,31 +424,50 @@ impl ProxyPipeline {
         &self.upstreams
     }
 
-    /// Returns a snapshot of the active [`SiteTable`].
-    #[must_use]
-    pub fn sites_snapshot(&self) -> Arc<SiteTable> {
+    /// Borrows the active [`SiteTable`] inside the thread-local epoch cache without cloning its
+    /// `Arc` or touching shared atomic reference counts on steady-state requests.
+    pub fn with_sites_snapshot<R>(&self, f: impl FnOnce(&SiteTable) -> R) -> R {
         type SiteTableCache = (u64, u64, Arc<SiteTable>);
         thread_local! {
             static TL_SITE_TABLE: RefCell<Option<SiteTableCache>> = const { RefCell::new(None) };
         }
         let epoch = self.sites_epoch.load(Ordering::Acquire);
-        if let Some(table) = TL_SITE_TABLE.with(|cell| {
+        let mut f_opt = Some(f);
+        let hit: Option<R> = TL_SITE_TABLE.with(|cell| {
             let borrow = cell.borrow();
             let (pid, cached_epoch, table) = borrow.as_ref()?;
             if *pid == self.pipeline_id && *cached_epoch == epoch {
-                Some(Arc::clone(table))
+                let func = f_opt.take()?;
+                Some(func(table))
             } else {
                 None
             }
-        }) {
-            return table;
+        });
+        if let Some(res) = hit {
+            return res;
         }
         let fresh = self.sites.load_full();
         let fresh_epoch = self.sites_epoch.load(Ordering::Acquire);
         TL_SITE_TABLE.with(|cell| {
-            *cell.borrow_mut() = Some((self.pipeline_id, fresh_epoch, Arc::clone(&fresh)));
+            *cell.borrow_mut() = Some((self.pipeline_id, fresh_epoch, fresh));
         });
-        fresh
+        if let Some(func) = f_opt {
+            TL_SITE_TABLE.with(|cell| {
+                let borrow = cell.borrow();
+                if let Some((_, _, table)) = borrow.as_ref() {
+                    return func(table);
+                }
+                unreachable!("TL_SITE_TABLE just populated")
+            })
+        } else {
+            unreachable!("TL_SITE_TABLE miss left closure consumed")
+        }
+    }
+
+    /// Returns a snapshot of the active [`SiteTable`].
+    #[must_use]
+    pub fn sites_snapshot(&self) -> Arc<SiteTable> {
+        self.sites.load_full()
     }
 
     /// Returns the attached [`ProxyHooks`], if configured.
@@ -367,7 +499,11 @@ impl ProxyPipeline {
             .telemetry
             .as_ref()
             .is_some_and(|t| t.needs_request_path());
-        let start = self.telemetry.is_some().then(Instant::now);
+        let start = if self.telemetry.is_some() && (needs_path || should_sample_latency()) {
+            Some(Instant::now())
+        } else {
+            None
+        };
         let bytes_in = if self.telemetry.is_some() {
             estimate_request_bytes(&req)
         } else {
@@ -516,7 +652,11 @@ impl ProxyPipeline {
                     .unwrap_or_else(|| std::str::from_utf8(&host_stack[..host_len]).unwrap_or(""));
                 let _ = host_borrow;
 
-                let accepted = canonicalize_request_accept_encoding(req.headers_mut());
+                let accepted = if site.compression.gzip || site.compression.brotli {
+                    canonicalize_request_accept_encoding(req.headers_mut())
+                } else {
+                    AcceptedEncodings::default()
+                };
                 let req_version = req.version();
                 let req_method = req.method().clone();
                 clean_hop_by_hop_headers(req.headers_mut(), false);
@@ -735,7 +875,12 @@ impl ProxyPipeline {
             }
         }
 
-        ctx.accepted_encodings = canonicalize_request_accept_encoding(req.headers_mut());
+        ctx.accepted_encodings = if cache_enabled || site.compression.gzip || site.compression.brotli
+        {
+            canonicalize_request_accept_encoding(req.headers_mut())
+        } else {
+            AcceptedEncodings::default()
+        };
 
         // 4a-bis. Optional CDN L1 cache hit fast bypass (safe GET/HEAD before WAF transaction).
         if self.skip_waf_on_cache_hit.load(Ordering::Acquire)
@@ -1167,7 +1312,12 @@ impl ProxyPipeline {
             return;
         };
         let duration_us = start
-            .map_or(0, |s| u64::try_from(s.elapsed().as_micros()).unwrap_or(u64::MAX));
+            .map(|s| u64::try_from(s.elapsed().as_micros()).unwrap_or(u64::MAX));
+        let cache_status = if self.cache.as_ref().is_some_and(|c| c.is_enabled()) {
+            parse_cache_status(resp)
+        } else {
+            None
+        };
         if telemetry.needs_request_path() {
             telemetry.record_request(RequestTelemetryEvent {
                 site_id: site_id.clone(),
@@ -1177,22 +1327,22 @@ impl ProxyPipeline {
                 path,
                 protocol: conn_ctx.protocol,
                 status: resp.status(),
-                cache_status: parse_cache_status(resp),
+                cache_status,
                 cache_revalidated: false,
                 outcome,
                 bytes_in,
                 bytes_out: estimate_response_bytes(resp),
-                duration_us,
+                duration_us: duration_us.unwrap_or(0),
             });
             return;
         }
-        telemetry.record_request_borrowed(
+        telemetry.record_request_borrowed_sampled(
             site_id,
             conn_ctx.client_addr.ip(),
             method,
             conn_ctx.protocol,
             resp.status(),
-            parse_cache_status(resp),
+            cache_status,
             false,
             outcome,
             bytes_in,
@@ -1214,7 +1364,12 @@ impl ProxyPipeline {
             return;
         };
         let duration_us = start
-            .map_or(0, |s| u64::try_from(s.elapsed().as_micros()).unwrap_or(u64::MAX));
+            .map(|s| u64::try_from(s.elapsed().as_micros()).unwrap_or(u64::MAX));
+        let cache_status = if self.cache.as_ref().is_some_and(|c| c.is_enabled()) {
+            parse_cache_status(resp)
+        } else {
+            None
+        };
         if telemetry.needs_request_path() {
             telemetry.record_request(RequestTelemetryEvent {
                 site_id: ctx.site.id.clone(),
@@ -1224,22 +1379,22 @@ impl ProxyPipeline {
                 path,
                 protocol: ctx.conn.protocol,
                 status: resp.status(),
-                cache_status: parse_cache_status(resp),
+                cache_status,
                 cache_revalidated: ctx.cache_revalidated,
                 outcome,
                 bytes_in,
                 bytes_out: estimate_response_bytes(resp),
-                duration_us,
+                duration_us: duration_us.unwrap_or(0),
             });
             return;
         }
-        telemetry.record_request_borrowed(
+        telemetry.record_request_borrowed_sampled(
             &ctx.site.id,
             ctx.client_ip,
             &ctx.req_method,
             ctx.conn.protocol,
             resp.status(),
-            parse_cache_status(resp),
+            cache_status,
             ctx.cache_revalidated,
             outcome,
             bytes_in,

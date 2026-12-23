@@ -15,6 +15,7 @@
 mod body_spool;
 mod cache_fsm;
 mod compression;
+mod direct_ingress_h1;
 mod headers;
 mod hooks;
 mod pipeline;
