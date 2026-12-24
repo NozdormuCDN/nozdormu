@@ -223,6 +223,15 @@ fn sample_ctrl_frames(snapshot: &EdgeClusterSnapshot) -> Vec<CtrlToEdgeFrame> {
             key_pem: SecretText::new("NEW-KEY"),
         },
         CtrlToEdgeFrame::Pong(99),
+        CtrlToEdgeFrame::GatewaySnapshotV3 {
+            generation: 7,
+            revision: 42,
+            payload_json: br#"{"generation":7}"#.to_vec(),
+        },
+        CtrlToEdgeFrame::EndpointDeltaV3 {
+            revision: 43,
+            payload_json: br#"{"RemovePool":"p1"}"#.to_vec(),
+        },
     ]
 }
 

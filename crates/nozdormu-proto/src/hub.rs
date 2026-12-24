@@ -80,6 +80,9 @@ pub enum ChallengeOp {
     },
 }
 
+/// Capability string advertised by edge nodes able to consume V3 Gateway API IR frames.
+pub const CAP_GATEWAY_V3: &str = "gateway-v3";
+
 /// Frames sent from the control plane (`WatchHub`) to an edge node over HTTP/2.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CtrlToEdgeFrame {
@@ -133,6 +136,22 @@ pub enum CtrlToEdgeFrame {
         earliest_valid_cache_epoch: u64,
         /// Whether `D3` `migration_committed` has been lifted.
         migration_committed: bool,
+    },
+    /// Additive V3 Gateway API IR full snapshot (only sent to nodes advertising `CAP_GATEWAY_V3`).
+    GatewaySnapshotV3 {
+        /// Monotonic snapshot generation.
+        generation: u64,
+        /// Monotonic snapshot revision.
+        revision: u64,
+        /// UTF-8 JSON payload encoding a `GatewaySnapshot`.
+        payload_json: Vec<u8>,
+    },
+    /// Additive V3 fast endpoint delta (only sent to nodes advertising `CAP_GATEWAY_V3`).
+    EndpointDeltaV3 {
+        /// Monotonic delta revision.
+        revision: u64,
+        /// UTF-8 JSON payload encoding an `EndpointDelta`.
+        payload_json: Vec<u8>,
     },
 }
 

@@ -10,9 +10,9 @@ use std::time::Duration;
 use nozdormu_ctrl_pki::{ClusterCa, RenewedNodeCert};
 use nozdormu_ctrl_store::{CtrlStore, DeltaResult, DnsDeltaResult, EnvelopeCipher, now_unix_ms};
 use nozdormu_proto::{
-    ChallengeOp, CtrlToDnsFrame, CtrlToEdgeFrame, Dns01ChallengeOp, DnsClusterSnapshot,
-    DnsRevisionEvent, DnsToCtrlFrame, EdgeToCtrlFrame, EnrollRequest, EnrollResponse,
-    GslbEndpointHealth, GslbHealthSnapshot, GslbPoolId, NodeId, NodeStatusDto,
+    CAP_GATEWAY_V3, ChallengeOp, CtrlToDnsFrame, CtrlToEdgeFrame, Dns01ChallengeOp,
+    DnsClusterSnapshot, DnsRevisionEvent, DnsToCtrlFrame, EdgeToCtrlFrame, EnrollRequest,
+    EnrollResponse, GslbEndpointHealth, GslbHealthSnapshot, GslbPoolId, NodeId, NodeStatusDto,
     ObservationSessionRegistry, Revision, SiteId, SiteMetricsSummary, check_delta_batch_wire_limit,
     current_open_fds,
 };
@@ -191,6 +191,8 @@ impl MetricsBuffer {
     }
 }
 
+type CachedV3Snapshot = (u64, u64, Vec<u8>);
+
 /// Control-plane `WatchHub` coordinating edge node enrollment, mTLS HTTP/2 configuration sync,
 /// distributed ACME challenges, node certificate rotation, and edge telemetry ingestion.
 #[derive(Clone)]
@@ -208,6 +210,7 @@ pub struct WatchHub {
     waf_audit_events: Arc<RwLock<VecDeque<StoredWafAuditEvent>>>,
     last_pushed_rev: Arc<Mutex<Option<Revision>>>,
     last_pushed_dns_rev: Arc<Mutex<Option<Revision>>>,
+    latest_v3_snapshot: Arc<RwLock<Option<CachedV3Snapshot>>>,
     next_session_id: Arc<AtomicU64>,
     watcher_started: Arc<AtomicBool>,
     dns_watcher_started: Arc<AtomicBool>,
@@ -251,6 +254,7 @@ impl WatchHub {
             waf_audit_events: Arc::new(RwLock::new(VecDeque::new())),
             last_pushed_rev: Arc::new(Mutex::new(None)),
             last_pushed_dns_rev: Arc::new(Mutex::new(None)),
+            latest_v3_snapshot: Arc::new(RwLock::new(None)),
             next_session_id: Arc::new(AtomicU64::new(1)),
             watcher_started: Arc::new(AtomicBool::new(false)),
             dns_watcher_started: Arc::new(AtomicBool::new(false)),
@@ -306,6 +310,61 @@ impl WatchHub {
     #[must_use]
     pub fn config(&self) -> &WatchHubConfig {
         &self.config
+    }
+
+    /// Caches and broadcasts a V3 Gateway API IR full snapshot ONLY to connected edge nodes
+    /// advertising [`CAP_GATEWAY_V3`]. Returns the number of target sessions delivered to.
+    pub async fn broadcast_gateway_snapshot_v3(
+        &self,
+        generation: u64,
+        revision: u64,
+        payload_json: Vec<u8>,
+    ) -> usize {
+        *self.latest_v3_snapshot.write().await = Some((generation, revision, payload_json.clone()));
+        let frame = CtrlToEdgeFrame::GatewaySnapshotV3 {
+            generation,
+            revision,
+            payload_json,
+        };
+        let senders: Vec<mpsc::Sender<CtrlToEdgeFrame>> = self
+            .sessions
+            .read()
+            .await
+            .values()
+            .filter(|s| s.capabilities.iter().any(|c| c == CAP_GATEWAY_V3))
+            .map(|s| s.tx.clone())
+            .collect();
+        let mut sent = 0usize;
+        for tx in senders {
+            if tx.send(frame.clone()).await.is_ok() {
+                sent += 1;
+            }
+        }
+        sent
+    }
+
+    /// Broadcasts a fast V3 endpoint delta ONLY to connected edge nodes advertising
+    /// [`CAP_GATEWAY_V3`]. Returns the number of target sessions delivered to.
+    pub async fn broadcast_endpoint_delta_v3(&self, revision: u64, payload_json: Vec<u8>) -> usize {
+        let frame = CtrlToEdgeFrame::EndpointDeltaV3 {
+            revision,
+            payload_json,
+        };
+        let senders: Vec<mpsc::Sender<CtrlToEdgeFrame>> = self
+            .sessions
+            .read()
+            .await
+            .values()
+            .filter(|s| s.capabilities.iter().any(|c| c == CAP_GATEWAY_V3))
+            .map(|s| s.tx.clone())
+            .collect();
+        let mut sent = 0usize;
+        for tx in senders {
+            if tx.send(frame.clone()).await.is_ok() {
+                sent += 1;
+            }
+        }
+        sent
     }
 
     /// Handles a node enrollment request (`POST /hub/v1/enroll`), atomically consuming the
@@ -2003,6 +2062,19 @@ impl WatchHub {
         tx.send(initial_frame)
             .await
             .map_err(|_| HubError::ChannelClosed)?;
+
+        if capabilities.iter().any(|c| c == CAP_GATEWAY_V3)
+            && let Some((generation, revision, payload_json)) =
+                self.latest_v3_snapshot.read().await.clone()
+        {
+            let _ = tx
+                .send(CtrlToEdgeFrame::GatewaySnapshotV3 {
+                    generation,
+                    revision,
+                    payload_json,
+                })
+                .await;
+        }
 
         let connected_count = {
             let mut guard = self.sessions.write().await;
