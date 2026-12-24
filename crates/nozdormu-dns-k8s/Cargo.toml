@@ -1,0 +1,20 @@
+[package]
+name = "nozdormu-dns-k8s"
+description = "Kubernetes ExternalDNS, RFC 9460 HTTPS/ALPN synthesis, GSLB CRD controller, and ACME DNS-01 TXT bridge for nozdormu-dns."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nozdormu-k8s-client.workspace = true
+nozdormu-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tracing.workspace = true
+
+[lints]
+workspace = true

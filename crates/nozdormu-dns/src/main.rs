@@ -23,9 +23,21 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     config: PathBuf,
 
-    /// Operating mode override (`standalone` or `cluster`).
-    #[arg(long, value_parser = ["standalone", "cluster"])]
+    /// Operating mode override (`standalone`, `cluster`, or `kubernetes`).
+    #[arg(long, value_parser = ["standalone", "cluster", "kubernetes"])]
     mode: Option<String>,
+
+    /// Path to YAML kubeconfig file for `--mode kubernetes`.
+    #[arg(long, value_name = "PATH")]
+    kubeconfig: Option<PathBuf>,
+
+    /// Explicit In-Cluster Kubernetes API host override.
+    #[arg(long, value_name = "HOST")]
+    kube_host: Option<String>,
+
+    /// Explicit In-Cluster Kubernetes API port override.
+    #[arg(long, value_name = "PORT")]
+    kube_port: Option<String>,
 
     /// Validate the configuration file and exit without binding listeners.
     #[arg(long = "check-config")]
@@ -49,10 +61,26 @@ fn run_cli(cli: &Cli) -> Result<(), DnsError> {
         cfg.mode = match mode_str {
             "standalone" => DnsMode::Standalone,
             "cluster" => DnsMode::Cluster,
+            "kubernetes" => DnsMode::Kubernetes,
             other => {
                 return Err(DnsError::Config(format!("unsupported mode `{other}`")));
             }
         };
+    }
+    if let Some(ref p) = cli.kubeconfig {
+        cfg.kubernetes
+            .get_or_insert_with(Default::default)
+            .kubeconfig_path = Some(p.clone());
+    }
+    if let Some(ref h) = cli.kube_host {
+        cfg.kubernetes
+            .get_or_insert_with(Default::default)
+            .in_cluster_host = Some(h.clone());
+    }
+    if let Some(ref p) = cli.kube_port {
+        cfg.kubernetes
+            .get_or_insert_with(Default::default)
+            .in_cluster_port = Some(p.clone());
     }
 
     if cli.check_config {

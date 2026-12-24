@@ -1538,9 +1538,12 @@ dependencies = [
  "nozdormu-dns-dnssec",
  "nozdormu-dns-geo",
  "nozdormu-dns-gslb",
+ "nozdormu-dns-k8s",
  "nozdormu-dns-server",
  "nozdormu-dns-wire",
+ "nozdormu-k8s-client",
  "nozdormu-proto",
+ "parking_lot",
  "rcgen",
  "rustls",
  "rustls-pki-types",
@@ -1630,6 +1633,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nozdormu-dns-k8s"
+version = "0.1.0"
+dependencies = [
+ "nozdormu-k8s-client",
+ "nozdormu-proto",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "nozdormu-dns-server"
 version = "0.1.0"
 dependencies = [
@@ -1671,6 +1687,33 @@ dependencies = [
  "bytes",
  "smallvec",
  "thiserror",
+]
+
+[[package]]
+name = "nozdormu-k8s-client"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "parking_lot",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "url",
+ "webpki-roots",
+ "zeroize",
 ]
 
 [[package]]

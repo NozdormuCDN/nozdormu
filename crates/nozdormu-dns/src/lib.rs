@@ -7,10 +7,10 @@ pub mod error;
 pub mod runtime;
 
 pub use config::{
-    DnsClusterConfig, DnsConfig, DnsGeoConfig, DnsLimitsConfig, DnsListenersConfig, DnsMode,
-    DnsProberConfig, DnsRrlConfig, DnsTlsConfig, DnsTlsIdentityEntry, StandaloneGeoOverride,
-    StandaloneGslbEndpointConfig, StandaloneGslbHealthCheckConfig, StandaloneGslbPoolConfig,
-    StandaloneRecordConfig, StandaloneRecordData, StandaloneZoneConfig,
+    DnsClusterConfig, DnsConfig, DnsGeoConfig, DnsKubernetesConfig, DnsLimitsConfig,
+    DnsListenersConfig, DnsMode, DnsProberConfig, DnsRrlConfig, DnsTlsConfig, DnsTlsIdentityEntry,
+    StandaloneGeoOverride, StandaloneGslbEndpointConfig, StandaloneGslbHealthCheckConfig,
+    StandaloneGslbPoolConfig, StandaloneRecordConfig, StandaloneRecordData, StandaloneZoneConfig,
 };
 pub use error::DnsError;
 pub use runtime::{DnsDaemonHandle, DnsRuntime};

@@ -172,6 +172,49 @@ pub enum DnsMode {
     /// Control-plane-connected cluster node syncing via `nozdormu-dns-agent` with `NOZDNSS1`
     /// offline autonomous snapshot recovery.
     Cluster,
+    /// Kubernetes `ExternalDNS` / `GSLB` / `ACME DNS-01` controller mode watching `Gateway`,
+    /// `HTTPRoute`, `NozdormuDnsZone`, and `NozdormuGslbPool`.
+    Kubernetes,
+}
+
+/// Kubernetes `ExternalDNS` / `GSLB` configuration (`[kubernetes]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsKubernetesConfig {
+    /// Optional path to a YAML kubeconfig file (uses In-Cluster `ServiceAccount` when absent).
+    #[serde(default)]
+    pub kubeconfig_path: Option<PathBuf>,
+    /// Optional explicit `APIServer` base URL (useful for local proxies/tests).
+    #[serde(default)]
+    pub server_url: Option<String>,
+    /// Optional In-Cluster `APIServer` host (defaults to `"kubernetes.default.svc"`).
+    #[serde(default)]
+    pub in_cluster_host: Option<String>,
+    /// Optional In-Cluster `APIServer` port (defaults to `"443"`).
+    #[serde(default)]
+    pub in_cluster_port: Option<String>,
+    /// Fallback authoritative zone origin when no `NozdormuDnsZone` matches an `HTTPRoute`.
+    #[serde(default)]
+    pub default_zone_origin: Option<String>,
+    /// Default record TTL in seconds.
+    #[serde(default = "default_record_ttl")]
+    pub default_ttl: u32,
+    /// Synthesize RFC 9460 `HTTPS(alpn=["h3","h2"])` records automatically.
+    #[serde(default = "default_true")]
+    pub enable_https_alpn_h3: bool,
+}
+
+impl Default for DnsKubernetesConfig {
+    fn default() -> Self {
+        Self {
+            kubeconfig_path: None,
+            server_url: None,
+            in_cluster_host: None,
+            in_cluster_port: None,
+            default_zone_origin: None,
+            default_ttl: default_record_ttl(),
+            enable_https_alpn_h3: true,
+        }
+    }
 }
 
 /// Top-level `TOML` configuration for `nozdormu-dns`.
@@ -210,6 +253,9 @@ pub struct DnsConfig {
     /// Cluster control-plane synchronization settings (`[cluster]`, required in `cluster` mode).
     #[serde(default)]
     pub cluster: Option<DnsClusterConfig>,
+    /// Kubernetes `ExternalDNS` / `GSLB` settings (`[kubernetes]`).
+    #[serde(default)]
+    pub kubernetes: Option<DnsKubernetesConfig>,
     /// Standalone authoritative zones (`[[zones]]`).
     #[serde(default)]
     pub zones: Vec<StandaloneZoneConfig>,
@@ -232,6 +278,7 @@ impl Default for DnsConfig {
             geo: DnsGeoConfig::default(),
             prober: DnsProberConfig::default(),
             cluster: None,
+            kubernetes: None,
             zones: Vec::new(),
             gslb_pools: Vec::new(),
         }
@@ -1160,6 +1207,7 @@ impl DnsConfig {
                 })?;
                 let _ = cluster.to_agent_config()?;
             }
+            DnsMode::Kubernetes => {}
         }
         Ok(())
     }

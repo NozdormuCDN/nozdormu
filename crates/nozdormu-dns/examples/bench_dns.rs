@@ -428,6 +428,7 @@ async fn start_standalone_bench_dns(
     let workers = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
     let cfg = DnsConfig {
         mode: DnsMode::Standalone,
+        kubernetes: None,
         workers: Some(workers),
         drain_timeout_secs: 2,
         log_level: "error".to_owned(),

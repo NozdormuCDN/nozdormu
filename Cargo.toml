@@ -8,6 +8,7 @@ members = [
     "crates/nozdormu-dns-gslb",
     "crates/nozdormu-dns-server",
     "crates/nozdormu-dns-agent",
+    "crates/nozdormu-dns-k8s",
     "crates/nozdormu-dns",
 ]
 
@@ -21,6 +22,7 @@ publish = false
 [workspace.dependencies]
 # Shared protocol crate (unidirectional dependency on nozdormu-ctrl/crates/nozdormu-proto only)
 nozdormu-proto = { path = "../nozdormu-ctrl/crates/nozdormu-proto" }
+nozdormu-k8s-client = { path = "../nozdormu-edge/crates/nozdormu-k8s-client" }
 
 # Workspace crates
 nozdormu-dns-wire = { path = "crates/nozdormu-dns-wire" }
@@ -29,6 +31,7 @@ nozdormu-dns-dnssec = { path = "crates/nozdormu-dns-dnssec" }
 nozdormu-dns-gslb = { path = "crates/nozdormu-dns-gslb" }
 nozdormu-dns-server = { path = "crates/nozdormu-dns-server" }
 nozdormu-dns-agent = { path = "crates/nozdormu-dns-agent" }
+nozdormu-dns-k8s = { path = "crates/nozdormu-dns-k8s" }
 
 # Cryptography & TLS (aws-lc-rs is the sole backend; versions locked to nozdormu-ctrl)
 aws-lc-rs = "1.19"
@@ -62,11 +65,14 @@ clap = { version = "4.6", features = ["derive"] }
 mimalloc = "0.1.52"
 postcard = { version = "1.1", features = ["use-std"] }
 serde = { version = "1.0.229", features = ["derive"] }
+serde-saphyr = { version = "3.1", default-features = false, features = ["serialize", "deserialize"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
+time = { version = "0.3.55", features = ["serde", "formatting", "parsing"] }
 toml = "1.2"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["ansi", "fmt", "std"] }
+url = { version = "2.5.9", features = ["serde"] }
 
 # Testing
 tempfile = "3.27"

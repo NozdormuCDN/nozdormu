@@ -371,6 +371,7 @@ async fn start_gslb_dnssec_runtime(
 
     let cfg = DnsConfig {
         mode: DnsMode::Standalone,
+        kubernetes: None,
         workers: Some(2),
         drain_timeout_secs: 2,
         log_level: "error".to_owned(),
