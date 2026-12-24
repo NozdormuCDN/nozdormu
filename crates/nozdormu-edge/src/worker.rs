@@ -196,6 +196,12 @@ impl WorkerRuntime {
                         tls_state, upstreams, cache, metrics, log_h, pipeline, None, status,
                     )
                 }
+                EdgeMode::FileWatch | EdgeMode::Kubernetes => {
+                    return Err(EdgeError::Config(
+                        "`file-watch` and `kubernetes` modes are supported under `--role native`"
+                            .to_owned(),
+                    ));
+                }
                 EdgeMode::Cluster => {
                     let (agent_cfg, fallback_cert) = config.validate_cluster()?;
                     let cluster_cfg = config

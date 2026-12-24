@@ -1,0 +1,370 @@
+//! Dynamic [`ListenerManager`] reconciling `GatewaySnapshot.listeners` without dropping active
+//! connections on in-place config updates.
+
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use arc_swap::ArcSwap;
+use nozdormu_edge_h3::{bind_h3_endpoint_with_pqc, serve_h3_endpoint};
+use nozdormu_edge_proxy::{ProxyPipeline, ServerDrainConfig};
+use nozdormu_edge_tls::TlsIngressState;
+use nozdormu_edge_upstream::UpstreamPoolManager;
+use nozdormu_gateway_ir::{GatewaySnapshot, ListenerId, ListenerProtocol, ListenerSpec};
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::{Mutex, watch};
+use tokio::task::JoinHandle;
+
+use crate::error::L4Error;
+use crate::router::{L4RouteTable, compile_trusted_proxy_acl};
+use crate::tcp_tls::{
+    L4ListenerDeps, ListenerRuntimeConfig, serve_http_gateway_listener, serve_tcp_listener,
+    serve_tls_or_https_listener,
+};
+use crate::udp::serve_udp_listener;
+
+/// Summary returned by [`ListenerManager::reconcile`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ListenerReconcileStats {
+    /// Listeners newly bound and started.
+    pub added: usize,
+    /// Listeners whose runtime config was hot-swapped in place.
+    pub updated: usize,
+    /// Listeners gracefully drained and removed.
+    pub removed: usize,
+}
+
+struct ActiveListener {
+    declared_bind: String,
+    declared_port: u16,
+    protocol: ListenerProtocol,
+    bound_addr: SocketAddr,
+    runtime_cfg: Arc<ArcSwap<ListenerRuntimeConfig>>,
+    shutdown_tx: watch::Sender<bool>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+/// Manages the lifecycle of all dynamic L4/L7 listeners driven by [`GatewaySnapshot`].
+pub struct ListenerManager {
+    deps: L4ListenerDeps,
+    reuse_port: bool,
+    shards: usize,
+    drain: ServerDrainConfig,
+    active: Mutex<HashMap<ListenerId, ActiveListener>>,
+}
+
+impl std::fmt::Debug for ListenerManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ListenerManager")
+            .field("reuse_port", &self.reuse_port)
+            .field("shards", &self.shards)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ListenerManager {
+    /// Creates a new [`ListenerManager`] sharing the given pipeline, TLS state, and upstreams.
+    #[must_use]
+    pub fn new(
+        pipeline: Arc<ProxyPipeline>,
+        tls_state: Arc<TlsIngressState>,
+        upstreams: Arc<UpstreamPoolManager>,
+        reuse_port: bool,
+        shards: usize,
+        drain_timeout: Duration,
+    ) -> Self {
+        Self {
+            deps: L4ListenerDeps {
+                pipeline,
+                tls_state,
+                upstreams,
+                l4_routes: Arc::new(ArcSwap::from_pointee(L4RouteTable::new())),
+            },
+            reuse_port,
+            shards: shards.max(1),
+            drain: ServerDrainConfig {
+                drain_timeout: drain_timeout.max(Duration::from_secs(1)),
+            },
+            active: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Reconciles active listeners and L4 routes against `snapshot`.
+    ///
+    /// - Existing listeners with identical `(ListenerId, bind_addr, port, protocol)` hot-swap
+    ///   their [`ListenerRuntimeConfig`] in place without dropping active connections.
+    /// - New listeners bind fresh sockets (`SO_REUSEPORT` when enabled).
+    /// - Removed listeners are gracefully drained.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`L4Error`] if route ACLs, bind addresses, or socket bindings fail.
+    pub async fn reconcile(
+        &self,
+        snapshot: &GatewaySnapshot,
+    ) -> Result<ListenerReconcileStats, L4Error> {
+        let l4_table = L4RouteTable::compile(&snapshot.l4_routes)?;
+        self.deps.l4_routes.store(Arc::new(l4_table));
+
+        let mut stats = ListenerReconcileStats::default();
+        let mut guard = self.active.lock().await;
+        let desired_ids: HashSet<ListenerId> =
+            snapshot.listeners.iter().map(|l| l.id.clone()).collect();
+
+        // Collect removed listeners first so we release bind ports promptly on rebind.
+        let mut removed_handles = Vec::new();
+        let mut remove_keys = Vec::new();
+        for (id, entry) in guard.iter() {
+            if !desired_ids.contains(id) {
+                remove_keys.push(id.clone());
+            } else if let Some(spec) = snapshot.listeners.iter().find(|s| &s.id == id)
+                && (spec.bind_addr != entry.declared_bind
+                    || spec.port != entry.declared_port
+                    || spec.protocol != entry.protocol
+                    || (spec.protocol == ListenerProtocol::Http
+                        && spec.proxy_protocol != entry.runtime_cfg.load().proxy_protocol))
+            {
+                remove_keys.push(id.clone());
+            }
+        }
+        for id in remove_keys {
+            if let Some(entry) = guard.remove(&id) {
+                let _ = entry.shutdown_tx.send(true);
+                removed_handles.extend(entry.tasks);
+                stats.removed += 1;
+            }
+        }
+
+        // Start new listeners and hot-swap unchanged ones.
+        let mut h3_port: Option<u16> = None;
+        for spec in &snapshot.listeners {
+            let rt_cfg = build_runtime_config(spec)?;
+            if let Some(existing) = guard.get(&spec.id) {
+                existing.runtime_cfg.store(Arc::new(rt_cfg));
+                if spec.protocol == ListenerProtocol::H3 && h3_port.is_none() {
+                    h3_port = Some(existing.bound_addr.port());
+                }
+                stats.updated += 1;
+                continue;
+            }
+            let active = self.spawn_listener(spec, rt_cfg)?;
+            if spec.protocol == ListenerProtocol::H3 && h3_port.is_none() {
+                h3_port = Some(active.bound_addr.port());
+            }
+            guard.insert(spec.id.clone(), active);
+            stats.added += 1;
+        }
+        drop(guard);
+
+        self.deps.pipeline.set_h3_alt_svc_port(h3_port);
+        if !removed_handles.is_empty() {
+            tokio::spawn(async move {
+                for task in removed_handles {
+                    let _ = task.await;
+                }
+            });
+        }
+
+        Ok(stats)
+    }
+
+    /// Returns all currently bound listener identities, protocols, and actual socket addresses.
+    pub async fn bound_listeners(&self) -> Vec<(ListenerId, ListenerProtocol, SocketAddr)> {
+        self.active
+            .lock()
+            .await
+            .iter()
+            .map(|(id, entry)| (id.clone(), entry.protocol, entry.bound_addr))
+            .collect()
+    }
+
+    /// Signals every active listener to stop accepting and awaits graceful drain completion.
+    pub async fn shutdown_all(&self) {
+        let drained: Vec<ActiveListener> = {
+            let mut guard = self.active.lock().await;
+            guard.drain().map(|(_, v)| v).collect()
+        };
+        for entry in &drained {
+            let _ = entry.shutdown_tx.send(true);
+        }
+        for entry in drained {
+            for task in entry.tasks {
+                let _ = task.await;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn spawn_listener(
+        &self,
+        spec: &ListenerSpec,
+        rt_cfg: ListenerRuntimeConfig,
+    ) -> Result<ActiveListener, L4Error> {
+        let ip: IpAddr = spec
+            .bind_addr
+            .trim()
+            .parse()
+            .map_err(|err| L4Error::InvalidBindAddr {
+                bind_addr: spec.bind_addr.clone(),
+                port: spec.port,
+                reason: format!("{err}"),
+            })?;
+        let target_addr = SocketAddr::new(ip, spec.port);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let runtime_cfg = Arc::new(ArcSwap::from_pointee(rt_cfg));
+        let mut tasks = Vec::new();
+        let bound_addr;
+
+        match spec.protocol {
+            ListenerProtocol::Http
+            | ListenerProtocol::Https
+            | ListenerProtocol::Tls
+            | ListenerProtocol::Tcp => {
+                let primary = bind_tcp(target_addr, self.reuse_port)?;
+                bound_addr = primary.local_addr().map_err(|source| L4Error::Bind {
+                    addr: target_addr,
+                    source,
+                })?;
+                let mut listeners = Vec::with_capacity(self.shards);
+                listeners.push(primary);
+                if self.reuse_port && self.shards > 1 {
+                    for _ in 1..self.shards {
+                        listeners.push(bind_tcp(bound_addr, true)?);
+                    }
+                }
+                let proto = spec.protocol;
+                for listener in listeners {
+                    let cfg = Arc::clone(&runtime_cfg);
+                    let deps = self.deps.clone();
+                    let rx = shutdown_rx.clone();
+                    let drain = self.drain;
+                    tasks.push(tokio::spawn(async move {
+                        match proto {
+                            ListenerProtocol::Http => {
+                                serve_http_gateway_listener(listener, cfg, deps, rx, drain).await;
+                            }
+                            ListenerProtocol::Https | ListenerProtocol::Tls => {
+                                serve_tls_or_https_listener(listener, cfg, deps, rx, drain).await;
+                            }
+                            ListenerProtocol::Tcp => {
+                                serve_tcp_listener(listener, cfg, deps, rx, drain).await;
+                            }
+                            ListenerProtocol::H3 | ListenerProtocol::Udp => {}
+                        }
+                    }));
+                }
+            }
+            ListenerProtocol::H3 => {
+                let primary = bind_std_udp(target_addr, self.reuse_port)?;
+                bound_addr = primary.local_addr().map_err(|source| L4Error::Bind {
+                    addr: target_addr,
+                    source,
+                })?;
+                let mut sockets = Vec::with_capacity(self.shards);
+                sockets.push(primary);
+                if self.reuse_port && self.shards > 1 {
+                    for _ in 1..self.shards {
+                        sockets.push(bind_std_udp(bound_addr, true)?);
+                    }
+                }
+                for socket in sockets {
+                    let endpoint =
+                        bind_h3_endpoint_with_pqc(socket, &self.deps.tls_state, spec.pqc_strict)?;
+                    let pipeline = Arc::clone(&self.deps.pipeline);
+                    let rx = shutdown_rx.clone();
+                    let drain = self.drain;
+                    tasks.push(tokio::spawn(async move {
+                        serve_h3_endpoint(endpoint, pipeline, rx, drain).await;
+                    }));
+                }
+            }
+            ListenerProtocol::Udp => {
+                let primary = bind_std_udp(target_addr, self.reuse_port)?;
+                bound_addr = primary.local_addr().map_err(|source| L4Error::Bind {
+                    addr: target_addr,
+                    source,
+                })?;
+                let mut sockets = Vec::with_capacity(self.shards);
+                sockets.push(primary);
+                if self.reuse_port && self.shards > 1 {
+                    for _ in 1..self.shards {
+                        sockets.push(bind_std_udp(bound_addr, true)?);
+                    }
+                }
+                for std_sock in sockets {
+                    let udp_sock = Arc::new(UdpSocket::from_std(std_sock).map_err(|source| {
+                        L4Error::Bind {
+                            addr: bound_addr,
+                            source,
+                        }
+                    })?);
+                    let routes = Arc::clone(&self.deps.l4_routes);
+                    let upstreams = Arc::clone(&self.deps.upstreams);
+                    let rx = shutdown_rx.clone();
+                    let declared_port = spec.port;
+                    tasks.push(tokio::spawn(async move {
+                        serve_udp_listener(udp_sock, declared_port, routes, upstreams, rx).await;
+                    }));
+                }
+            }
+        }
+
+        Ok(ActiveListener {
+            declared_bind: spec.bind_addr.clone(),
+            declared_port: spec.port,
+            protocol: spec.protocol,
+            bound_addr,
+            runtime_cfg,
+            shutdown_tx,
+            tasks,
+        })
+    }
+}
+
+fn build_runtime_config(spec: &ListenerSpec) -> Result<ListenerRuntimeConfig, L4Error> {
+    let trusted_proxies = compile_trusted_proxy_acl(&spec.trusted_proxy_cidrs)?;
+    Ok(ListenerRuntimeConfig {
+        declared_port: spec.port,
+        tls_mode: spec.tls_mode,
+        pqc_strict: spec.pqc_strict,
+        client_mtls: spec.client_mtls.clone(),
+        proxy_protocol: spec.proxy_protocol,
+        trusted_proxies,
+    })
+}
+
+fn bind_tcp(addr: SocketAddr, reuse_port: bool) -> Result<TcpListener, L4Error> {
+    let map_err = |source| L4Error::Bind { addr, source };
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))
+        .map_err(map_err)?;
+    socket.set_reuse_address(true).map_err(map_err)?;
+    #[cfg(unix)]
+    if reuse_port {
+        socket.set_reuse_port(true).map_err(map_err)?;
+    }
+    #[cfg(not(unix))]
+    let _ = reuse_port;
+    socket.set_nonblocking(true).map_err(map_err)?;
+    socket.bind(&SockAddr::from(addr)).map_err(map_err)?;
+    socket.listen(4096).map_err(map_err)?;
+    let std_listener: std::net::TcpListener = socket.into();
+    TcpListener::from_std(std_listener).map_err(map_err)
+}
+
+fn bind_std_udp(addr: SocketAddr, reuse_port: bool) -> Result<std::net::UdpSocket, L4Error> {
+    let map_err = |source| L4Error::Bind { addr, source };
+    let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))
+        .map_err(map_err)?;
+    socket.set_reuse_address(true).map_err(map_err)?;
+    #[cfg(unix)]
+    if reuse_port {
+        socket.set_reuse_port(true).map_err(map_err)?;
+    }
+    #[cfg(not(unix))]
+    let _ = reuse_port;
+    socket.set_nonblocking(true).map_err(map_err)?;
+    socket.bind(&SockAddr::from(addr)).map_err(map_err)?;
+    Ok(socket.into())
+}

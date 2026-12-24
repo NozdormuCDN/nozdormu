@@ -19,8 +19,8 @@ use nozdormu_edge_tls::TlsIngressState;
 use nozdormu_edge_upstream::UpstreamPoolManager;
 use nozdormu_edge_waf::WafProfilePool;
 use nozdormu_proto::{
-    CtrlToEdgeFrame, DEFAULT_MAX_FRAME_BYTES, EdgeToCtrlFrame, Revision, SiteId, encode_frame,
-    try_decode_frame,
+    CAP_GATEWAY_V3, CtrlToEdgeFrame, DEFAULT_MAX_FRAME_BYTES, EdgeToCtrlFrame, Revision, SiteId,
+    encode_frame, try_decode_frame,
 };
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
@@ -372,12 +372,16 @@ async fn run_single_session(
     }
 
     let last_seen_rev = applier.current_revision().await;
+    let mut capabilities = config.capabilities.clone();
+    if config.gateway_event_tx.is_some() && !capabilities.iter().any(|c| c == CAP_GATEWAY_V3) {
+        capabilities.push(CAP_GATEWAY_V3.to_owned());
+    }
     if let Err(err) = send_edge_frame(
         &raw_tx,
         &EdgeToCtrlFrame::Hello {
             node_id: config.node_id.clone(),
             last_seen_rev,
-            capabilities: config.capabilities.clone(),
+            capabilities,
         },
     )
     .await
@@ -432,6 +436,7 @@ async fn run_single_session(
                                             identity_store,
                                             status,
                                             &raw_tx,
+                                            config.gateway_event_tx.as_ref(),
                                         ).await {
                                             Ok(true) => return_rotated(&h2_task),
                                             Ok(false) => {}
@@ -552,7 +557,7 @@ fn break_with_rotate(task: &JoinHandle<()>) {
     task.abort();
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn handle_ctrl_frame(
     node_id: &str,
     frame: CtrlToEdgeFrame,
@@ -561,6 +566,7 @@ async fn handle_ctrl_frame(
     identity_store: &NodeIdentityStore,
     status: &Arc<AgentStatus>,
     raw_tx: &mpsc::Sender<Bytes>,
+    gateway_event_tx: Option<&mpsc::Sender<nozdormu_gateway_ir::ProviderEvent>>,
 ) -> Result<bool, FrameControl> {
     match frame {
         CtrlToEdgeFrame::FullSnapshot(snapshot) => {
@@ -739,6 +745,49 @@ async fn handle_ctrl_frame(
             Err(FrameControl::Rotate)
         }
         CtrlToEdgeFrame::Pong(_) => Ok(false),
+        CtrlToEdgeFrame::GatewaySnapshotV3 {
+            revision,
+            payload_json,
+            ..
+        } => {
+            if let Some(tx) = gateway_event_tx {
+                let snap: nozdormu_gateway_ir::GatewaySnapshot =
+                    serde_json::from_slice(&payload_json).map_err(|err| {
+                        FrameControl::Disconnect(format!("invalid GatewaySnapshotV3 JSON: {err}"))
+                    })?;
+                if tx
+                    .send(nozdormu_gateway_ir::ProviderEvent::FullSnapshot(Box::new(
+                        snap,
+                    )))
+                    .await
+                    .is_ok()
+                {
+                    status.applied_rev.store(revision, Ordering::Relaxed);
+                    status.initial_sync_complete.store(true, Ordering::Release);
+                    status.data_plane_ready.store(true, Ordering::Release);
+                }
+            }
+            Ok(false)
+        }
+        CtrlToEdgeFrame::EndpointDeltaV3 {
+            revision,
+            payload_json,
+        } => {
+            if let Some(tx) = gateway_event_tx {
+                let delta: nozdormu_gateway_ir::EndpointDelta =
+                    serde_json::from_slice(&payload_json).map_err(|err| {
+                        FrameControl::Disconnect(format!("invalid EndpointDeltaV3 JSON: {err}"))
+                    })?;
+                if tx
+                    .send(nozdormu_gateway_ir::ProviderEvent::EndpointDelta(delta))
+                    .await
+                    .is_ok()
+                {
+                    status.applied_rev.store(revision, Ordering::Relaxed);
+                }
+            }
+            Ok(false)
+        }
     }
 }
 

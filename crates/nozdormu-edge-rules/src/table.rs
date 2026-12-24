@@ -158,7 +158,11 @@ impl SiteGovernanceTable {
         site_id: &SiteId,
         f: impl FnOnce(Option<&CompiledSiteGovernance>) -> R,
     ) -> R {
-        type GovCache = (u64, u64, Arc<FxHashMap<SiteId, Arc<CompiledSiteGovernance>>>);
+        type GovCache = (
+            u64,
+            u64,
+            Arc<FxHashMap<SiteId, Arc<CompiledSiteGovernance>>>,
+        );
         thread_local! {
             static TL_GOV: RefCell<Option<GovCache>> = const { RefCell::new(None) };
         }

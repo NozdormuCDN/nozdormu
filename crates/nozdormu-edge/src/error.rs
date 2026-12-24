@@ -55,4 +55,24 @@ pub enum EdgeError {
     /// Cluster agent, enrollment, snapshot, or telemetry error.
     #[error("cluster agent error: {0}")]
     Agent(#[from] nozdormu_edge_agent::AgentError),
+
+    /// L4 proxying or dynamic listener reconciliation error.
+    #[error("L4 gateway error: {0}")]
+    L4(#[from] nozdormu_gateway_l4::L4Error),
+
+    /// Local TOML/YAML gateway file provider error.
+    #[error("gateway file provider error: {0}")]
+    FileProvider(#[from] nozdormu_gateway_file::FileProviderError),
+
+    /// Embedded Auto-TLS (`lers-core`) error.
+    #[error("Auto-TLS error: {0}")]
+    Acme(#[from] nozdormu_edge_acme::AcmeSubsystemError),
+
+    /// Kubernetes API client error.
+    #[error("kubernetes client error: {0}")]
+    KubeClient(#[from] nozdormu_k8s_client::KubeError),
+
+    /// Kubernetes Gateway API controller error.
+    #[error("kubernetes gateway error: {0}")]
+    K8s(#[from] nozdormu_gateway_k8s::K8sGatewayError),
 }

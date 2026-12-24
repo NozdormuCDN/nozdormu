@@ -1,0 +1,16 @@
+[package]
+name = "nozdormu-gateway-ir"
+description = "Unified immutable L4/L7 Gateway Intermediate Representation (IR), 3-tier feature flags, and CDN adapter."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nozdormu-proto.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

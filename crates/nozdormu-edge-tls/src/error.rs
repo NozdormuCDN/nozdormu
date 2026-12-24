@@ -13,6 +13,10 @@ pub enum TlsError {
     #[error("rustls configuration error: {0}")]
     Rustls(#[from] rustls::Error),
 
+    /// Failed to build a downstream client mTLS certificate verifier.
+    #[error("client mTLS verifier error: {0}")]
+    ClientVerifier(String),
+
     /// An ACME protocol identifier, token, or key authorization was malformed.
     #[error("invalid ACME challenge parameter: {0}")]
     AcmeProto(#[from] lers_proto::ProtoError),

@@ -75,6 +75,21 @@ impl CertSlot {
         }
     }
 
+    fn merge_from(&mut self, other: &Self) {
+        if let Some(c) = &other.ml_dsa_87 {
+            self.ml_dsa_87 = Some(Arc::clone(c));
+        }
+        if let Some(c) = &other.ml_dsa_65 {
+            self.ml_dsa_65 = Some(Arc::clone(c));
+        }
+        if let Some(c) = &other.ml_dsa_44 {
+            self.ml_dsa_44 = Some(Arc::clone(c));
+        }
+        if let Some(c) = &other.classical {
+            self.classical = Some(Arc::clone(c));
+        }
+    }
+
     fn select(&self, offered: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
         if offered.is_empty() {
             return self
@@ -146,6 +161,24 @@ impl CertRoutingTable {
     /// replacing any existing certificate in the same signature family.
     pub fn insert_fallback(&mut self, cert: Arc<CertifiedKey>) {
         self.fallback.insert(cert);
+    }
+
+    /// Merges entries from `other` into `self`, replacing matching signature families without
+    /// wiping unrelated families or entries.
+    pub fn merge_from(&mut self, other: &Self) {
+        for (host, slot) in &other.exact {
+            let dst = self.exact.entry(host.clone()).or_default();
+            dst.merge_from(slot);
+        }
+        for (base, slot) in &other.wildcard {
+            let dst = self.wildcard.entry(base.clone()).or_default();
+            dst.merge_from(slot);
+        }
+        for (ip, slot) in &other.ip_certs {
+            let dst = self.ip_certs.entry(*ip).or_default();
+            dst.merge_from(slot);
+        }
+        self.fallback.merge_from(&other.fallback);
     }
 
     /// Registers a certificate for a subject string (`*.example.com`, exact hostname, or IP).
@@ -331,6 +364,25 @@ impl SniCertRouter {
     /// Atomically replaces the active routing table.
     pub fn reload(&self, table: CertRoutingTable) {
         self.table.store(Arc::new(table));
+    }
+
+    /// Returns a cloned snapshot of the active [`CertRoutingTable`].
+    #[must_use]
+    pub fn snapshot_table(&self) -> Arc<CertRoutingTable> {
+        self.table.load_full()
+    }
+
+    /// Inserts `cert` for each subject in `subjects` into a cloned table and swaps it in
+    /// atomically without dropping unrelated certificates or sibling signature families.
+    pub fn upsert_subject_certs(&self, subjects: &[String], cert: &Arc<CertifiedKey>) {
+        if subjects.is_empty() {
+            return;
+        }
+        let mut next = (**self.table.load()).clone();
+        for subject in subjects {
+            next.insert_subject(subject, Arc::clone(cert));
+        }
+        self.table.store(Arc::new(next));
     }
 
     /// Rebuilds and atomically swaps the routing table from edge certificate bundles.

@@ -52,6 +52,20 @@ pub struct AgentStatus {
     pub draining_readonly: AtomicBool,
     /// Whether the data plane is currently accepting business traffic cleanly.
     pub data_plane_ready: AtomicBool,
+    /// Whether the initial configuration sync has completed (`true` for standalone).
+    pub initial_sync_complete: AtomicBool,
+    /// Whether graceful shutdown draining has started (flips `/readyz` to `503`).
+    pub shutting_down: AtomicBool,
+    /// Whether the WAF subsystem is currently active.
+    pub feature_waf_active: AtomicBool,
+    /// Whether L1 in-memory caching is currently active.
+    pub feature_cache_l1_active: AtomicBool,
+    /// Whether L2 `NVMe` caching is currently attached.
+    pub feature_cache_l2_active: AtomicBool,
+    /// Whether Origin Shield routing is currently active.
+    pub feature_shield_active: AtomicBool,
+    /// Whether embedded `lers-core` Auto-TLS is currently active.
+    pub feature_auto_tls_active: AtomicBool,
     /// Optional sanitized JSON snapshot of `Front` handover / lease arbitrator state.
     pub handover_json: Mutex<Option<String>>,
     /// Candidate forward-execution witness (`D1.4`).
@@ -74,9 +88,44 @@ impl Default for AgentStatus {
             oversize_isolated: AtomicBool::new(false),
             draining_readonly: AtomicBool::new(false),
             data_plane_ready: AtomicBool::new(true),
+            initial_sync_complete: AtomicBool::new(true),
+            shutting_down: AtomicBool::new(false),
+            feature_waf_active: AtomicBool::new(false),
+            feature_cache_l1_active: AtomicBool::new(false),
+            feature_cache_l2_active: AtomicBool::new(false),
+            feature_shield_active: AtomicBool::new(false),
+            feature_auto_tls_active: AtomicBool::new(false),
             handover_json: Mutex::new(None),
             witness: Mutex::new(ForwardExecutionWitness::default()),
             obs: Arc::new(ObservationSessionRegistry::new()),
+        }
+    }
+}
+
+impl AgentStatus {
+    /// Returns `true` when the node is ready to receive new traffic from a load balancer or K8s
+    /// Service.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.data_plane_ready.load(Ordering::Acquire)
+            && !self.oversize_isolated.load(Ordering::Acquire)
+            && self.initial_sync_complete.load(Ordering::Acquire)
+            && !self.shutting_down.load(Ordering::Acquire)
+    }
+
+    /// Returns a machine-readable reason when [`Self::is_ready`] is `false`.
+    #[must_use]
+    pub fn not_ready_reason(&self) -> Option<&'static str> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            Some("shutting_down")
+        } else if self.oversize_isolated.load(Ordering::Acquire) {
+            Some("oversize_isolated")
+        } else if !self.initial_sync_complete.load(Ordering::Acquire) {
+            Some("initial_sync_pending")
+        } else if !self.data_plane_ready.load(Ordering::Acquire) {
+            Some("data_plane_not_ready")
+        } else {
+            None
         }
     }
 }
@@ -179,10 +228,7 @@ fn handle_admin_request(
         ("applied_rev", status.applied_rev.load(Ordering::Relaxed)),
         ("cache_epoch", status.cache_epoch.load(Ordering::Relaxed)),
         ("lease_epoch", status.lease_epoch.load(Ordering::Relaxed)),
-        (
-            "requests_total",
-            metrics.total_requests(),
-        ),
+        ("requests_total", metrics.total_requests()),
         (
             "active_connections",
             metrics.active_connections.load(Ordering::Relaxed),
@@ -221,10 +267,16 @@ fn handle_admin_request(
         "/metrics" => {
             let mut body = metrics.render_prometheus();
             let witness = status.witness.lock().clone();
+            let ready = u8::from(status.is_ready());
+            let waf_on = u8::from(status.feature_waf_active.load(Ordering::Relaxed));
+            let l1_on = u8::from(status.feature_cache_l1_active.load(Ordering::Relaxed));
+            let l2_on = u8::from(status.feature_cache_l2_active.load(Ordering::Relaxed));
+            let shield_on = u8::from(status.feature_shield_active.load(Ordering::Relaxed));
+            let auto_tls_on = u8::from(status.feature_auto_tls_active.load(Ordering::Relaxed));
             let _ = std::fmt::Write::write_fmt(
                 &mut body,
                 format_args!(
-                    "# TYPE nozdormu_edge_cache_epoch gauge\nnozdormu_edge_cache_epoch {}\n# TYPE nozdormu_edge_oversize_isolated gauge\nnozdormu_edge_oversize_isolated {}\n# TYPE nozdormu_edge_delta_batches_applied counter\nnozdormu_edge_delta_batches_applied {}\n# TYPE nozdormu_edge_purge_watermarks_moved_total counter\nnozdormu_edge_purge_watermarks_moved_total {}\n",
+                    "# TYPE nozdormu_edge_cache_epoch gauge\nnozdormu_edge_cache_epoch {}\n# TYPE nozdormu_edge_oversize_isolated gauge\nnozdormu_edge_oversize_isolated {}\n# TYPE nozdormu_edge_delta_batches_applied counter\nnozdormu_edge_delta_batches_applied {}\n# TYPE nozdormu_edge_purge_watermarks_moved_total counter\nnozdormu_edge_purge_watermarks_moved_total {}\n# TYPE nozdormu_edge_ready gauge\nnozdormu_edge_ready {ready}\n# TYPE nozdormu_edge_feature_waf_active gauge\nnozdormu_edge_feature_waf_active {waf_on}\n# TYPE nozdormu_edge_feature_cache_l1_active gauge\nnozdormu_edge_feature_cache_l1_active {l1_on}\n# TYPE nozdormu_edge_feature_cache_l2_active gauge\nnozdormu_edge_feature_cache_l2_active {l2_on}\n# TYPE nozdormu_edge_feature_shield_active gauge\nnozdormu_edge_feature_shield_active {shield_on}\n# TYPE nozdormu_edge_feature_state gauge\nnozdormu_edge_feature_state{{feature=\"waf\"}} {waf_on}\nnozdormu_edge_feature_state{{feature=\"cache_l1\"}} {l1_on}\nnozdormu_edge_feature_state{{feature=\"cache_l2_nvme\"}} {l2_on}\nnozdormu_edge_feature_state{{feature=\"origin_shield\"}} {shield_on}\nnozdormu_edge_feature_state{{feature=\"auto_tls\"}} {auto_tls_on}\n",
                     status.cache_epoch.load(Ordering::Relaxed),
                     u8::from(status.oversize_isolated.load(Ordering::Relaxed)),
                     witness.delta_batches_applied,
@@ -239,13 +291,30 @@ fn handle_admin_request(
             );
             resp
         }
+        "/readyz" => {
+            if let Some(reason) = status.not_ready_reason() {
+                let payload = serde_json::json!({
+                    "ready": false,
+                    "status": "not_ready",
+                    "reason": reason,
+                });
+                json_response(StatusCode::SERVICE_UNAVAILABLE, &payload)
+            } else {
+                let payload = serde_json::json!({
+                    "ready": true,
+                    "status": "ready",
+                });
+                json_response(StatusCode::OK, &payload)
+            }
+        }
         "/healthz" => {
             let role = status.role.lock().clone();
             let witness = status.witness.lock().clone();
-            let ready = status.data_plane_ready.load(Ordering::Relaxed)
+            let dp_ready = status.data_plane_ready.load(Ordering::Relaxed)
                 && !status.oversize_isolated.load(Ordering::Relaxed);
             let payload = serde_json::json!({
-                "status": if ready { "ok" } else { "isolated" },
+                "status": if dp_ready { "ok" } else { "isolated" },
+                "ready": status.is_ready(),
                 "role": role,
                 "applied_rev": status.applied_rev.load(Ordering::Relaxed),
                 "connected": status.connected.load(Ordering::Relaxed),
@@ -256,7 +325,9 @@ fn handle_admin_request(
                 "migration_committed": status.migration_committed.load(Ordering::Relaxed),
                 "oversize_isolated": status.oversize_isolated.load(Ordering::Relaxed),
                 "draining_readonly": status.draining_readonly.load(Ordering::Relaxed),
-                "data_plane_ready": ready,
+                "initial_sync_complete": status.initial_sync_complete.load(Ordering::Relaxed),
+                "shutting_down": status.shutting_down.load(Ordering::Relaxed),
+                "data_plane_ready": dp_ready,
                 "witness": witness,
             });
             json_response(StatusCode::OK, &payload)

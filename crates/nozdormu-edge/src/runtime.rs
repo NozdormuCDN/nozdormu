@@ -5,13 +5,15 @@
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use nozdormu_edge_acme::AutoTlsSubsystem;
 use nozdormu_edge_agent::{
     AccessLogHandle, AccessLogWriter, AdminServerHandle, AgentStatus, EdgeAgent, EdgeAgentHandle,
     EdgeTelemetrySink, HubHttp01FallbackClient, MetricsRegistry, spawn_admin_server,
 };
-use nozdormu_edge_cache::CacheEngine;
+use nozdormu_edge_cache::{CacheEngine, CacheSubsystem};
 use nozdormu_edge_h3::{bind_h3_endpoint_with_pqc, serve_h3_endpoint};
 use nozdormu_edge_proxy::{
     Http01FallbackClient, ProxyPipeline, ProxyTelemetry, ServerDrainConfig, serve_http_listener,
@@ -20,9 +22,17 @@ use nozdormu_edge_proxy::{
 use nozdormu_edge_rules::SiteGovernanceTable;
 use nozdormu_edge_tls::{CertRoutingTable, SniCertRouter, TlsIngressState};
 use nozdormu_edge_upstream::{UpstreamPoolManager, spawn_health_prober};
-use nozdormu_edge_waf::{ChannelWafAuditSink, WafAuditSink, WafProfilePool, noop_audit_sink};
-use tokio::sync::watch;
+use nozdormu_edge_waf::{
+    ChannelWafAuditSink, WafAuditSink, WafProfilePool, WafSubsystem, noop_audit_sink,
+};
+use nozdormu_gateway_file::{FileWatchHandle, FileWatchOptions, FileWatchProvider};
+use nozdormu_gateway_ir::GlobalFeatureMode;
+use nozdormu_gateway_l4::ListenerManager;
+use nozdormu_proto::WafMode;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
+
+use crate::applier::GatewayApplier;
 
 use crate::config::{EdgeConfig, EdgeMode, EdgeRole};
 use crate::error::EdgeError;
@@ -37,11 +47,16 @@ pub struct EdgeServerHandle {
     h3_addrs: Vec<SocketAddr>,
     admin_addr: Option<SocketAddr>,
     pipeline: Option<Arc<ProxyPipeline>>,
-    cache: Option<Arc<CacheEngine>>,
-    waf_pool: Option<Arc<WafProfilePool>>,
+    cache_subsystem: Option<Arc<CacheSubsystem>>,
+    waf_subsystem: Option<Arc<WafSubsystem>>,
+    auto_tls: Option<Arc<AutoTlsSubsystem>>,
+    listener_manager: Option<Arc<ListenerManager>>,
+    file_watch: Option<FileWatchHandle>,
+    kube_provider: Option<nozdormu_gateway_k8s::KubeProviderHandle>,
     tls_state: Option<Arc<TlsIngressState>>,
     upstreams: Option<Arc<UpstreamPoolManager>>,
     metrics: Arc<MetricsRegistry>,
+    admin_status: Arc<AgentStatus>,
     agent: Option<EdgeAgentHandle>,
     admin: Option<AdminServerHandle>,
     access_log: Option<AccessLogHandle>,
@@ -104,26 +119,87 @@ impl EdgeServerHandle {
     ///
     /// # Panics
     ///
-    /// Panics only if called on a `--role front` handle.
+    /// Panics if called on a `--role front` handle or when the cache subsystem is dormant.
     #[must_use]
     #[allow(clippy::expect_used)]
-    pub fn cache(&self) -> &Arc<CacheEngine> {
-        self.cache
-            .as_ref()
-            .expect("front role handle has no local CacheEngine")
+    pub fn cache(&self) -> Arc<CacheEngine> {
+        self.try_cache()
+            .expect("cache engine is dormant or handle has no local CacheEngine")
+    }
+
+    /// Returns the active [`CacheEngine`] if initialized, or `None` when dormant / front role.
+    #[must_use]
+    pub fn try_cache(&self) -> Option<Arc<CacheEngine>> {
+        self.cache_subsystem.as_ref().and_then(|s| s.current())
+    }
+
+    /// Returns the lazy [`CacheSubsystem`] handle when available.
+    #[must_use]
+    pub const fn cache_subsystem(&self) -> Option<&Arc<CacheSubsystem>> {
+        self.cache_subsystem.as_ref()
     }
 
     /// Returns the shared content-hashed [`WafProfilePool`].
     ///
     /// # Panics
     ///
-    /// Panics only if called on a `--role front` handle.
+    /// Panics if called on a `--role front` handle or when the WAF subsystem is dormant.
     #[must_use]
     #[allow(clippy::expect_used)]
-    pub fn waf_pool(&self) -> &Arc<WafProfilePool> {
-        self.waf_pool
-            .as_ref()
-            .expect("front role handle has no local WafProfilePool")
+    pub fn waf_pool(&self) -> Arc<WafProfilePool> {
+        self.try_waf_pool()
+            .expect("WAF pool is dormant or handle has no local WafProfilePool")
+    }
+
+    /// Returns the active [`WafProfilePool`] if initialized, or `None` when dormant / front role.
+    #[must_use]
+    pub fn try_waf_pool(&self) -> Option<Arc<WafProfilePool>> {
+        self.waf_subsystem.as_ref().and_then(|s| s.current())
+    }
+
+    /// Returns the lazy [`WafSubsystem`] handle when available.
+    #[must_use]
+    pub const fn waf_subsystem(&self) -> Option<&Arc<WafSubsystem>> {
+        self.waf_subsystem.as_ref()
+    }
+
+    /// Returns the lazy embedded `lers-core` [`AutoTlsSubsystem`] handle when available.
+    #[must_use]
+    pub const fn auto_tls_subsystem(&self) -> Option<&Arc<AutoTlsSubsystem>> {
+        self.auto_tls.as_ref()
+    }
+
+    /// Returns the dynamic [`ListenerManager`] when running in `file-watch` (or K8s) mode.
+    #[must_use]
+    pub const fn listener_manager(&self) -> Option<&Arc<ListenerManager>> {
+        self.listener_manager.as_ref()
+    }
+
+    /// Returns the [`FileWatchHandle`] when running in `--mode file-watch`.
+    #[must_use]
+    pub const fn file_watch(&self) -> Option<&FileWatchHandle> {
+        self.file_watch.as_ref()
+    }
+
+    /// Returns all dynamic listener addresses bound by [`ListenerManager`].
+    pub async fn bound_listeners(
+        &self,
+    ) -> Vec<(
+        nozdormu_gateway_ir::ListenerId,
+        nozdormu_gateway_ir::ListenerProtocol,
+        SocketAddr,
+    )> {
+        if let Some(lm) = &self.listener_manager {
+            lm.bound_listeners().await
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Returns the shared [`AgentStatus`] backing `/healthz` and `/readyz`.
+    #[must_use]
+    pub fn admin_status(&self) -> &Arc<AgentStatus> {
+        &self.admin_status
     }
 
     /// Returns the active [`TlsIngressState`].
@@ -176,6 +252,9 @@ impl EdgeServerHandle {
     /// Triggers graceful drain across all listeners, shuts down `EdgeAgent` & admin server,
     /// flushes queued access logs & L2 cache checkpoints, and releases ACME challenge leases.
     pub async fn shutdown(mut self) {
+        self.admin_status
+            .shutting_down
+            .store(true, Ordering::Release);
         if let Some(front) = self.front.take() {
             front.shutdown().await;
             return;
@@ -185,10 +264,22 @@ impl EdgeServerHandle {
             return;
         }
         let _ = self.shutdown_tx.send(true);
+        if let Some(fw) = self.file_watch.take() {
+            fw.join().await;
+        }
+        if let Some(kp) = self.kube_provider.take() {
+            kp.join().await;
+        }
+        if let Some(lm) = &self.listener_manager {
+            lm.shutdown_all().await;
+        }
         for task in self.tasks.drain(..) {
             if let Err(err) = task.await {
                 tracing::warn!(error = %err, "edge runtime task terminated abnormally");
             }
+        }
+        if let Some(auto_tls) = &self.auto_tls {
+            auto_tls.shutdown().await;
         }
         if let Some(admin) = self.admin.take() {
             admin.shutdown().await;
@@ -199,10 +290,8 @@ impl EdgeServerHandle {
         if let Some(access_log) = self.access_log.take() {
             access_log.shutdown().await;
         }
-        if let Some(cache) = &self.cache
-            && let Err(err) = cache.flush_and_checkpoint()
-        {
-            tracing::warn!(error = %err, "failed to flush L2 cache checkpoints on graceful drain");
+        if let Some(cache_subsystem) = &self.cache_subsystem {
+            cache_subsystem.shutdown().await;
         }
         if let Some(tls_state) = &self.tls_state {
             tls_state.shutdown().await;
@@ -244,9 +333,40 @@ impl EdgeRuntime {
             sni_router,
             config.tls.pqc_strict,
         )?);
-        let cache = Arc::new(CacheEngine::open(config.cache.to_cache_config())?);
-        let waf_pool = Arc::new(WafProfilePool::new());
-        waf_pool.reload_profiles_sync(&compiled.waf_profiles)?;
+        let sites_list = compiled.site_table.all_sites();
+        let need_cache_l1 = config.cache.enabled
+            && config.features.cache_l1.allows_activation()
+            && (config.features.cache_l1 == GlobalFeatureMode::On
+                || sites_list.iter().any(|s| s.cache_policy.enabled));
+        let need_cache_l2 = need_cache_l1
+            && config.features.cache_l2_nvme.allows_activation()
+            && config.cache.cache_dir.is_some();
+
+        let base_cache_cfg = config.cache.to_cache_config();
+        let cache_subsystem = if need_cache_l1 {
+            let mut open_cfg = base_cache_cfg;
+            open_cfg.enabled = true;
+            if !need_cache_l2 {
+                open_cfg.cache_dir = None;
+            }
+            let cache = Arc::new(CacheEngine::open(open_cfg)?);
+            Arc::new(CacheSubsystem::from_active(cache))
+        } else {
+            Arc::new(CacheSubsystem::dormant(base_cache_cfg))
+        };
+
+        let need_waf = config.features.waf.allows_activation()
+            && (!compiled.waf_profiles.is_empty()
+                || sites_list
+                    .iter()
+                    .any(|s| s.waf.mode != WafMode::Off && s.waf.profile_id.is_some()));
+        let waf_subsystem = if need_waf {
+            let waf_pool = Arc::new(WafProfilePool::new());
+            waf_pool.reload_profiles_sync(&compiled.waf_profiles)?;
+            Arc::new(WafSubsystem::from_pool(waf_pool))
+        } else {
+            Arc::new(WafSubsystem::dormant())
+        };
 
         let metrics = Arc::new(MetricsRegistry::new());
         let (access_log_writer, access_log_handle) =
@@ -264,18 +384,28 @@ impl EdgeRuntime {
 
         let pipeline = Arc::new(
             ProxyPipeline::new(Arc::clone(&upstreams), tls_state.http01_responder().clone())
-                .with_cache(Arc::clone(&cache))
+                .with_global_features(config.features.clone())
+                .with_cache_subsystem(Arc::clone(&cache_subsystem))
                 .with_skip_waf_on_cache_hit(config.cache.skip_waf_on_cache_hit)
                 .with_governance(Arc::new(compiled.governance_table))
-                .with_waf_pool(Arc::clone(&waf_pool))
+                .with_waf_subsystem(Arc::clone(&waf_subsystem))
                 .with_waf_audit_sink(waf_audit_sink)
                 .with_waf_spool_config(config.waf_spool.clone())
                 .with_telemetry(telemetry),
         );
         pipeline.reload_sites(compiled.site_table);
 
+        let admin_status = Arc::new(AgentStatus::default());
+        sync_status_feature_flags(&admin_status, &pipeline, &cache_subsystem, &waf_subsystem);
+
         let (shutdown_tx, _shutdown_rx, plain_addrs, tls_addrs, h3_addrs, tasks) =
-            spawn_listeners_and_workers(config, &pipeline, &tls_state, &cache, &upstreams)?;
+            spawn_listeners_and_workers(
+                config,
+                &pipeline,
+                &tls_state,
+                &cache_subsystem,
+                &upstreams,
+            )?;
 
         Ok(EdgeServerHandle {
             http_addrs: plain_addrs,
@@ -283,11 +413,16 @@ impl EdgeRuntime {
             h3_addrs,
             admin_addr: None,
             pipeline: Some(pipeline),
-            cache: Some(cache),
-            waf_pool: Some(waf_pool),
+            cache_subsystem: Some(cache_subsystem),
+            waf_subsystem: Some(waf_subsystem),
+            auto_tls: None,
+            listener_manager: None,
+            file_watch: None,
+            kube_provider: None,
             tls_state: Some(tls_state),
             upstreams: Some(upstreams),
             metrics,
+            admin_status,
             agent: None,
             admin: None,
             access_log: access_log_handle,
@@ -316,11 +451,16 @@ impl EdgeRuntime {
                     h3_addrs: front.h3_addrs().to_vec(),
                     admin_addr: front.admin_addr(),
                     pipeline: None,
-                    cache: None,
-                    waf_pool: None,
+                    cache_subsystem: None,
+                    waf_subsystem: None,
+                    auto_tls: None,
+                    listener_manager: None,
+                    file_watch: None,
+                    kube_provider: None,
                     tls_state: None,
                     upstreams: None,
                     metrics: Arc::new(MetricsRegistry::new()),
+                    admin_status: Arc::new(AgentStatus::default()),
                     agent: None,
                     admin: None,
                     access_log: None,
@@ -339,11 +479,16 @@ impl EdgeRuntime {
                     h3_addrs: Vec::new(),
                     admin_addr: worker.admin_addr(),
                     pipeline: None,
-                    cache: None,
-                    waf_pool: None,
+                    cache_subsystem: None,
+                    waf_subsystem: None,
+                    auto_tls: None,
+                    listener_manager: None,
+                    file_watch: None,
+                    kube_provider: None,
                     tls_state: None,
                     upstreams: None,
                     metrics: Arc::new(MetricsRegistry::new()),
+                    admin_status: Arc::new(AgentStatus::default()),
                     agent: None,
                     admin: None,
                     access_log: None,
@@ -363,7 +508,7 @@ impl EdgeRuntime {
                     let admin_handle = spawn_admin_server(
                         admin_cfg,
                         Arc::clone(&handle.metrics),
-                        Arc::new(AgentStatus::default()),
+                        Arc::clone(&handle.admin_status),
                     )
                     .await?;
                     handle.admin_addr = Some(admin_handle.listen_addr());
@@ -372,9 +517,399 @@ impl EdgeRuntime {
                 Ok(handle)
             }
             EdgeMode::Cluster => Self::start_cluster(config).await,
+            EdgeMode::FileWatch => Self::start_file_watch(config).await,
+            EdgeMode::Kubernetes => Self::start_kubernetes(config).await,
         }
     }
 
+    #[allow(clippy::too_many_lines)]
+    async fn start_kubernetes(config: &EdgeConfig) -> Result<EdgeServerHandle, EdgeError> {
+        let kc = config.kubernetes.clone().unwrap_or_default();
+        let kube_cfg = if let Some(ref url) = kc.server_url {
+            nozdormu_k8s_client::KubeClientConfig::plain(url.clone())
+        } else if let Some(ref path) = kc.kubeconfig_path {
+            nozdormu_k8s_client::KubeClientConfig::from_kubeconfig_path(path)?
+        } else {
+            nozdormu_k8s_client::KubeClientConfig::from_in_cluster(
+                kc.in_cluster_host.as_deref(),
+                kc.in_cluster_port.as_deref(),
+            )
+        };
+        let kube_client = nozdormu_k8s_client::KubeClient::new(kube_cfg)?;
+
+        let upstreams = Arc::new(UpstreamPoolManager::new());
+        let fallback_certs = config.load_fallback_certs()?;
+        let sni_router = Arc::new(SniCertRouter::new());
+        let tls_state = Arc::new(TlsIngressState::new_with_pqc(
+            sni_router,
+            config.tls.pqc_strict,
+        )?);
+        let base_cache_cfg = config.cache.to_cache_config();
+        let cache_l2_dir = base_cache_cfg.cache_dir.clone();
+        let cache_subsystem = Arc::new(CacheSubsystem::dormant(base_cache_cfg));
+        let waf_subsystem = Arc::new(WafSubsystem::dormant());
+        let auto_tls = Arc::new(AutoTlsSubsystem::dormant());
+        let metrics = Arc::new(MetricsRegistry::new());
+        let (access_log_writer, access_log_handle) =
+            match config.access_log.to_access_log_config()? {
+                Some(cfg) => {
+                    let (w, h) = AccessLogWriter::spawn(&cfg)?;
+                    (Some(w), Some(h))
+                }
+                None => (None, None),
+            };
+        let telemetry: Arc<dyn ProxyTelemetry> = Arc::new(EdgeTelemetrySink::new(
+            Arc::clone(&metrics),
+            access_log_writer,
+        ));
+        let pipeline = Arc::new(
+            ProxyPipeline::new(Arc::clone(&upstreams), tls_state.http01_responder().clone())
+                .with_global_features(config.features.clone())
+                .with_cache_subsystem(Arc::clone(&cache_subsystem))
+                .with_skip_waf_on_cache_hit(config.cache.skip_waf_on_cache_hit)
+                .with_waf_subsystem(Arc::clone(&waf_subsystem))
+                .with_waf_audit_sink(noop_audit_sink())
+                .with_waf_spool_config(config.waf_spool.clone())
+                .with_telemetry(telemetry),
+        );
+        let listener_manager = Arc::new(ListenerManager::new(
+            Arc::clone(&pipeline),
+            Arc::clone(&tls_state),
+            Arc::clone(&upstreams),
+            config.reuse_port,
+            config.listeners_per_addr.max(1),
+            Duration::from_secs(config.drain_timeout_secs.max(1)),
+        ));
+        // Hold /readyz at 503 until initial K8s List barrier finishes and snapshot applies.
+        let admin_status = Arc::new(AgentStatus::default());
+        admin_status
+            .initial_sync_complete
+            .store(false, Ordering::Release);
+        admin_status
+            .data_plane_ready
+            .store(false, Ordering::Release);
+
+        let (admin_addr, admin_handle) = match config.admin.to_admin_server_config() {
+            Some(admin_cfg) => {
+                let h =
+                    spawn_admin_server(admin_cfg, Arc::clone(&metrics), Arc::clone(&admin_status))
+                        .await?;
+                (Some(h.listen_addr()), Some(h))
+            }
+            None => (None, None),
+        };
+
+        let applier = Arc::new(GatewayApplier::new(
+            Arc::clone(&pipeline),
+            Arc::clone(&upstreams),
+            Arc::clone(&tls_state),
+            Arc::clone(&cache_subsystem),
+            Arc::clone(&waf_subsystem),
+            Arc::clone(&listener_manager),
+            Arc::clone(&auto_tls),
+            Arc::clone(&admin_status),
+            fallback_certs,
+            cache_l2_dir,
+        ));
+
+        let holder_identity = kc
+            .pod_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "nozdormu-edge-0".to_owned());
+        let pod_ip = kc.pod_ip.clone().filter(|s| !s.trim().is_empty());
+        let auto_tls_spec = kc.auto_tls.clone();
+        let lease_ns_acme = kc.lease_namespace.clone();
+        let kube_client_acme = kube_client.clone();
+
+        let provider_cfg = nozdormu_gateway_k8s::KubeProviderConfig {
+            controller_name: kc.controller_name,
+            namespaces: kc.namespaces,
+            lease_namespace: kc.lease_namespace,
+            lease_name: kc.lease_name,
+            holder_identity,
+            pod_ip,
+            global_features: config.features.clone(),
+            auto_tls: kc.auto_tls,
+            shield_headless_service: kc.shield_headless_service,
+            enable_status_updates: kc.enable_status_updates,
+            debounce: Duration::from_millis(50),
+            lease_duration: Duration::from_secs(15),
+            lease_renew_interval: Duration::from_secs(5),
+        };
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let kube_handle = nozdormu_gateway_k8s::KubeEmbeddedProvider::spawn(
+            kube_client,
+            provider_cfg,
+            event_tx,
+            shutdown_rx.clone(),
+        );
+
+        // Apply the initial snapshot emitted by the Initial-Sync Barrier before returning ready.
+        if let Some(first_ev) = tokio::time::timeout(Duration::from_secs(30), event_rx.recv())
+            .await
+            .ok()
+            .flatten()
+        {
+            applier.apply_event(first_ev).await?;
+        }
+
+        let applier_bg = Arc::clone(&applier);
+        let mut applier_shutdown = shutdown_rx.clone();
+        let applier_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    ev = event_rx.recv() => {
+                        let Some(ev) = ev else {
+                            break;
+                        };
+                        if let Err(err) = applier_bg.apply_event(ev).await {
+                            tracing::warn!(error = %err, "failed to apply K8s gateway event");
+                        }
+                    }
+                    changed = applier_shutdown.changed() => {
+                        if changed.is_err() || *applier_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let prober_task = spawn_health_prober(Arc::clone(&upstreams), shutdown_rx.clone());
+        let mut tasks = vec![applier_task, prober_task];
+        if let Some(spec) = auto_tls_spec
+            && spec.enabled
+            && config.features.auto_tls.allows_activation()
+        {
+            let mut leader_rx = kube_handle.subscribe_leader();
+            let auto_tls_bg = Arc::clone(&auto_tls);
+            let tls_bg = Arc::clone(&tls_state);
+            let mode = config.features.auto_tls;
+            let mut acme_shutdown = shutdown_rx;
+            tasks.push(tokio::spawn(async move {
+                let store =
+                    nozdormu_gateway_k8s::KubeSecretLersStore::new(kube_client_acme, lease_ns_acme);
+                loop {
+                    if *leader_rx.borrow() {
+                        if let Err(err) = auto_tls_bg
+                            .reconcile_with_default_transport(
+                                Some(&spec),
+                                mode,
+                                Arc::clone(&tls_bg),
+                                store.clone(),
+                            )
+                            .await
+                        {
+                            tracing::warn!(error = %err, "Leader Auto-TLS reconcile failed");
+                        }
+                    } else {
+                        auto_tls_bg.deactivate().await;
+                    }
+                    tokio::select! {
+                        changed = leader_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
+                        changed = acme_shutdown.changed() => {
+                            if changed.is_err() || *acme_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+        let bound = listener_manager.bound_listeners().await;
+        let mut http_addrs = Vec::new();
+        let mut tls_addrs = Vec::new();
+        let mut h3_addrs = Vec::new();
+        for (_, proto, addr) in bound {
+            match proto {
+                nozdormu_gateway_ir::ListenerProtocol::Http => http_addrs.push(addr),
+                nozdormu_gateway_ir::ListenerProtocol::Https => tls_addrs.push(addr),
+                nozdormu_gateway_ir::ListenerProtocol::H3 => h3_addrs.push(addr),
+                _ => {}
+            }
+        }
+
+        Ok(EdgeServerHandle {
+            http_addrs,
+            https_addrs: tls_addrs,
+            h3_addrs,
+            admin_addr,
+            pipeline: Some(pipeline),
+            cache_subsystem: Some(cache_subsystem),
+            waf_subsystem: Some(waf_subsystem),
+            auto_tls: Some(auto_tls),
+            listener_manager: Some(listener_manager),
+            file_watch: None,
+            kube_provider: Some(kube_handle),
+            tls_state: Some(tls_state),
+            upstreams: Some(upstreams),
+            metrics,
+            admin_status,
+            agent: None,
+            admin: admin_handle,
+            access_log: access_log_handle,
+            shutdown_tx,
+            tasks,
+            front: None,
+            worker: None,
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn start_file_watch(config: &EdgeConfig) -> Result<EdgeServerHandle, EdgeError> {
+        let gw_path = config.gateway_file.clone().ok_or_else(|| {
+            EdgeError::Config(
+                "`file-watch` mode requires `gateway_file` (or `--gateway-file`)".to_owned(),
+            )
+        })?;
+        let mut opts = FileWatchOptions::new(gw_path);
+        opts.enable_sighup = config.enable_sighup_reload;
+        let mut provider = FileWatchProvider::new(opts);
+        let initial_snapshot = provider.load_initial()?;
+
+        let upstreams = Arc::new(UpstreamPoolManager::new());
+        let fallback_certs = config.load_fallback_certs()?;
+        let sni_router = Arc::new(SniCertRouter::new());
+        let tls_state = Arc::new(TlsIngressState::new_with_pqc(
+            sni_router,
+            config.tls.pqc_strict,
+        )?);
+        let base_cache_cfg = config.cache.to_cache_config();
+        let cache_l2_dir = base_cache_cfg.cache_dir.clone();
+        let cache_subsystem = Arc::new(CacheSubsystem::dormant(base_cache_cfg));
+        let waf_subsystem = Arc::new(WafSubsystem::dormant());
+        let auto_tls = Arc::new(AutoTlsSubsystem::dormant());
+        let metrics = Arc::new(MetricsRegistry::new());
+        let (access_log_writer, access_log_handle) =
+            match config.access_log.to_access_log_config()? {
+                Some(cfg) => {
+                    let (w, h) = AccessLogWriter::spawn(&cfg)?;
+                    (Some(w), Some(h))
+                }
+                None => (None, None),
+            };
+        let telemetry: Arc<dyn ProxyTelemetry> = Arc::new(EdgeTelemetrySink::new(
+            Arc::clone(&metrics),
+            access_log_writer,
+        ));
+        let pipeline = Arc::new(
+            ProxyPipeline::new(Arc::clone(&upstreams), tls_state.http01_responder().clone())
+                .with_global_features(initial_snapshot.features.clone())
+                .with_cache_subsystem(Arc::clone(&cache_subsystem))
+                .with_skip_waf_on_cache_hit(config.cache.skip_waf_on_cache_hit)
+                .with_waf_subsystem(Arc::clone(&waf_subsystem))
+                .with_waf_audit_sink(noop_audit_sink())
+                .with_waf_spool_config(config.waf_spool.clone())
+                .with_telemetry(telemetry),
+        );
+        let listener_manager = Arc::new(ListenerManager::new(
+            Arc::clone(&pipeline),
+            Arc::clone(&tls_state),
+            Arc::clone(&upstreams),
+            config.reuse_port,
+            config.listeners_per_addr.max(1),
+            Duration::from_secs(config.drain_timeout_secs.max(1)),
+        ));
+        let admin_status = Arc::new(AgentStatus::default());
+        let applier = Arc::new(GatewayApplier::new(
+            Arc::clone(&pipeline),
+            Arc::clone(&upstreams),
+            Arc::clone(&tls_state),
+            Arc::clone(&cache_subsystem),
+            Arc::clone(&waf_subsystem),
+            Arc::clone(&listener_manager),
+            Arc::clone(&auto_tls),
+            Arc::clone(&admin_status),
+            fallback_certs,
+            cache_l2_dir,
+        ));
+
+        applier.apply_snapshot(initial_snapshot).await?;
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (event_tx, mut event_rx) = mpsc::channel(32);
+        let watch_handle = provider.spawn(event_tx, shutdown_rx.clone());
+
+        let applier_bg = Arc::clone(&applier);
+        let mut applier_shutdown = shutdown_rx.clone();
+        let applier_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    ev = event_rx.recv() => {
+                        let Some(ev) = ev else {
+                            break;
+                        };
+                        if let Err(err) = applier_bg.apply_event(ev).await {
+                            tracing::warn!(error = %err, "failed to apply gateway reload event");
+                        }
+                    }
+                    changed = applier_shutdown.changed() => {
+                        if changed.is_err() || *applier_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let prober_task = spawn_health_prober(Arc::clone(&upstreams), shutdown_rx);
+        let (admin_addr, admin_handle) = match config.admin.to_admin_server_config() {
+            Some(admin_cfg) => {
+                let h =
+                    spawn_admin_server(admin_cfg, Arc::clone(&metrics), Arc::clone(&admin_status))
+                        .await?;
+                (Some(h.listen_addr()), Some(h))
+            }
+            None => (None, None),
+        };
+
+        let bound = listener_manager.bound_listeners().await;
+        let mut http_addrs = Vec::new();
+        let mut tls_addrs = Vec::new();
+        let mut h3_addrs = Vec::new();
+        for (_, proto, addr) in bound {
+            match proto {
+                nozdormu_gateway_ir::ListenerProtocol::Http => http_addrs.push(addr),
+                nozdormu_gateway_ir::ListenerProtocol::Https => tls_addrs.push(addr),
+                nozdormu_gateway_ir::ListenerProtocol::H3 => h3_addrs.push(addr),
+                _ => {}
+            }
+        }
+
+        Ok(EdgeServerHandle {
+            http_addrs,
+            https_addrs: tls_addrs,
+            h3_addrs,
+            admin_addr,
+            pipeline: Some(pipeline),
+            cache_subsystem: Some(cache_subsystem),
+            waf_subsystem: Some(waf_subsystem),
+            auto_tls: Some(auto_tls),
+            listener_manager: Some(listener_manager),
+            file_watch: Some(watch_handle),
+            kube_provider: None,
+            tls_state: Some(tls_state),
+            upstreams: Some(upstreams),
+            metrics,
+            admin_status,
+            agent: None,
+            admin: admin_handle,
+            access_log: access_log_handle,
+            shutdown_tx,
+            tasks: vec![applier_task, prober_task],
+            front: None,
+            worker: None,
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
     async fn start_cluster(config: &EdgeConfig) -> Result<EdgeServerHandle, EdgeError> {
         let (agent_cfg, fallback_cert) = config.validate_cluster()?;
         let cluster_cfg = config
@@ -461,8 +996,19 @@ impl EdgeRuntime {
             None => (None, None),
         };
 
+        let cache_subsystem = Arc::new(CacheSubsystem::from_active(Arc::clone(&cache)));
+        let waf_subsystem = Arc::new(WafSubsystem::from_pool(Arc::clone(&waf_pool)));
+        let admin_status = Arc::clone(agent_handle.status());
+        sync_status_feature_flags(&admin_status, &pipeline, &cache_subsystem, &waf_subsystem);
+
         let (shutdown_tx, _shutdown_rx, plain_addrs, tls_addrs, h3_addrs, tasks) =
-            spawn_listeners_and_workers(config, &pipeline, &tls_state, &cache, &upstreams)?;
+            spawn_listeners_and_workers(
+                config,
+                &pipeline,
+                &tls_state,
+                &cache_subsystem,
+                &upstreams,
+            )?;
 
         Ok(EdgeServerHandle {
             http_addrs: plain_addrs,
@@ -470,11 +1016,16 @@ impl EdgeRuntime {
             h3_addrs,
             admin_addr,
             pipeline: Some(pipeline),
-            cache: Some(cache),
-            waf_pool: Some(waf_pool),
+            cache_subsystem: Some(cache_subsystem),
+            waf_subsystem: Some(waf_subsystem),
+            auto_tls: None,
+            listener_manager: None,
+            file_watch: None,
+            kube_provider: None,
             tls_state: Some(tls_state),
             upstreams: Some(upstreams),
             metrics,
+            admin_status,
             agent: Some(agent_handle),
             admin: admin_handle,
             access_log: access_log_handle,
@@ -495,12 +1046,32 @@ type ListenerSpawnTuple = (
     Vec<JoinHandle<()>>,
 );
 
+fn sync_status_feature_flags(
+    status: &AgentStatus,
+    pipeline: &ProxyPipeline,
+    cache_subsystem: &CacheSubsystem,
+    waf_subsystem: &WafSubsystem,
+) {
+    status
+        .feature_waf_active
+        .store(waf_subsystem.is_active(), Ordering::Release);
+    status
+        .feature_cache_l1_active
+        .store(cache_subsystem.is_active(), Ordering::Release);
+    status
+        .feature_cache_l2_active
+        .store(cache_subsystem.is_l2_attached(), Ordering::Release);
+    status
+        .feature_shield_active
+        .store(pipeline.is_shield_enabled(), Ordering::Release);
+}
+
 #[allow(clippy::too_many_lines)]
 fn spawn_listeners_and_workers(
     config: &EdgeConfig,
     pipeline: &Arc<ProxyPipeline>,
     tls_state: &Arc<TlsIngressState>,
-    cache: &Arc<CacheEngine>,
+    cache_subsystem: &Arc<CacheSubsystem>,
     upstreams: &Arc<UpstreamPoolManager>,
 ) -> Result<ListenerSpawnTuple, EdgeError> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -547,10 +1118,8 @@ fn spawn_listeners_and_workers(
             }
         }
 
-        for (worker_idx, (http_listeners, https_listeners)) in worker_http
-            .into_iter()
-            .zip(worker_https)
-            .enumerate()
+        for (worker_idx, (http_listeners, https_listeners)) in
+            worker_http.into_iter().zip(worker_https).enumerate()
         {
             let p = Arc::clone(pipeline);
             let t = Arc::clone(tls_state);
@@ -575,7 +1144,30 @@ fn spawn_listeners_and_workers(
                     };
                     rt.block_on(async move {
                         let mut local_tasks =
-                            Vec::with_capacity(http_listeners.len() + https_listeners.len());
+                            Vec::with_capacity(http_listeners.len() + https_listeners.len() + 1);
+                        let mut gc_rx = rx.clone();
+                        local_tasks.push(tokio::spawn(async move {
+                            let mut ticker = tokio::time::interval(Duration::from_secs(5));
+                            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                            let mut last_seen = nozdormu_edge_upstream::current_endpoint_gc_epoch();
+                            loop {
+                                tokio::select! {
+                                    _ = ticker.tick() => {
+                                        let cur =
+                                            nozdormu_edge_upstream::current_endpoint_gc_epoch();
+                                        if cur != last_seen {
+                                            last_seen = cur;
+                                            nozdormu_edge_upstream::sweep_dead_local_h1_endpoints();
+                                        }
+                                    }
+                                    changed = gc_rx.changed() => {
+                                        if changed.is_err() || *gc_rx.borrow() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }));
                         for std_listener in http_listeners {
                             match tokio::net::TcpListener::from_std(std_listener) {
                                 Ok(listener) => {
@@ -698,10 +1290,8 @@ fn spawn_listeners_and_workers(
 
     pipeline.set_h3_alt_svc_port(h3_addrs.first().map(SocketAddr::port));
     pipeline.set_self_endpoints(self_endpoints);
-    if let Some(prefetch_handle) =
-        cache.start_prefetch_worker(pipeline.prefetch_fetcher(), shutdown_rx.clone())
-    {
-        tasks.push(prefetch_handle);
+    if cache_subsystem.is_active() {
+        cache_subsystem.start_prefetch_if_active(pipeline.prefetch_fetcher());
     }
     tasks.push(spawn_health_prober(
         Arc::clone(upstreams),

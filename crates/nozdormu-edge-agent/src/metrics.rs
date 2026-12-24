@@ -789,6 +789,20 @@ impl MetricsRegistry {
                     c.total_latency_sum_us()
                 );
             }
+
+            out.push_str("# HELP nozdormu_gateway_requests_total Gateway route request count labeled by namespace and route.\n");
+            out.push_str("# TYPE nozdormu_gateway_requests_total counter\n");
+            for (site_id, c) in &entries {
+                let raw = site_id.as_str();
+                let (ns, route) = parse_gateway_site_labels(raw);
+                let _ = writeln!(
+                    out,
+                    "nozdormu_gateway_requests_total{{namespace=\"{}\",route=\"{}\",protocol=\"http\"}} {}",
+                    escape_prom_label(ns),
+                    escape_prom_label(route),
+                    c.total_requests()
+                );
+            }
         }
 
         out
@@ -915,6 +929,7 @@ impl ProxyTelemetry for EdgeTelemetrySink {
             bytes_in,
             bytes_out,
             duration_us: duration_us.unwrap_or(0),
+            trace_id: None,
         });
     }
 
@@ -970,6 +985,7 @@ impl ProxyTelemetry for EdgeTelemetrySink {
                 bytes_out: event.bytes_out,
                 duration_us: event.duration_us,
                 waf_action,
+                trace_id: event.trace_id,
             };
             if !writer.try_log(entry) {
                 self.metrics.inc_access_log_drop();
@@ -992,6 +1008,19 @@ const fn protocol_label(proto: IngressProtocol) -> &'static str {
         IngressProtocol::Http2 => "HTTP/2",
         IngressProtocol::Http3 => "HTTP/3",
     }
+}
+
+fn parse_gateway_site_labels(raw: &str) -> (&str, &str) {
+    let stripped = raw
+        .strip_prefix("http:")
+        .or_else(|| raw.strip_prefix("grpc:"))
+        .unwrap_or(raw);
+    let without_rule = stripped
+        .rsplit_once(':')
+        .map_or(stripped, |(prefix, _)| prefix);
+    without_rule
+        .split_once('/')
+        .unwrap_or(("default", without_rule))
 }
 
 fn write_counter(out: &mut String, name: &str, help: &str, value: u64) {

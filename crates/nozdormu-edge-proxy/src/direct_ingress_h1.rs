@@ -31,9 +31,9 @@ use bytes::{Buf as _, BytesMut};
 use http::Method;
 use http::StatusCode;
 use hyper::body::Incoming;
-use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto;
 use nozdormu_edge_upstream::{BoxBody, UpstreamError, UpstreamPool};
 use nozdormu_edge_waf::{InboundWafHandle, WafInterruption, WafInterruptionAction};
 use nozdormu_proto::{SiteId, UpstreamPoolId, WafMode};
@@ -78,6 +78,7 @@ struct CachedRoute {
     waf_epoch: u64,
     is_wildcard_only: bool,
     host: String,
+    matched_path: Option<String>,
     site_id: SiteId,
     pool: Arc<UpstreamPool>,
     inbound_waf: Option<InboundWafHandle>,
@@ -151,9 +152,13 @@ pub(crate) async fn serve_direct_h1_connection<G>(
         }
 
         // Wait for at least one complete HTTP/1.x request head in `read_buf`.
-        let head_res =
-            read_next_request_head(&mut client_stream, &mut read_buf, target_read_cap, &mut drain_rx)
-                .await;
+        let head_res = read_next_request_head(
+            &mut client_stream,
+            &mut read_buf,
+            target_read_cap,
+            &mut drain_rx,
+        )
+        .await;
         let hdr_len = match head_res {
             ReadReqHeadOutcome::Ready(len) => len,
             ReadReqHeadOutcome::Eof | ReadReqHeadOutcome::Drained => return,
@@ -260,11 +265,19 @@ pub(crate) async fn serve_direct_h1_connection<G>(
         let cur_sites_epoch = pipeline.sites_epoch();
         let cur_pools_epoch = upstreams_mgr.epoch();
         let cur_waf_epoch = pipeline.waf_epoch();
+        let req_path_slice = {
+            let raw = std::str::from_utf8(&read_buf[origin_path_span.start..origin_path_span.end])
+                .unwrap_or("/");
+            raw.split_once('?').map_or(raw, |(p, _)| p)
+        };
         let cache_hit = cached_route.as_ref().is_some_and(|r| {
             r.sites_epoch == cur_sites_epoch
                 && r.pools_epoch == cur_pools_epoch
                 && r.waf_epoch == cur_waf_epoch
                 && (r.is_wildcard_only || r.host == host_str)
+                && r.matched_path
+                    .as_deref()
+                    .is_none_or(|p| p == req_path_slice)
         });
 
         if !cache_hit {
@@ -274,55 +287,113 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                 FallbackToHyper,
                 PoolMissing(SiteId, UpstreamPoolId),
             }
-            let refresh = pipeline.with_sites_snapshot(|table| {
-                let is_wc = table.is_wildcard_only();
-                let site_opt = if is_wc {
-                    table.resolve_pre_normalized("")
-                } else {
-                    table.resolve_pre_normalized(host_str)
-                };
-                let Some(site) = site_opt else {
-                    return RouteRefresh::Unknown;
-                };
-                if !pipeline.is_site_direct_h1_eligible(site) {
-                    return RouteRefresh::FallbackToHyper;
-                }
-                let inbound_waf = if site.waf.mode != WafMode::Off && site.waf.profile_id.is_some()
-                {
-                    let Some(waf_pool) = pipeline.waf_pool() else {
+            let refresh = pipeline.with_router_snapshot(|router| {
+                if !router.is_single_catchall_host_only() {
+                    let Some(m) = router.resolve_fast(host_str, req_path_slice) else {
                         return RouteRefresh::FallbackToHyper;
                     };
-                    let Some(handle) = waf_pool.resolve_inbound_fast_handle(
-                        &site.id,
-                        &site.waf,
-                        Arc::clone(pipeline.waf_audit_sink()),
-                    ) else {
+                    if !m
+                        .route
+                        .flags
+                        .contains(nozdormu_gateway_ir::RouteFeatureFlags::DIRECT_H1_ELIGIBLE)
+                    {
                         return RouteRefresh::FallbackToHyper;
-                    };
-                    Some(handle)
-                } else {
-                    None
-                };
-                let pool_id = site.upstream_pool.clone();
-                let Some(pool) = upstreams_mgr.get(&pool_id) else {
-                    return RouteRefresh::PoolMissing(site.id.clone(), pool_id);
-                };
-                if !pool.is_plain_tcp_only() {
-                    return RouteRefresh::FallbackToHyper;
-                }
-                RouteRefresh::Ok(CachedRoute {
-                    sites_epoch: cur_sites_epoch,
-                    pools_epoch: cur_pools_epoch,
-                    waf_epoch: cur_waf_epoch,
-                    is_wildcard_only: is_wc,
-                    host: if is_wc {
-                        String::new()
+                    }
+                    let site = &m.route.site_projection;
+                    if !pipeline.is_site_direct_h1_eligible(site) {
+                        return RouteRefresh::FallbackToHyper;
+                    }
+                    let inbound_waf = if pipeline.global_features().waf.allows_activation()
+                        && site.waf.mode != WafMode::Off
+                        && site.waf.profile_id.is_some()
+                    {
+                        let Some(waf_pool) = pipeline.waf_pool() else {
+                            return RouteRefresh::FallbackToHyper;
+                        };
+                        let Some(handle) = waf_pool.resolve_inbound_fast_handle(
+                            &site.id,
+                            &site.waf,
+                            Arc::clone(pipeline.waf_audit_sink()),
+                        ) else {
+                            return RouteRefresh::FallbackToHyper;
+                        };
+                        Some(handle)
                     } else {
-                        host_str.to_owned()
-                    },
-                    site_id: site.id.clone(),
-                    pool,
-                    inbound_waf,
+                        None
+                    };
+                    let pool_id = site.upstream_pool.clone();
+                    let Some(pool) = upstreams_mgr.get(&pool_id) else {
+                        return RouteRefresh::PoolMissing(site.id.clone(), pool_id);
+                    };
+                    if !pool.is_plain_tcp_only() {
+                        return RouteRefresh::FallbackToHyper;
+                    }
+                    return RouteRefresh::Ok(CachedRoute {
+                        sites_epoch: cur_sites_epoch,
+                        pools_epoch: cur_pools_epoch,
+                        waf_epoch: cur_waf_epoch,
+                        is_wildcard_only: false,
+                        host: host_str.to_owned(),
+                        matched_path: Some(req_path_slice.to_owned()),
+                        site_id: site.id.clone(),
+                        pool,
+                        inbound_waf,
+                    });
+                }
+
+                pipeline.with_sites_snapshot(|table| {
+                    let is_wc = table.is_wildcard_only();
+                    let site_opt = if is_wc {
+                        table.resolve_pre_normalized("")
+                    } else {
+                        table.resolve_pre_normalized(host_str)
+                    };
+                    let Some(site) = site_opt else {
+                        return RouteRefresh::Unknown;
+                    };
+                    if !pipeline.is_site_direct_h1_eligible(site) {
+                        return RouteRefresh::FallbackToHyper;
+                    }
+                    let inbound_waf = if pipeline.global_features().waf.allows_activation()
+                        && site.waf.mode != WafMode::Off
+                        && site.waf.profile_id.is_some()
+                    {
+                        let Some(waf_pool) = pipeline.waf_pool() else {
+                            return RouteRefresh::FallbackToHyper;
+                        };
+                        let Some(handle) = waf_pool.resolve_inbound_fast_handle(
+                            &site.id,
+                            &site.waf,
+                            Arc::clone(pipeline.waf_audit_sink()),
+                        ) else {
+                            return RouteRefresh::FallbackToHyper;
+                        };
+                        Some(handle)
+                    } else {
+                        None
+                    };
+                    let pool_id = site.upstream_pool.clone();
+                    let Some(pool) = upstreams_mgr.get(&pool_id) else {
+                        return RouteRefresh::PoolMissing(site.id.clone(), pool_id);
+                    };
+                    if !pool.is_plain_tcp_only() {
+                        return RouteRefresh::FallbackToHyper;
+                    }
+                    RouteRefresh::Ok(CachedRoute {
+                        sites_epoch: cur_sites_epoch,
+                        pools_epoch: cur_pools_epoch,
+                        waf_epoch: cur_waf_epoch,
+                        is_wildcard_only: is_wc,
+                        host: if is_wc {
+                            String::new()
+                        } else {
+                            host_str.to_owned()
+                        },
+                        matched_path: None,
+                        site_id: site.id.clone(),
+                        pool,
+                        inbound_waf,
+                    })
                 })
             });
 
@@ -562,14 +633,8 @@ pub(crate) async fn serve_direct_h1_connection<G>(
             Err(err) => {
                 let status = map_upstream_error(&err);
                 let msg = err.to_string();
-                let _ = write_plain_error(
-                    &mut client_stream,
-                    &mut write_buf,
-                    status,
-                    &msg,
-                    true,
-                )
-                .await;
+                let _ =
+                    write_plain_error(&mut client_stream, &mut write_buf, status, &msg, true).await;
                 emit_direct_telemetry(
                     &pipeline,
                     site_id,
@@ -592,15 +657,21 @@ pub(crate) async fn serve_direct_h1_connection<G>(
 
         let forward_res = loop {
             let Some(lease) = lease_opt.as_mut() else {
-                break Err(ForwardError::UpstreamBeforeResponse(UpstreamError::Connect(
-                    io::Error::new(io::ErrorKind::BrokenPipe, "missing upstream lease"),
-                )));
+                break Err(ForwardError::UpstreamBeforeResponse(
+                    UpstreamError::Connect(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "missing upstream lease",
+                    )),
+                ));
             };
             let from_pool = lease.is_from_pool();
             let Some((up_stream, up_read_buf, up_write_buf)) = lease.split_parts() else {
-                break Err(ForwardError::UpstreamBeforeResponse(UpstreamError::Connect(
-                    io::Error::new(io::ErrorKind::BrokenPipe, "missing upstream lease"),
-                )));
+                break Err(ForwardError::UpstreamBeforeResponse(
+                    UpstreamError::Connect(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "missing upstream lease",
+                    )),
+                ));
             };
             if is_replayable || !req_body_consumed {
                 if spans_overflow {
@@ -910,6 +981,9 @@ struct ClassifiedRequest {
 }
 
 fn parse_and_classify_request(head_bytes: &[u8]) -> Result<ClassifiedRequest, ClassifyError> {
+    if head_bytes.starts_with(b"PRI * HTTP/2.0\r\n\r\n") {
+        return Err(ClassifyError::FallbackToHyper);
+    }
     let mut stack_headers = [httparse::EMPTY_HEADER; MAX_STACK_HEADERS];
     let mut req = httparse::Request::new(&mut stack_headers);
     match req.parse(head_bytes) {
@@ -1183,18 +1257,14 @@ fn serialize_outbound_from_spans(
         out.extend_from_slice(b"\r\n");
     }
 
-    if !has_host
-        && let Some(auth) = uri_auth_span
-    {
+    if !has_host && let Some(auth) = uri_auth_span {
         out.extend_from_slice(b"host: ");
         out.extend_from_slice(&raw_head[auth.start..auth.end]);
         out.extend_from_slice(b"\r\n");
     }
     if req_chunked {
         out.extend_from_slice(b"transfer-encoding: chunked\r\n");
-    } else if !has_cl
-        && let Some(cl) = req_cl
-    {
+    } else if !has_cl && let Some(cl) = req_cl {
         out.extend_from_slice(b"content-length: ");
         push_decimal_u64(out, cl);
         out.extend_from_slice(b"\r\n");
@@ -1322,18 +1392,14 @@ fn serialize_outbound_request_head(
         out.extend_from_slice(b"\r\n");
     }
 
-    if !has_host
-        && let Some(auth) = uri_authority
-    {
+    if !has_host && let Some(auth) = uri_authority {
         out.extend_from_slice(b"host: ");
         out.extend_from_slice(auth);
         out.extend_from_slice(b"\r\n");
     }
     if req_chunked {
         out.extend_from_slice(b"transfer-encoding: chunked\r\n");
-    } else if !has_cl
-        && let Some(cl) = req_cl
-    {
+    } else if !has_cl && let Some(cl) = req_cl {
         out.extend_from_slice(b"content-length: ");
         push_decimal_u64(out, cl);
         out.extend_from_slice(b"\r\n");
@@ -1869,8 +1935,9 @@ fn build_response_meta(resp: httparse::Response<'_, '_>) -> Result<ResponseMeta,
         }
     }
 
-    let upstream_keep_alive =
-        !conn_close && status != StatusCode::SWITCHING_PROTOCOLS && (http_ver_11 || conn_keep_alive);
+    let upstream_keep_alive = !conn_close
+        && status != StatusCode::SWITCHING_PROTOCOLS
+        && (http_ver_11 || conn_keep_alive);
 
     Ok(ResponseMeta {
         status,
@@ -1941,7 +2008,11 @@ fn write_filtered_resp_from_parsed(
     let reason = resp
         .reason
         .filter(|r| !r.is_empty())
-        .or_else(|| StatusCode::from_u16(code).ok().and_then(|s| s.canonical_reason()))
+        .or_else(|| {
+            StatusCode::from_u16(code)
+                .ok()
+                .and_then(|s| s.canonical_reason())
+        })
         .unwrap_or("");
     out.extend_from_slice(reason.as_bytes());
     out.extend_from_slice(b"\r\n");
@@ -2138,9 +2209,12 @@ async fn run_direct_inbound_waf(
         &head[origin_path_span.start..origin_path_span.end],
         method_bytes,
         http_ver_bytes,
-        header_spans
-            .iter()
-            .map(|hs| (&head[hs.name.start..hs.name.end], &head[hs.val.start..hs.val.end])),
+        header_spans.iter().map(|hs| {
+            (
+                &head[hs.name.start..hs.name.end],
+                &head[hs.val.start..hs.val.end],
+            )
+        }),
     );
     if let Some(intr) = phase1_intr {
         let req_bytes_in = req_cl.unwrap_or(0);
@@ -2224,14 +2298,9 @@ async fn run_direct_inbound_waf(
             }
             Err(_) => {
                 let msg = "request phase 2 inspection failed";
-                let _ = write_plain_error(
-                    client_stream,
-                    write_buf,
-                    StatusCode::BAD_REQUEST,
-                    msg,
-                    true,
-                )
-                .await;
+                let _ =
+                    write_plain_error(client_stream, write_buf, StatusCode::BAD_REQUEST, msg, true)
+                        .await;
                 waf_tx.finish_logging();
                 emit_direct_telemetry(
                     pipeline,
@@ -2298,14 +2367,9 @@ async fn run_direct_inbound_waf(
             let read_ok = read_until_len(client_stream, read_buf, needed).await;
             if !read_ok {
                 let msg = "request body stream error";
-                let _ = write_plain_error(
-                    client_stream,
-                    write_buf,
-                    StatusCode::BAD_REQUEST,
-                    msg,
-                    true,
-                )
-                .await;
+                let _ =
+                    write_plain_error(client_stream, write_buf, StatusCode::BAD_REQUEST, msg, true)
+                        .await;
                 waf_tx.finish_logging();
                 emit_direct_telemetry(
                     pipeline,
@@ -2351,14 +2415,9 @@ async fn run_direct_inbound_waf(
             }
             Err(_) => {
                 let msg = "request body inspection failed";
-                let _ = write_plain_error(
-                    client_stream,
-                    write_buf,
-                    StatusCode::BAD_REQUEST,
-                    msg,
-                    true,
-                )
-                .await;
+                let _ =
+                    write_plain_error(client_stream, write_buf, StatusCode::BAD_REQUEST, msg, true)
+                        .await;
                 waf_tx.finish_logging();
                 emit_direct_telemetry(
                     pipeline,
@@ -2575,14 +2634,8 @@ async fn run_direct_inbound_waf(
         }
         Err(_) => {
             let msg = "request body inspection failed";
-            let _ = write_plain_error(
-                client_stream,
-                write_buf,
-                StatusCode::BAD_REQUEST,
-                msg,
-                true,
-            )
-            .await;
+            let _ = write_plain_error(client_stream, write_buf, StatusCode::BAD_REQUEST, msg, true)
+                .await;
             waf_tx.finish_logging();
             emit_direct_telemetry(
                 pipeline,
@@ -2651,11 +2704,7 @@ async fn write_plain_error(
     stream.write_all(buf).await
 }
 
-async fn write_vectored_pair(
-    stream: &mut TcpStream,
-    a: &[u8],
-    b: &[u8],
-) -> Result<(), io::Error> {
+async fn write_vectored_pair(stream: &mut TcpStream, a: &[u8], b: &[u8]) -> Result<(), io::Error> {
     let mut off_a = 0usize;
     let mut off_b = 0usize;
     while off_a < a.len() || off_b < b.len() {
@@ -2746,19 +2795,22 @@ async fn handoff_to_hyper(
         let pipeline = Arc::clone(&pipeline);
         let client_xff = client_xff.clone();
         async move {
+            let protocol = if req.version() == http::Version::HTTP_2 {
+                IngressProtocol::Http2
+            } else {
+                IngressProtocol::Http1
+            };
             let conn_ctx = ConnContext {
                 client_addr,
                 local_addr,
                 is_tls: false,
                 tls_sni: None,
-                protocol: IngressProtocol::Http1,
+                protocol,
             };
             let (parts, body) = req.into_parts();
             let boxed = http::Request::from_parts(parts, BoxBody::incoming(body));
             Ok::<_, Infallible>(
-                pipeline
-                    .handle_with_xff(boxed, &conn_ctx, client_xff.as_ref())
-                    .await,
+                Box::pin(pipeline.handle_with_xff(boxed, &conn_ctx, client_xff.as_ref())).await,
             )
         }
     });
@@ -2766,8 +2818,8 @@ async fn handoff_to_hyper(
         prefix,
         inner: stream,
     };
-    let h1 = http1::Builder::new();
-    let mut conn = std::pin::pin!(h1.serve_connection(TokioIo::new(io), svc).with_upgrades());
+    let builder = auto::Builder::new(TokioExecutor::new());
+    let mut conn = std::pin::pin!(builder.serve_connection_with_upgrades(TokioIo::new(io), svc));
     tokio::select! {
         res = &mut conn => {
             if let Err(err) = res {
@@ -2866,7 +2918,10 @@ impl RawChunkTracker {
                             *in_ext = true;
                         }
                     } else if let Some(d) = hex_digit(b) {
-                        *acc = acc.checked_mul(16).and_then(|v| v.checked_add(d)).ok_or(())?;
+                        *acc = acc
+                            .checked_mul(16)
+                            .and_then(|v| v.checked_add(d))
+                            .ok_or(())?;
                         *saw_digit = true;
                     } else {
                         return Err(());

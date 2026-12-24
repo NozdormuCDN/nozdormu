@@ -411,6 +411,7 @@ async fn d4_edge_admin_observation_session_tracks_peaks_read_only() {
         bytes_out: 128,
         duration_us: 420,
         outcome: nozdormu_edge_proxy::RequestOutcomeKind::Normal,
+        trace_id: None,
     });
     assert_eq!(
         metrics

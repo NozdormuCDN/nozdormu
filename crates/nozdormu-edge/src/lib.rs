@@ -2,6 +2,7 @@
 //! `nozdormu-edge` standalone data-plane runtime, TOML configuration loader, and `SO_REUSEPORT`
 //! multi-listener server orchestration.
 
+pub mod applier;
 pub mod config;
 pub mod error;
 pub mod front;
@@ -10,9 +11,10 @@ pub mod runtime;
 pub mod socket;
 pub mod worker;
 
+pub use applier::GatewayApplier;
 pub use config::{
     AdminConfig, ClusterConfig, EdgeAccessLogConfig, EdgeConfig, EdgeMode, EdgeRole,
-    ListenersConfig, PemCertConfig, StandaloneCacheConfig, StandaloneCertConfig,
+    KubernetesConfig, ListenersConfig, PemCertConfig, StandaloneCacheConfig, StandaloneCertConfig,
     StandaloneHealthCheckConfig, StandaloneLbPolicy, StandaloneOriginMtlsConfig,
     StandaloneSiteCachePolicy, StandaloneSiteConfig, StandaloneSiteGovernanceConfig,
     StandaloneUpstreamConfig, StandaloneUrlAuthConfig, StandaloneWafFile,
@@ -20,6 +22,10 @@ pub use config::{
 };
 pub use error::EdgeError;
 pub use front::{FrontHandle, FrontRuntime};
+pub use nozdormu_gateway_ir::{
+    FeatureOverride, GatewayFeatureDefaults, GlobalFeatureGates, GlobalFeatureMode,
+    RouteFeatureFlags,
+};
 pub use runtime::{EdgeRuntime, EdgeServerHandle};
 pub use socket::{bind_tcp_listener, bind_udp_socket};
 pub use worker::{WorkerHandle, WorkerRuntime};

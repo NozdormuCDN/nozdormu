@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::{self, IoSlice};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -37,6 +37,22 @@ const MAX_LOCAL_IDLE_PER_EP: usize = 8;
 const L1_MIN_GLOBAL_CAP: usize = 64;
 const IDLE_LIVENESS_THRESHOLD: Duration = Duration::from_millis(200);
 const PRUNE_INTERVAL: u32 = 256;
+
+/// Global monotonic epoch bumped whenever an upstream endpoint is removed during diff reconcile
+/// so idle worker threads promptly drop dead `Weak<EndpointState>` pool buckets.
+static ENDPOINT_GC_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Signals all worker threads that one or more endpoints were removed and dead local pool
+/// buckets should be swept promptly.
+pub fn bump_endpoint_gc_epoch() {
+    ENDPOINT_GC_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+/// Returns the current global endpoint garbage-collection epoch.
+#[must_use]
+pub fn current_endpoint_gc_epoch() -> u64 {
+    ENDPOINT_GC_EPOCH.load(Ordering::Acquire)
+}
 
 /// Default maximum simultaneous direct HTTP/1.1 upstream connections per endpoint across all
 /// worker threads.
@@ -241,6 +257,7 @@ struct LocalH1Pool {
     runtime_id: Option<tokio::runtime::Id>,
     buckets: FxHashMap<u64, EndpointBucket>,
     ops: u32,
+    last_gc_epoch: u64,
 }
 
 impl LocalH1Pool {
@@ -248,15 +265,23 @@ impl LocalH1Pool {
         if self.runtime_id != Some(cur_rt) {
             self.buckets.clear();
             self.runtime_id = Some(cur_rt);
+            self.last_gc_epoch = current_endpoint_gc_epoch();
         }
+    }
+
+    fn sweep_dead(&mut self) {
+        self.last_gc_epoch = current_endpoint_gc_epoch();
+        self.buckets
+            .retain(|_, bucket| bucket.weak_ep.strong_count() > 0 && !bucket.conns.is_empty());
     }
 
     fn maybe_prune(&mut self) {
         self.ops = self.ops.wrapping_add(1);
-        if self.ops.is_multiple_of(PRUNE_INTERVAL) {
-            self.buckets.retain(|_, bucket| {
-                bucket.weak_ep.strong_count() > 0 && !bucket.conns.is_empty()
-            });
+        let cur_gc = current_endpoint_gc_epoch();
+        if cur_gc != self.last_gc_epoch || self.ops.is_multiple_of(PRUNE_INTERVAL) {
+            self.last_gc_epoch = cur_gc;
+            self.buckets
+                .retain(|_, bucket| bucket.weak_ep.strong_count() > 0 && !bucket.conns.is_empty());
         }
     }
 
@@ -266,7 +291,11 @@ impl LocalH1Pool {
         self.buckets.get_mut(&endpoint_id)?.conns.pop()
     }
 
-    fn drain_endpoint(&mut self, cur_rt: tokio::runtime::Id, endpoint_id: u64) -> Vec<DirectH1Conn> {
+    fn drain_endpoint(
+        &mut self,
+        cur_rt: tokio::runtime::Id,
+        endpoint_id: u64,
+    ) -> Vec<DirectH1Conn> {
         self.sync_runtime(cur_rt);
         self.buckets
             .remove(&endpoint_id)
@@ -285,13 +314,10 @@ impl LocalH1Pool {
         self.sync_runtime(cur_rt);
         prepare_conn_for_pool(&mut conn);
         let ep_id = conn.endpoint_id;
-        let bucket = self
-            .buckets
-            .entry(ep_id)
-            .or_insert_with(|| EndpointBucket {
-                weak_ep: Weak::clone(&conn.weak_ep),
-                conns: Vec::with_capacity(MAX_LOCAL_IDLE_PER_EP),
-            });
+        let bucket = self.buckets.entry(ep_id).or_insert_with(|| EndpointBucket {
+            weak_ep: Weak::clone(&conn.weak_ep),
+            conns: Vec::with_capacity(MAX_LOCAL_IDLE_PER_EP),
+        });
         if bucket.conns.len() < MAX_LOCAL_IDLE_PER_EP {
             bucket.conns.push(conn);
             None
@@ -315,6 +341,14 @@ thread_local! {
 /// Called by dedicated `current_thread` I/O worker threads before their Tokio runtime shuts down.
 pub fn clear_thread_local_h1_pool() {
     LOCAL_H1_POOL.with(|cell| cell.borrow_mut().clear());
+}
+
+/// Immediately drops cached buckets belonging to removed endpoints on the current thread.
+///
+/// Safe to invoke periodically from low-traffic I/O worker threads so terminated Kubernetes Pods
+/// never leave stale TCP FDs pinned inside thread-local pools.
+pub fn sweep_dead_local_h1_endpoints() {
+    LOCAL_H1_POOL.with(|cell| cell.borrow_mut().sweep_dead());
 }
 
 fn pop_local_conn(rt_id: tokio::runtime::Id, endpoint_id: u64) -> Option<DirectH1Conn> {
@@ -733,27 +767,31 @@ pub(crate) async fn send_direct_h1(
     connect_timeout: Duration,
 ) -> Result<Response<BoxBody>, UpstreamError> {
     let req_is_head = *req.method() == Method::HEAD;
-    let is_replayable = matches!(req.body(), EdgeBody::Empty | EdgeBody::Full(_));
+    let is_replayable = matches!(req.body(), EdgeBody::Empty | EdgeBody::Full(_))
+        || (matches!(*req.method(), Method::GET | Method::HEAD) && req.body().is_end_stream());
 
     let mut conn =
         acquire_direct_h1_conn(ep, rt_id, connect_timeout, !is_replayable, false).await?;
 
     loop {
         let (mut c, from_pool) = conn;
-        let send_res = write_request_head_and_body(&mut c, &mut req, is_replayable).await;
-        if let Err(err) = send_res {
-            discard_conn(c);
-            if from_pool && is_replayable {
-                conn = acquire_direct_h1_conn(ep, rt_id, connect_timeout, true, false).await?;
-                continue;
+        let body_consumed = match write_request_head_and_body(&mut c, &mut req, is_replayable).await
+        {
+            Ok(consumed) => consumed,
+            Err((err, consumed)) => {
+                discard_conn(c);
+                if from_pool && (is_replayable || !consumed) {
+                    conn = acquire_direct_h1_conn(ep, rt_id, connect_timeout, true, true).await?;
+                    continue;
+                }
+                return Err(err);
             }
-            return Err(err);
-        }
+        };
 
         match read_response_head(c, req_is_head).await {
             Ok(resp) => return Ok(resp),
-            Err(ReadHeadError::StaleEof) if from_pool && is_replayable => {
-                conn = acquire_direct_h1_conn(ep, rt_id, connect_timeout, true, false).await?;
+            Err(ReadHeadError::StaleEof) if from_pool && (is_replayable || !body_consumed) => {
+                conn = acquire_direct_h1_conn(ep, rt_id, connect_timeout, true, true).await?;
             }
             Err(ReadHeadError::StaleEof) => {
                 return Err(UpstreamError::Connect(io::Error::new(
@@ -835,74 +873,102 @@ async fn write_request_head_and_body(
     conn: &mut DirectH1Conn,
     req: &mut Request<BoxBody>,
     is_replayable: bool,
-) -> Result<(), UpstreamError> {
+) -> Result<bool, (UpstreamError, bool)> {
     let (empty_body, exact_len, use_chunked) = serialize_request_head(&mut conn.write_buf, req);
 
     if empty_body {
-        conn.stream.write_all(&conn.write_buf).await?;
-        return Ok(());
+        conn.stream
+            .write_all(&conn.write_buf)
+            .await
+            .map_err(|e| (e.into(), false))?;
+        return Ok(false);
     }
 
     if is_replayable {
         if let EdgeBody::Full(Some(ref bytes)) = *req.body() {
             if conn.write_buf.len() + bytes.len() <= INITIAL_BUF_CAP {
                 conn.write_buf.extend_from_slice(bytes);
-                conn.stream.write_all(&conn.write_buf).await?;
+                conn.stream
+                    .write_all(&conn.write_buf)
+                    .await
+                    .map_err(|e| (e.into(), false))?;
             } else {
-                write_vectored_pair(&mut conn.stream, &conn.write_buf, bytes).await?;
+                write_vectored_pair(&mut conn.stream, &conn.write_buf, bytes)
+                    .await
+                    .map_err(|e| (e.into(), false))?;
             }
             conn.body_bytes_sent = conn.body_bytes_sent.saturating_add(bytes.len() as u64);
-            return Ok(());
+            return Ok(false);
         }
-        conn.stream.write_all(&conn.write_buf).await?;
-        return Ok(());
+        conn.stream
+            .write_all(&conn.write_buf)
+            .await
+            .map_err(|e| (e.into(), false))?;
+        return Ok(false);
     }
 
     if exact_len.is_some() {
         let mut wrote_head = false;
+        let mut body_consumed = false;
         while let Some(frame_res) = req.body_mut().frame().await {
-            let frame = frame_res?;
+            let frame = frame_res.map_err(|e| (e, body_consumed))?;
             if let Some(data) = frame.data_ref()
                 && !data.is_empty()
             {
+                body_consumed = true;
                 if wrote_head {
-                    conn.stream.write_all(data).await?;
+                    conn.stream
+                        .write_all(data)
+                        .await
+                        .map_err(|e| (e.into(), true))?;
                 } else {
-                    write_vectored_pair(&mut conn.stream, &conn.write_buf, data).await?;
+                    write_vectored_pair(&mut conn.stream, &conn.write_buf, data)
+                        .await
+                        .map_err(|e| (e.into(), true))?;
                     wrote_head = true;
                 }
                 conn.body_bytes_sent = conn.body_bytes_sent.saturating_add(data.len() as u64);
             }
         }
         if !wrote_head {
-            conn.stream.write_all(&conn.write_buf).await?;
+            conn.stream
+                .write_all(&conn.write_buf)
+                .await
+                .map_err(|e| (e.into(), body_consumed))?;
         }
-        return Ok(());
+        return Ok(body_consumed);
     }
 
     if use_chunked {
-        conn.stream.write_all(&conn.write_buf).await?;
+        conn.stream
+            .write_all(&conn.write_buf)
+            .await
+            .map_err(|e| (e.into(), false))?;
+        let mut body_consumed = false;
         while let Some(frame_res) = req.body_mut().frame().await {
-            let frame = frame_res?;
+            let frame = frame_res.map_err(|e| (e, body_consumed))?;
             if let Some(data) = frame.data_ref()
                 && !data.is_empty()
             {
+                body_consumed = true;
                 let mut hdr = [0u8; 20];
                 let hdr_slice = format_hex_crlf(&mut hdr, data.len());
-                write_vectored_triple(&mut conn.stream, hdr_slice, data, b"\r\n").await?;
+                write_vectored_triple(&mut conn.stream, hdr_slice, data, b"\r\n")
+                    .await
+                    .map_err(|e| (e.into(), true))?;
                 conn.body_bytes_sent = conn.body_bytes_sent.saturating_add(data.len() as u64);
             }
         }
-        conn.stream.write_all(b"0\r\n\r\n").await?;
+        conn.stream
+            .write_all(b"0\r\n\r\n")
+            .await
+            .map_err(|e| (e.into(), body_consumed))?;
+        return Ok(body_consumed);
     }
-    Ok(())
+    Ok(false)
 }
 
-async fn write_vectored_pair(
-    stream: &mut TcpStream,
-    a: &[u8],
-    b: &[u8],
-) -> Result<(), io::Error> {
+async fn write_vectored_pair(stream: &mut TcpStream, a: &[u8], b: &[u8]) -> Result<(), io::Error> {
     let mut off_a = 0usize;
     let mut off_b = 0usize;
     while off_a < a.len() || off_b < b.len() {
@@ -1125,10 +1191,12 @@ async fn read_response_head(
             if !ever_read {
                 return Err(ReadHeadError::StaleEof);
             }
-            return Err(ReadHeadError::Other(UpstreamError::Connect(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "upstream closed connection mid-response headers",
-            ))));
+            return Err(ReadHeadError::Other(UpstreamError::Connect(
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "upstream closed connection mid-response headers",
+                ),
+            )));
         }
         ever_read = true;
     };
@@ -1428,8 +1496,9 @@ impl ChunkDecoder {
                     let hex_str = std::str::from_utf8(hex_part)
                         .map_err(|_| UpstreamError::Protocol("invalid chunk size".to_owned()))?
                         .trim();
-                    let size = usize::from_str_radix(hex_str, 16)
-                        .map_err(|_| UpstreamError::Protocol("invalid chunk hex size".to_owned()))?;
+                    let size = usize::from_str_radix(hex_str, 16).map_err(|_| {
+                        UpstreamError::Protocol("invalid chunk hex size".to_owned())
+                    })?;
                     buf.advance(lf_pos + 1);
                     if size == 0 {
                         self.state = ChunkState::ReadTrailers {

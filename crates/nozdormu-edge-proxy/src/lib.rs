@@ -16,11 +16,14 @@ mod body_spool;
 mod cache_fsm;
 mod compression;
 mod direct_ingress_h1;
+mod filters;
+mod gateway_router;
 mod headers;
 mod hooks;
 mod pipeline;
 mod server;
 mod site_table;
+mod trace;
 mod waf_hook;
 
 pub use body_spool::{
@@ -29,13 +32,21 @@ pub use body_spool::{
     WafSpoolGovernor,
 };
 
+pub use filters::{
+    FilterOutcome, apply_request_filters, apply_response_filters, is_method_idempotent,
+    select_weighted_backend,
+};
+pub use gateway_router::{
+    CompiledRoute, FastRouteMatch, FullRouteMatch, GatewayRouter, PathMatchRank, RoutePrecedenceKey,
+};
 pub use hooks::{
     BoxFuture, HookDecision, Http01FallbackClient, NoopProxyHooks, PipelineContext, ProxyHooks,
     ProxyTelemetry, RequestOutcomeKind, RequestTelemetryEvent,
 };
 pub use pipeline::{ConnContext, IngressProtocol, ProxyPipeline, SHIELD_HOP_HEADER};
 pub use server::{
-    ServerDrainConfig, serve_http_listener, serve_http_stream, serve_https_listener,
-    serve_https_stream,
+    ServerDrainConfig, serve_accepted_tls_stream, serve_http_listener, serve_http_stream,
+    serve_https_listener, serve_https_stream,
 };
 pub use site_table::SiteTable;
+pub use trace::{TRACEPARENT, parse_traceparent, propagate_traceparent};

@@ -293,7 +293,9 @@ async fn access_log_drops_when_saturated_and_flushes_all_queued_on_shutdown() {
 
     // 1. Saturated bounded queue never blocks and reports false for overflow.
     let (writer, handle) = AccessLogWriter::spawn(&AccessLogConfig {
+        sink: nozdormu_edge_agent::AccessLogSink::File(log_path.clone()),
         path: log_path.clone(),
+        format: nozdormu_edge_agent::AccessLogFormat::Json,
         channel_capacity: 2,
         flush_interval: Duration::from_secs(60),
         batch_size: 16,
@@ -317,6 +319,7 @@ async fn access_log_drops_when_saturated_and_flushes_all_queued_on_shutdown() {
             bytes_in: 10,
             bytes_out: 200,
             duration_us: 150,
+            trace_id: None,
         });
     }
     drop(sink);
@@ -467,6 +470,7 @@ async fn metrics_prometheus_endpoint_and_applier_roundtrip() {
         bytes_in: 50,
         bytes_out: 120,
         duration_us: 300,
+        trace_id: None,
     });
     let status = Arc::new(AgentStatus::default());
     status

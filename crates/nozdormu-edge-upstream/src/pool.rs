@@ -7,12 +7,17 @@ use std::hash::{Hash as _, Hasher as _};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use http::{Request, Response, StatusCode};
 use http_body_util::BodyExt as _;
 use hyper::client::conn::{http1, http2};
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use nozdormu_gateway_ir::{
+    EndpointStatus, GatewayEndpointSpec, GatewayHealthCheckSpec, GatewayLbPolicy,
+    HealthCheckProtocol, OutlierDetectionSpec, SessionAffinityPolicy, UpstreamPoolSpec,
+    UpstreamProtocol,
+};
 use nozdormu_proto::{
     EdgeOriginMtls, EdgeUpstreamPoolConfig, HealthCheckConfig, LbPolicy, UpstreamEndpoint,
     UpstreamPoolId,
@@ -33,13 +38,20 @@ use crate::direct_h1::{
     is_direct_h1_eligible, send_direct_h1,
 };
 use crate::error::UpstreamError;
-use crate::lb::{FastRand, KetamaRing, select_p2c_ewma};
+use crate::lb::{FastRand, KetamaRing, select_least_conn, select_p2c_ewma, select_round_robin};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_CIRCUIT_OPEN_DURATION: Duration = Duration::from_secs(10);
 const INITIAL_EWMA_NS: u64 = 1_000_000; // 1 ms baseline
 const H1_POOL_SHARDS: usize = 16;
 const MAX_H1_IDLE_PER_SHARD: usize = 16;
+const MAX_H2_CONNS_PER_ENDPOINT: usize = 8;
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
 
 static NEXT_ENDPOINT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -102,12 +114,16 @@ pub(crate) struct EndpointState {
     ewma_ns: AtomicU64,
     active_healthy: AtomicBool,
     breaker_clean: AtomicBool,
+    draining: AtomicBool,
+    consecutive_5xx: AtomicU32,
+    consecutive_connect_err: AtomicU32,
+    outlier_ejected_until_ms: AtomicU64,
     probe_consecutive_failures: AtomicU32,
     probe_consecutive_successes: AtomicU32,
     breaker: Mutex<CircuitBreaker>,
     pub(crate) direct_pool: DirectH1GlobalPool,
     h1_idle: [H1IdleShard; H1_POOL_SHARDS],
-    h2_conn: AsyncMutex<Option<http2::SendRequest<BoxBody>>>,
+    h2_conns: AsyncMutex<Vec<http2::SendRequest<BoxBody>>>,
 }
 
 impl EndpointState {
@@ -148,6 +164,10 @@ impl EndpointState {
             ewma_ns: AtomicU64::new(INITIAL_EWMA_NS),
             active_healthy: AtomicBool::new(true),
             breaker_clean: AtomicBool::new(true),
+            draining: AtomicBool::new(false),
+            consecutive_5xx: AtomicU32::new(0),
+            consecutive_connect_err: AtomicU32::new(0),
+            outlier_ejected_until_ms: AtomicU64::new(0),
             probe_consecutive_failures: AtomicU32::new(0),
             probe_consecutive_successes: AtomicU32::new(0),
             breaker: Mutex::new(CircuitBreaker::new(
@@ -157,8 +177,67 @@ impl EndpointState {
             )),
             direct_pool: DirectH1GlobalPool::new(limits),
             h1_idle: std::array::from_fn(|_| H1IdleShard::default()),
-            h2_conn: AsyncMutex::new(None),
+            h2_conns: AsyncMutex::new(Vec::new()),
         })
+    }
+
+    pub(crate) fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_draining(&self, draining: bool) {
+        self.draining.store(draining, Ordering::Release);
+    }
+
+    pub(crate) fn is_outlier_ejected(&self) -> bool {
+        let until = self.outlier_ejected_until_ms.load(Ordering::Acquire);
+        if until == 0 {
+            return false;
+        }
+        now_unix_ms() < until
+    }
+
+    pub(crate) fn is_ready_candidate(&self, now: Option<Instant>) -> bool {
+        !self.is_draining() && !self.is_outlier_ejected() && self.is_candidate_fast(now)
+    }
+
+    pub(crate) fn is_draining_fallback(&self, now: Option<Instant>) -> bool {
+        self.is_draining() && !self.is_outlier_ejected() && self.is_candidate_fast(now)
+    }
+
+    pub(crate) fn record_outlier_status(&self, status: u16, spec: Option<&OutlierDetectionSpec>) {
+        let Some(spec) = spec else {
+            return;
+        };
+        if status >= 500 && spec.consecutive_5xx > 0 {
+            let prev = self.consecutive_5xx.fetch_add(1, Ordering::Relaxed);
+            if prev.saturating_add(1) >= spec.consecutive_5xx {
+                let until =
+                    now_unix_ms().saturating_add(spec.base_ejection_secs.saturating_mul(1000));
+                self.outlier_ejected_until_ms
+                    .store(until, Ordering::Release);
+                self.consecutive_5xx.store(0, Ordering::Relaxed);
+            }
+        } else {
+            self.consecutive_5xx.store(0, Ordering::Relaxed);
+            self.consecutive_connect_err.store(0, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn record_outlier_connect_err(&self, spec: Option<&OutlierDetectionSpec>) {
+        let Some(spec) = spec else {
+            return;
+        };
+        if spec.consecutive_connect_errors > 0 {
+            let prev = self.consecutive_connect_err.fetch_add(1, Ordering::Relaxed);
+            if prev.saturating_add(1) >= spec.consecutive_connect_errors {
+                let until =
+                    now_unix_ms().saturating_add(spec.base_ejection_secs.saturating_mul(1000));
+                self.outlier_ejected_until_ms
+                    .store(until, Ordering::Release);
+                self.consecutive_connect_err.store(0, Ordering::Relaxed);
+            }
+        }
     }
 
     pub(crate) fn is_candidate_fast(&self, now: Option<Instant>) -> bool {
@@ -320,14 +399,24 @@ impl Drop for InflightGuard<'_> {
     }
 }
 
-/// Configured upstream pool managing endpoints, load balancing, TLS/mTLS, and connections.
+/// Configured upstream pool managing endpoints, load balancing, TLS/mTLS, `h2c`, and connections.
 pub struct UpstreamPool {
     id: UpstreamPoolId,
     endpoints: Vec<Arc<EndpointState>>,
     lb_policy: LbPolicy,
+    gateway_lb: GatewayLbPolicy,
+    rr_cursor: AtomicUsize,
+    protocol: UpstreamProtocol,
     health_check: HealthCheckConfig,
+    gateway_hc: GatewayHealthCheckSpec,
     origin_sni: Option<String>,
+    origin_mtls: Option<EdgeOriginMtls>,
     pqc_strict: bool,
+    outlier_detection: Option<OutlierDetectionSpec>,
+    session_affinity: SessionAffinityPolicy,
+    proxy_protocol_v2_outbound: bool,
+    limits: DirectH1PoolLimits,
+    circuit_open_duration: Duration,
     tls_connector: TlsConnector,
     ketama: Option<KetamaRing>,
     rand: FastRand,
@@ -401,18 +490,215 @@ impl UpstreamPool {
         let tls_connector = TlsConnector::from(Arc::new(client_cfg));
         let ketama =
             (config.lb_policy == LbPolicy::KetamaHash).then(|| KetamaRing::build(&endpoints));
+        let gateway_lb = match config.lb_policy {
+            LbPolicy::P2cEwma => GatewayLbPolicy::P2cEwma,
+            LbPolicy::KetamaHash => GatewayLbPolicy::KetamaHash,
+        };
+        let gateway_hc = GatewayHealthCheckSpec {
+            enabled: config.health_check.enabled,
+            protocol: HealthCheckProtocol::Http {
+                path: config.health_check.path.clone(),
+                expected_statuses: config.health_check.expected_statuses.clone(),
+            },
+            interval_secs: config.health_check.interval_secs,
+            timeout_secs: config.health_check.timeout_secs,
+            unhealthy_threshold: config.health_check.unhealthy_threshold,
+            healthy_threshold: config.health_check.healthy_threshold,
+        };
 
         Ok(Self {
             id: config.id.clone(),
             endpoints,
             lb_policy: config.lb_policy,
+            gateway_lb,
+            rr_cursor: AtomicUsize::new(0),
+            protocol: UpstreamProtocol::Auto,
             health_check: config.health_check.clone(),
+            gateway_hc,
             origin_sni: config.origin_sni.clone(),
+            origin_mtls: config.origin_mtls.clone(),
             pqc_strict: config.pqc_strict,
+            outlier_detection: None,
+            session_affinity: SessionAffinityPolicy::None,
+            proxy_protocol_v2_outbound: false,
+            limits,
+            circuit_open_duration,
             tls_connector,
             ketama,
             rand: FastRand::new(),
         })
+    }
+
+    /// Builds an [`UpstreamPool`] from a Gateway IR [`UpstreamPoolSpec`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UpstreamError`] if any endpoint or TLS configuration is invalid.
+    pub fn from_gateway_spec(spec: &UpstreamPoolSpec) -> Result<Self, UpstreamError> {
+        let unhealthy_threshold = spec.health_check.unhealthy_threshold.max(1);
+        let healthy_threshold = spec.health_check.healthy_threshold.max(1);
+        let limits = DirectH1PoolLimits::production_defaults();
+        let circuit_open_duration = DEFAULT_CIRCUIT_OPEN_DURATION;
+        let mut endpoints = Vec::with_capacity(spec.endpoints.len());
+        for ep_spec in &spec.endpoints {
+            let legacy_ep = UpstreamEndpoint {
+                addr: ep_spec.addr.clone(),
+                weight: ep_spec.weight.max(1),
+                tls: ep_spec.tls,
+            };
+            let ep = Arc::new(EndpointState::new_with_limits(
+                &legacy_ep,
+                unhealthy_threshold,
+                healthy_threshold,
+                circuit_open_duration,
+                limits,
+            )?);
+            ep.set_draining(ep_spec.status == EndpointStatus::Draining);
+            endpoints.push(ep);
+        }
+
+        let client_cfg = build_client_tls_config(spec.origin_mtls.as_ref(), spec.pqc_strict)?;
+        let tls_connector = TlsConnector::from(Arc::new(client_cfg));
+        let need_ketama = spec.lb_policy == GatewayLbPolicy::KetamaHash
+            || !matches!(spec.session_affinity, SessionAffinityPolicy::None);
+        let ketama = need_ketama.then(|| KetamaRing::build(&endpoints));
+        let lb_policy = match spec.lb_policy {
+            GatewayLbPolicy::KetamaHash => LbPolicy::KetamaHash,
+            GatewayLbPolicy::P2cEwma | GatewayLbPolicy::RoundRobin | GatewayLbPolicy::LeastConn => {
+                LbPolicy::P2cEwma
+            }
+        };
+        let (hc_path, expected_statuses) = match &spec.health_check.protocol {
+            HealthCheckProtocol::Http {
+                path,
+                expected_statuses,
+            } => (path.clone(), expected_statuses.clone()),
+            HealthCheckProtocol::Tcp | HealthCheckProtocol::Grpc { .. } => {
+                ("/healthz".to_owned(), vec![200])
+            }
+        };
+        let health_check = HealthCheckConfig {
+            enabled: spec.health_check.enabled,
+            path: hc_path,
+            interval_secs: spec.health_check.interval_secs,
+            timeout_secs: spec.health_check.timeout_secs,
+            unhealthy_threshold,
+            healthy_threshold,
+            expected_statuses,
+        };
+
+        Ok(Self {
+            id: spec.id.clone(),
+            endpoints,
+            lb_policy,
+            gateway_lb: spec.lb_policy,
+            rr_cursor: AtomicUsize::new(0),
+            protocol: spec.protocol,
+            health_check,
+            gateway_hc: spec.health_check.clone(),
+            origin_sni: spec.origin_sni.clone(),
+            origin_mtls: spec.origin_mtls.clone(),
+            pqc_strict: spec.pqc_strict,
+            outlier_detection: spec.outlier_detection.clone(),
+            session_affinity: spec.session_affinity.clone(),
+            proxy_protocol_v2_outbound: spec.proxy_protocol_v2_outbound,
+            limits,
+            circuit_open_duration,
+            tls_connector,
+            ketama,
+            rand: FastRand::new(),
+        })
+    }
+
+    /// Diff-reconciles endpoint membership, reusing the exact `Arc<EndpointState>` for unchanged
+    /// `(addr, tls, weight)` endpoints to preserve warm pools, `h2c` streams, EWMA, and breaker
+    /// state across Kubernetes `EndpointSlice` updates.
+    ///
+    /// Returns `(new_pool, removed_endpoint_count)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UpstreamError`] if any newly added endpoint address is invalid.
+    pub fn reconcile_endpoints(
+        &self,
+        next_endpoints: &[GatewayEndpointSpec],
+    ) -> Result<(Self, usize), UpstreamError> {
+        let mut existing: std::collections::HashMap<(&str, bool, u32), Arc<EndpointState>> =
+            std::collections::HashMap::with_capacity(self.endpoints.len());
+        for ep in &self.endpoints {
+            existing.insert((ep.addr.as_str(), ep.tls, ep.weight), Arc::clone(ep));
+        }
+
+        let unhealthy_threshold = self.health_check.unhealthy_threshold.max(1);
+        let healthy_threshold = self.health_check.healthy_threshold.max(1);
+        let mut next_vec = Vec::with_capacity(next_endpoints.len());
+        for ep_spec in next_endpoints {
+            let key = (ep_spec.addr.as_str(), ep_spec.tls, ep_spec.weight.max(1));
+            if let Some(reused) = existing.remove(&key) {
+                reused.set_draining(ep_spec.status == EndpointStatus::Draining);
+                next_vec.push(reused);
+            } else {
+                let legacy_ep = UpstreamEndpoint {
+                    addr: ep_spec.addr.clone(),
+                    weight: ep_spec.weight.max(1),
+                    tls: ep_spec.tls,
+                };
+                let created = Arc::new(EndpointState::new_with_limits(
+                    &legacy_ep,
+                    unhealthy_threshold,
+                    healthy_threshold,
+                    self.circuit_open_duration,
+                    self.limits,
+                )?);
+                created.set_draining(ep_spec.status == EndpointStatus::Draining);
+                next_vec.push(created);
+            }
+        }
+        let removed_count = existing.len();
+        let need_ketama = self.gateway_lb == GatewayLbPolicy::KetamaHash
+            || !matches!(self.session_affinity, SessionAffinityPolicy::None);
+        let ketama = need_ketama.then(|| KetamaRing::build(&next_vec));
+        let cursor = self.rr_cursor.load(Ordering::Relaxed);
+
+        Ok((
+            Self {
+                id: self.id.clone(),
+                endpoints: next_vec,
+                lb_policy: self.lb_policy,
+                gateway_lb: self.gateway_lb,
+                rr_cursor: AtomicUsize::new(cursor),
+                protocol: self.protocol,
+                health_check: self.health_check.clone(),
+                gateway_hc: self.gateway_hc.clone(),
+                origin_sni: self.origin_sni.clone(),
+                origin_mtls: self.origin_mtls.clone(),
+                pqc_strict: self.pqc_strict,
+                outlier_detection: self.outlier_detection.clone(),
+                session_affinity: self.session_affinity.clone(),
+                proxy_protocol_v2_outbound: self.proxy_protocol_v2_outbound,
+                limits: self.limits,
+                circuit_open_duration: self.circuit_open_duration,
+                tls_connector: self.tls_connector.clone(),
+                ketama,
+                rand: FastRand::new(),
+            },
+            removed_count,
+        ))
+    }
+
+    /// Returns `true` when non-endpoint pool transport fields match `spec` so diff reconciliation
+    /// can safely reuse existing endpoint state entries.
+    #[must_use]
+    pub fn matches_transport_spec(&self, spec: &UpstreamPoolSpec) -> bool {
+        self.protocol == spec.protocol
+            && self.gateway_lb == spec.lb_policy
+            && self.origin_sni == spec.origin_sni
+            && self.origin_mtls == spec.origin_mtls
+            && self.pqc_strict == spec.pqc_strict
+            && self.outlier_detection == spec.outlier_detection
+            && self.session_affinity == spec.session_affinity
+            && self.proxy_protocol_v2_outbound == spec.proxy_protocol_v2_outbound
+            && self.gateway_hc == spec.health_check
     }
 
     /// Returns the pool identifier.
@@ -425,6 +711,119 @@ impl UpstreamPool {
     #[must_use]
     pub const fn lb_policy(&self) -> LbPolicy {
         self.lb_policy
+    }
+
+    /// Returns the configured Gateway LB policy.
+    #[must_use]
+    pub const fn gateway_lb_policy(&self) -> GatewayLbPolicy {
+        self.gateway_lb
+    }
+
+    /// Returns the configured upstream transport protocol.
+    #[must_use]
+    pub const fn protocol(&self) -> UpstreamProtocol {
+        self.protocol
+    }
+
+    /// Returns the configured session affinity policy.
+    #[must_use]
+    pub const fn session_affinity(&self) -> &SessionAffinityPolicy {
+        &self.session_affinity
+    }
+
+    /// Returns whether outbound PROXY Protocol v2 header injection is enabled.
+    #[must_use]
+    pub const fn proxy_protocol_v2_outbound(&self) -> bool {
+        self.proxy_protocol_v2_outbound
+    }
+
+    /// Selects an available endpoint address without establishing a connection (used by L4 UDP).
+    #[must_use]
+    pub fn select_endpoint_addr(&self, lb_key: &str) -> Option<String> {
+        self.select_endpoint(lb_key, None).map(|e| e.addr.clone())
+    }
+
+    /// Returns the internal stable endpoint ID for `addr` (used to confirm diff-reconcile reuse).
+    #[must_use]
+    pub fn endpoint_id_for_addr(&self, addr: &str) -> Option<u64> {
+        self.endpoints
+            .iter()
+            .find(|e| e.addr == addr)
+            .map(|e| e.endpoint_id)
+    }
+
+    /// Returns whether `addr` is currently marked `Draining`.
+    #[must_use]
+    pub fn is_endpoint_draining(&self, addr: &str) -> Option<bool> {
+        self.endpoints
+            .iter()
+            .find(|e| e.addr == addr)
+            .map(|e| e.is_draining())
+    }
+
+    /// Returns `true` when every endpoint in this pool uses plain TCP HTTP/1.1 (non-TLS and
+    /// non-`h2c`), making it eligible for the zero-`HeaderMap` direct HTTP/1.1 ingress splice path.
+    #[must_use]
+    pub fn is_plain_tcp_only(&self) -> bool {
+        !self.endpoints.is_empty()
+            && !matches!(
+                self.protocol,
+                UpstreamProtocol::H2c | UpstreamProtocol::H2Tls | UpstreamProtocol::Udp
+            )
+            && self.endpoints.iter().all(|e| !e.tls)
+    }
+
+    /// Dials a raw L4 TCP stream to a selected endpoint (for `TCPRoute` / `TLSRoute` passthrough).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UpstreamError::NoHealthyEndpoints`] if none are available or TCP connect fails.
+    pub async fn dial_tcp_l4(
+        &self,
+        lb_key: &str,
+        connect_timeout: Option<Duration>,
+    ) -> Result<(TcpStream, String), UpstreamError> {
+        let endpoint = self
+            .select_endpoint(lb_key, None)
+            .ok_or_else(|| UpstreamError::NoHealthyEndpoints(self.id.clone()))?;
+        let timeout = connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT);
+        let tcp = match tokio::time::timeout(timeout, TcpStream::connect(&endpoint.addr)).await {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                stream
+            }
+            Ok(Err(err)) => {
+                endpoint.record_failure();
+                endpoint.record_outlier_connect_err(self.outlier_detection.as_ref());
+                return Err(UpstreamError::Connect(err));
+            }
+            Err(_) => {
+                endpoint.record_failure();
+                endpoint.record_outlier_connect_err(self.outlier_detection.as_ref());
+                return Err(UpstreamError::Timeout);
+            }
+        };
+        Ok((tcp, endpoint.addr.clone()))
+    }
+
+    fn select_endpoint(&self, lb_key: &str, now: Option<Instant>) -> Option<&Arc<EndpointState>> {
+        if !lb_key.is_empty()
+            && !matches!(self.session_affinity, SessionAffinityPolicy::None)
+            && let Some(ring) = &self.ketama
+            && let Some(ep) = ring.select(lb_key, &self.endpoints, now.unwrap_or_else(Instant::now))
+        {
+            return Some(ep);
+        }
+        match self.gateway_lb {
+            GatewayLbPolicy::P2cEwma => select_p2c_ewma(&self.endpoints, &self.rand, now),
+            GatewayLbPolicy::KetamaHash => self.ketama.as_ref().and_then(|ring| {
+                ring.select(lb_key, &self.endpoints, now.unwrap_or_else(Instant::now))
+            }),
+            GatewayLbPolicy::RoundRobin => {
+                select_round_robin(&self.endpoints, &self.rr_cursor, now)
+            }
+            GatewayLbPolicy::LeastConn => select_least_conn(&self.endpoints, now),
+        }
     }
 
     /// Returns whether strict post-quantum key exchange (`pqc_strict`) is enabled for origin TLS.
@@ -474,18 +873,11 @@ impl UpstreamPool {
         })
     }
 
-    /// Returns `true` when every endpoint in this pool uses plain TCP (non-TLS), making it
-    /// eligible for the zero-`HeaderMap` direct HTTP/1.1 ingress splice path.
-    #[must_use]
-    pub fn is_plain_tcp_only(&self) -> bool {
-        !self.endpoints.is_empty() && self.endpoints.iter().all(|e| !e.tls)
-    }
-
     /// Acquires a [`DirectH1Lease`] for a plain-TCP endpoint using the configured LB policy and
     /// two-tier global-bounded pool.
     ///
-    /// Returns `Ok(None)` if the selected endpoint uses TLS (caller should fall back to the
-    /// standard `http::Request` pipeline).
+    /// Returns `Ok(None)` if the selected endpoint uses TLS or `h2c` (caller should fall back to
+    /// the standard `http::Request` pipeline).
     ///
     /// # Errors
     ///
@@ -498,15 +890,16 @@ impl UpstreamPool {
         must_probe: bool,
         prefer_fresh: bool,
     ) -> Result<Option<DirectH1Lease>, UpstreamError> {
-        let single_ep = self.endpoints.len() == 1;
-        let endpoint = match self.lb_policy {
-            LbPolicy::P2cEwma => select_p2c_ewma(&self.endpoints, &self.rand, None),
-            LbPolicy::KetamaHash => self
-                .ketama
-                .as_ref()
-                .and_then(|ring| ring.select(lb_key, &self.endpoints, Instant::now())),
+        if matches!(
+            self.protocol,
+            UpstreamProtocol::H2c | UpstreamProtocol::H2Tls
+        ) {
+            return Ok(None);
         }
-        .ok_or_else(|| UpstreamError::NoHealthyEndpoints(self.id.clone()))?;
+        let single_ep = self.endpoints.len() == 1;
+        let endpoint = self
+            .select_endpoint(lb_key, None)
+            .ok_or_else(|| UpstreamError::NoHealthyEndpoints(self.id.clone()))?;
 
         if endpoint.tls {
             return Ok(None);
@@ -586,14 +979,9 @@ impl UpstreamPool {
         options: SendOptions,
     ) -> Result<(&Arc<EndpointState>, Response<BoxBody>, bool), UpstreamError> {
         let single_ep = self.endpoints.len() == 1;
-        let endpoint = match self.lb_policy {
-            LbPolicy::P2cEwma => select_p2c_ewma(&self.endpoints, &self.rand, None),
-            LbPolicy::KetamaHash => self
-                .ketama
-                .as_ref()
-                .and_then(|ring| ring.select(lb_key, &self.endpoints, Instant::now())),
-        }
-        .ok_or_else(|| UpstreamError::NoHealthyEndpoints(self.id.clone()))?;
+        let endpoint = self
+            .select_endpoint(lb_key, None)
+            .ok_or_else(|| UpstreamError::NoHealthyEndpoints(self.id.clone()))?;
 
         let started = if !single_ep || should_sample_ewma() {
             Some(Instant::now())
@@ -610,38 +998,123 @@ impl UpstreamPool {
         match self.dispatch_to_endpoint(endpoint, req, options).await {
             Ok((response, is_h2)) => {
                 endpoint.record_success_fast(started.map(|s| s.elapsed()));
+                endpoint.record_outlier_status(
+                    response.status().as_u16(),
+                    self.outlier_detection.as_ref(),
+                );
                 Ok((endpoint, response, is_h2))
             }
             Err(err) => {
                 endpoint.record_failure();
+                if matches!(err, UpstreamError::Connect(_) | UpstreamError::Timeout) {
+                    endpoint.record_outlier_connect_err(self.outlier_detection.as_ref());
+                }
                 Err(err)
             }
         }
     }
 
-    /// Probes every endpoint in this pool once using `GET <health_check.path>`.
+    /// Probes every endpoint in this pool once using the configured [`HealthCheckProtocol`].
     pub(crate) async fn probe_all(&self) {
-        if !self.health_check.enabled {
+        if !self.gateway_hc.enabled {
             return;
         }
-        let timeout = Duration::from_secs(self.health_check.timeout_secs.max(1));
-        let path = if self.health_check.path.starts_with('/') {
-            self.health_check.path.clone()
-        } else {
-            format!("/{}", self.health_check.path)
-        };
+        let timeout = Duration::from_secs(self.gateway_hc.timeout_secs.max(1));
 
         for ep in &self.endpoints {
-            let ok = self.probe_single(ep, &path, timeout).await;
+            let ok = match &self.gateway_hc.protocol {
+                HealthCheckProtocol::Http {
+                    path,
+                    expected_statuses,
+                } => {
+                    let norm_path = if path.starts_with('/') {
+                        path.clone()
+                    } else {
+                        format!("/{path}")
+                    };
+                    self.probe_http(ep, &norm_path, expected_statuses, timeout)
+                        .await
+                }
+                HealthCheckProtocol::Tcp => self.probe_tcp(ep, timeout).await,
+                HealthCheckProtocol::Grpc { service } => {
+                    self.probe_grpc(ep, service, timeout).await
+                }
+            };
             ep.record_probe_result(
                 ok,
-                self.health_check.unhealthy_threshold,
-                self.health_check.healthy_threshold,
+                self.gateway_hc.unhealthy_threshold,
+                self.gateway_hc.healthy_threshold,
             );
         }
     }
 
-    async fn probe_single(&self, ep: &Arc<EndpointState>, path: &str, timeout: Duration) -> bool {
+    async fn probe_tcp(&self, ep: &Arc<EndpointState>, timeout: Duration) -> bool {
+        let Ok(Ok(tcp)) = tokio::time::timeout(timeout, TcpStream::connect(&ep.addr)).await else {
+            return false;
+        };
+        if ep.tls {
+            let sni_target = self.origin_sni.as_deref().unwrap_or(&ep.host);
+            let Ok(server_name) = parse_server_name(sni_target) else {
+                return false;
+            };
+            return matches!(
+                tokio::time::timeout(timeout, self.tls_connector.connect(server_name, tcp)).await,
+                Ok(Ok(_))
+            );
+        }
+        true
+    }
+
+    async fn probe_grpc(&self, ep: &Arc<EndpointState>, service: &str, timeout: Duration) -> bool {
+        let frame = encode_grpc_health_request(service);
+        let Ok(req) = Request::builder()
+            .method(http::Method::POST)
+            .uri("/grpc.health.v1.Health/Check")
+            .version(http::Version::HTTP_2)
+            .header(http::header::CONTENT_TYPE, "application/grpc")
+            .header("te", "trailers")
+            .body(crate::body::full_body(frame))
+        else {
+            return false;
+        };
+        let fut = self.dispatch_h2(ep, req, timeout);
+        let Ok(Ok(resp)) = tokio::time::timeout(timeout, fut).await else {
+            return false;
+        };
+        if resp.status() != StatusCode::OK {
+            return false;
+        }
+        let header_status = resp
+            .headers()
+            .get("grpc-status")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let Ok(Ok(collected)) = tokio::time::timeout(timeout, resp.into_body().collect()).await
+        else {
+            return false;
+        };
+        let trailer_status = collected
+            .trailers()
+            .and_then(|t| t.get("grpc-status"))
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let grpc_ok = trailer_status
+            .as_deref()
+            .or(header_status.as_deref())
+            .is_some_and(|s| s == "0");
+        if !grpc_ok {
+            return false;
+        }
+        decode_grpc_health_serving(&collected.to_bytes())
+    }
+
+    async fn probe_http(
+        &self,
+        ep: &Arc<EndpointState>,
+        path: &str,
+        expected_statuses: &[u16],
+        timeout: Duration,
+    ) -> bool {
         let Ok(req) = Request::builder()
             .method(http::Method::GET)
             .uri(path)
@@ -666,14 +1139,77 @@ impl UpstreamPool {
         };
 
         let status = resp.status().as_u16();
-        // Drain body quickly so pooled connection can return cleanly.
         let _ = tokio::time::timeout(timeout, resp.into_body().collect()).await;
 
-        if self.health_check.expected_statuses.is_empty() {
+        if expected_statuses.is_empty() {
             status == 200
         } else {
-            self.health_check.expected_statuses.contains(&status)
+            expected_statuses.contains(&status)
         }
+    }
+
+    async fn dispatch_h2(
+        &self,
+        ep: &Arc<EndpointState>,
+        mut req: Request<BoxBody>,
+        timeout: Duration,
+    ) -> Result<Response<BoxBody>, UpstreamError> {
+        prepare_h2_request(&mut req, ep.tls, &ep.addr);
+
+        if let Some(mut sender) = self.checkout_h2_ready(ep).await {
+            match sender.send_request(req).await {
+                Ok(resp) => {
+                    let (parts, incoming) = resp.into_parts();
+                    return Ok(Response::from_parts(parts, BoxBody::incoming(incoming)));
+                }
+                Err(err) => {
+                    let mut guard = ep.h2_conns.lock().await;
+                    guard.retain(|s| !s.is_closed());
+                    return Err(UpstreamError::Hyper(err));
+                }
+            }
+        }
+
+        let tcp = tokio::time::timeout(timeout, TcpStream::connect(&ep.addr))
+            .await
+            .map_err(|_| UpstreamError::Timeout)??;
+        let _ = tcp.set_nodelay(true);
+
+        let (mut sender, conn) = if ep.tls {
+            let sni_target = self.origin_sni.as_deref().unwrap_or(&ep.host);
+            let server_name = parse_server_name(sni_target)?;
+            let tls_stream =
+                tokio::time::timeout(timeout, self.tls_connector.connect(server_name, tcp))
+                    .await
+                    .map_err(|_| UpstreamError::Timeout)??;
+            let (s, c) = http2::handshake(TokioExecutor::new(), TokioIo::new(tls_stream)).await?;
+            tokio::spawn(async move {
+                if let Err(err) = c.await {
+                    tracing::debug!(error = %err, "upstream TLS H2 connection closed");
+                }
+            });
+            (s, true)
+        } else {
+            let (s, c) = http2::handshake(TokioExecutor::new(), TokioIo::new(tcp)).await?;
+            tokio::spawn(async move {
+                if let Err(err) = c.await {
+                    tracing::debug!(error = %err, "upstream h2c connection closed");
+                }
+            });
+            (s, false)
+        };
+        let _ = conn;
+        {
+            let mut guard = ep.h2_conns.lock().await;
+            guard.retain(|s| !s.is_closed());
+            if guard.len() < MAX_H2_CONNS_PER_ENDPOINT {
+                guard.push(sender.clone());
+            }
+        }
+        sender.ready().await?;
+        let resp = sender.send_request(req).await?;
+        let (parts, incoming) = resp.into_parts();
+        Ok(Response::from_parts(parts, BoxBody::incoming(incoming)))
     }
 
     async fn dispatch_to_endpoint(
@@ -684,27 +1220,39 @@ impl UpstreamPool {
     ) -> Result<(Response<BoxBody>, bool), UpstreamError> {
         let timeout = options.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT);
 
-        // 1. Try existing multiplexed H2 connection if allowed and TLS is enabled.
+        // 1. Explicit cleartext `h2c` prior knowledge (e.g. Kubernetes gRPC Pods).
+        if !options.force_h1 && self.protocol == UpstreamProtocol::H2c && !ep.tls {
+            let resp = self.dispatch_h2(ep, req, timeout).await?;
+            return Ok((resp, true));
+        }
+
+        // 1b. Explicit TLS H2 or existing multiplexed H2 connection when TLS is enabled.
         if !options.force_h1
             && ep.tls
+            && (self.protocol == UpstreamProtocol::H2Tls || self.protocol == UpstreamProtocol::Auto)
             && let Some(mut h2_sender) = self.checkout_h2_ready(ep).await
         {
-            match h2_sender.send_request(req).await {
+            let mut h2_req = req;
+            prepare_h2_request(&mut h2_req, true, &ep.addr);
+            match h2_sender.send_request(h2_req).await {
                 Ok(resp) => {
                     let (parts, incoming) = resp.into_parts();
-                    return Ok((Response::from_parts(parts, BoxBody::incoming(incoming)), true));
+                    return Ok((
+                        Response::from_parts(parts, BoxBody::incoming(incoming)),
+                        true,
+                    ));
                 }
                 Err(err) => {
-                    // Clear stale H2 slot and report failure.
-                    let mut guard = ep.h2_conn.lock().await;
-                    *guard = None;
+                    let mut guard = ep.h2_conns.lock().await;
+                    guard.retain(|s| !s.is_closed());
                     return Err(UpstreamError::Hyper(err));
                 }
             }
         }
 
-        // 1b. Inline zero-channel direct HTTP/1.1 transport for plain-TCP keep-alive requests.
-        if is_direct_h1_eligible(ep.tls, options.force_h1, &req)
+        // 1c. Inline zero-channel direct HTTP/1.1 transport for plain-TCP keep-alive requests.
+        if self.protocol != UpstreamProtocol::H2c
+            && is_direct_h1_eligible(ep.tls, options.force_h1, &req)
             && let Ok(rt_handle) = tokio::runtime::Handle::try_current()
         {
             let resp = send_direct_h1(ep, rt_handle.id(), req, timeout).await?;
@@ -733,7 +1281,7 @@ impl UpstreamPool {
                     .map_err(|_| UpstreamError::Timeout)??;
 
             let negotiated_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
-            if negotiated_h2 && !options.force_h1 {
+            if negotiated_h2 && !options.force_h1 && self.protocol != UpstreamProtocol::Http1 {
                 let (mut h2_sender, conn) =
                     http2::handshake(TokioExecutor::new(), TokioIo::new(tls_stream)).await?;
                 tokio::spawn(async move {
@@ -742,13 +1290,21 @@ impl UpstreamPool {
                     }
                 });
                 {
-                    let mut guard = ep.h2_conn.lock().await;
-                    *guard = Some(h2_sender.clone());
+                    let mut guard = ep.h2_conns.lock().await;
+                    guard.retain(|s| !s.is_closed());
+                    if guard.len() < MAX_H2_CONNS_PER_ENDPOINT {
+                        guard.push(h2_sender.clone());
+                    }
                 }
+                let mut h2_req = req;
+                prepare_h2_request(&mut h2_req, true, &ep.addr);
                 h2_sender.ready().await?;
-                let resp = h2_sender.send_request(req).await?;
+                let resp = h2_sender.send_request(h2_req).await?;
                 let (parts, incoming) = resp.into_parts();
-                return Ok((Response::from_parts(parts, BoxBody::incoming(incoming)), true));
+                return Ok((
+                    Response::from_parts(parts, BoxBody::incoming(incoming)),
+                    true,
+                ));
             }
 
             let (mut h1_sender, conn) = http1::handshake(TokioIo::new(tls_stream)).await?;
@@ -775,25 +1331,17 @@ impl UpstreamPool {
         &self,
         ep: &Arc<EndpointState>,
     ) -> Option<http2::SendRequest<BoxBody>> {
-        let mut candidate = {
-            let mut guard = ep.h2_conn.lock().await;
-            let existing = guard.as_ref()?.clone();
-            if existing.is_closed() {
-                *guard = None;
-                return None;
-            }
-            existing
+        let candidates: Vec<http2::SendRequest<BoxBody>> = {
+            let mut guard = ep.h2_conns.lock().await;
+            guard.retain(|s| !s.is_closed());
+            guard.clone()
         };
-
-        if candidate.ready().await.is_ok() {
-            Some(candidate)
-        } else {
-            let mut guard = ep.h2_conn.lock().await;
-            if guard.as_ref().is_some_and(http2::SendRequest::is_closed) {
-                *guard = None;
+        for mut cand in candidates {
+            if cand.ready().await.is_ok() {
+                return Some(cand);
             }
-            None
         }
+        None
     }
 }
 
@@ -808,7 +1356,10 @@ async fn send_via_h1(
 
     if status == StatusCode::SWITCHING_PROTOCOLS {
         // Upgraded sockets (e.g. WebSocket) cannot return to the idle pool.
-        return Ok((Response::from_parts(parts, BoxBody::incoming(incoming)), false));
+        return Ok((
+            Response::from_parts(parts, BoxBody::incoming(incoming)),
+            false,
+        ));
     }
 
     let reclaim_body = BoxBody::reclaim_h1(incoming, sender, Arc::clone(ep));
@@ -887,6 +1438,78 @@ fn parse_server_name(target: &str) -> Result<ServerName<'static>, UpstreamError>
         addr: target.to_owned(),
         reason: "invalid origin SNI host",
     })
+}
+
+fn prepare_h2_request(req: &mut Request<BoxBody>, is_tls: bool, fallback_addr: &str) {
+    *req.version_mut() = http::Version::HTTP_2;
+    let needs_authority = req.uri().authority().is_none() || req.uri().scheme().is_none();
+    if needs_authority {
+        let host_owned = req
+            .headers()
+            .get(http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let authority_str = host_owned.as_deref().unwrap_or(fallback_addr);
+        let scheme = if is_tls { "https" } else { "http" };
+        let path_and_query = req
+            .uri()
+            .path_and_query()
+            .map_or("/", http::uri::PathAndQuery::as_str);
+        if let Ok(new_uri) =
+            format!("{scheme}://{authority_str}{path_and_query}").parse::<http::Uri>()
+        {
+            *req.uri_mut() = new_uri;
+        }
+    }
+    req.headers_mut().remove(http::header::HOST);
+}
+
+fn encode_grpc_health_request(service: &str) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(if service.is_empty() {
+        0
+    } else {
+        service.len() + 4
+    });
+    if !service.is_empty() {
+        payload.push(0x0a); // field 1, length-delimited string
+        let mut len = service.len();
+        loop {
+            let mut byte = u8::try_from(len & 0x7f).unwrap_or(0);
+            len >>= 7;
+            if len != 0 {
+                byte |= 0x80;
+            }
+            payload.push(byte);
+            if len == 0 {
+                break;
+            }
+        }
+        payload.extend_from_slice(service.as_bytes());
+    }
+    let mut frame = Vec::with_capacity(5 + payload.len());
+    frame.push(0); // compression flag = uncompressed
+    let plen = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+    frame.extend_from_slice(&plen.to_be_bytes());
+    frame.extend_from_slice(&payload);
+    frame
+}
+
+fn decode_grpc_health_serving(frame: &[u8]) -> bool {
+    if frame.len() < 5 || frame[0] != 0 {
+        return false;
+    }
+    let msg_len = usize::try_from(u32::from_be_bytes([frame[1], frame[2], frame[3], frame[4]]))
+        .unwrap_or(usize::MAX);
+    let Some(end) = 5usize.checked_add(msg_len) else {
+        return false;
+    };
+    if frame.len() < end {
+        return false;
+    }
+    let msg = &frame[5..end];
+    // HealthCheckResponse { ServingStatus status = 1; } where SERVING = 1 -> bytes [0x08, 0x01].
+    msg.len() >= 2 && msg[0] == 0x08 && msg[1] == 0x01
 }
 
 fn extract_host(addr: &str) -> Option<String> {

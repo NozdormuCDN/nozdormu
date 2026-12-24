@@ -219,7 +219,8 @@ impl WafProfilePool {
                 if let Some(result) = rx.borrow_and_update().clone() {
                     return match result {
                         Ok(waf) => {
-                            let inbound_only = !bundle_has_response_phase_rules(&config.directives_bundle);
+                            let inbound_only =
+                                !bundle_has_response_phase_rules(&config.directives_bundle);
                             let mut guard = self.state.lock();
                             guard
                                 .by_sha

@@ -91,7 +91,7 @@ impl PrefetchFetcher for PipelinePrefetchFetcher {
                 tls_sni: None,
                 protocol: IngressProtocol::Http1,
             };
-            let resp = pipeline.handle(req, &conn_ctx).await;
+            let resp = Box::pin(pipeline.handle(req, &conn_ctx)).await;
             let _ = resp.into_body().collect().await;
         })
     }

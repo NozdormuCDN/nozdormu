@@ -23,9 +23,33 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     config: PathBuf,
 
-    /// Operating mode override (`standalone` or `cluster`).
-    #[arg(long, value_parser = ["standalone", "cluster"])]
+    /// Operating mode override (`standalone`, `cluster`, `file-watch`, or `kubernetes`).
+    #[arg(long, value_parser = ["standalone", "cluster", "file-watch", "kubernetes"])]
     mode: Option<String>,
+
+    /// Path to YAML kubeconfig file for `--mode kubernetes` (defaults to In-Cluster SA).
+    #[arg(long, value_name = "PATH")]
+    kubeconfig: Option<PathBuf>,
+
+    /// Explicit In-Cluster Kubernetes API service host (overrides default `kubernetes.default.svc`).
+    #[arg(long, value_name = "HOST")]
+    kube_host: Option<String>,
+
+    /// Explicit In-Cluster Kubernetes API service port (overrides default `443`).
+    #[arg(long, value_name = "PORT")]
+    kube_port: Option<String>,
+
+    /// Pod name used as leader-election Lease holder identity in `--mode kubernetes`.
+    #[arg(long, value_name = "NAME")]
+    pod_name: Option<String>,
+
+    /// Local Pod IP injected into Peer-Ring `self_endpoints` in `--mode kubernetes`.
+    #[arg(long, value_name = "IP")]
+    pod_ip: Option<String>,
+
+    /// Path to TOML/YAML gateway configuration file or directory for `--mode file-watch`.
+    #[arg(long, value_name = "PATH")]
+    gateway_file: Option<PathBuf>,
 
     /// Process role override (`native`, `front`, or `worker`).
     #[arg(long, value_parser = ["native", "front", "worker"])]
@@ -63,16 +87,42 @@ fn main() -> ExitCode {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_cli(cli: &Cli) -> Result<(), EdgeError> {
     let mut cfg = EdgeConfig::from_toml_file(&cli.config)?;
     if let Some(mode_str) = cli.mode.as_deref() {
         cfg.mode = match mode_str {
             "standalone" => EdgeMode::Standalone,
             "cluster" => EdgeMode::Cluster,
+            "file-watch" => EdgeMode::FileWatch,
+            "kubernetes" => EdgeMode::Kubernetes,
             other => {
                 return Err(EdgeError::Config(format!("unsupported mode `{other}`")));
             }
         };
+    }
+    if let Some(ref kc_path) = cli.kubeconfig {
+        let kc = cfg.kubernetes.get_or_insert_with(Default::default);
+        kc.kubeconfig_path = Some(kc_path.clone());
+    }
+    if let Some(ref host) = cli.kube_host {
+        let kc = cfg.kubernetes.get_or_insert_with(Default::default);
+        kc.in_cluster_host = Some(host.clone());
+    }
+    if let Some(ref port) = cli.kube_port {
+        let kc = cfg.kubernetes.get_or_insert_with(Default::default);
+        kc.in_cluster_port = Some(port.clone());
+    }
+    if let Some(ref pod_name) = cli.pod_name {
+        let kc = cfg.kubernetes.get_or_insert_with(Default::default);
+        kc.pod_name = Some(pod_name.clone());
+    }
+    if let Some(ref pod_ip) = cli.pod_ip {
+        let kc = cfg.kubernetes.get_or_insert_with(Default::default);
+        kc.pod_ip = Some(pod_ip.clone());
+    }
+    if let Some(ref gw_path) = cli.gateway_file {
+        cfg.gateway_file = Some(gw_path.clone());
     }
     if let Some(role_str) = cli.role.as_deref() {
         cfg.role = match role_str {

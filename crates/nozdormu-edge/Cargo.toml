@@ -15,6 +15,7 @@ bytes.workspace = true
 clap.workspace = true
 http.workspace = true
 mimalloc.workspace = true
+nozdormu-edge-acme.workspace = true
 nozdormu-edge-agent.workspace = true
 nozdormu-edge-cache.workspace = true
 nozdormu-edge-h3.workspace = true
@@ -23,6 +24,11 @@ nozdormu-edge-rules.workspace = true
 nozdormu-edge-tls.workspace = true
 nozdormu-edge-upstream.workspace = true
 nozdormu-edge-waf.workspace = true
+nozdormu-gateway-file.workspace = true
+nozdormu-gateway-ir.workspace = true
+nozdormu-gateway-k8s.workspace = true
+nozdormu-gateway-l4.workspace = true
+nozdormu-k8s-client.workspace = true
 nozdormu-proto = { workspace = true, features = ["tls"] }
 quinn.workspace = true
 rustls.workspace = true
@@ -36,6 +42,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 brotli.workspace = true
 bytes.workspace = true
 flate2.workspace = true
@@ -45,26 +52,32 @@ h3-quinn.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+parking_lot.workspace = true
 quinn.workspace = true
 rcgen.workspace = true
 rustls-pki-types.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+time.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-rustls.workspace = true
 
 # Control-plane crates in dev-dependencies ONLY for Stage 4/5 cluster E2E tests
 aws-lc-rs.workspace = true
-lers-core = { path = "../../../lers/crates/lers-core" }
+lers-core.workspace = true
 lers-crypto = { path = "../../../lers/crates/lers-crypto" }
+lers-http.workspace = true
 lers-proto = { path = "../../../lers/crates/lers-proto" }
 lers-solver = { path = "../../../lers/crates/lers-solver" }
+lers-storage.workspace = true
+secrecy.workspace = true
 nozdormu-ctrl-acme = { path = "../../../nozdormu-ctrl/crates/nozdormu-ctrl-acme" }
 nozdormu-ctrl-api = { path = "../../../nozdormu-ctrl/crates/nozdormu-ctrl-api" }
 nozdormu-ctrl-hub = { path = "../../../nozdormu-ctrl/crates/nozdormu-ctrl-hub" }
 nozdormu-ctrl-pki = { path = "../../../nozdormu-ctrl/crates/nozdormu-ctrl-pki" }
 nozdormu-ctrl-store = { path = "../../../nozdormu-ctrl/crates/nozdormu-ctrl-store" }
-url = "2.5.9"
+nozdormu-k8s-ctrl.workspace = true
+url.workspace = true
 x509-parser = "0.18.1"
 zeroize.workspace = true
 

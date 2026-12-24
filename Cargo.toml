@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/xtask",
+    "crates/nozdormu-gateway-ir",
     "crates/nozdormu-edge-tls",
     "crates/nozdormu-edge-rules",
     "crates/nozdormu-edge-waf",
@@ -10,6 +11,12 @@ members = [
     "crates/nozdormu-edge-proxy",
     "crates/nozdormu-edge-agent",
     "crates/nozdormu-edge-h3",
+    "crates/nozdormu-edge-acme",
+    "crates/nozdormu-gateway-l4",
+    "crates/nozdormu-gateway-file",
+    "crates/nozdormu-k8s-client",
+    "crates/nozdormu-gateway-k8s",
+    "crates/nozdormu-k8s-ctrl",
     "crates/nozdormu-edge",
 ]
 
@@ -23,14 +30,19 @@ publish = false
 [workspace.dependencies]
 # Shared protocol & ACME foundation crates
 nozdormu-proto = { path = "../nozdormu-ctrl/crates/nozdormu-proto" }
+lers-core = { path = "../lers/crates/lers-core" }
+lers-dns = { path = "../lers/crates/lers-dns", default-features = false }
+lers-http = { path = "../lers/crates/lers-http" }
 lers-proto = { path = "../lers/crates/lers-proto" }
 lers-crypto = { path = "../lers/crates/lers-crypto", features = ["ml-dsa"] }
 lers-solver = { path = "../lers/crates/lers-solver" }
+lers-storage = { path = "../lers/crates/lers-storage" }
 dredge = { package = "dredge-ng", version = "0.9.0" }
 dredge-chimera = "0.9.0"
 zephrys = "0.3.0"
 
 # Workspace crates
+nozdormu-gateway-ir = { path = "crates/nozdormu-gateway-ir" }
 nozdormu-edge-tls = { path = "crates/nozdormu-edge-tls" }
 nozdormu-edge-rules = { path = "crates/nozdormu-edge-rules" }
 nozdormu-edge-waf = { path = "crates/nozdormu-edge-waf" }
@@ -39,6 +51,12 @@ nozdormu-edge-upstream = { path = "crates/nozdormu-edge-upstream" }
 nozdormu-edge-proxy = { path = "crates/nozdormu-edge-proxy" }
 nozdormu-edge-agent = { path = "crates/nozdormu-edge-agent" }
 nozdormu-edge-h3 = { path = "crates/nozdormu-edge-h3" }
+nozdormu-edge-acme = { path = "crates/nozdormu-edge-acme" }
+nozdormu-gateway-l4 = { path = "crates/nozdormu-gateway-l4" }
+nozdormu-gateway-file = { path = "crates/nozdormu-gateway-file" }
+nozdormu-k8s-client = { path = "crates/nozdormu-k8s-client" }
+nozdormu-gateway-k8s = { path = "crates/nozdormu-gateway-k8s" }
+nozdormu-k8s-ctrl = { path = "crates/nozdormu-k8s-ctrl" }
 
 # Pure-Rust compression & pattern helpers
 base64 = "0.22"
@@ -52,7 +70,7 @@ aws-lc-rs = "1.19"
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem", "zeroize"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pki-types = { version = "1.16", features = ["std"] }
-secrecy = "0.10.3"
+secrecy = { version = "0.10.3", features = ["serde"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls12"] }
 webpki-roots = "1.0"
 zeroize = { version = "1.9", features = ["derive"] }
@@ -79,12 +97,15 @@ mimalloc = "0.1.52"
 parking_lot = "0.12"
 postcard = { version = "1.1", features = ["use-std"] }
 serde = { version = "1.0.229", features = ["derive"] }
+serde-saphyr = { version = "3.1", default-features = false, features = ["serialize", "deserialize"] }
 serde_json = "1.0.154"
 tempfile = "3.27"
 thiserror = "2.0.21"
+time = { version = "0.3.55", features = ["serde", "formatting", "parsing"] }
 toml = "1.2"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["ansi", "fmt", "std"] }
+url = { version = "2.5.9", features = ["serde"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

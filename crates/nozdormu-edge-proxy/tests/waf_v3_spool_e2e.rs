@@ -263,7 +263,10 @@ async fn tempfile_2mib_padding_blocks_tail_attack_with_zero_origin_bytes() {
         .header(HOST, "example.test")
         .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
         .header(CONTENT_LENGTH, attack_body.len())
-        .body(BoxBody::boxed(ChunkedBytesBody::from_slice(&attack_body, 64 * 1024)))
+        .body(BoxBody::boxed(ChunkedBytesBody::from_slice(
+            &attack_body,
+            64 * 1024,
+        )))
         .unwrap();
     let resp = pipeline.handle(req, &conn_ctx()).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
@@ -280,12 +283,18 @@ async fn tempfile_2mib_padding_blocks_tail_attack_with_zero_origin_bytes() {
         .header(HOST, "example.test")
         .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
         .header(CONTENT_LENGTH, clean_body.len())
-        .body(BoxBody::boxed(ChunkedBytesBody::from_slice(&clean_body, 64 * 1024)))
+        .body(BoxBody::boxed(ChunkedBytesBody::from_slice(
+            &clean_body,
+            64 * 1024,
+        )))
         .unwrap();
     let resp_ok = pipeline.handle(req_ok, &conn_ctx()).await;
     assert_eq!(resp_ok.status(), StatusCode::OK);
     let body_ok = resp_ok.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(body_ok.as_ref(), format!("len={}", clean_body.len()).as_bytes());
+    assert_eq!(
+        body_ok.as_ref(),
+        format!("len={}", clean_body.len()).as_bytes()
+    );
     assert_eq!(
         hits.load(Ordering::SeqCst),
         1,
@@ -329,7 +338,10 @@ async fn cut_through_2mib_aborts_upstream_on_tail_attack() {
         .uri("/cut")
         .header(HOST, "example.test")
         .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .body(BoxBody::boxed(ChunkedBytesBody::from_slice(&attack_body, 64 * 1024)))
+        .body(BoxBody::boxed(ChunkedBytesBody::from_slice(
+            &attack_body,
+            64 * 1024,
+        )))
         .unwrap();
     let resp = pipeline.handle(req, &conn_ctx()).await;
     // Upstream request stream must be aborted (never completing with full 200 OK body).

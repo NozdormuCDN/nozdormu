@@ -465,7 +465,16 @@ async fn run_h3_get(ep: &quinn::Endpoint, addr: SocketAddr, host: &str) -> Resul
     stream.finish().await.map_err(|e| e.to_string())?;
     let resp = stream.recv_response().await.map_err(|e| e.to_string())?;
     if resp.status() != StatusCode::OK {
-        return Err(format!("unexpected status {}", resp.status()));
+        let mut msg = Vec::new();
+        while let Ok(Some(mut chunk)) = stream.recv_data().await {
+            let b = chunk.copy_to_bytes(chunk.remaining());
+            msg.extend_from_slice(&b);
+        }
+        return Err(format!(
+            "unexpected status {}: {}",
+            resp.status(),
+            String::from_utf8_lossy(&msg)
+        ));
     }
     while let Some(mut chunk) = stream.recv_data().await.map_err(|e| e.to_string())? {
         let _ = chunk.copy_to_bytes(chunk.remaining());

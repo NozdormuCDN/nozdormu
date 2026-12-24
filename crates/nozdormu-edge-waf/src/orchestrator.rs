@@ -378,8 +378,7 @@ impl WafTransaction {
     /// Returns `true` if a rule matched in `DetectionOnly` mode.
     #[must_use]
     pub fn has_detection_match(&self) -> bool {
-        self.tx.detection_only_interruption().is_some()
-            || self.tx.has_logged_or_disruptive_match()
+        self.tx.detection_only_interruption().is_some() || self.tx.has_logged_or_disruptive_match()
     }
 
     /// Phase 5: runs `process_logging()` and, whenever rules matched or the transaction was
@@ -560,6 +559,7 @@ SecRule ARGS:q "@rx attack" "id:9001,phase:2,deny,status:403,tag:'sqli',msg:'SQL
         assert_eq!(val["class_uid"], 4002);
     }
 
+    #[allow(clippy::type_complexity)]
     #[test]
     fn inbound_fast_handle_matches_header_map_eval_phase1() {
         let pool = WafProfilePool::new();

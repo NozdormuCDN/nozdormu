@@ -1,0 +1,44 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: nozdormushieldpolicies.gateway.nozdormu.io
+spec:
+  group: gateway.nozdormu.io
+  names:
+    kind: NozdormuShieldPolicy
+    listKind: NozdormuShieldPolicyList
+    plural: nozdormushieldpolicies
+    singular: nozdormushieldpolicy
+    shortNames: [nshield]
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required: [targetRef]
+              properties:
+                targetRef:
+                  type: object
+                  required: [kind, name]
+                  properties:
+                    group: { type: string }
+                    kind: { type: string }
+                    name: { type: string }
+                    sectionName: { type: string }
+                enabled: { type: boolean }
+                mode: { type: string, enum: [peer-ring, dedicated] }
+                headlessService: { type: string }
+                namespace: { type: string }
+                port: { type: integer, minimum: 1, maximum: 65535 }
+                maxHops: { type: integer, minimum: 1, maximum: 16 }
+            status:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true

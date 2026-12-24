@@ -422,6 +422,8 @@ SecRule REQUEST_URI "@contains /admin/sql" "id:6001,phase:1,deny,status:403,log,
         access_log: EdgeAccessLogConfig {
             enabled: true,
             path: Some(access_log_path.clone()),
+            sink: None,
+            format: None,
             channel_capacity: 1024,
             flush_interval_ms: 25,
             batch_size: 32,

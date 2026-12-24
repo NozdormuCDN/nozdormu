@@ -1,0 +1,236 @@
+//! Unified [`GatewayApplier`] applying immutable [`GatewaySnapshot`] and fast [`EndpointDelta`]
+//! events atomically across L4/L7 routing, lazy subsystems (WAF, L1/L2 `NVMe` Cache, Shield,
+//! Auto-TLS), TLS certs, and readiness gauges.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use nozdormu_edge_acme::AutoTlsSubsystem;
+use nozdormu_edge_agent::AgentStatus;
+use nozdormu_edge_cache::CacheSubsystem;
+use nozdormu_edge_proxy::ProxyPipeline;
+use nozdormu_edge_tls::TlsIngressState;
+use nozdormu_edge_upstream::UpstreamPoolManager;
+use nozdormu_edge_waf::WafSubsystem;
+use nozdormu_gateway_ir::{EndpointDelta, GatewaySnapshot, ProviderEvent};
+use nozdormu_gateway_l4::ListenerManager;
+use rustls::sign::CertifiedKey;
+
+use crate::error::EdgeError;
+
+/// Applies provider events from `file-watch`, `kubernetes`, or V3 `WatchHub` into the live
+/// data plane.
+pub struct GatewayApplier {
+    pipeline: Arc<ProxyPipeline>,
+    upstreams: Arc<UpstreamPoolManager>,
+    tls_state: Arc<TlsIngressState>,
+    cache_subsystem: Arc<CacheSubsystem>,
+    waf_subsystem: Arc<WafSubsystem>,
+    listener_manager: Arc<ListenerManager>,
+    auto_tls: Arc<AutoTlsSubsystem>,
+    admin_status: Arc<AgentStatus>,
+    fallback_certs: Vec<Arc<CertifiedKey>>,
+    cache_l2_dir: Option<std::path::PathBuf>,
+}
+
+impl std::fmt::Debug for GatewayApplier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GatewayApplier").finish_non_exhaustive()
+    }
+}
+
+impl GatewayApplier {
+    /// Constructs a new [`GatewayApplier`] wired to every live data-plane subsystem.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        pipeline: Arc<ProxyPipeline>,
+        upstreams: Arc<UpstreamPoolManager>,
+        tls_state: Arc<TlsIngressState>,
+        cache_subsystem: Arc<CacheSubsystem>,
+        waf_subsystem: Arc<WafSubsystem>,
+        listener_manager: Arc<ListenerManager>,
+        auto_tls: Arc<AutoTlsSubsystem>,
+        admin_status: Arc<AgentStatus>,
+        fallback_certs: Vec<Arc<CertifiedKey>>,
+        cache_l2_dir: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            pipeline,
+            upstreams,
+            tls_state,
+            cache_subsystem,
+            waf_subsystem,
+            listener_manager,
+            auto_tls,
+            admin_status,
+            fallback_certs,
+            cache_l2_dir,
+        }
+    }
+
+    /// Dispatches a single [`ProviderEvent`] into the data plane.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EdgeError`] if snapshot reconciliation fails.
+    pub async fn apply_event(&self, event: ProviderEvent) -> Result<(), EdgeError> {
+        match event {
+            ProviderEvent::FullSnapshot(snap) => self.apply_snapshot(*snap).await,
+            ProviderEvent::EndpointDelta(delta) => self.apply_endpoint_delta(delta),
+            ProviderEvent::Purge(req) => {
+                if let Some(cache) = self.cache_subsystem.current() {
+                    cache.apply_purge(&req);
+                }
+                Ok(())
+            }
+            ProviderEvent::Prefetch(req) => {
+                if let Some(cache) = self.cache_subsystem.current() {
+                    let _ = cache.enqueue_prefetch(&req);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Atomically applies a full immutable [`GatewaySnapshot`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EdgeError`] if upstream pool compilation, WAF/Cache/TLS reconciliation, route
+    /// compilation, or dynamic listener binding fails.
+    pub async fn apply_snapshot(&self, mut snapshot: GatewaySnapshot) -> Result<(), EdgeError> {
+        snapshot.recompute_all_route_flags();
+
+        // 1. Diff-reconcile upstream pools (preserves warm connections & Draining semantics).
+        self.upstreams.reload_gateway_specs(&snapshot.upstreams)?;
+
+        // 2. Reconcile lazy WAF subsystem.
+        let want_waf = snapshot.any_waf_active();
+        if want_waf {
+            self.waf_subsystem
+                .reconcile(true, snapshot.waf_profiles.clone())
+                .await?;
+        }
+
+        // 3. Reconcile lazy Cache subsystem (L1 + L2 NVMe).
+        let want_l1 = snapshot.any_cache_l1_active();
+        let want_l2 = snapshot.any_cache_l2_active();
+        let l2_dir = want_l2.then(|| self.cache_l2_dir.clone()).flatten();
+        if want_l1 {
+            self.cache_subsystem
+                .reconcile(
+                    true,
+                    want_l2 && l2_dir.is_some(),
+                    l2_dir,
+                    Some(self.pipeline.prefetch_fetcher()),
+                    || {},
+                )
+                .await?;
+        }
+
+        // 4. Hot-reload static TLS certificates while preserving any live Auto-TLS overlay certs.
+        let mut cert_table =
+            nozdormu_edge_tls::CertRoutingTable::from_bundles(&snapshot.certificates, None)?;
+        for fb in &self.fallback_certs {
+            cert_table.insert_fallback(Arc::clone(fb));
+        }
+        self.tls_state.reload_table(cert_table);
+        self.auto_tls.reapply_overlay(self.tls_state.sni_router());
+
+        // 5. Publish global features, routes, and self-endpoints atomically.
+        self.pipeline.set_global_features(snapshot.features.clone());
+        let self_eps: HashSet<String> = snapshot
+            .shield_ring
+            .as_ref()
+            .map(|r| r.self_endpoints.iter().cloned().collect())
+            .unwrap_or_default();
+        self.pipeline.set_self_endpoints(self_eps);
+        self.pipeline
+            .reload_gateway_routes(&snapshot.http_routes)
+            .map_err(EdgeError::Config)?;
+
+        // 6. Tear down inactive lazy subsystems AFTER routes no longer reference them.
+        if !want_waf {
+            self.waf_subsystem.reconcile(false, Vec::new()).await?;
+        }
+        if !want_l1 {
+            self.cache_subsystem
+                .reconcile(false, false, None, None, || {})
+                .await?;
+        } else if !want_l2 {
+            self.cache_subsystem
+                .reconcile(true, false, None, None, || {})
+                .await?;
+        }
+
+        // 7. Reconcile dynamic L4/L7 listeners.
+        let _stats = self.listener_manager.reconcile(&snapshot).await?;
+
+        // 8. Reconcile embedded `lers-core` Auto-TLS when configured with local `FsStore`.
+        if snapshot.any_auto_tls_active() {
+            if let Some(cfg) = snapshot.auto_tls.as_ref()
+                && cfg.storage_dir.is_some()
+            {
+                self.auto_tls
+                    .reconcile_fs(
+                        Some(cfg),
+                        snapshot.features.auto_tls,
+                        Arc::clone(&self.tls_state),
+                    )
+                    .await?;
+            }
+        } else {
+            self.auto_tls.deactivate().await;
+        }
+
+        // 9. Update readiness & feature gauges.
+        self.pipeline.refresh_feature_flags();
+        self.admin_status
+            .feature_waf_active
+            .store(self.waf_subsystem.is_active(), Ordering::Release);
+        self.admin_status
+            .feature_cache_l1_active
+            .store(self.cache_subsystem.is_active(), Ordering::Release);
+        self.admin_status
+            .feature_cache_l2_active
+            .store(self.cache_subsystem.is_l2_attached(), Ordering::Release);
+        self.admin_status
+            .feature_shield_active
+            .store(self.pipeline.is_shield_enabled(), Ordering::Release);
+        self.admin_status
+            .feature_auto_tls_active
+            .store(self.auto_tls.is_active(), Ordering::Release);
+        self.admin_status
+            .initial_sync_complete
+            .store(true, Ordering::Release);
+        self.admin_status
+            .data_plane_ready
+            .store(true, Ordering::Release);
+
+        Ok(())
+    }
+
+    /// Applies a lightweight [`EndpointDelta`] without rebuilding routes, WAF, or TLS certs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EdgeError::Upstream`] if any new endpoint address is invalid.
+    pub fn apply_endpoint_delta(&self, delta: EndpointDelta) -> Result<(), EdgeError> {
+        match delta {
+            EndpointDelta::UpsertPoolEndpoints { pool_id, endpoints } => {
+                let _ = self
+                    .upstreams
+                    .reconcile_pool_endpoints(&pool_id, &endpoints)?;
+            }
+            EndpointDelta::RemovePool(pool_id) => {
+                self.upstreams.remove_pool(&pool_id);
+            }
+            EndpointDelta::UpdateSelfEndpoints(eps) => {
+                self.pipeline.set_self_endpoints(eps.into_iter().collect());
+            }
+        }
+        Ok(())
+    }
+}

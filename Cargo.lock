@@ -33,6 +33,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "annotate-snippets"
+version = "0.12.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0258346f92c78dbc5b336b9a5b27c64447aa10643bc64e651db2edb145361564"
+dependencies = [
+ "anstyle",
+ "memchr",
+ "unicode-width",
+]
+
+[[package]]
 name = "anstream"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -477,6 +488,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
+name = "core_detect"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -674,6 +691,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
+name = "encoding_rs"
+version = "0.8.44"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "89253175e704ab869b04f9db224d38630e0211a53841a79181deae0889e169f5"
+dependencies = [
+ "cfg-if",
+ "core_detect",
+ "multiversion_no_op",
+ "rustversion",
+ "scopeguard",
+ "simdutf8",
+]
+
+[[package]]
+name = "encoding_rs_io"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fba3fe847045ecff794b9c138293a80db914678c453ad63fbf0c6a9eb6e00b22"
+dependencies = [
+ "encoding_rs",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -855,6 +895,15 @@ dependencies = [
  "r-efi",
  "rand_core",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "granit-parser"
+version = "3.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c0c9c8d86604ffb2ea33fd74af1c56902afeabd6570996f27088cd56cbcdaec"
+dependencies = [
+ "smallvec",
 ]
 
 [[package]]
@@ -1591,10 +1640,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "multiversion_no_op"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
+
+[[package]]
 name = "ndk-context"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b"
+
+[[package]]
+name = "nohash-hasher"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
 
 [[package]]
 name = "nom"
@@ -1733,6 +1794,7 @@ name = "nozdormu-edge"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "base64 0.22.1",
  "brotli",
  "bytes",
  "clap",
@@ -1746,14 +1808,17 @@ dependencies = [
  "hyper-util",
  "lers-core",
  "lers-crypto",
+ "lers-http",
  "lers-proto",
  "lers-solver",
+ "lers-storage",
  "mimalloc",
  "nozdormu-ctrl-acme",
  "nozdormu-ctrl-api",
  "nozdormu-ctrl-hub",
  "nozdormu-ctrl-pki",
  "nozdormu-ctrl-store",
+ "nozdormu-edge-acme",
  "nozdormu-edge-agent",
  "nozdormu-edge-cache",
  "nozdormu-edge-h3",
@@ -1762,16 +1827,25 @@ dependencies = [
  "nozdormu-edge-tls",
  "nozdormu-edge-upstream",
  "nozdormu-edge-waf",
+ "nozdormu-gateway-file",
+ "nozdormu-gateway-ir",
+ "nozdormu-gateway-k8s",
+ "nozdormu-gateway-l4",
+ "nozdormu-k8s-client",
+ "nozdormu-k8s-ctrl",
  "nozdormu-proto",
+ "parking_lot",
  "quinn",
  "rcgen",
  "rustls",
  "rustls-pki-types",
+ "secrecy",
  "serde",
  "serde_json",
  "socket2",
  "tempfile",
  "thiserror",
+ "time",
  "tokio",
  "tokio-rustls",
  "toml",
@@ -1780,6 +1854,31 @@ dependencies = [
  "url",
  "x509-parser",
  "zeroize",
+]
+
+[[package]]
+name = "nozdormu-edge-acme"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "lers-core",
+ "lers-crypto",
+ "lers-http",
+ "lers-proto",
+ "lers-solver",
+ "lers-storage",
+ "nozdormu-edge-tls",
+ "nozdormu-gateway-ir",
+ "parking_lot",
+ "rcgen",
+ "rustls",
+ "secrecy",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tokio",
+ "tracing",
+ "url",
 ]
 
 [[package]]
@@ -1799,6 +1898,7 @@ dependencies = [
  "nozdormu-edge-tls",
  "nozdormu-edge-upstream",
  "nozdormu-edge-waf",
+ "nozdormu-gateway-ir",
  "nozdormu-proto",
  "parking_lot",
  "postcard",
@@ -1821,6 +1921,7 @@ dependencies = [
 name = "nozdormu-edge-cache"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "aws-lc-rs",
  "bytes",
  "crc32fast",
@@ -1866,6 +1967,7 @@ dependencies = [
  "arc-swap",
  "brotli",
  "bytes",
+ "dredge-ng",
  "flate2",
  "http",
  "http-body-util",
@@ -1879,6 +1981,7 @@ dependencies = [
  "nozdormu-edge-tls",
  "nozdormu-edge-upstream",
  "nozdormu-edge-waf",
+ "nozdormu-gateway-ir",
  "nozdormu-proto",
  "parking_lot",
  "rcgen",
@@ -1919,6 +2022,7 @@ dependencies = [
  "lers-crypto",
  "lers-proto",
  "lers-solver",
+ "nozdormu-gateway-ir",
  "nozdormu-proto",
  "rcgen",
  "rustls",
@@ -1942,6 +2046,7 @@ dependencies = [
  "httparse",
  "hyper",
  "hyper-util",
+ "nozdormu-gateway-ir",
  "nozdormu-proto",
  "parking_lot",
  "rcgen",
@@ -1971,6 +2076,133 @@ dependencies = [
  "tokio",
  "tracing",
  "zephrys",
+]
+
+[[package]]
+name = "nozdormu-gateway-file"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "nozdormu-gateway-ir",
+ "nozdormu-proto",
+ "parking_lot",
+ "serde",
+ "serde-saphyr",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml",
+ "tracing",
+]
+
+[[package]]
+name = "nozdormu-gateway-ir"
+version = "0.1.0"
+dependencies = [
+ "nozdormu-proto",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "nozdormu-gateway-k8s"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "lers-storage",
+ "nozdormu-gateway-ir",
+ "nozdormu-k8s-client",
+ "nozdormu-proto",
+ "parking_lot",
+ "rcgen",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "time",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "nozdormu-gateway-l4"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "bytes",
+ "lers-proto",
+ "nozdormu-edge-h3",
+ "nozdormu-edge-proxy",
+ "nozdormu-edge-rules",
+ "nozdormu-edge-tls",
+ "nozdormu-edge-upstream",
+ "nozdormu-gateway-ir",
+ "nozdormu-proto",
+ "parking_lot",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "socket2",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+]
+
+[[package]]
+name = "nozdormu-k8s-client"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "parking_lot",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "url",
+ "webpki-roots",
+ "zeroize",
+]
+
+[[package]]
+name = "nozdormu-k8s-ctrl"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "clap",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "mimalloc",
+ "nozdormu-gateway-ir",
+ "nozdormu-gateway-k8s",
+ "nozdormu-k8s-client",
+ "nozdormu-proto",
+ "parking_lot",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -2577,6 +2809,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde-saphyr"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5587fbafefea75483aab6909a20bb990d235b20b98e9d021e41c761cc9b38d02"
+dependencies = [
+ "annotate-snippets",
+ "base64 0.23.1",
+ "encoding_rs_io",
+ "granit-parser",
+ "nohash-hasher",
+ "num-traits",
+ "serde_core",
+ "smallvec",
+ "zmij",
+]
+
+[[package]]
 name = "serde_core"
 version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3113,6 +3362,12 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-width"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "untrusted"

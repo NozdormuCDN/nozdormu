@@ -78,6 +78,9 @@ impl KetamaRing {
     }
 
     /// Selects the first available endpoint clockwise on the ring starting at `key`.
+    ///
+    /// Strictly prefers `Ready` endpoints; falls back to `Draining` endpoints only when no
+    /// `Ready` endpoint is selectable.
     pub(crate) fn select<'a>(
         &self,
         key: &str,
@@ -95,26 +98,35 @@ impl KetamaRing {
         let len = self.points.len();
         let mut checked = vec![false; endpoints.len()];
         let mut checked_count = 0usize;
+        let mut draining_fallback: Option<&'a Arc<EndpointState>> = None;
 
         for offset in 0..len {
             let (_, ep_idx) = self.points[(start + offset) % len];
             if !checked[ep_idx] {
                 checked[ep_idx] = true;
                 checked_count += 1;
-                if endpoints[ep_idx].is_candidate(now) && endpoints[ep_idx].try_acquire_circuit(now)
-                {
-                    return Some(&endpoints[ep_idx]);
+                let ep = &endpoints[ep_idx];
+                if !ep.is_outlier_ejected() && ep.is_candidate(now) {
+                    if !ep.is_draining() && ep.try_acquire_circuit(now) {
+                        return Some(ep);
+                    }
+                    if ep.is_draining() && draining_fallback.is_none() {
+                        draining_fallback = Some(ep);
+                    }
                 }
                 if checked_count == endpoints.len() {
                     break;
                 }
             }
         }
-        None
+        draining_fallback.filter(|ep| ep.try_acquire_circuit(now))
     }
 }
 
 /// Zero-allocation Power-of-two-choices selector scored by `ewma_ns * (inflight + 1) / weight`.
+///
+/// Strictly prefers `Ready` endpoints; falls back to `Draining` endpoints only when no `Ready`
+/// endpoint is selectable.
 pub(crate) fn select_p2c_ewma<'a>(
     endpoints: &'a [Arc<EndpointState>],
     rand: &FastRand,
@@ -122,9 +134,10 @@ pub(crate) fn select_p2c_ewma<'a>(
 ) -> Option<&'a Arc<EndpointState>> {
     match endpoints.len() {
         0 => None,
-        1 => endpoints[0]
-            .try_acquire_circuit_fast(now)
-            .then_some(&endpoints[0]),
+        1 => {
+            let ep = &endpoints[0];
+            (!ep.is_outlier_ejected() && ep.try_acquire_circuit_fast(now)).then_some(ep)
+        }
         len => {
             let idx_a =
                 usize::try_from(rand.next_u64() % u64::try_from(len).unwrap_or(1)).unwrap_or(0);
@@ -135,8 +148,8 @@ pub(crate) fn select_p2c_ewma<'a>(
             }
             let cand_a = &endpoints[idx_a];
             let cand_b = &endpoints[idx_b];
-            let a_ok = cand_a.is_candidate_fast(now);
-            let b_ok = cand_b.is_candidate_fast(now);
+            let a_ok = cand_a.is_ready_candidate(now);
+            let b_ok = cand_b.is_ready_candidate(now);
             if a_ok && b_ok {
                 let (first, second) = if cand_a.p2c_score() <= cand_b.p2c_score() {
                     (cand_a, cand_b)
@@ -154,9 +167,74 @@ pub(crate) fn select_p2c_ewma<'a>(
             } else if b_ok && cand_b.try_acquire_circuit_fast(now) {
                 return Some(cand_b);
             }
-            endpoints.iter().find(|ep| ep.try_acquire_circuit_fast(now))
+            if let Some(ready) = endpoints
+                .iter()
+                .find(|ep| ep.is_ready_candidate(now) && ep.try_acquire_circuit_fast(now))
+            {
+                return Some(ready);
+            }
+            endpoints
+                .iter()
+                .find(|ep| ep.is_draining_fallback(now) && ep.try_acquire_circuit_fast(now))
         }
     }
+}
+
+/// Deterministic round-robin selector with `Ready`-first / `Draining`-fallback semantics.
+pub(crate) fn select_round_robin<'a>(
+    endpoints: &'a [Arc<EndpointState>],
+    cursor: &std::sync::atomic::AtomicUsize,
+    now: Option<Instant>,
+) -> Option<&'a Arc<EndpointState>> {
+    let len = endpoints.len();
+    if len == 0 {
+        return None;
+    }
+    let start = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % len;
+    let mut draining_fallback: Option<&'a Arc<EndpointState>> = None;
+    for offset in 0..len {
+        let ep = &endpoints[(start + offset) % len];
+        if ep.is_ready_candidate(now) && ep.try_acquire_circuit_fast(now) {
+            return Some(ep);
+        }
+        if draining_fallback.is_none() && ep.is_draining_fallback(now) {
+            draining_fallback = Some(ep);
+        }
+    }
+    draining_fallback.filter(|ep| ep.try_acquire_circuit_fast(now))
+}
+
+/// Least active in-flight connections selector with `Ready`-first / `Draining`-fallback semantics.
+pub(crate) fn select_least_conn<'a>(
+    endpoints: &'a [Arc<EndpointState>],
+    now: Option<Instant>,
+) -> Option<&'a Arc<EndpointState>> {
+    let mut best_ready: Option<&'a Arc<EndpointState>> = None;
+    let mut best_draining: Option<&'a Arc<EndpointState>> = None;
+    for ep in endpoints {
+        let score = (
+            ep.inflight.load(std::sync::atomic::Ordering::Relaxed),
+            ep.weight.max(1),
+        );
+        if ep.is_ready_candidate(now) {
+            let better = best_ready.is_none_or(|cur| {
+                let cur_in = cur.inflight.load(std::sync::atomic::Ordering::Relaxed);
+                u128::try_from(score.0).unwrap_or(0) * u128::from(cur.weight.max(1))
+                    < u128::try_from(cur_in).unwrap_or(0) * u128::from(score.1)
+            });
+            if better {
+                best_ready = Some(ep);
+            }
+        } else if ep.is_draining_fallback(now) && best_draining.is_none() {
+            best_draining = Some(ep);
+        }
+    }
+    if let Some(ep) = best_ready
+        && ep.try_acquire_circuit_fast(now)
+    {
+        return Some(ep);
+    }
+    best_draining.filter(|ep| ep.try_acquire_circuit_fast(now))
 }
 
 #[cfg(test)]

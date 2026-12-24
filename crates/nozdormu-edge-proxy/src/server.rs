@@ -11,6 +11,7 @@ use hyper::body::Incoming;
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto;
 use nozdormu_edge_tls::TlsIngressState;
 use nozdormu_edge_upstream::BoxBody;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -42,6 +43,7 @@ fn plain_h1_builder() -> http1::Builder {
 
 /// Serves plain TCP HTTP/1.1 traffic from `listener` through `pipeline` until `shutdown` becomes
 /// `true`, then drains active connections up to `drain.drain_timeout`.
+#[allow(clippy::too_many_lines)]
 pub async fn serve_http_listener(
     listener: TcpListener,
     pipeline: Arc<ProxyPipeline>,
@@ -52,7 +54,7 @@ pub async fn serve_http_listener(
         .local_addr()
         .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
     let need_per_conn_local = local_addr.ip().is_unspecified();
-    let h1 = plain_h1_builder();
+    let auto_builder = auto::Builder::new(TokioExecutor::new());
     let (drain_tx, drain_rx) = watch::channel(false);
 
     loop {
@@ -89,28 +91,35 @@ pub async fn serve_http_listener(
                             let pipeline = Arc::clone(&pipeline_svc);
                             let client_xff = client_xff.clone();
                             async move {
+                                let protocol = if req.version() == http::Version::HTTP_2 {
+                                    IngressProtocol::Http2
+                                } else {
+                                    IngressProtocol::Http1
+                                };
                                 let conn_ctx = ConnContext {
                                     client_addr,
                                     local_addr: conn_local,
                                     is_tls: false,
                                     tls_sni: None,
-                                    protocol: IngressProtocol::Http1,
+                                    protocol,
                                 };
                                 let (parts, body) = req.into_parts();
                                 let boxed = Request::from_parts(parts, BoxBody::incoming(body));
                                 Ok::<_, Infallible>(
-                                    pipeline
-                                        .handle_with_xff(boxed, &conn_ctx, client_xff.as_ref())
-                                        .await,
+                                    Box::pin(pipeline.handle_with_xff(
+                                        boxed,
+                                        &conn_ctx,
+                                        client_xff.as_ref(),
+                                    ))
+                                    .await,
                                 )
                             }
                         });
-                        let conn = h1
-                            .serve_connection(TokioIo::new(stream), svc)
-                            .with_upgrades();
+                        let builder = auto_builder.clone();
                         let mut conn_drain_rx = conn_drain_rx;
                         tokio::spawn(async move {
                             let _guard = conn_guard;
+                            let conn = builder.serve_connection_with_upgrades(TokioIo::new(stream), svc);
                             let mut conn = std::pin::pin!(conn);
                             tokio::select! {
                                 res = &mut conn => {
@@ -159,7 +168,7 @@ pub async fn serve_http_stream<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let h1 = plain_h1_builder();
+    let builder = auto::Builder::new(TokioExecutor::new());
     let _guard = ConnGuard::new(Arc::clone(&pipeline));
     let client_xff = format_ip_header_value(client_addr.ip());
     let pipeline_svc = Arc::clone(&pipeline);
@@ -167,26 +176,27 @@ pub async fn serve_http_stream<S>(
         let pipeline = Arc::clone(&pipeline_svc);
         let client_xff = client_xff.clone();
         async move {
+            let protocol = if req.version() == http::Version::HTTP_2 {
+                IngressProtocol::Http2
+            } else {
+                IngressProtocol::Http1
+            };
             let conn_ctx = ConnContext {
                 client_addr,
                 local_addr,
                 is_tls: false,
                 tls_sni: None,
-                protocol: IngressProtocol::Http1,
+                protocol,
             };
             let (parts, body) = req.into_parts();
             let boxed = Request::from_parts(parts, BoxBody::incoming(body));
             Ok::<_, Infallible>(
-                pipeline
-                    .handle_with_xff(boxed, &conn_ctx, client_xff.as_ref())
-                    .await,
+                Box::pin(pipeline.handle_with_xff(boxed, &conn_ctx, client_xff.as_ref())).await,
             )
         }
     });
-    let mut conn = std::pin::pin!(
-        h1.serve_connection(TokioIo::new(stream), svc)
-            .with_upgrades()
-    );
+    let mut conn =
+        std::pin::pin!(builder.serve_connection_with_upgrades(TokioIo::new(stream), svc));
     tokio::select! {
         res = &mut conn => {
             if let Err(err) = res {
@@ -210,11 +220,10 @@ pub async fn serve_https_stream<S>(
     local_addr: SocketAddr,
     tls_state: Arc<TlsIngressState>,
     pipeline: Arc<ProxyPipeline>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let _guard = ConnGuard::new(Arc::clone(&pipeline));
     let tls_stream = match tls_state
         .accept_tls_stream(stream, Some(local_addr.ip()))
         .await
@@ -225,6 +234,21 @@ pub async fn serve_https_stream<S>(
             return;
         }
     };
+    serve_accepted_tls_stream(tls_stream, client_addr, local_addr, pipeline, shutdown).await;
+}
+
+/// Serves an already-accepted `tokio_rustls::server::TlsStream` (HTTP/1.1 or HTTP/2 via ALPN)
+/// through `pipeline` until EOF or `shutdown`.
+pub async fn serve_accepted_tls_stream<S>(
+    tls_stream: nozdormu_edge_tls::TlsStream<S>,
+    client_addr: SocketAddr,
+    local_addr: SocketAddr,
+    pipeline: Arc<ProxyPipeline>,
+    mut shutdown: watch::Receiver<bool>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let _guard = ConnGuard::new(Arc::clone(&pipeline));
     let (_, session) = tls_stream.get_ref();
     let tls_sni = session.server_name().map(str::to_owned);
     let is_h2 = session.alpn_protocol() == Some(b"h2");
@@ -249,9 +273,7 @@ pub async fn serve_https_stream<S>(
             let (parts, body) = req.into_parts();
             let boxed = Request::from_parts(parts, BoxBody::incoming(body));
             Ok::<_, Infallible>(
-                pipeline
-                    .handle_with_xff(boxed, &conn_ctx, client_xff.as_ref())
-                    .await,
+                Box::pin(pipeline.handle_with_xff(boxed, &conn_ctx, client_xff.as_ref())).await,
             )
         }
     });
@@ -365,9 +387,12 @@ pub async fn serve_https_listener(
                                     let (parts, body) = req.into_parts();
                                     let boxed = Request::from_parts(parts, BoxBody::incoming(body));
                                     Ok::<_, Infallible>(
-                                        pipeline
-                                            .handle_with_xff(boxed, &conn_ctx, client_xff.as_ref())
-                                            .await,
+                                        Box::pin(pipeline.handle_with_xff(
+                                            boxed,
+                                            &conn_ctx,
+                                            client_xff.as_ref(),
+                                        ))
+                                        .await,
                                     )
                                 }
                             });

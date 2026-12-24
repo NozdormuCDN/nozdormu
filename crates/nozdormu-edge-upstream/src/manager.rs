@@ -7,11 +7,12 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use http::{Request, Response};
+use nozdormu_gateway_ir::{GatewayEndpointSpec, UpstreamPoolSpec};
 use nozdormu_proto::{EdgeUpstreamPoolConfig, UpstreamPoolId};
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use crate::body::BoxBody;
-use crate::direct_h1::DirectH1Lease;
+use crate::direct_h1::{DirectH1Lease, bump_endpoint_gc_epoch};
 use crate::error::UpstreamError;
 use crate::pool::{SendOptions, UpstreamPool, UpstreamResponse};
 
@@ -118,6 +119,75 @@ impl UpstreamPoolManager {
         self.epoch.fetch_add(1, Ordering::Release);
     }
 
+    /// Atomically replaces all upstream pools from Gateway IR [`UpstreamPoolSpec`] entries,
+    /// diff-reconciling endpoint membership for pools whose transport settings are unchanged so
+    /// existing Pods retain warm connections, `h2c` streams, EWMA stats, and circuit breakers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UpstreamError`] if any pool fails validation.
+    pub fn reload_gateway_specs(&self, specs: &[UpstreamPoolSpec]) -> Result<(), UpstreamError> {
+        let current = self.pools.load();
+        let mut next = FxHashMap::with_capacity_and_hasher(specs.len(), FxBuildHasher);
+        let mut any_removed = false;
+
+        for spec in specs {
+            if let Some(existing) = current.get(&spec.id)
+                && existing.matches_transport_spec(spec)
+            {
+                let (reconciled, removed) = existing.reconcile_endpoints(&spec.endpoints)?;
+                if removed > 0 {
+                    any_removed = true;
+                }
+                next.insert(spec.id.clone(), Arc::new(reconciled));
+            } else {
+                if current.contains_key(&spec.id) {
+                    any_removed = true;
+                }
+                let pool = Arc::new(UpstreamPool::from_gateway_spec(spec)?);
+                next.insert(spec.id.clone(), pool);
+            }
+        }
+        if current.keys().any(|id| !next.contains_key(id)) {
+            any_removed = true;
+        }
+        self.pools.store(Arc::new(next));
+        self.epoch.fetch_add(1, Ordering::Release);
+        if any_removed {
+            bump_endpoint_gc_epoch();
+        }
+        Ok(())
+    }
+
+    /// Fast-path `EndpointDelta` update replacing endpoints of a single pool while preserving
+    /// `Arc<EndpointState>` for unchanged Pods and marking `terminating && serving` Pods as
+    /// `Draining`.
+    ///
+    /// Returns `Ok(true)` if the pool existed and was updated, or `Ok(false)` if not found.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UpstreamError`] if any new endpoint address is invalid.
+    pub fn reconcile_pool_endpoints(
+        &self,
+        pool_id: &UpstreamPoolId,
+        endpoints: &[GatewayEndpointSpec],
+    ) -> Result<bool, UpstreamError> {
+        let current = self.pools.load();
+        let Some(existing) = current.get(pool_id) else {
+            return Ok(false);
+        };
+        let (reconciled, removed) = existing.reconcile_endpoints(endpoints)?;
+        let mut next = (**current).clone();
+        next.insert(pool_id.clone(), Arc::new(reconciled));
+        self.pools.store(Arc::new(next));
+        self.epoch.fetch_add(1, Ordering::Release);
+        if removed > 0 {
+            bump_endpoint_gc_epoch();
+        }
+        Ok(true)
+    }
+
     /// Removes a pool by identifier.
     pub fn remove_pool(&self, id: &UpstreamPoolId) {
         let current = self.pools.load();
@@ -128,6 +198,7 @@ impl UpstreamPoolManager {
         next.remove(id);
         self.pools.store(Arc::new(next));
         self.epoch.fetch_add(1, Ordering::Release);
+        bump_endpoint_gc_epoch();
     }
 
     /// Returns the monotonically increasing reload epoch for connection-local pool caching.

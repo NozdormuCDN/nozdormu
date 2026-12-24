@@ -18,3 +18,4 @@ pub use error::TlsError;
 pub use ingress::TlsIngressState;
 pub use pem::{certified_key_from_pem, certified_key_from_pem_strs};
 pub use router::{CertRoutingTable, SniCertRouter};
+pub use tokio_rustls::server::TlsStream;

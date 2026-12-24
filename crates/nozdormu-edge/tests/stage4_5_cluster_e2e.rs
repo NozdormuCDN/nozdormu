@@ -509,6 +509,8 @@ fn cluster_edge_config(
         access_log: EdgeAccessLogConfig {
             enabled: access_log_path.is_some(),
             path: access_log_path,
+            sink: None,
+            format: None,
             channel_capacity: 1024,
             flush_interval_ms: 50,
             batch_size: 64,

@@ -7,6 +7,7 @@ pub mod builtin;
 pub mod error;
 pub mod orchestrator;
 pub mod pool;
+pub mod subsystem;
 
 pub use audit::{
     ChannelWafAuditSink, MemoryWafAuditSink, NoopWafAuditSink, WafAuditSink, noop_audit_sink,
@@ -21,3 +22,4 @@ pub use orchestrator::{
     apply_site_overlay,
 };
 pub use pool::{WafProfilePool, compute_bundle_sha256};
+pub use subsystem::{DEFAULT_WAF_GRACE_PERIOD, WafSubsystem};

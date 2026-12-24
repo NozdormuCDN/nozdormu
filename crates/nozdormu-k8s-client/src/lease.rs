@@ -1,0 +1,214 @@
+//! `coordination.k8s.io/v1` `Lease` leader election with optimistic concurrency (`409 Conflict`)
+//! and graceful step-down on shutdown.
+
+use std::time::Duration;
+
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use crate::client::KubeClient;
+use crate::types::{Lease, LeaseSpec, ObjectMeta};
+
+/// Parameters controlling [`LeaseElector`].
+#[derive(Debug, Clone)]
+pub struct LeaseConfig {
+    /// Namespace containing the `Lease` object.
+    pub namespace: String,
+    /// Name of the `Lease` object.
+    pub name: String,
+    /// Unique holder identity (typically Pod name).
+    pub holder_identity: String,
+    /// Lease validity duration.
+    pub lease_duration: Duration,
+    /// Renewal attempt interval (should be `< lease_duration`).
+    pub renew_interval: Duration,
+}
+
+impl LeaseConfig {
+    /// Creates default lease settings (`15s` duration, `5s` renew interval).
+    #[must_use]
+    pub fn new(
+        namespace: impl Into<String>,
+        name: impl Into<String>,
+        holder_identity: impl Into<String>,
+    ) -> Self {
+        Self {
+            namespace: namespace.into(),
+            name: name.into(),
+            holder_identity: holder_identity.into(),
+            lease_duration: Duration::from_secs(15),
+            renew_interval: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Handle observing and awaiting a running [`LeaseElector`].
+#[derive(Debug)]
+pub struct LeaseHandle {
+    leader_rx: watch::Receiver<bool>,
+    task: JoinHandle<()>,
+}
+
+impl LeaseHandle {
+    /// Returns `true` if this replica currently holds leadership.
+    #[must_use]
+    pub fn is_leader(&self) -> bool {
+        *self.leader_rx.borrow()
+    }
+
+    /// Returns a cloned watch receiver firing whenever leadership state flips.
+    #[must_use]
+    pub fn subscribe(&self) -> watch::Receiver<bool> {
+        self.leader_rx.clone()
+    }
+
+    /// Waits for the election loop (including graceful step-down) to exit.
+    pub async fn join(self) {
+        let _ = self.task.await;
+    }
+}
+
+/// Optimistic-concurrency Kubernetes `Lease` leader elector.
+#[derive(Debug)]
+pub struct LeaseElector;
+
+impl LeaseElector {
+    /// Spawns the acquire/renew/step-down background loop.
+    #[must_use]
+    pub fn spawn(
+        client: KubeClient,
+        cfg: LeaseConfig,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> LeaseHandle {
+        let (leader_tx, leader_rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let collection = format!(
+                "/apis/coordination.k8s.io/v1/namespaces/{}/leases",
+                cfg.namespace
+            );
+            let item_path = format!("{collection}/{}", cfg.name);
+            let duration_secs = i32::try_from(cfg.lease_duration.as_secs().max(1)).unwrap_or(15);
+            let mut is_leader = false;
+
+            loop {
+                if *shutdown.borrow() {
+                    break;
+                }
+                let acquired =
+                    try_acquire_or_renew(&client, &collection, &item_path, &cfg, duration_secs)
+                        .await;
+                if acquired != is_leader {
+                    is_leader = acquired;
+                    let _ = leader_tx.send(is_leader);
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(cfg.renew_interval.max(Duration::from_millis(50))) => {}
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if is_leader {
+                step_down(&client, &item_path, &cfg.holder_identity).await;
+                let _ = leader_tx.send(false);
+            }
+        });
+
+        LeaseHandle { leader_rx, task }
+    }
+}
+
+async fn try_acquire_or_renew(
+    client: &KubeClient,
+    collection: &str,
+    item_path: &str,
+    cfg: &LeaseConfig,
+    duration_secs: i32,
+) -> bool {
+    let now = OffsetDateTime::now_utc();
+    let now_str = now.format(&Rfc3339).unwrap_or_default();
+
+    match client.get_json::<Lease>(item_path).await {
+        Ok(mut existing) => {
+            let holder = existing.spec.holder_identity.as_deref().unwrap_or("");
+            if holder == cfg.holder_identity {
+                existing.spec.renew_time = Some(now_str);
+                existing.spec.lease_duration_seconds = Some(duration_secs);
+                return client
+                    .replace_json::<_, Lease>(item_path, &existing)
+                    .await
+                    .is_ok();
+            }
+            if !holder.is_empty() && !is_lease_expired(&existing.spec, now) {
+                return false;
+            }
+            existing.spec.holder_identity = Some(cfg.holder_identity.clone());
+            existing.spec.lease_duration_seconds = Some(duration_secs);
+            existing.spec.acquire_time = Some(now_str.clone());
+            existing.spec.renew_time = Some(now_str);
+            existing.spec.lease_transitions = Some(
+                existing
+                    .spec
+                    .lease_transitions
+                    .unwrap_or(0)
+                    .saturating_add(1),
+            );
+            client
+                .replace_json::<_, Lease>(item_path, &existing)
+                .await
+                .is_ok()
+        }
+        Err(err) if err.is_not_found() => {
+            let fresh = Lease {
+                api_version: Some("coordination.k8s.io/v1".to_owned()),
+                kind: Some("Lease".to_owned()),
+                metadata: ObjectMeta {
+                    name: cfg.name.clone(),
+                    namespace: Some(cfg.namespace.clone()),
+                    ..Default::default()
+                },
+                spec: LeaseSpec {
+                    holder_identity: Some(cfg.holder_identity.clone()),
+                    lease_duration_seconds: Some(duration_secs),
+                    acquire_time: Some(now_str.clone()),
+                    renew_time: Some(now_str),
+                    lease_transitions: Some(0),
+                },
+            };
+            client
+                .create_json::<_, Lease>(collection, &fresh)
+                .await
+                .is_ok()
+        }
+        Err(_) => false,
+    }
+}
+
+async fn step_down(client: &KubeClient, item_path: &str, holder_identity: &str) {
+    let Ok(mut existing) = client.get_json::<Lease>(item_path).await else {
+        return;
+    };
+    if existing.spec.holder_identity.as_deref() == Some(holder_identity) {
+        existing.spec.holder_identity = None;
+        existing.spec.renew_time = None;
+        let _ = client.replace_json::<_, Lease>(item_path, &existing).await;
+    }
+}
+
+fn is_lease_expired(spec: &LeaseSpec, now: OffsetDateTime) -> bool {
+    let Some(renew_str) = spec.renew_time.as_deref() else {
+        return true;
+    };
+    let Ok(renew_at) = OffsetDateTime::parse(renew_str, &Rfc3339) else {
+        return true;
+    };
+    let ttl_secs = i64::from(spec.lease_duration_seconds.unwrap_or(15).max(1));
+    now.unix_timestamp()
+        .saturating_sub(renew_at.unix_timestamp())
+        >= ttl_secs
+}

@@ -304,7 +304,11 @@ impl SpooledFileBody {
                         let mut offset = 0usize;
                         while offset < n {
                             let end = (offset + SPOOL_CHUNK_BYTES).min(n);
-                            if tx.send(Ok(Frame::data(batch.slice(offset..end)))).await.is_err() {
+                            if tx
+                                .send(Ok(Frame::data(batch.slice(offset..end))))
+                                .await
+                                .is_err()
+                            {
                                 return;
                             }
                             offset = end;

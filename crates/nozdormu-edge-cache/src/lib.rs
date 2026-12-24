@@ -23,6 +23,7 @@ pub mod lock;
 pub mod meta;
 pub mod predictor;
 pub mod purge;
+pub mod subsystem;
 
 pub use engine::{CacheConfig, CacheEngine};
 pub use error::CacheError;
@@ -48,3 +49,4 @@ pub use purge::{
     InvalidationState, InvalidationWatermarks, PrefetchFetcher, PrefetchFuture, PrefetchQueue,
     PrefetchTask, normalize_purge_path,
 };
+pub use subsystem::CacheSubsystem;

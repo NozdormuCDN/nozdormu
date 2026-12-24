@@ -47,6 +47,8 @@ pub struct AgentConfig {
     pub capabilities: Vec<String>,
     /// Optional fallback TLS certificate preserved across cluster certificate reloads.
     pub fallback_cert: Option<Arc<CertifiedKey>>,
+    /// Optional channel receiving decoded V3 Gateway API IR snapshots and fast endpoint deltas.
+    pub gateway_event_tx: Option<tokio::sync::mpsc::Sender<nozdormu_gateway_ir::ProviderEvent>>,
 }
 
 impl std::fmt::Debug for AgentConfig {
@@ -94,6 +96,7 @@ impl AgentConfig {
             reconnect_max_delay: Duration::from_secs(30),
             capabilities: vec!["waf".to_owned(), "l2-cache".to_owned()],
             fallback_cert: None,
+            gateway_event_tx: None,
         }
     }
 
@@ -119,11 +122,34 @@ pub struct AdminServerConfig {
     pub listen_addr: SocketAddr,
 }
 
-/// Configuration for the bounded, lock-free JSON-line access log writer.
+/// Output sink for structured access logs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccessLogSink {
+    /// Append access logs to a local file.
+    File(PathBuf),
+    /// Write access logs to process `stdout` (12-factor Kubernetes log collection).
+    Stdout,
+}
+
+/// Serialization format for access logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AccessLogFormat {
+    /// Structured JSON lines (default).
+    #[default]
+    Json,
+    /// Common Log Format (`CLF`).
+    Clf,
+}
+
+/// Configuration for the bounded, lock-free access log writer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessLogConfig {
-    /// Destination file path for JSON-lines access logs.
+    /// Destination file path when `sink` is [`AccessLogSink::File`].
     pub path: PathBuf,
+    /// Output sink (`File` or `Stdout`).
+    pub sink: AccessLogSink,
+    /// Line format (`Json` or `Clf`).
+    pub format: AccessLogFormat,
     /// Bounded `mpsc` channel capacity (drops & increments counter when full).
     pub channel_capacity: usize,
     /// Maximum delay before flushing buffered log entries to disk.
@@ -133,11 +159,26 @@ pub struct AccessLogConfig {
 }
 
 impl AccessLogConfig {
-    /// Creates an [`AccessLogConfig`] with production defaults for `path`.
+    /// Creates an [`AccessLogConfig`] with production defaults writing JSON lines to `path`.
     #[must_use]
     pub fn new(path: PathBuf) -> Self {
         Self {
+            sink: AccessLogSink::File(path.clone()),
             path,
+            format: AccessLogFormat::Json,
+            channel_capacity: 8192,
+            flush_interval: Duration::from_millis(250),
+            batch_size: 256,
+        }
+    }
+
+    /// Creates an [`AccessLogConfig`] writing logs to `stdout` (zero local disk usage).
+    #[must_use]
+    pub fn stdout(format: AccessLogFormat) -> Self {
+        Self {
+            path: PathBuf::new(),
+            sink: AccessLogSink::Stdout,
+            format,
             channel_capacity: 8192,
             flush_interval: Duration::from_millis(250),
             batch_size: 256,

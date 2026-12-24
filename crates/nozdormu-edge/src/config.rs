@@ -6,7 +6,9 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nozdormu_edge_agent::{AccessLogConfig, AdminServerConfig, AgentConfig};
+use nozdormu_edge_agent::{
+    AccessLogConfig, AccessLogFormat, AccessLogSink, AdminServerConfig, AgentConfig,
+};
 use nozdormu_edge_cache::{
     CacheConfig, DEFAULT_CHUNK_SIZE, DEFAULT_REGION_SIZE_BYTES, L2AdmissionPolicy,
 };
@@ -14,6 +16,7 @@ use nozdormu_edge_proxy::{SiteTable, WafSpoolConfig};
 use nozdormu_edge_rules::SiteGovernanceTable;
 use nozdormu_edge_tls::{CertRoutingTable, certified_key_from_pem_strs};
 use nozdormu_edge_waf::compute_bundle_sha256;
+use nozdormu_gateway_ir::GlobalFeatureGates;
 use nozdormu_proto::{
     CachePolicyConfig, CompressionConfig, EdgeOriginMtls, EdgeRuleConfig, EdgeSiteConfig,
     EdgeUpstreamPoolConfig, EdgeUrlAuthConfig, HealthCheckConfig, IpAclConfig, LbPolicy, NodeId,
@@ -27,13 +30,17 @@ use crate::error::EdgeError;
 
 /// Execution mode for the edge daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum EdgeMode {
     /// Self-contained edge node driven by a local TOML configuration file.
     #[default]
     Standalone,
-    /// Control-plane-connected cluster node (wired in Stage 4).
+    /// Control-plane-connected cluster node (`nozdormu-ctrl` / `WatchHub`).
     Cluster,
+    /// Pure-gateway hot-reloadable TOML/YAML file-watch mode (Caddy / NGINX / `HAProxy` parity).
+    FileWatch,
+    /// Embedded Kubernetes Gateway API controller mode (Traefik / Envoy Gateway parity).
+    Kubernetes,
 }
 
 /// Operating role for `nozdormu-edge` (`D1`: default `native`, or split `front`/`worker`).
@@ -94,6 +101,9 @@ pub struct EdgeConfig {
     /// TLS certificates and fallback certificate configuration.
     #[serde(default)]
     pub tls: TlsConfig,
+    /// Global 3-tier feature gates (`[features]`: WAF, L1, L2 `NVMe`, Origin Shield, Auto-TLS).
+    #[serde(default = "GlobalFeatureGates::cdn_defaults")]
+    pub features: GlobalFeatureGates,
     /// Multi-tier edge cache engine configuration (`[cache]`).
     #[serde(default)]
     pub cache: StandaloneCacheConfig,
@@ -121,6 +131,91 @@ pub struct EdgeConfig {
     /// Structured JSON-line access log settings (`[access_log]`).
     #[serde(default)]
     pub access_log: EdgeAccessLogConfig,
+    /// Path to a TOML/YAML gateway definition file or directory for `--mode file-watch`.
+    #[serde(default)]
+    pub gateway_file: Option<PathBuf>,
+    /// Enable Unix `SIGHUP` hot-reload trigger in `file-watch` mode.
+    #[serde(default = "default_true")]
+    pub enable_sighup_reload: bool,
+    /// Kubernetes Gateway API controller settings (`[kubernetes]`).
+    #[serde(default)]
+    pub kubernetes: Option<KubernetesConfig>,
+}
+
+/// Embedded Kubernetes Gateway API controller configuration (`[kubernetes]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KubernetesConfig {
+    /// Optional path to a YAML kubeconfig file (uses In-Cluster `ServiceAccount` when absent).
+    #[serde(default)]
+    pub kubeconfig_path: Option<PathBuf>,
+    /// Optional explicit `APIServer` base URL (primarily for tests / local proxies).
+    #[serde(default)]
+    pub server_url: Option<String>,
+    /// Optional In-Cluster `APIServer` host (defaults to `"kubernetes.default.svc"`).
+    #[serde(default)]
+    pub in_cluster_host: Option<String>,
+    /// Optional In-Cluster `APIServer` port (defaults to `"443"`).
+    #[serde(default)]
+    pub in_cluster_port: Option<String>,
+    /// Controller name matched against `GatewayClass.spec.controllerName`.
+    #[serde(default = "default_controller_name")]
+    pub controller_name: String,
+    /// Optional namespace allowlist (empty watches cluster-wide).
+    #[serde(default)]
+    pub namespaces: Vec<String>,
+    /// Namespace containing the leader-election `Lease`.
+    #[serde(default = "default_lease_namespace")]
+    pub lease_namespace: String,
+    /// Name of the leader-election `Lease`.
+    #[serde(default = "default_lease_name")]
+    pub lease_name: String,
+    /// Unique holder identity (passed via `--pod-name`; defaults to `"nozdormu-edge-0"`).
+    #[serde(default)]
+    pub pod_name: Option<String>,
+    /// Local Pod IP injected into Peer-Ring `self_endpoints`.
+    #[serde(default)]
+    pub pod_ip: Option<String>,
+    /// Enable `Lease` leader election and deduplicated Gateway/Route `Status` writes.
+    #[serde(default = "default_true")]
+    pub enable_status_updates: bool,
+    /// Optional opt-in embedded `lers-core` Auto-TLS using `KubeSecretLersStore`.
+    #[serde(default)]
+    pub auto_tls: Option<nozdormu_gateway_ir::AutoTlsSpec>,
+    /// Optional Headless Shield `Service` `(namespace, name, port)` for Peer-Ring Origin Shield.
+    #[serde(default)]
+    pub shield_headless_service: Option<(String, String, u16)>,
+}
+
+impl Default for KubernetesConfig {
+    fn default() -> Self {
+        Self {
+            kubeconfig_path: None,
+            server_url: None,
+            in_cluster_host: None,
+            in_cluster_port: None,
+            controller_name: default_controller_name(),
+            namespaces: Vec::new(),
+            lease_namespace: default_lease_namespace(),
+            lease_name: default_lease_name(),
+            pod_name: None,
+            pod_ip: None,
+            enable_status_updates: true,
+            auto_tls: None,
+            shield_headless_service: None,
+        }
+    }
+}
+
+fn default_controller_name() -> String {
+    nozdormu_gateway_k8s::CONTROLLER_NAME.to_owned()
+}
+
+fn default_lease_namespace() -> String {
+    "gateway-system".to_owned()
+}
+
+fn default_lease_name() -> String {
+    "nozdormu-gateway-leader".to_owned()
 }
 
 /// Cluster-mode control-plane connection and identity configuration (`[cluster]`).
@@ -274,15 +369,21 @@ impl AdminConfig {
     }
 }
 
-/// Structured JSON-lines access log configuration (`[access_log]`).
+/// Structured access log configuration (`[access_log]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EdgeAccessLogConfig {
-    /// Enables bounded non-blocking access logging when `path` is also set.
+    /// Enables bounded non-blocking access logging.
     #[serde(default)]
     pub enabled: bool,
-    /// Destination file path for JSON-lines access logs.
+    /// Destination file path for access logs (ignored when `sink = "stdout"`).
     #[serde(default)]
     pub path: Option<PathBuf>,
+    /// Output sink: `"file"` (default) or `"stdout"`.
+    #[serde(default)]
+    pub sink: Option<String>,
+    /// Format: `"json"` (default) or `"clf"`.
+    #[serde(default)]
+    pub format: Option<String>,
     /// Bounded `mpsc` channel capacity.
     #[serde(default = "default_access_log_capacity")]
     pub channel_capacity: usize,
@@ -299,6 +400,8 @@ impl Default for EdgeAccessLogConfig {
         Self {
             enabled: false,
             path: None,
+            sink: None,
+            format: None,
             channel_capacity: default_access_log_capacity(),
             flush_interval_ms: default_access_log_flush_ms(),
             batch_size: default_access_log_batch_size(),
@@ -307,25 +410,54 @@ impl Default for EdgeAccessLogConfig {
 }
 
 impl EdgeAccessLogConfig {
-    /// Converts to [`AccessLogConfig`] when enabled and a destination path is configured.
+    /// Converts to [`AccessLogConfig`] when enabled.
     ///
     /// # Errors
     ///
-    /// Returns [`EdgeError::Config`] if `enabled` is `true` without a `path`.
+    /// Returns [`EdgeError::Config`] if `enabled` is `true` with `file` sink and no `path`, or if
+    /// `sink`/`format` is unknown.
     pub fn to_access_log_config(&self) -> Result<Option<AccessLogConfig>, EdgeError> {
-        if !self.enabled && self.path.is_none() {
-            return Ok(None);
-        }
-        let Some(path) = &self.path else {
-            return Err(EdgeError::Config(
-                "`access_log.path` must be set when `access_log.enabled = true`".to_owned(),
-            ));
-        };
         if !self.enabled {
             return Ok(None);
         }
+        let format = match self
+            .format
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            None | Some("json") => AccessLogFormat::Json,
+            Some("clf") => AccessLogFormat::Clf,
+            Some(other) => {
+                return Err(EdgeError::Config(format!(
+                    "unsupported `access_log.format`: `{other}` (expected `json` or `clf`)"
+                )));
+            }
+        };
+        let sink_name = self
+            .sink
+            .as_deref()
+            .map_or_else(|| "file".to_owned(), str::to_ascii_lowercase);
+        let (sink, path) = match sink_name.as_str() {
+            "stdout" => (AccessLogSink::Stdout, PathBuf::new()),
+            "file" => {
+                let Some(path) = &self.path else {
+                    return Err(EdgeError::Config(
+                        "`access_log.path` must be set when `access_log.enabled = true` and sink is `file`".to_owned(),
+                    ));
+                };
+                (AccessLogSink::File(path.clone()), path.clone())
+            }
+            other => {
+                return Err(EdgeError::Config(format!(
+                    "unsupported `access_log.sink`: `{other}` (expected `file` or `stdout`)"
+                )));
+            }
+        };
         Ok(Some(AccessLogConfig {
-            path: path.clone(),
+            path,
+            sink,
+            format,
             channel_capacity: self.channel_capacity.max(1),
             flush_interval: std::time::Duration::from_millis(self.flush_interval_ms.max(10)),
             batch_size: self.batch_size.max(1),
@@ -857,6 +989,25 @@ impl EdgeConfig {
                 let _ = self.validate_cluster()?;
                 Ok(())
             }
+            EdgeMode::FileWatch => {
+                let path = self.gateway_file.as_ref().ok_or_else(|| {
+                    EdgeError::Config(
+                        "`file-watch` mode requires `gateway_file` (or `--gateway-file`)"
+                            .to_owned(),
+                    )
+                })?;
+                let cfg = nozdormu_gateway_file::GatewayFileConfig::load_path(path)?;
+                let _ = cfg.compile_to_snapshot(1, 1)?;
+                Ok(())
+            }
+            EdgeMode::Kubernetes => {
+                if self.kubernetes.is_none() {
+                    return Err(EdgeError::Config(
+                        "`kubernetes` mode requires a `[kubernetes]` section".to_owned(),
+                    ));
+                }
+                Ok(())
+            }
         }
     }
 
@@ -898,9 +1049,9 @@ impl EdgeConfig {
     /// Returns [`EdgeError`] if listeners, certificates, upstream pools, or site references are
     /// invalid.
     pub fn validate_and_compile(&self) -> Result<CompiledStandaloneConfig, EdgeError> {
-        if self.mode == EdgeMode::Cluster {
+        if self.mode != EdgeMode::Standalone {
             return Err(EdgeError::Config(
-                "cluster mode requires `EdgeRuntime::start_async`; use `--mode standalone` for synchronous standalone compile"
+                "non-standalone modes require `EdgeRuntime::start_async`; use `--mode standalone` for synchronous standalone compile"
                     .to_owned(),
             ));
         }

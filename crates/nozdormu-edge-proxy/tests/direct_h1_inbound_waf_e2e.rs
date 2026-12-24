@@ -48,7 +48,7 @@ async fn spawn_origin(hits: Arc<AtomicUsize>) -> SocketAddr {
                             .into_body()
                             .collect()
                             .await
-                            .map(|c| c.to_bytes())
+                            .map(http_body_util::Collected::to_bytes)
                             .unwrap_or_default();
                         let reply = format!("ok:{}", bytes.len());
                         let len = reply.len().to_string();
@@ -207,7 +207,10 @@ async fn direct_h1_inbound_waf_keepalive_bodies_and_fallbacks() {
     s.write_all(b"GET /ok HTTP/1.1\r\nHost: example.com\r\n\r\n")
         .await
         .unwrap();
-    assert_eq!(read_one_h1_response(&mut s, &mut buf).await, (200, "ok:0".to_owned()));
+    assert_eq!(
+        read_one_h1_response(&mut s, &mut buf).await,
+        (200, "ok:0".to_owned())
+    );
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
     s.write_all(b"GET /?id=1%27%20or%201=1-- HTTP/1.1\r\nHost: example.com\r\n\r\n")
@@ -215,12 +218,19 @@ async fn direct_h1_inbound_waf_keepalive_bodies_and_fallbacks() {
         .unwrap();
     let (st, body) = read_one_h1_response(&mut s, &mut buf).await;
     assert_eq!(st, 403, "attack_get body={body}");
-    assert_eq!(hits.load(Ordering::SeqCst), 1, "blocked GET must not hit origin");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "blocked GET must not hit origin"
+    );
 
     s.write_all(b"GET /after HTTP/1.1\r\nHost: example.com\r\n\r\n")
         .await
         .unwrap();
-    assert_eq!(read_one_h1_response(&mut s, &mut buf).await, (200, "ok:0".to_owned()));
+    assert_eq!(
+        read_one_h1_response(&mut s, &mut buf).await,
+        (200, "ok:0".to_owned())
+    );
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 
     // 2. 4 KiB & 64 KiB benign POST -> 200; malicious 64 KiB POST -> 403 (0 origin hits, keep-alive).
@@ -265,15 +275,15 @@ async fn direct_h1_inbound_waf_keepalive_bodies_and_fallbacks() {
     );
     assert_eq!(hits.load(Ordering::SeqCst), 5);
 
-    let mut bad1m = b"pad=".to_vec();
-    bad1m.resize(1024 * 1024 - 40, b'c');
-    bad1m.extend_from_slice(b"&q=%3Cscript%3Ealert(1)%3C/script%3E1234");
+    let mut payload_one_mib = b"pad=".to_vec();
+    payload_one_mib.resize(1024 * 1024 - 40, b'c');
+    payload_one_mib.extend_from_slice(b"&q=%3Cscript%3Ealert(1)%3C/script%3E1234");
     let req = format!(
         "POST /big HTTP/1.1\r\nHost: example.com\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n",
-        bad1m.len()
+        payload_one_mib.len()
     );
     s.write_all(req.as_bytes()).await.unwrap();
-    s.write_all(&bad1m).await.unwrap();
+    s.write_all(&payload_one_mib).await.unwrap();
     let (st, _) = read_one_h1_response(&mut s, &mut buf).await;
     assert_eq!(st, 403);
     assert_eq!(hits.load(Ordering::SeqCst), 5);
@@ -293,16 +303,16 @@ async fn direct_h1_inbound_waf_keepalive_bodies_and_fallbacks() {
     assert_eq!(hits.load(Ordering::SeqCst), 5);
 
     // 5. > 1 MiB (2 MiB) tail-attack POST -> lossless PrefixedIo fallback to Hyper TempFile -> 403.
-    let mut bad2m = b"pad=".to_vec();
-    bad2m.resize(2 * 1024 * 1024, b'd');
-    bad2m.extend_from_slice(b"&id=1%27%20UNION%20SELECT%201,2,3--");
+    let mut payload_two_mib = b"pad=".to_vec();
+    payload_two_mib.resize(2 * 1024 * 1024, b'd');
+    payload_two_mib.extend_from_slice(b"&id=1%27%20UNION%20SELECT%201,2,3--");
     let mut s2m = TcpStream::connect(edge).await.unwrap();
     let req2m = format!(
         "POST /2m HTTP/1.1\r\nHost: example.com\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        bad2m.len()
+        payload_two_mib.len()
     );
     s2m.write_all(req2m.as_bytes()).await.unwrap();
-    s2m.write_all(&bad2m).await.unwrap();
+    s2m.write_all(&payload_two_mib).await.unwrap();
     let mut b2 = Vec::new();
     let (st, _) = read_one_h1_response(&mut s2m, &mut b2).await;
     assert_eq!(st, 403);

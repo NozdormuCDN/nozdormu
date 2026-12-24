@@ -11,11 +11,16 @@ use lers_solver::{
     AcmeResolvesServerCert, ChallengeContext, ChallengeLease, ChallengeSolver as _, CleanupReaper,
     Http01Responder, Http01Solver, ReaperOptions, TlsAlpn01Solver,
 };
+use nozdormu_gateway_ir::{ClientMtlsSpec, ClientMtlsVerifyMode};
 use nozdormu_proto::tls::provider_for_pqc_strict;
 use nozdormu_proto::{ChallengeOp, EdgeCertificateBundle};
-use rustls::ServerConfig;
 use rustls::crypto::CryptoProvider;
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject as _;
+use rustls::server::WebPkiClientVerifier;
+use rustls::server::danger::ClientCertVerifier;
 use rustls::sign::CertifiedKey;
+use rustls::{RootCertStore, ServerConfig};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
@@ -85,13 +90,30 @@ impl TlsIngressState {
         sni_router: Arc<SniCertRouter>,
         pqc_strict: bool,
     ) -> Result<Self, TlsError> {
+        Self::new_with_options(sni_router, pqc_strict, &ClientMtlsSpec::default())
+    }
+
+    /// Creates a new [`TlsIngressState`] with explicit `pqc_strict` and downstream client mTLS
+    /// verification settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TlsError`] if the client CA PEM is invalid or building the `rustls::ServerConfig`
+    /// fails.
+    pub fn new_with_options(
+        sni_router: Arc<SniCertRouter>,
+        pqc_strict: bool,
+        client_mtls: &ClientMtlsSpec,
+    ) -> Result<Self, TlsError> {
         let fallback_trait: Arc<dyn rustls::server::ResolvesServerCert> = sni_router.clone();
         let acme_resolver = Arc::new(AcmeResolvesServerCert::new(fallback_trait));
         let crypto_provider = provider_for_pqc_strict(pqc_strict);
+        let client_verifier = build_client_verifier(client_mtls, &crypto_provider)?;
         let server_config = Arc::new(build_alpn_server_config(
             Arc::clone(&acme_resolver),
             Arc::clone(&crypto_provider),
             pqc_strict,
+            client_verifier,
         )?);
         let reaper = CleanupReaper::spawn(ReaperOptions::default());
         let http01_responder = Http01Responder::new();
@@ -110,6 +132,37 @@ impl TlsIngressState {
             reaper,
             active_leases: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Constructs fresh HTTP-01 and TLS-ALPN-01 solvers sharing this state's responders and reaper
+    /// (used by embedded `nozdormu-edge-acme` Auto-TLS).
+    #[must_use]
+    pub fn build_acme_solvers(&self) -> (Http01Solver, TlsAlpn01Solver) {
+        (
+            Http01Solver::new(&self.http01_responder, self.reaper.clone()),
+            TlsAlpn01Solver::new(&self.acme_resolver, self.reaper.clone()),
+        )
+    }
+
+    /// Builds a listener-scoped `rustls::ServerConfig` sharing this state's [`SniCertRouter`] and
+    /// ACME resolver with listener-specific `pqc_strict` and downstream `client_mtls` settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TlsError`] if building the client verifier or `ServerConfig` fails.
+    pub fn build_listener_config(
+        &self,
+        pqc_strict: bool,
+        client_mtls: &ClientMtlsSpec,
+    ) -> Result<Arc<ServerConfig>, TlsError> {
+        let provider = provider_for_pqc_strict(pqc_strict);
+        let client_verifier = build_client_verifier(client_mtls, &provider)?;
+        Ok(Arc::new(build_alpn_server_config(
+            Arc::clone(&self.acme_resolver),
+            provider,
+            pqc_strict,
+            client_verifier,
+        )?))
     }
 
     /// Returns whether strict post-quantum key exchange (`pqc_strict`) is enforced.
@@ -189,6 +242,48 @@ impl TlsIngressState {
         stream: S,
         local_ip: Option<IpAddr>,
     ) -> Result<TlsStream<S>, TlsError> {
+        self.accept_tls_stream_with_config(
+            stream,
+            local_ip,
+            self.pqc_strict,
+            &self.server_config,
+            None,
+        )
+        .await
+    }
+
+    /// Accepts a TLS handshake using listener-specific `pqc_strict` and downstream `client_mtls`
+    /// configuration while sharing this state's [`SniCertRouter`] and ACME resolver.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TlsError`] if building the verifier/config or the TLS handshake fails.
+    pub async fn accept_tls_stream_with_options<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: S,
+        local_ip: Option<IpAddr>,
+        pqc_strict: bool,
+        client_mtls: &ClientMtlsSpec,
+    ) -> Result<TlsStream<S>, TlsError> {
+        let config = if pqc_strict == self.pqc_strict
+            && client_mtls.verify_mode == ClientMtlsVerifyMode::None
+        {
+            Arc::clone(&self.server_config)
+        } else {
+            self.build_listener_config(pqc_strict, client_mtls)?
+        };
+        self.accept_tls_stream_with_config(stream, local_ip, pqc_strict, &config, Some(client_mtls))
+            .await
+    }
+
+    async fn accept_tls_stream_with_config<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: S,
+        local_ip: Option<IpAddr>,
+        pqc_strict: bool,
+        default_config: &Arc<ServerConfig>,
+        client_mtls: Option<&ClientMtlsSpec>,
+    ) -> Result<TlsStream<S>, TlsError> {
         let start = LazyConfigAcceptor::new(Acceptor::default(), stream).await?;
         let hello = start.client_hello();
 
@@ -204,13 +299,16 @@ impl TlsIngressState {
             let ip_cert = self
                 .sni_router
                 .lookup_exact_ip_for_schemes(ip, hello.signature_schemes());
+            let provider = provider_for_pqc_strict(pqc_strict);
+            let verifier = match client_mtls {
+                Some(spec) => build_client_verifier(spec, &provider)?,
+                None => None,
+            };
             Arc::new(build_fixed_cert_config(
-                ip_cert,
-                Arc::clone(&self.crypto_provider),
-                self.pqc_strict,
+                ip_cert, provider, pqc_strict, verifier,
             )?)
         } else {
-            Arc::clone(&self.server_config)
+            Arc::clone(default_config)
         };
 
         let tls_stream = start.into_stream(config).await?;
@@ -349,20 +447,64 @@ fn build_challenge_context(
     ))
 }
 
+fn build_client_verifier(
+    spec: &ClientMtlsSpec,
+    provider: &Arc<CryptoProvider>,
+) -> Result<Option<Arc<dyn ClientCertVerifier>>, TlsError> {
+    if spec.verify_mode == ClientMtlsVerifyMode::None {
+        return Ok(None);
+    }
+    let Some(ca_pem) = spec.ca_pem.as_deref() else {
+        return Err(TlsError::ClientVerifier(
+            "client_mtls.ca_pem is required when verify_mode is optional or require".to_owned(),
+        ));
+    };
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(ca_pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| TlsError::ClientVerifier(format!("invalid client CA PEM: {err}")))?;
+    if certs.is_empty() {
+        return Err(TlsError::ClientVerifier(
+            "client_mtls.ca_pem contained no certificates".to_owned(),
+        ));
+    }
+    let mut roots = RootCertStore::empty();
+    for cert in certs {
+        roots
+            .add(cert)
+            .map_err(|err| TlsError::ClientVerifier(format!("failed to add client CA: {err}")))?;
+    }
+    let mut builder =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(provider));
+    if spec.verify_mode == ClientMtlsVerifyMode::Optional {
+        builder = builder.allow_unauthenticated();
+    }
+    let verifier = builder.build().map_err(|err| {
+        TlsError::ClientVerifier(format!("failed to build client verifier: {err}"))
+    })?;
+    Ok(Some(verifier))
+}
+
 fn build_alpn_server_config(
     resolver: Arc<AcmeResolvesServerCert>,
     provider: Arc<CryptoProvider>,
     pqc_strict: bool,
+    client_verifier: Option<Arc<dyn ClientCertVerifier>>,
 ) -> Result<ServerConfig, TlsError> {
     let resolver_trait: Arc<dyn rustls::server::ResolvesServerCert> = resolver;
     let builder = ServerConfig::builder_with_provider(provider);
-    let mut cfg = if pqc_strict {
+    let builder = if pqc_strict {
         builder.with_protocol_versions(&[&rustls::version::TLS13])?
     } else {
         builder.with_safe_default_protocol_versions()?
-    }
-    .with_no_client_auth()
-    .with_cert_resolver(resolver_trait);
+    };
+    let mut cfg = match client_verifier {
+        Some(verifier) => builder
+            .with_client_cert_verifier(verifier)
+            .with_cert_resolver(resolver_trait),
+        None => builder
+            .with_no_client_auth()
+            .with_cert_resolver(resolver_trait),
+    };
     cfg.alpn_protocols = vec![
         b"h2".to_vec(),
         b"http/1.1".to_vec(),
@@ -375,6 +517,7 @@ fn build_fixed_cert_config(
     cert: Option<Arc<CertifiedKey>>,
     provider: Arc<CryptoProvider>,
     pqc_strict: bool,
+    client_verifier: Option<Arc<dyn ClientCertVerifier>>,
 ) -> Result<ServerConfig, TlsError> {
     #[derive(Debug)]
     struct FixedCert(Option<Arc<CertifiedKey>>);
@@ -389,13 +532,19 @@ fn build_fixed_cert_config(
     }
 
     let builder = ServerConfig::builder_with_provider(provider);
-    let mut cfg = if pqc_strict {
+    let builder = if pqc_strict {
         builder.with_protocol_versions(&[&rustls::version::TLS13])?
     } else {
         builder.with_safe_default_protocol_versions()?
-    }
-    .with_no_client_auth()
-    .with_cert_resolver(Arc::new(FixedCert(cert)));
+    };
+    let mut cfg = match client_verifier {
+        Some(verifier) => builder
+            .with_client_cert_verifier(verifier)
+            .with_cert_resolver(Arc::new(FixedCert(cert))),
+        None => builder
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(FixedCert(cert))),
+    };
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(cfg)
 }

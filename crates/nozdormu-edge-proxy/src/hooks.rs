@@ -72,6 +72,8 @@ pub struct RequestTelemetryEvent {
     pub bytes_out: u64,
     /// Total request processing duration in microseconds.
     pub duration_us: u64,
+    /// Optional W3C Trace Context `trace-id` extracted from or synthesized for `traceparent`.
+    pub trace_id: Option<String>,
 }
 
 /// Optional telemetry sink receiving per-request events and connection counts.
@@ -116,6 +118,7 @@ pub trait ProxyTelemetry: Send + Sync {
             bytes_in,
             bytes_out,
             duration_us,
+            trace_id: None,
         });
     }
 
@@ -187,6 +190,8 @@ pub struct PipelineContext<'a> {
     pub(crate) cache_revalidated: bool,
     /// Set to `true` when an upstream failure occurred inside cache FSM.
     pub(crate) upstream_error: bool,
+    /// Propagated W3C Trace Context `trace-id`, if present on this request.
+    pub(crate) trace_id: Option<String>,
 }
 
 impl PipelineContext<'_> {
