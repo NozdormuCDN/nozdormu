@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
 use nozdormu_dns_wire::{
     DnsHeader, DnsMessage, DnsName, DnsQuestion, DnsRecord, Edns0Opt, MAX_TCP_FRAME_LEN, Opcode,
     RCode, RData, RecordClass, RecordType, decode_message, encode_message, encode_tcp_frame,
@@ -25,7 +26,10 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use tracing::{debug, warn};
 
-use crate::cache::{CachedEntry, ForwardCacheKey, ShardedForwardCache};
+use crate::cache::{CachedEntry, ForwardCacheKey, ForwardCacheStats, ShardedForwardCache};
+use crate::diag::{
+    DiagnosticEvent, DiagnosticTracker, LatencyHistogram, LatencyHistogramSnapshot, now_unix_ms,
+};
 use crate::error::ServerError;
 
 /// Default maximum cached entries in [`ShardedForwardCache`].
@@ -153,6 +157,104 @@ impl Default for ForwardConfig {
     }
 }
 
+/// Per-upstream target telemetry snapshot exported to `/metrics`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamTargetSnapshot {
+    /// Target identifier (e.g. `"udp://223.5.5.5:53"`, `"tls://1.1.1.1:853"`).
+    pub label: String,
+    /// Protocol label (`"udp"`, `"tcp"`, or `"tls"`).
+    pub protocol: &'static str,
+    /// Total queries dispatched to this upstream.
+    pub requests_total: u64,
+    /// `NOERROR` responses received.
+    pub rcode_noerror: u64,
+    /// `NXDOMAIN` responses received.
+    pub rcode_nxdomain: u64,
+    /// `SERVFAIL` responses received.
+    pub rcode_servfail: u64,
+    /// Other `RCODE` responses received.
+    pub rcode_other: u64,
+    /// Timeout errors.
+    pub timeouts_total: u64,
+    /// Non-timeout transport/decode errors.
+    pub errors_total: u64,
+    /// `TC=1` UDP -> TCP fallback retries.
+    pub tc_fallbacks_total: u64,
+    /// Upstream round-trip latency histogram.
+    pub duration: LatencyHistogramSnapshot,
+}
+
+#[derive(Debug)]
+struct UpstreamTargetMetrics {
+    label: String,
+    protocol: &'static str,
+    requests_total: AtomicU64,
+    rcode_noerror: AtomicU64,
+    rcode_nxdomain: AtomicU64,
+    rcode_servfail: AtomicU64,
+    rcode_other: AtomicU64,
+    timeouts_total: AtomicU64,
+    errors_total: AtomicU64,
+    tc_fallbacks_total: AtomicU64,
+    duration: LatencyHistogram,
+}
+
+impl UpstreamTargetMetrics {
+    fn new(target: &UpstreamTarget) -> Self {
+        let proto = match target.protocol {
+            UpstreamProtocol::Udp => "udp",
+            UpstreamProtocol::Tcp => "tcp",
+            UpstreamProtocol::Tls => "tls",
+        };
+        Self {
+            label: format!("{proto}://{}", target.addr),
+            protocol: proto,
+            requests_total: AtomicU64::new(0),
+            rcode_noerror: AtomicU64::new(0),
+            rcode_nxdomain: AtomicU64::new(0),
+            rcode_servfail: AtomicU64::new(0),
+            rcode_other: AtomicU64::new(0),
+            timeouts_total: AtomicU64::new(0),
+            errors_total: AtomicU64::new(0),
+            tc_fallbacks_total: AtomicU64::new(0),
+            duration: LatencyHistogram::new(),
+        }
+    }
+
+    fn record_rcode(&self, rcode: RCode) {
+        match rcode {
+            RCode::NoError => {
+                self.rcode_noerror.fetch_add(1, Ordering::Relaxed);
+            }
+            RCode::NxDomain => {
+                self.rcode_nxdomain.fetch_add(1, Ordering::Relaxed);
+            }
+            RCode::ServFail => {
+                self.rcode_servfail.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {
+                self.rcode_other.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn snapshot(&self) -> UpstreamTargetSnapshot {
+        UpstreamTargetSnapshot {
+            label: self.label.clone(),
+            protocol: self.protocol,
+            requests_total: self.requests_total.load(Ordering::Relaxed),
+            rcode_noerror: self.rcode_noerror.load(Ordering::Relaxed),
+            rcode_nxdomain: self.rcode_nxdomain.load(Ordering::Relaxed),
+            rcode_servfail: self.rcode_servfail.load(Ordering::Relaxed),
+            rcode_other: self.rcode_other.load(Ordering::Relaxed),
+            timeouts_total: self.timeouts_total.load(Ordering::Relaxed),
+            errors_total: self.errors_total.load(Ordering::Relaxed),
+            tc_fallbacks_total: self.tc_fallbacks_total.load(Ordering::Relaxed),
+            duration: self.duration.snapshot(),
+        }
+    }
+}
+
 /// Metrics maintained by [`UpstreamForwarder`].
 #[derive(Debug, Default)]
 pub struct ForwardMetrics {
@@ -166,10 +268,14 @@ pub struct ForwardMetrics {
     pub forward_upstream_errors_total: AtomicU64,
     /// Total concurrent cache misses coalesced by Singleflight.
     pub forward_coalesced_total: AtomicU64,
+    /// Total `TC=1` UDP -> TCP fallback retries.
+    pub forward_tc_fallbacks_total: AtomicU64,
+    /// Aggregate upstream RTT histogram.
+    pub upstream_duration: LatencyHistogram,
 }
 
 /// Plain snapshot of [`ForwardMetrics`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ForwardMetricsSnapshot {
     /// Total forwarded queries.
     pub forward_queries_total: u64,
@@ -181,6 +287,14 @@ pub struct ForwardMetricsSnapshot {
     pub forward_upstream_errors_total: u64,
     /// Total Singleflight-coalesced queries.
     pub forward_coalesced_total: u64,
+    /// Total `TC=1` UDP -> TCP fallbacks.
+    pub forward_tc_fallbacks_total: u64,
+    /// Aggregate upstream RTT histogram.
+    pub upstream_duration: LatencyHistogramSnapshot,
+    /// Cache residency and hit/miss/eviction snapshot.
+    pub cache_stats: ForwardCacheStats,
+    /// Per-upstream target stats.
+    pub per_upstream: Vec<UpstreamTargetSnapshot>,
 }
 
 struct InflightSlot {
@@ -188,36 +302,16 @@ struct InflightSlot {
     result: Mutex<Option<Result<CachedEntry, ()>>>,
 }
 
-/// Singleflight-coalescing upstream DNS forwarder with UDP/TCP/DoT support and TTL cache.
-pub struct UpstreamForwarder {
+struct ForwardBackend {
     upstreams: Vec<UpstreamTarget>,
-    cache: Arc<ShardedForwardCache>,
+    target_metrics: Vec<UpstreamTargetMetrics>,
     timeout: Duration,
-    rr_idx: AtomicUsize,
-    inflight_sem: Arc<Semaphore>,
-    inflight_map: Mutex<FxHashMap<ForwardCacheKey, Arc<InflightSlot>>>,
     dot_connector: Option<TlsConnector>,
     dot_pool: Vec<tokio::sync::Mutex<Option<TlsStream<TcpStream>>>>,
-    metrics: ForwardMetrics,
 }
 
-impl std::fmt::Debug for UpstreamForwarder {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("UpstreamForwarder")
-            .field("upstreams", &self.upstreams)
-            .field("timeout", &self.timeout)
-            .finish_non_exhaustive()
-    }
-}
-
-impl UpstreamForwarder {
-    /// Constructs an [`UpstreamForwarder`] from `cfg`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ServerError::Config`] if no usable non-loopback upstream target exists or
-    /// custom DoT CA PEM parsing fails.
-    pub fn new(cfg: &ForwardConfig) -> Result<Self, ServerError> {
+impl ForwardBackend {
+    fn build(cfg: &ForwardConfig) -> Result<Self, ServerError> {
         let mut upstreams = Vec::new();
         if cfg.upstreams.is_empty() {
             let content = fs::read_to_string(&cfg.resolv_conf_path).map_err(|err| {
@@ -251,10 +345,52 @@ impl UpstreamForwarder {
             None
         };
         let mut dot_pool = Vec::with_capacity(upstreams.len());
-        for _ in 0..upstreams.len() {
+        let mut target_metrics = Vec::with_capacity(upstreams.len());
+        for u in &upstreams {
+            target_metrics.push(UpstreamTargetMetrics::new(u));
             dot_pool.push(tokio::sync::Mutex::new(None));
         }
 
+        Ok(Self {
+            upstreams,
+            target_metrics,
+            timeout: cfg.timeout,
+            dot_connector,
+            dot_pool,
+        })
+    }
+}
+
+/// Singleflight-coalescing upstream DNS forwarder with UDP/TCP/DoT support and TTL cache.
+pub struct UpstreamForwarder {
+    backend: ArcSwap<ForwardBackend>,
+    cache: Arc<ShardedForwardCache>,
+    rr_idx: AtomicUsize,
+    inflight_sem: Arc<Semaphore>,
+    inflight_map: Mutex<FxHashMap<ForwardCacheKey, Arc<InflightSlot>>>,
+    metrics: ForwardMetrics,
+    diagnostics: Option<Arc<DiagnosticTracker>>,
+}
+
+impl std::fmt::Debug for UpstreamForwarder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let b = self.backend.load();
+        f.debug_struct("UpstreamForwarder")
+            .field("upstreams", &b.upstreams)
+            .field("timeout", &b.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl UpstreamForwarder {
+    /// Constructs an [`UpstreamForwarder`] from `cfg`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Config`] if no usable non-loopback upstream target exists or
+    /// custom DoT CA PEM parsing fails.
+    pub fn new(cfg: &ForwardConfig) -> Result<Self, ServerError> {
+        let backend = ForwardBackend::build(cfg)?;
         let cache = Arc::new(ShardedForwardCache::new(
             cfg.cache_max_entries,
             cfg.min_ttl_secs,
@@ -263,16 +399,36 @@ impl UpstreamForwarder {
         ));
 
         Ok(Self {
-            upstreams,
+            backend: ArcSwap::from_pointee(backend),
             cache,
-            timeout: cfg.timeout,
             rr_idx: AtomicUsize::new(0),
             inflight_sem: Arc::new(Semaphore::new(cfg.max_inflight.max(1))),
             inflight_map: Mutex::new(FxHashMap::default()),
-            dot_connector,
-            dot_pool,
             metrics: ForwardMetrics::default(),
+            diagnostics: None,
         })
+    }
+
+    /// Attaches a shared [`DiagnosticTracker`] for upstream error and slow-query recording.
+    #[must_use]
+    pub fn with_diagnostics(mut self, diag: Arc<DiagnosticTracker>) -> Self {
+        self.diagnostics = Some(diag);
+        self
+    }
+
+    /// Hot-reloads upstream targets, timeout, DoT CA, and cache TTL bounds in place while
+    /// preserving all resident cache entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Config`] if the new upstream configuration is invalid (leaving the
+    /// active backend untouched).
+    pub fn reload(&self, cfg: &ForwardConfig) -> Result<(), ServerError> {
+        let new_backend = ForwardBackend::build(cfg)?;
+        self.cache
+            .update_ttls(cfg.min_ttl_secs, cfg.max_ttl_secs, cfg.negative_ttl_secs);
+        self.backend.store(Arc::new(new_backend));
+        Ok(())
     }
 
     /// Returns the shared [`ShardedForwardCache`].
@@ -294,9 +450,15 @@ impl UpstreamForwarder {
         Arc::clone(&self.inflight_sem).try_acquire_owned().ok()
     }
 
-    /// Returns a consistent snapshot of [`ForwardMetrics`].
+    /// Returns a consistent snapshot of [`ForwardMetrics`], cache stats, and per-upstream stats.
     #[must_use]
     pub fn metrics_snapshot(&self) -> ForwardMetricsSnapshot {
+        let backend = self.backend.load();
+        let per_upstream = backend
+            .target_metrics
+            .iter()
+            .map(UpstreamTargetMetrics::snapshot)
+            .collect();
         ForwardMetricsSnapshot {
             forward_queries_total: self.metrics.forward_queries_total.load(Ordering::Relaxed),
             forward_cache_hits_total: self.cache.hits_total(),
@@ -309,12 +471,29 @@ impl UpstreamForwarder {
                 .forward_upstream_errors_total
                 .load(Ordering::Relaxed),
             forward_coalesced_total: self.metrics.forward_coalesced_total.load(Ordering::Relaxed),
+            forward_tc_fallbacks_total: self
+                .metrics
+                .forward_tc_fallbacks_total
+                .load(Ordering::Relaxed),
+            upstream_duration: self.metrics.upstream_duration.snapshot(),
+            cache_stats: self.cache.stats_snapshot(),
+            per_upstream,
         }
     }
 
     /// Resolves `query` through cache -> Singleflight -> upstream targets (UDP+TC->TCP / TCP / DoT).
     #[must_use]
     pub async fn forward_query(&self, query: &DnsMessage) -> DnsMessage {
+        self.forward_query_inner(query, true).await
+    }
+
+    /// Resolves `query` after the caller already confirmed a synchronous cache miss.
+    #[must_use]
+    pub async fn forward_query_miss(&self, query: &DnsMessage) -> DnsMessage {
+        self.forward_query_inner(query, false).await
+    }
+
+    async fn forward_query_inner(&self, query: &DnsMessage, check_cache: bool) -> DnsMessage {
         let Some(q) = query.questions.first().cloned() else {
             return build_error_reply(query, RCode::FormErr);
         };
@@ -326,19 +505,21 @@ impl UpstreamForwarder {
             .forward_queries_total
             .fetch_add(1, Ordering::Relaxed);
 
-        let now = Instant::now();
-        if let Some(entry) = self.cache.get(&key, now)
-            && let Some(resp) = entry.to_response(
-                query.header.id,
-                query.header.rd,
-                query.header.cd,
-                q.clone(),
-                with_edns,
-                do_bit,
-                now,
-            )
-        {
-            return resp;
+        if check_cache {
+            let now = Instant::now();
+            if let Some(entry) = self.cache.get(&key, now)
+                && let Some(resp) = entry.to_response(
+                    query.header.id,
+                    query.header.rd,
+                    query.header.cd,
+                    q.clone(),
+                    with_edns,
+                    do_bit,
+                    now,
+                )
+            {
+                return resp;
+            }
         }
 
         match self.resolve_with_singleflight(&key, &q, do_bit).await {
@@ -497,7 +678,7 @@ impl UpstreamForwarder {
             self.cache.insert_response(key.clone(), &resp, now);
             let cached = self
                 .cache
-                .get(key, now)
+                .peek_entry(key, now)
                 .unwrap_or_else(|| CachedEntry::from_uncached(&resp, now));
             Ok(cached)
         } else {
@@ -512,31 +693,93 @@ impl UpstreamForwarder {
     }
 
     async fn query_upstreams(&self, question: &DnsQuestion, do_bit: bool) -> Option<DnsMessage> {
-        let n = self.upstreams.len();
+        let backend = self.backend.load_full();
+        let n = backend.upstreams.len();
         let start = self.rr_idx.fetch_add(1, Ordering::Relaxed) % n;
 
         for offset in 0..n {
             let idx = (start + offset) % n;
-            let target = &self.upstreams[idx];
+            let target = &backend.upstreams[idx];
+            let tm = &backend.target_metrics[idx];
             self.metrics
                 .forward_upstream_queries_total
                 .fetch_add(1, Ordering::Relaxed);
+            tm.requests_total.fetch_add(1, Ordering::Relaxed);
 
+            let t0 = Instant::now();
             let res = match target.protocol {
                 UpstreamProtocol::Udp => {
-                    self.query_udp_with_tcp_fallback(target, question, do_bit)
+                    self.query_udp_with_tcp_fallback(&backend, tm, target, question, do_bit)
                         .await
                 }
-                UpstreamProtocol::Tcp => self.query_tcp(target, question, do_bit).await,
-                UpstreamProtocol::Tls => self.query_dot(idx, target, question, do_bit).await,
+                UpstreamProtocol::Tcp => {
+                    self.query_tcp(backend.timeout, target, question, do_bit)
+                        .await
+                }
+                UpstreamProtocol::Tls => {
+                    self.query_dot(&backend, idx, target, question, do_bit)
+                        .await
+                }
             };
+            let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+            self.metrics.upstream_duration.observe_us(elapsed_us);
+            tm.duration.observe_us(elapsed_us);
 
             match res {
-                Ok(resp) => return Some(resp),
+                Ok(resp) => {
+                    tm.record_rcode(resp.header.rcode);
+                    if let Some(ref diag) = self.diagnostics {
+                        let slow = diag.is_slow(elapsed_us);
+                        let is_sf = resp.header.rcode == RCode::ServFail;
+                        let is_dbg = diag.matches_debug_domain(&question.name.to_string());
+                        if slow || is_sf || is_dbg {
+                            let reason = if is_sf {
+                                "upstream_servfail"
+                            } else if slow {
+                                "slow_upstream"
+                            } else {
+                                "debug_domain"
+                            };
+                            diag.record_event(DiagnosticEvent {
+                                timestamp_unix_ms: now_unix_ms(),
+                                client_ip: "upstream".to_owned(),
+                                protocol: tm.protocol,
+                                qname: question.name.to_string(),
+                                qtype: format!("{:?}", question.qtype),
+                                tier: "forward_upstream",
+                                rcode: format!("{:?}", resp.header.rcode),
+                                upstream: Some(tm.label.clone()),
+                                elapsed_us,
+                                reason: reason.to_owned(),
+                            });
+                        }
+                    }
+                    return Some(resp);
+                }
                 Err(err) => {
+                    let is_timeout = err.contains("timeout");
+                    if is_timeout {
+                        tm.timeouts_total.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        tm.errors_total.fetch_add(1, Ordering::Relaxed);
+                    }
                     self.metrics
                         .forward_upstream_errors_total
                         .fetch_add(1, Ordering::Relaxed);
+                    if let Some(ref diag) = self.diagnostics {
+                        diag.record_event(DiagnosticEvent {
+                            timestamp_unix_ms: now_unix_ms(),
+                            client_ip: "upstream".to_owned(),
+                            protocol: tm.protocol,
+                            qname: question.name.to_string(),
+                            qtype: format!("{:?}", question.qtype),
+                            tier: "forward_upstream",
+                            rcode: if is_timeout { "TIMEOUT" } else { "ERROR" }.to_owned(),
+                            upstream: Some(tm.label.clone()),
+                            elapsed_us,
+                            reason: err.clone(),
+                        });
+                    }
                     debug!(error = %err, upstream = %target.addr, proto = ?target.protocol, "upstream DNS query failed");
                 }
             }
@@ -546,6 +789,8 @@ impl UpstreamForwarder {
 
     async fn query_udp_with_tcp_fallback(
         &self,
+        backend: &ForwardBackend,
+        tm: &UpstreamTargetMetrics,
         target: &UpstreamTarget,
         question: &DnsQuestion,
         do_bit: bool,
@@ -568,7 +813,7 @@ impl UpstreamForwarder {
             .map_err(|e| format!("udp send: {e}"))?;
 
         let mut buf = [0u8; 4096];
-        let n = tokio::time::timeout(self.timeout, sock.recv(&mut buf))
+        let n = tokio::time::timeout(backend.timeout, sock.recv(&mut buf))
             .await
             .map_err(|_| "udp timeout".to_owned())?
             .map_err(|e| format!("udp recv: {e}"))?;
@@ -577,14 +822,21 @@ impl UpstreamForwarder {
             return Err("udp txid mismatch".to_owned());
         }
         if resp.header.tc {
+            tm.tc_fallbacks_total.fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .forward_tc_fallbacks_total
+                .fetch_add(1, Ordering::Relaxed);
             // Truncated response -> transparently retry over TCP.
-            return self.query_tcp(target, question, do_bit).await;
+            return self
+                .query_tcp(backend.timeout, target, question, do_bit)
+                .await;
         }
         Ok(resp)
     }
 
     async fn query_tcp(
         &self,
+        timeout: Duration,
         target: &UpstreamTarget,
         question: &DnsQuestion,
         do_bit: bool,
@@ -592,7 +844,7 @@ impl UpstreamForwarder {
         let txid = random_txid();
         let wire = build_upstream_wire_query(txid, question, do_bit)?;
         let framed = encode_tcp_frame(&wire).map_err(|e| format!("tcp frame: {e}"))?;
-        tokio::time::timeout(self.timeout, async {
+        tokio::time::timeout(timeout, async {
             let mut stream = TcpStream::connect(target.addr)
                 .await
                 .map_err(|e| format!("tcp connect: {e}"))?;
@@ -613,12 +865,13 @@ impl UpstreamForwarder {
 
     async fn query_dot(
         &self,
+        backend: &ForwardBackend,
         idx: usize,
         target: &UpstreamTarget,
         question: &DnsQuestion,
         do_bit: bool,
     ) -> Result<DnsMessage, String> {
-        let connector = self
+        let connector = backend
             .dot_connector
             .as_ref()
             .ok_or_else(|| "dot connector missing".to_owned())?;
@@ -626,10 +879,10 @@ impl UpstreamForwarder {
         let wire = build_upstream_wire_query(txid, question, do_bit)?;
         let framed = encode_tcp_frame(&wire).map_err(|e| format!("dot frame: {e}"))?;
 
-        let mut pooled = self.dot_pool[idx].lock().await;
+        let mut pooled = backend.dot_pool[idx].lock().await;
         // Try reusing an existing idle TLS connection first.
         if let Some(mut stream) = pooled.take() {
-            let reuse_res = tokio::time::timeout(self.timeout, async {
+            let reuse_res = tokio::time::timeout(backend.timeout, async {
                 stream
                     .write_all(&framed)
                     .await
@@ -649,7 +902,7 @@ impl UpstreamForwarder {
 
         // Open a fresh TLS 1.3/1.2 connection to the DoT upstream.
         let sni_name = resolve_tls_server_name(target)?;
-        let res = tokio::time::timeout(self.timeout, async {
+        let res = tokio::time::timeout(backend.timeout, async {
             let tcp = TcpStream::connect(target.addr)
                 .await
                 .map_err(|e| format!("dot tcp connect: {e}"))?;

@@ -13,6 +13,7 @@ use tokio_rustls::TlsAcceptor;
 use crate::admin::{HealthzProtocols, spawn_admin_listener};
 use crate::config::DnsServerConfig;
 use crate::cookie::DnsCookieEngine;
+use crate::diag::{DiagnosticTracker, ObservabilityConfig};
 use crate::doh::spawn_doh_listener;
 use crate::dot::spawn_dot_listener;
 use crate::drain::DrainTracker;
@@ -62,14 +63,19 @@ impl DnsServer {
     pub async fn start(self) -> Result<DnsServerHandle, ServerError> {
         self.config.validate()?;
 
-        let metrics = Arc::new(ServerMetrics::new());
+        let diagnostics = Arc::new(DiagnosticTracker::new(&self.config.observability));
+        let metrics = Arc::new(ServerMetrics::with_diagnostics(Arc::clone(&diagnostics)));
         let rrl = Arc::new(ShardedRrlLimiter::new(self.config.rrl));
         let cookies = Arc::new(DnsCookieEngine::new(self.config.cookies));
         let forwarder = if self.config.forward.enabled {
-            Some(Arc::new(UpstreamForwarder::new(&self.config.forward)?))
+            Some(Arc::new(
+                UpstreamForwarder::new(&self.config.forward)?
+                    .with_diagnostics(Arc::clone(&diagnostics)),
+            ))
         } else {
             None
         };
+        let k8s_metrics_provider = self.config.k8s_metrics_provider.clone();
         let readiness_gate = self.config.readiness_gate.clone();
         let drain = DrainTracker::new();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -258,6 +264,8 @@ impl DnsServer {
                 Arc::clone(&metrics),
                 Arc::clone(&rrl),
                 forwarder.clone(),
+                Arc::clone(&diagnostics),
+                k8s_metrics_provider,
                 readiness_gate,
                 protocols,
                 Arc::clone(&drain),
@@ -274,6 +282,8 @@ impl DnsServer {
             engine: self.engine,
             rrl,
             metrics,
+            forwarder,
+            diagnostics,
             tls_resolver,
             drain,
             drain_timeout: self.config.drain_timeout,
@@ -295,6 +305,8 @@ pub struct DnsServerHandle {
     engine: Arc<AuthoritativeEngine>,
     rrl: Arc<ShardedRrlLimiter>,
     metrics: Arc<ServerMetrics>,
+    forwarder: Option<Arc<UpstreamForwarder>>,
+    diagnostics: Arc<DiagnosticTracker>,
     tls_resolver: Option<Arc<HotReloadableCertResolver>>,
     drain: Arc<DrainTracker>,
     drain_timeout: Duration,
@@ -349,6 +361,33 @@ impl DnsServerHandle {
     #[must_use]
     pub const fn metrics(&self) -> &Arc<ServerMetrics> {
         &self.metrics
+    }
+
+    /// Returns a reference to the shared [`DiagnosticTracker`].
+    #[must_use]
+    pub const fn diagnostics(&self) -> &Arc<DiagnosticTracker> {
+        &self.diagnostics
+    }
+
+    /// Hot-reloads observability settings and (when enabled) forwarder upstreams/TTLs in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Config`] if the updated forwarder configuration is invalid.
+    pub fn reload(
+        &self,
+        forward: &crate::forward::ForwardConfig,
+        observability: &ObservabilityConfig,
+    ) -> Result<(), ServerError> {
+        if let Some(ref fwd) = self.forwarder
+            && let Err(err) = fwd.reload(forward)
+        {
+            self.diagnostics.record_reload_err();
+            return Err(err);
+        }
+        self.diagnostics.update_config(observability);
+        self.diagnostics.record_reload_ok();
+        Ok(())
     }
 
     /// Returns the live hot-reloadable `TLS` certificate resolver, if `DoT` or `DoH` is enabled.

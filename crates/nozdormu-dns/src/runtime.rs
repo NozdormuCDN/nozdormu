@@ -13,7 +13,9 @@ use nozdormu_dns_gslb::{AuthoritativeEngine, parse_hosts_file_str};
 use nozdormu_dns_k8s::{
     DnsTranslatorConfig, KubeDnsProvider, KubeDnsProviderConfig, KubeDnsProviderHandle,
 };
-use nozdormu_dns_server::{DnsServer, DnsServerHandle, DrainReport};
+use nozdormu_dns_server::{
+    DnsServer, DnsServerHandle, DrainReport, K8sMetricsView, K8sResourceMetricView,
+};
 use nozdormu_k8s_client::{KubeClient, KubeClientConfig};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -57,6 +59,33 @@ impl DnsDaemonHandle {
     #[must_use]
     pub fn udp_addrs(&self) -> &[SocketAddr] {
         self.server.udp_addrs()
+    }
+
+    /// Hot-reloads dynamic logger settings, observability thresholds, `debug_domains`, and
+    /// forwarder upstream/TTL configuration without restarting listeners.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DnsError`] if the new config is invalid (leaving active state untouched).
+    pub fn reload_from_config(&self, new_cfg: &DnsConfig) -> Result<(), DnsError> {
+        if !crate::logging::is_valid_log_format(&new_cfg.log_format) {
+            self.server.diagnostics().record_reload_err();
+            return Err(DnsError::Config(format!(
+                "invalid log_format `{}`",
+                new_cfg.log_format
+            )));
+        }
+        let fwd = match new_cfg.forward.to_forward_config() {
+            Ok(f) => f,
+            Err(err) => {
+                self.server.diagnostics().record_reload_err();
+                return Err(err);
+            }
+        };
+        let obs = new_cfg.observability.to_server_config();
+        self.server.reload(&fwd, &obs)?;
+        crate::logging::apply_logger_config(&new_cfg.log_level, &new_cfg.log_format);
+        Ok(())
     }
 
     /// Returns the actual bound `TCP` socket addresses.
@@ -208,6 +237,24 @@ impl DnsRuntime {
                 }
                 readiness_gate.store(true, Ordering::Release);
             }
+            let tel_for_metrics = kp.telemetry();
+            server_cfg.k8s_metrics_provider = Some(Arc::new(move || {
+                let snap = tel_for_metrics.snapshot();
+                K8sMetricsView {
+                    resources: snap
+                        .resources
+                        .into_iter()
+                        .map(|r| K8sResourceMetricView {
+                            kind: r.kind,
+                            synced: r.synced,
+                            items: r.items,
+                            relists_total: r.relists_total,
+                            watch_events_total: r.watch_events_total,
+                        })
+                        .collect(),
+                    last_sync_unix_secs: snap.last_sync_unix_secs,
+                }
+            }));
             let eng_bg = Arc::clone(&engine);
             let ready_bg = Arc::clone(&readiness_gate);
             let mut stop_bg = prober_shutdown_rx.clone();

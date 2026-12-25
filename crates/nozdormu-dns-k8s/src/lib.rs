@@ -15,5 +15,8 @@ pub use models::{
     KubeNodeAddress, KubeNodeStatus, KubeService, KubeServicePort, KubeServiceSpec,
     NozdormuDnsZone, NozdormuGslbPool, StaticDnsRecordSpec,
 };
-pub use provider::{KubeDnsProvider, KubeDnsProviderConfig, KubeDnsProviderHandle, KubeDnsUpdate};
+pub use provider::{
+    KubeDnsProvider, KubeDnsProviderConfig, KubeDnsProviderHandle, KubeDnsUpdate,
+    KubeWatchMetricsSnapshot, KubeWatchResourceStats, KubeWatchTelemetry,
+};
 pub use translator::{DnsClusterInput, DnsK8sTranslator, DnsTranslatorConfig};

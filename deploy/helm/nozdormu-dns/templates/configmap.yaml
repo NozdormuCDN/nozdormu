@@ -8,6 +8,7 @@ data:
     mode = "kubernetes"
     workers = {{ .Values.workers }}
     log_level = "{{ .Values.logLevel }}"
+    log_format = "{{ .Values.logFormat | default "text" }}"
     drain_timeout_secs = 5
 
     [listeners]
@@ -30,6 +31,15 @@ data:
     negative_ttl_secs = {{ .Values.forward.negativeTtlSecs }}
     timeout_ms = {{ .Values.forward.timeoutMs }}
     max_inflight = {{ .Values.forward.maxInflight }}
+
+    [observability]
+    compat_coredns_metrics = {{ .Values.observability.compatCorednsMetrics }}
+    slow_query_threshold_ms = {{ .Values.observability.slowQueryThresholdMs }}
+    error_log_per_sec = {{ .Values.observability.errorLogPerSec }}
+    error_log_burst = {{ .Values.observability.errorLogBurst }}
+    recent_errors_capacity = {{ .Values.observability.recentErrorsCapacity }}
+    debug_domains = [{{- range $i, $d := .Values.observability.debugDomains }}{{- if $i }}, {{ end }}"{{ $d }}"{{- end }}]
+    reload_interval_secs = {{ .Values.observability.reloadIntervalSecs }}
 
     [kubernetes]
     {{- if .Values.kubernetes.apiServerHost }}

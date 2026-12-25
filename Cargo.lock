@@ -1511,7 +1511,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-dns"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -1563,7 +1563,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-dns-agent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
@@ -1596,7 +1596,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-dns-dnssec"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aws-lc-rs",
  "nozdormu-dns-wire",
@@ -1608,7 +1608,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-dns-geo"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "parking_lot",
@@ -1618,7 +1618,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-dns-gslb"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "nozdormu-dns-dnssec",
@@ -1635,7 +1635,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-dns-k8s"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nozdormu-dns-gslb",
  "nozdormu-k8s-client",
@@ -1649,7 +1649,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-dns-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
@@ -1685,7 +1685,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-dns-wire"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "smallvec",
@@ -3117,7 +3117,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "serde",

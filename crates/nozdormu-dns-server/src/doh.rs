@@ -4,7 +4,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -201,8 +201,18 @@ async fn handle_doh_request(
     };
 
     metrics.doh_queries_total.fetch_add(1, Ordering::Relaxed);
+    let t0 = Instant::now();
     let dns_resp =
         resolve_unified_async(engine, forwarder, &query, QueryContext::new(peer_addr.ip())).await;
+    let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+    if let Some(q) = query.questions.first() {
+        metrics.record_query_outcome(
+            q.qtype,
+            dns_resp.header.rcode,
+            dns_resp.answers.is_empty(),
+            elapsed_us,
+        );
+    }
     metrics.observe_query_spike(engine.metrics().queries_total.load(Ordering::Relaxed));
     let min_ttl = dns_resp
         .answers

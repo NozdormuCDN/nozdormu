@@ -17,7 +17,7 @@ use nozdormu_dns_gslb::{
 };
 use nozdormu_dns_server::{
     DEFAULT_FORWARD_CACHE_MAX_ENTRIES, DEFAULT_FORWARD_MAX_INFLIGHT, DnsServerConfig,
-    ForwardConfig, RrlConfig, TlsIdentityConfig, TlsKeySource,
+    ForwardConfig, ObservabilityConfig, RrlConfig, TlsIdentityConfig, TlsKeySource,
 };
 use nozdormu_proto::{
     DnsClusterSnapshot, DnsRecordConfig, DnsRecordData, DnsRecordId, DnsZoneConfig, DnsZoneId,
@@ -153,6 +153,86 @@ const fn default_reconnect_max_delay_ms() -> u64 {
 
 fn default_log_level() -> String {
     "info".to_owned()
+}
+
+fn default_log_format() -> String {
+    "text".to_owned()
+}
+
+const fn default_slow_query_ms() -> u64 {
+    50
+}
+
+const fn default_error_log_per_sec() -> u32 {
+    20
+}
+
+const fn default_error_log_burst() -> u32 {
+    50
+}
+
+const fn default_recent_errors_cap() -> usize {
+    128
+}
+
+const fn default_reload_interval_secs() -> u64 {
+    5
+}
+
+/// Observability, `CoreDNS` compatibility metrics, slow-query logging, and hot-reload settings
+/// (`[observability]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsObservabilityConfig {
+    /// Emit `CoreDNS`-compatible `coredns_*` metrics alongside native `nozdormu_dns_*` metrics.
+    #[serde(default = "default_true")]
+    pub compat_coredns_metrics: bool,
+    /// Log & record queries slower than this threshold in milliseconds (`0` disables).
+    #[serde(default = "default_slow_query_ms")]
+    pub slow_query_threshold_ms: u64,
+    /// Steady-state error/slow-query log rate limit (entries/sec).
+    #[serde(default = "default_error_log_per_sec")]
+    pub error_log_per_sec: u32,
+    /// Burst capacity for error/slow-query log rate limiting.
+    #[serde(default = "default_error_log_burst")]
+    pub error_log_burst: u32,
+    /// Maximum events retained in `/debug/recent-errors`.
+    #[serde(default = "default_recent_errors_cap")]
+    pub recent_errors_capacity: usize,
+    /// Optional domain suffixes captured into diagnostics regardless of latency/rcode.
+    #[serde(default)]
+    pub debug_domains: Vec<String>,
+    /// Polling interval in seconds for config-file hot-reload (`0` disables polling; `SIGHUP` remains active).
+    #[serde(default = "default_reload_interval_secs")]
+    pub reload_interval_secs: u64,
+}
+
+impl Default for DnsObservabilityConfig {
+    fn default() -> Self {
+        Self {
+            compat_coredns_metrics: true,
+            slow_query_threshold_ms: default_slow_query_ms(),
+            error_log_per_sec: default_error_log_per_sec(),
+            error_log_burst: default_error_log_burst(),
+            recent_errors_capacity: default_recent_errors_cap(),
+            debug_domains: Vec::new(),
+            reload_interval_secs: default_reload_interval_secs(),
+        }
+    }
+}
+
+impl DnsObservabilityConfig {
+    /// Converts to server-layer [`ObservabilityConfig`].
+    #[must_use]
+    pub fn to_server_config(&self) -> ObservabilityConfig {
+        ObservabilityConfig {
+            compat_coredns_metrics: self.compat_coredns_metrics,
+            slow_query_threshold_ms: self.slow_query_threshold_ms,
+            error_log_per_sec: self.error_log_per_sec,
+            error_log_burst: self.error_log_burst,
+            recent_errors_capacity: self.recent_errors_capacity,
+            debug_domains: self.debug_domains.clone(),
+        }
+    }
 }
 
 fn default_tenant_id() -> String {
@@ -439,6 +519,9 @@ pub struct DnsConfig {
     /// Tracing log filter level (`info`, `debug`, `warn`, `error`).
     #[serde(default = "default_log_level")]
     pub log_level: String,
+    /// Log output format (`"text"` or `"json"`).
+    #[serde(default = "default_log_format")]
+    pub log_format: String,
     /// Multi-protocol network listeners (`UDP`, `TCP`, `DoT`, `DoH`, `Admin`).
     #[serde(default)]
     pub listeners: DnsListenersConfig,
@@ -451,6 +534,9 @@ pub struct DnsConfig {
     /// Recursive upstream forwarding and TTL cache settings (`[forward]`).
     #[serde(default)]
     pub forward: DnsForwardConfig,
+    /// Observability, `CoreDNS`-compatible metrics, diagnostics, and reload settings.
+    #[serde(default)]
+    pub observability: DnsObservabilityConfig,
     /// Connection concurrency and idle timeout limits.
     #[serde(default)]
     pub limits: DnsLimitsConfig,
@@ -481,10 +567,12 @@ impl Default for DnsConfig {
             workers: None,
             drain_timeout_secs: default_drain_timeout_secs(),
             log_level: default_log_level(),
+            log_format: default_log_format(),
             listeners: DnsListenersConfig::default(),
             tls: DnsTlsConfig::default(),
             rrl: DnsRrlConfig::default(),
             forward: DnsForwardConfig::default(),
+            observability: DnsObservabilityConfig::default(),
             limits: DnsLimitsConfig::default(),
             geo: DnsGeoConfig::default(),
             prober: DnsProberConfig::default(),
@@ -1340,6 +1428,8 @@ impl DnsConfig {
             pqc_strict: self.tls.pqc_strict,
             rrl: self.rrl.into(),
             forward: self.forward.to_forward_config()?,
+            observability: self.observability.to_server_config(),
+            k8s_metrics_provider: None,
             readiness_gate: None,
             tcp_idle_timeout: Duration::from_secs(self.limits.tcp_idle_timeout_secs.max(1)),
             dot_idle_timeout: Duration::from_secs(self.limits.dot_idle_timeout_secs.max(1)),
@@ -1402,6 +1492,12 @@ impl DnsConfig {
     ///
     /// Returns [`DnsError`] if any configuration field, key file, `.mmdb`, or zone is invalid.
     pub fn validate_check(&self) -> Result<(), DnsError> {
+        if !crate::logging::is_valid_log_format(&self.log_format) {
+            return Err(DnsError::Config(format!(
+                "invalid log_format `{}` (expected \"text\" or \"json\")",
+                self.log_format
+            )));
+        }
         let _ = self.to_server_config()?;
         let geo = std::sync::Arc::new(if let Some(mmdb_path) = &self.geo.mmdb_path {
             nozdormu_dns_geo::GeoEngine::open_mmdb(mmdb_path)?

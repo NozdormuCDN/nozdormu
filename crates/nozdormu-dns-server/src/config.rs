@@ -6,6 +6,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use crate::cookie::DnsCookieConfig;
+use crate::diag::{K8sMetricsProvider, ObservabilityConfig};
 use crate::error::ServerError;
 use crate::forward::ForwardConfig;
 use crate::rrl::RrlConfig;
@@ -18,7 +19,7 @@ pub const DEFAULT_DOH_MAX_BODY_BYTES: usize = 65_536;
 pub const DEFAULT_UDP_SOCKET_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
 /// Complete configuration for [`crate::DnsServer`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DnsServerConfig {
     /// `UDP` listener socket addresses.
     pub udp_addrs: Vec<SocketAddr>,
@@ -50,6 +51,10 @@ pub struct DnsServerConfig {
     pub cookies: DnsCookieConfig,
     /// Recursive upstream forwarding and sharded TTL cache configuration.
     pub forward: ForwardConfig,
+    /// Observability, `CoreDNS` compatibility, slow-query logging, and ring buffer settings.
+    pub observability: ObservabilityConfig,
+    /// Optional callback supplying Kubernetes Watch health metrics on `/metrics` scrape.
+    pub k8s_metrics_provider: Option<K8sMetricsProvider>,
     /// Optional external readiness flag exposed by `GET /readyz` (e.g. K8s initial sync).
     pub readiness_gate: Option<Arc<AtomicBool>>,
     /// Idle read timeout for `TCP` DNS connections.
@@ -66,6 +71,19 @@ pub struct DnsServerConfig {
     pub doh_max_body_bytes: usize,
     /// Default graceful drain timeout used when dropping or calling [`crate::DnsServerHandle::shutdown`].
     pub drain_timeout: Duration,
+}
+
+impl std::fmt::Debug for DnsServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DnsServerConfig")
+            .field("udp_addrs", &self.udp_addrs)
+            .field("tcp_addrs", &self.tcp_addrs)
+            .field("dot_addrs", &self.dot_addrs)
+            .field("doh_addrs", &self.doh_addrs)
+            .field("admin_addr", &self.admin_addr)
+            .field("observability", &self.observability)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for DnsServerConfig {
@@ -85,6 +103,8 @@ impl Default for DnsServerConfig {
             rrl: RrlConfig::default(),
             cookies: DnsCookieConfig::default(),
             forward: ForwardConfig::default(),
+            observability: ObservabilityConfig::default(),
+            k8s_metrics_provider: None,
             readiness_gate: None,
             tcp_idle_timeout: Duration::from_secs(10),
             dot_idle_timeout: Duration::from_secs(10),

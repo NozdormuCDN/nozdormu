@@ -14,8 +14,8 @@ use nozdormu_dns_gslb::{
 };
 use nozdormu_dns_wire::{
     DnsHeader, DnsMessage, DnsQuestion, FastPacketDisposition, MAX_TCP_FRAME_LEN, Opcode, RCode,
-    decode_message, encode_formerr_into_slice, encode_message_into, encode_simple_fast_response,
-    encode_slip_fast_response, inspect_fast_query,
+    RecordType, decode_message, encode_formerr_into_slice, encode_message_into,
+    encode_simple_fast_response, encode_slip_fast_response, inspect_fast_query,
 };
 use quinn_udp::{BATCH_SIZE, RecvMeta, UdpSocketState};
 use smallvec::SmallVec;
@@ -30,7 +30,7 @@ use crate::cache::ForwardCacheKey;
 use crate::cookie::DnsCookieEngine;
 use crate::error::ServerError;
 use crate::forward::UpstreamForwarder;
-use crate::metrics::ServerMetrics;
+use crate::metrics::{ServerMetrics, qtype_bucket, rcode_bucket};
 use crate::rrl::{RrlDecision, RrlTarget, ShardedRrlLimiter, build_slip_response};
 
 /// Per-slot receive buffer capacity (`4 KiB`), covering maximum `EDNS0` `UDP` datagrams while
@@ -189,15 +189,43 @@ struct BatchCounters {
     cluster_nxdomain: u64,
     malformed_packets: u64,
     formerr_responses: u64,
+    answered: u64,
+    qtypes: [u64; 9],
+    rcodes: [u64; 7],
 }
 
 impl BatchCounters {
-    fn flush(&mut self, metrics: &ServerMetrics, engine: &AuthoritativeEngine) {
+    #[inline]
+    fn record_outcome(&mut self, qt: RecordType, rc: RCode, empty_answers: bool) {
+        self.answered += 1;
+        self.qtypes[qtype_bucket(qt)] += 1;
+        self.rcodes[rcode_bucket(rc, empty_answers)] += 1;
+    }
+
+    fn flush(&mut self, metrics: &ServerMetrics, engine: &AuthoritativeEngine, elapsed_us: u64) {
         if self.udp_queries > 0 {
             metrics
                 .udp_queries_total
                 .fetch_add(self.udp_queries, Ordering::Relaxed);
             self.udp_queries = 0;
+        }
+        if self.answered > 0 {
+            metrics
+                .request_duration
+                .observe_batch_us(elapsed_us, self.answered);
+            self.answered = 0;
+            for (dst, src) in metrics.qtype_queries.iter().zip(&mut self.qtypes) {
+                if *src > 0 {
+                    dst.fetch_add(*src, Ordering::Relaxed);
+                    *src = 0;
+                }
+            }
+            for (dst, src) in metrics.rcode_responses.iter().zip(&mut self.rcodes) {
+                if *src > 0 {
+                    dst.fetch_add(*src, Ordering::Relaxed);
+                    *src = 0;
+                }
+            }
         }
         if self.cluster_queries > 0 {
             engine
@@ -402,7 +430,7 @@ async fn process_batch(
     forwarder: Option<&Arc<UpstreamForwarder>>,
     rrl: &ShardedRrlLimiter,
     cookies: &DnsCookieEngine,
-    metrics: &ServerMetrics,
+    metrics: &Arc<ServerMetrics>,
     shutdown: &watch::Receiver<bool>,
 ) {
     let now_instant = Instant::now();
@@ -432,6 +460,7 @@ async fn process_batch(
                         socket,
                         engine,
                         forwarder,
+                        metrics,
                         rrl,
                         cookies,
                         &mut counters,
@@ -467,6 +496,7 @@ async fn process_batch(
                         socket,
                         engine,
                         forwarder,
+                        metrics,
                         rrl,
                         cookies,
                         &mut counters,
@@ -488,13 +518,15 @@ async fn process_batch(
         }
 
         if tx_count == TX_BATCH_CAP {
-            counters.flush(metrics, engine);
+            let elapsed_us = u64::try_from(now_instant.elapsed().as_micros()).unwrap_or(u64::MAX);
+            counters.flush(metrics, engine, elapsed_us);
             flush_tx_batch(socket, scratch, tx_count, shutdown).await;
             tx_count = 0;
         }
     }
 
-    counters.flush(metrics, engine);
+    let elapsed_us = u64::try_from(now_instant.elapsed().as_micros()).unwrap_or(u64::MAX);
+    counters.flush(metrics, engine, elapsed_us);
     if tx_count > 0 {
         flush_tx_batch(socket, scratch, tx_count, shutdown).await;
     }
@@ -511,6 +543,7 @@ fn handle_datagram_into(
     socket: &Arc<UdpSocket>,
     engine: &AuthoritativeEngine,
     forwarder: Option<&Arc<UpstreamForwarder>>,
+    metrics: &Arc<ServerMetrics>,
     rrl: &ShardedRrlLimiter,
     cookies: &DnsCookieEngine,
     counters: &mut BatchCounters,
@@ -532,6 +565,7 @@ fn handle_datagram_into(
             debug!(error = %error, %peer_addr, "malformed UDP DNS packet");
             let len = encode_formerr_into_slice(header, tx_out)?;
             counters.formerr_responses += 1;
+            counters.rcodes[rcode_bucket(RCode::FormErr, true)] += 1;
             Some(len)
         }
         FastPacketDisposition::Fast(fast) => {
@@ -547,6 +581,9 @@ fn handle_datagram_into(
                     counters.engine_queries += 1;
                     if is_nx {
                         counters.cluster_nxdomain += 1;
+                        counters.record_outcome(fast.qtype, RCode::NxDomain, true);
+                    } else {
+                        counters.record_outcome(fast.qtype, RCode::NoError, false);
                     }
                     return Some(len);
                 }
@@ -558,6 +595,11 @@ fn handle_datagram_into(
                     ClusterResolution::Answered(resp) => {
                         counters.cluster_queries += 1;
                         counters.engine_queries += 1;
+                        counters.record_outcome(
+                            fast.qtype,
+                            resp.header.rcode,
+                            resp.answers.is_empty(),
+                        );
                         if resp.header.rcode == RCode::NxDomain {
                             counters.cluster_nxdomain += 1;
                         }
@@ -658,6 +700,7 @@ fn handle_datagram_into(
                     encode_scratch,
                 ) {
                     counters.engine_queries += 1;
+                    counters.record_outcome(fast.qtype, RCode::NoError, false);
                     fwd.record_udp_cache_hit();
                     return Some(len);
                 }
@@ -668,9 +711,19 @@ fn handle_datagram_into(
                     let query_msg = fast_query_to_message(&fast);
                     let fwd = Arc::clone(fwd);
                     let sock = Arc::clone(socket);
+                    let mref = Arc::clone(metrics);
+                    let qt = fast.qtype;
+                    let t0 = Instant::now();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        let resp = fwd.forward_query(&query_msg).await;
+                        let resp = fwd.forward_query_miss(&query_msg).await;
+                        let us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                        mref.record_query_outcome(
+                            qt,
+                            resp.header.rcode,
+                            resp.answers.is_empty(),
+                            us,
+                        );
                         if let Ok(wire) = encode_message_owned(&resp, max_bytes) {
                             let _ = sock.send_to(&wire, peer_addr).await;
                         }
@@ -728,6 +781,13 @@ fn handle_datagram_into(
                 if ra_avail && fast.header.rd && len >= 4 {
                     tx_out[3] |= 0x80;
                 }
+                let rc = if len >= 4 {
+                    RCode::from_u16(u16::from(tx_out[3] & 0x0F))
+                } else {
+                    RCode::NoError
+                };
+                let empty_ans = len >= 8 && tx_out[6] == 0 && tx_out[7] == 0;
+                counters.record_outcome(fast.qtype, rc, empty_ans);
                 return Some(len);
             }
             None

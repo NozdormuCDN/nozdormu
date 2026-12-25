@@ -375,6 +375,7 @@ async fn start_gslb_dnssec_runtime(
         workers: Some(2),
         drain_timeout_secs: 2,
         log_level: "error".to_owned(),
+        log_format: "text".to_owned(),
         listeners: DnsListenersConfig {
             udp: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
             udp_workers: 2,
@@ -398,6 +399,7 @@ async fn start_gslb_dnssec_runtime(
             ..Default::default()
         },
         forward: nozdormu_dns::DnsForwardConfig::default(),
+        observability: nozdormu_dns::DnsObservabilityConfig::default(),
         limits: DnsLimitsConfig::default(),
         geo: DnsGeoConfig {
             mmdb_path: Some(mmdb_path),

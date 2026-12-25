@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use nozdormu_dns_gslb::{AuthoritativeEngine, ClusterResolution, QueryContext};
@@ -17,6 +17,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, watch};
 use tracing::debug;
 
+use crate::diag::{DiagnosticEvent, now_unix_ms};
 use crate::drain::DrainGuard;
 use crate::error::ServerError;
 use crate::forward::UpstreamForwarder;
@@ -350,7 +351,7 @@ pub(crate) async fn serve_dns_stream<S>(
     let _ = stream.shutdown().await;
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn process_single_frame(
     payload: &[u8],
     peer_addr: SocketAddr,
@@ -381,7 +382,7 @@ async fn process_single_frame(
             .metrics()
             .cluster_queries_total
             .fetch_add(1, Ordering::Relaxed);
-        if is_nx {
+        let rc = if is_nx {
             engine
                 .metrics()
                 .cluster_nxdomain_total
@@ -390,7 +391,11 @@ async fn process_single_frame(
                 .metrics()
                 .nxdomain_total
                 .fetch_add(1, Ordering::Relaxed);
-        }
+            RCode::NxDomain
+        } else {
+            RCode::NoError
+        };
+        metrics.record_query_outcome(fast.qtype, rc, is_nx, 0);
         let total = engine
             .metrics()
             .queries_total
@@ -407,9 +412,49 @@ async fn process_single_frame(
             if query.header.qr {
                 return true;
             }
+            let t0 = Instant::now();
             let response =
                 resolve_unified_async(engine, forwarder, &query, QueryContext::new(peer_addr.ip()))
                     .await;
+            let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+            if let Some(q) = query.questions.first() {
+                metrics.record_query_outcome(
+                    q.qtype,
+                    response.header.rcode,
+                    response.answers.is_empty(),
+                    elapsed_us,
+                );
+                let is_sf = response.header.rcode == RCode::ServFail;
+                let is_slow = metrics.diagnostics.is_slow(elapsed_us);
+                let is_dbg = metrics.diagnostics.has_debug_domains()
+                    && metrics
+                        .diagnostics
+                        .matches_debug_domain(&q.name.to_string());
+                if is_sf || is_slow || is_dbg {
+                    let reason = if is_sf {
+                        "servfail"
+                    } else if is_slow {
+                        "slow_query"
+                    } else {
+                        "debug_domain"
+                    };
+                    metrics.diagnostics.record_event(DiagnosticEvent {
+                        timestamp_unix_ms: now_unix_ms(),
+                        client_ip: peer_addr.ip().to_string(),
+                        protocol: match protocol {
+                            StreamProtocol::Tcp => "tcp",
+                            StreamProtocol::Dot => "dot",
+                        },
+                        qname: q.name.to_string(),
+                        qtype: format!("{:?}", q.qtype),
+                        tier: "unified",
+                        rcode: format!("{:?}", response.header.rcode),
+                        upstream: None,
+                        elapsed_us,
+                        reason: reason.to_owned(),
+                    });
+                }
+            }
             metrics.observe_query_spike(engine.metrics().queries_total.load(Ordering::Relaxed));
             msg_scratch.clear();
             if encode_message_into(&response, MAX_TCP_FRAME_LEN, msg_scratch).is_ok()

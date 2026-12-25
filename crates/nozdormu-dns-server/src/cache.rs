@@ -1,7 +1,7 @@
 //! Bounded 64-shard TTL forward DNS cache supporting positive and `RFC 2308` negative entries.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use nozdormu_dns_wire::{
@@ -46,6 +46,7 @@ impl ForwardCacheKey {
 #[derive(Debug, Clone)]
 pub(crate) struct CachedEntry {
     pub(crate) rcode: RCode,
+    pub(crate) is_negative: bool,
     pub(crate) answers: Vec<DnsRecord>,
     pub(crate) authorities: Vec<DnsRecord>,
     pub(crate) additionals: Vec<DnsRecord>,
@@ -58,6 +59,7 @@ impl CachedEntry {
     pub(crate) fn from_uncached(resp: &DnsMessage, now: Instant) -> Self {
         Self {
             rcode: resp.header.rcode,
+            is_negative: resp.answers.is_empty(),
             answers: resp.answers.clone(),
             authorities: resp.authorities.clone(),
             additionals: resp.additionals.clone(),
@@ -148,16 +150,45 @@ impl CachedEntry {
 struct CacheShard {
     map: FxHashMap<ForwardCacheKey, CachedEntry>,
     order: VecDeque<ForwardCacheKey>,
+    positive_count: usize,
+    negative_count: usize,
+}
+
+/// Snapshot of [`ShardedForwardCache`] residency and hit/eviction counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ForwardCacheStats {
+    /// Current positive (non-empty answer) entries resident across all shards.
+    pub positive_entries: u64,
+    /// Current negative (`NXDOMAIN` / `NODATA`) entries resident across all shards.
+    pub negative_entries: u64,
+    /// Cumulative positive cache hits.
+    pub positive_hits_total: u64,
+    /// Cumulative negative cache hits.
+    pub negative_hits_total: u64,
+    /// Cumulative cache misses.
+    pub misses_total: u64,
+    /// Cumulative positive entries evicted due to capacity.
+    pub evictions_positive_total: u64,
+    /// Cumulative negative entries evicted due to capacity.
+    pub evictions_negative_total: u64,
+    /// Cumulative expired entries purged on lookup.
+    pub expired_total: u64,
 }
 
 /// Thread-safe 64-shard bounded TTL cache for forwarded DNS queries.
 pub struct ShardedForwardCache {
     shards: Box<[Mutex<CacheShard>]>,
     per_shard_cap: usize,
-    min_ttl_secs: u32,
-    max_ttl_secs: u32,
-    negative_ttl_secs: u32,
+    min_ttl_secs: AtomicU32,
+    max_ttl_secs: AtomicU32,
+    negative_ttl_secs: AtomicU32,
     hits: AtomicU64,
+    positive_hits: AtomicU64,
+    negative_hits: AtomicU64,
+    misses: AtomicU64,
+    evictions_positive: AtomicU64,
+    evictions_negative: AtomicU64,
+    expired_total: AtomicU64,
 }
 
 impl std::fmt::Debug for ShardedForwardCache {
@@ -165,8 +196,11 @@ impl std::fmt::Debug for ShardedForwardCache {
         f.debug_struct("ShardedForwardCache")
             .field("shards", &self.shards.len())
             .field("per_shard_cap", &self.per_shard_cap)
-            .field("max_ttl_secs", &self.max_ttl_secs)
-            .field("negative_ttl_secs", &self.negative_ttl_secs)
+            .field("max_ttl_secs", &self.max_ttl_secs.load(Ordering::Relaxed))
+            .field(
+                "negative_ttl_secs",
+                &self.negative_ttl_secs.load(Ordering::Relaxed),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -185,20 +219,60 @@ impl ShardedForwardCache {
         for _ in 0..CACHE_SHARDS {
             shards.push(Mutex::new(CacheShard::default()));
         }
+        let min_t = min_ttl_secs.max(1);
+        let max_t = max_ttl_secs.max(min_t);
         Self {
             shards: shards.into_boxed_slice(),
             per_shard_cap,
-            min_ttl_secs: min_ttl_secs.max(1),
-            max_ttl_secs: max_ttl_secs.max(min_ttl_secs.max(1)),
-            negative_ttl_secs,
+            min_ttl_secs: AtomicU32::new(min_t),
+            max_ttl_secs: AtomicU32::new(max_t),
+            negative_ttl_secs: AtomicU32::new(negative_ttl_secs),
             hits: AtomicU64::new(0),
+            positive_hits: AtomicU64::new(0),
+            negative_hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            evictions_positive: AtomicU64::new(0),
+            evictions_negative: AtomicU64::new(0),
+            expired_total: AtomicU64::new(0),
         }
+    }
+
+    /// Updates TTL clamping bounds live without flushing cached entries.
+    pub fn update_ttls(&self, min_ttl_secs: u32, max_ttl_secs: u32, negative_ttl_secs: u32) {
+        let min_t = min_ttl_secs.max(1);
+        let max_t = max_ttl_secs.max(min_t);
+        self.min_ttl_secs.store(min_t, Ordering::Relaxed);
+        self.max_ttl_secs.store(max_t, Ordering::Relaxed);
+        self.negative_ttl_secs
+            .store(negative_ttl_secs, Ordering::Relaxed);
     }
 
     /// Returns cumulative cache hits.
     #[must_use]
     pub fn hits_total(&self) -> u64 {
         self.hits.load(Ordering::Relaxed)
+    }
+
+    /// Collects residency counts and hit/miss/eviction counters (invoked on `/metrics` scrape).
+    #[must_use]
+    pub fn stats_snapshot(&self) -> ForwardCacheStats {
+        let mut positive_entries = 0u64;
+        let mut negative_entries = 0u64;
+        for shard in &self.shards {
+            let s = shard.lock();
+            positive_entries = positive_entries.saturating_add(s.positive_count as u64);
+            negative_entries = negative_entries.saturating_add(s.negative_count as u64);
+        }
+        ForwardCacheStats {
+            positive_entries,
+            negative_entries,
+            positive_hits_total: self.positive_hits.load(Ordering::Relaxed),
+            negative_hits_total: self.negative_hits.load(Ordering::Relaxed),
+            misses_total: self.misses.load(Ordering::Relaxed),
+            evictions_positive_total: self.evictions_positive.load(Ordering::Relaxed),
+            evictions_negative_total: self.evictions_negative.load(Ordering::Relaxed),
+            expired_total: self.expired_total.load(Ordering::Relaxed),
+        }
     }
 
     #[allow(clippy::cast_possible_truncation)]
@@ -215,18 +289,41 @@ impl ShardedForwardCache {
         &self.shards[idx]
     }
 
+    /// Looks up a cached entry without updating hit/miss counters (used right after insert).
+    pub(crate) fn peek_entry(&self, key: &ForwardCacheKey, now: Instant) -> Option<CachedEntry> {
+        let shard = self.shard_for(key).lock();
+        let entry = shard.map.get(key)?;
+        entry.remaining_ttl(now)?;
+        Some(entry.clone())
+    }
+
     /// Looks up a cached reply and returns a fresh [`CachedEntry`] clone if unexpired.
     pub(crate) fn get(&self, key: &ForwardCacheKey, now: Instant) -> Option<CachedEntry> {
         let mut shard = self.shard_for(key).lock();
         if let Some(entry) = shard.map.get(key) {
             if entry.remaining_ttl(now).is_some() {
                 let cloned = entry.clone();
+                let is_neg = cloned.is_negative;
                 drop(shard);
                 self.hits.fetch_add(1, Ordering::Relaxed);
+                if is_neg {
+                    self.negative_hits.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.positive_hits.fetch_add(1, Ordering::Relaxed);
+                }
                 return Some(cloned);
             }
-            shard.map.remove(key);
+            if let Some(removed) = shard.map.remove(key) {
+                if removed.is_negative {
+                    shard.negative_count = shard.negative_count.saturating_sub(1);
+                } else {
+                    shard.positive_count = shard.positive_count.saturating_sub(1);
+                }
+                self.expired_total.fetch_add(1, Ordering::Relaxed);
+            }
         }
+        drop(shard);
+        self.misses.fetch_add(1, Ordering::Relaxed);
         None
     }
 
@@ -259,16 +356,20 @@ impl ShardedForwardCache {
 
     /// Stores a positive or `RFC 2308` negative response in the cache if its TTL is non-zero.
     pub(crate) fn insert_response(&self, key: ForwardCacheKey, resp: &DnsMessage, now: Instant) {
+        let min_ttl = self.min_ttl_secs.load(Ordering::Relaxed);
+        let max_ttl = self.max_ttl_secs.load(Ordering::Relaxed);
+        let neg_ttl = self.negative_ttl_secs.load(Ordering::Relaxed);
+        let is_negative = resp.answers.is_empty();
         let effective_ttl = match resp.header.rcode {
-            RCode::NoError if !resp.answers.is_empty() => {
+            RCode::NoError if !is_negative => {
                 let min_ans = resp.answers.iter().map(|r| r.ttl).min().unwrap_or(0);
                 if min_ans == 0 {
                     return;
                 }
-                min_ans.clamp(self.min_ttl_secs, self.max_ttl_secs)
+                min_ans.clamp(min_ttl, max_ttl)
             }
             RCode::NoError | RCode::NxDomain => {
-                if self.negative_ttl_secs == 0 {
+                if neg_ttl == 0 {
                     return;
                 }
                 let soa_min = resp
@@ -278,14 +379,15 @@ impl ShardedForwardCache {
                         nozdormu_dns_wire::RData::SOA { minimum, .. } => Some(rr.ttl.min(*minimum)),
                         _ => None,
                     })
-                    .unwrap_or(self.negative_ttl_secs);
-                soa_min.clamp(1, self.negative_ttl_secs)
+                    .unwrap_or(neg_ttl);
+                soa_min.clamp(1, neg_ttl)
             }
             _ => return,
         };
 
         let entry = CachedEntry {
             rcode: resp.header.rcode,
+            is_negative,
             answers: resp.answers.clone(),
             authorities: resp.authorities.clone(),
             additionals: resp.additionals.clone(),
@@ -298,16 +400,38 @@ impl ShardedForwardCache {
         if let std::collections::hash_map::Entry::Occupied(mut occupied) =
             shard.map.entry(key.clone())
         {
-            occupied.insert(entry);
+            let prev = occupied.insert(entry);
+            if prev.is_negative != is_negative {
+                if prev.is_negative {
+                    shard.negative_count = shard.negative_count.saturating_sub(1);
+                    shard.positive_count = shard.positive_count.saturating_add(1);
+                } else {
+                    shard.positive_count = shard.positive_count.saturating_sub(1);
+                    shard.negative_count = shard.negative_count.saturating_add(1);
+                }
+            }
             return;
         }
         while shard.map.len() >= self.per_shard_cap {
             let Some(oldest) = shard.order.pop_front() else {
                 break;
             };
-            shard.map.remove(&oldest);
+            if let Some(evicted) = shard.map.remove(&oldest) {
+                if evicted.is_negative {
+                    shard.negative_count = shard.negative_count.saturating_sub(1);
+                    self.evictions_negative.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    shard.positive_count = shard.positive_count.saturating_sub(1);
+                    self.evictions_positive.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
         shard.order.push_back(key.clone());
         shard.map.insert(key, entry);
+        if is_negative {
+            shard.negative_count = shard.negative_count.saturating_add(1);
+        } else {
+            shard.positive_count = shard.positive_count.saturating_add(1);
+        }
     }
 }

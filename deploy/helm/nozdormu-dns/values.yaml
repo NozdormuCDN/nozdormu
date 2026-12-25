@@ -3,13 +3,14 @@ fullnameOverride: "nozdormu-dns"
 replicaCount: 2
 
 logLevel: "info"
+logFormat: "text"
 
 workers: 2
 udpWorkers: 2
 
 image:
   repository: ghcr.io/nozdormucdn/nozdormu-dns
-  tag: "0.1.0"
+  tag: "0.1.1"
   pullPolicy: IfNotPresent
 
 priorityClassName: system-cluster-critical
@@ -51,6 +52,15 @@ forward:
   negativeTtlSecs: 30
   timeoutMs: 2000
   maxInflight: 2048
+
+observability:
+  compatCorednsMetrics: true
+  slowQueryThresholdMs: 50
+  errorLogPerSec: 20
+  errorLogBurst: 50
+  recentErrorsCapacity: 128
+  debugDomains: []
+  reloadIntervalSecs: 5
 
 service:
   # When true, manages kube-system/kube-dns (ClusterIP 10.43.0.10) directly.

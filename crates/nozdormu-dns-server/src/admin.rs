@@ -23,9 +23,10 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
+use crate::diag::{DiagnosticEvent, DiagnosticTracker, K8sMetricsProvider};
 use crate::drain::DrainTracker;
 use crate::forward::UpstreamForwarder;
-use crate::metrics::{ServerMetrics, render_prometheus_metrics_with_forward};
+use crate::metrics::{ServerMetrics, render_prometheus_metrics_full};
 use crate::rrl::ShardedRrlLimiter;
 
 type AdminBody = BoxBody<Bytes, Infallible>;
@@ -48,6 +49,14 @@ struct HealthzResponse {
     protocols: HealthzProtocols,
 }
 
+#[derive(Debug, Serialize)]
+struct RecentErrorsResponse {
+    count: usize,
+    suppressed_logs_total: u64,
+    slow_query_threshold_ms: u64,
+    events: Vec<DiagnosticEvent>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_admin_listener(
     listener: TcpListener,
@@ -55,6 +64,8 @@ pub(crate) fn spawn_admin_listener(
     metrics: Arc<ServerMetrics>,
     rrl: Arc<ShardedRrlLimiter>,
     forwarder: Option<Arc<UpstreamForwarder>>,
+    diagnostics: Arc<DiagnosticTracker>,
+    k8s_metrics_provider: Option<K8sMetricsProvider>,
     readiness_gate: Option<Arc<AtomicBool>>,
     protocols: HealthzProtocols,
     drain: Arc<DrainTracker>,
@@ -84,6 +95,8 @@ pub(crate) fn spawn_admin_listener(
                             let metrics = Arc::clone(&metrics);
                             let rrl = Arc::clone(&rrl);
                             let forwarder = forwarder.clone();
+                            let diagnostics = Arc::clone(&diagnostics);
+                            let k8s_metrics_provider = k8s_metrics_provider.clone();
                             let readiness_gate = readiness_gate.clone();
                             let builder = builder.clone();
                             let watcher = graceful.watcher();
@@ -96,6 +109,8 @@ pub(crate) fn spawn_admin_listener(
                                     let metrics = Arc::clone(&metrics);
                                     let rrl = Arc::clone(&rrl);
                                     let forwarder = forwarder.clone();
+                                    let diagnostics = Arc::clone(&diagnostics);
+                                    let k8s_metrics_provider = k8s_metrics_provider.clone();
                                     let readiness_gate = readiness_gate.clone();
                                     let drain_ref = Arc::clone(&drain_ref);
                                     async move {
@@ -105,6 +120,8 @@ pub(crate) fn spawn_admin_listener(
                                             &metrics,
                                             &rrl,
                                             forwarder.as_deref(),
+                                            &diagnostics,
+                                            k8s_metrics_provider.as_deref(),
                                             readiness_gate.as_deref(),
                                             drain_ref.is_draining(),
                                             protocols,
@@ -141,6 +158,8 @@ fn handle_admin_request(
     metrics: &ServerMetrics,
     rrl: &ShardedRrlLimiter,
     forwarder: Option<&UpstreamForwarder>,
+    diagnostics: &DiagnosticTracker,
+    k8s_metrics_provider: Option<&(dyn Fn() -> crate::diag::K8sMetricsView + Send + Sync)>,
     readiness_gate: Option<&AtomicBool>,
     is_draining: bool,
     protocols: HealthzProtocols,
@@ -210,7 +229,15 @@ fn handle_admin_request(
     match req.uri().path() {
         "/metrics" => {
             let fwd_snap = forwarder.map(UpstreamForwarder::metrics_snapshot);
-            let body = render_prometheus_metrics_with_forward(engine, metrics, rrl, fwd_snap);
+            let k8s_view = k8s_metrics_provider.map(|f| f());
+            let body = render_prometheus_metrics_full(
+                engine,
+                metrics,
+                rrl,
+                fwd_snap.as_ref(),
+                Some(diagnostics),
+                k8s_view.as_ref(),
+            );
             let mut resp = Response::new(Full::new(Bytes::from(body)).boxed());
             *resp.status_mut() = StatusCode::OK;
             resp.headers_mut().insert(
@@ -218,6 +245,27 @@ fn handle_admin_request(
                 HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
             );
             resp
+        }
+        "/debug/recent-errors" => {
+            let events = diagnostics.recent_events();
+            let payload = RecentErrorsResponse {
+                count: events.len(),
+                suppressed_logs_total: diagnostics.suppressed_logs_total.load(Ordering::Relaxed),
+                slow_query_threshold_ms: diagnostics.slow_threshold_us() / 1000,
+                events,
+            };
+            if let Ok(json) = serde_json::to_vec(&payload) {
+                let mut resp = Response::new(Full::new(Bytes::from(json)).boxed());
+                *resp.status_mut() = StatusCode::OK;
+                resp.headers_mut()
+                    .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                resp
+            } else {
+                let mut resp =
+                    Response::new(Full::new(Bytes::from_static(b"serialization failure")).boxed());
+                *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                resp
+            }
         }
         "/readyz" => {
             let gate_ok = readiness_gate.is_none_or(|g| g.load(Ordering::Acquire));
