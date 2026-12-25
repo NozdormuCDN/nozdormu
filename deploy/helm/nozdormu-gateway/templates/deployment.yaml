@@ -1,7 +1,7 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ .Release.Name }}-nozdormu-gateway
+  name: {{ include "nozdormu-gateway.fullname" . }}
   namespace: {{ .Release.Namespace }}
 spec:
   replicas: {{ .Values.replicaCount }}
@@ -10,10 +10,28 @@ spec:
       app.kubernetes.io/name: nozdormu-gateway
   template:
     metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
       labels:
         app.kubernetes.io/name: nozdormu-gateway
     spec:
-      serviceAccountName: {{ .Release.Name }}-nozdormu-gateway
+      serviceAccountName: {{ include "nozdormu-gateway.fullname" . }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: nozdormu-gateway
+                topologyKey: kubernetes.io/hostname
       terminationGracePeriodSeconds: 30
       containers:
         - name: nozdormu-edge
@@ -26,8 +44,6 @@ spec:
             - "kubernetes"
             - "--pod-name=$(POD_NAME)"
             - "--pod-ip=$(POD_IP)"
-            - "--kube-host=$(KUBERNETES_SERVICE_HOST)"
-            - "--kube-port=$(KUBERNETES_SERVICE_PORT)"
           env:
             - name: POD_NAME
               valueFrom:
@@ -48,6 +64,21 @@ spec:
               containerPort: {{ .Values.service.httpsPort }}
             - name: admin
               containerPort: {{ .Values.service.adminPort }}
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+              add:
+                - NET_BIND_SERVICE
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nozdormu
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
           livenessProbe:
             httpGet:
               path: /healthz
@@ -66,3 +97,9 @@ spec:
                 command: ["sh", "-c", "sleep 5"]
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "nozdormu-gateway.fullname" . }}
+        - name: tmp
+          emptyDir: {}

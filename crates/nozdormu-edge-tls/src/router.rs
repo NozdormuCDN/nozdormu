@@ -181,10 +181,14 @@ impl CertRoutingTable {
         self.fallback.merge_from(&other.fallback);
     }
 
-    /// Registers a certificate for a subject string (`*.example.com`, exact hostname, or IP).
+    /// Registers a certificate for a subject string (`*`, `*.example.com`, exact hostname, or IP).
     pub fn insert_subject(&mut self, subject: &str, cert: Arc<CertifiedKey>) {
         let trimmed = subject.trim();
         if trimmed.is_empty() {
+            return;
+        }
+        if trimmed == "*" {
+            self.insert_fallback(cert);
             return;
         }
         if let Ok(ip) = trimmed.parse::<IpAddr>() {
@@ -836,5 +840,35 @@ mod tests {
                 .choose_scheme(&[SignatureScheme::ECDSA_NISTP256_SHA256])
                 .is_some()
         );
+    }
+
+    #[test]
+    fn wildcard_star_subject_registers_as_fallback_for_any_sni_and_ip() {
+        let mut params = rcgen::CertificateParams::new(vec!["nozdormu.local".to_owned()]).unwrap();
+        params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        let ec_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let ec_cert = params.self_signed(&ec_key).unwrap();
+        let ck = crate::pem::certified_key_from_pem(
+            &ec_cert.pem(),
+            &nozdormu_proto::SecretText::new(ec_key.serialize_pem()),
+        )
+        .unwrap();
+
+        let mut table = CertRoutingTable::new();
+        table.insert_subject("*", Arc::clone(&ck));
+
+        assert!(Arc::ptr_eq(
+            &table
+                .resolve_host("smoke.nozdormu.local")
+                .expect("sni fallback"),
+            &ck
+        ));
+        assert!(Arc::ptr_eq(
+            &table
+                .resolve_ip("192.0.2.51".parse().unwrap())
+                .expect("ip fallback"),
+            &ck
+        ));
     }
 }

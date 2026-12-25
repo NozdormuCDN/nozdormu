@@ -1,0 +1,33 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "nozdormu-gateway.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+data:
+  edge.toml: |
+    mode = "kubernetes"
+    log_level = "{{ .Values.logLevel }}"
+
+    [admin]
+    listen_addr = "0.0.0.0:{{ .Values.service.adminPort }}"
+
+    [features]
+    waf = "{{ .Values.features.waf }}"
+    cache_l1 = "{{ .Values.features.cacheL1 }}"
+    cache_l2_nvme = "{{ .Values.features.cacheL2Nvme }}"
+    origin_shield = "{{ .Values.features.originShield }}"
+    auto_tls = "{{ if eq (printf "%v" .Values.features.autoTls) "false" }}off{{ else if eq (printf "%v" .Values.features.autoTls) "true" }}on{{ else }}{{ .Values.features.autoTls }}{{ end }}"
+
+    [access_log]
+    enabled = {{ .Values.accessLog.enabled }}
+    sink = "stdout"
+    format = "{{ .Values.accessLog.format }}"
+
+    [kubernetes]
+    controller_name = "{{ .Values.gatewayClass.controllerName }}"
+    lease_namespace = "{{ .Release.Namespace }}"
+    lease_name = "{{ .Values.lease.name }}"
+    enable_status_updates = true
+    {{- if .Values.gatewayAddresses }}
+    gateway_addresses = [{{- range $i, $addr := .Values.gatewayAddresses }}{{- if $i }}, {{ end }}"{{ $addr }}"{{- end }}]
+    {{- end }}

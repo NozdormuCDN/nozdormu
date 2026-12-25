@@ -84,6 +84,8 @@ pub struct TranslatorConfig {
     pub auto_tls: Option<AutoTlsSpec>,
     /// Optional Headless Shield `Service` `(namespace, name, port)`.
     pub shield_headless_service: Option<(String, String, u16)>,
+    /// Optional external `LoadBalancer` IP addresses reported in `Gateway.status.addresses`.
+    pub gateway_addresses: Vec<String>,
 }
 
 /// Deduplicated Kubernetes `/status` patch produced by translation.
@@ -102,6 +104,8 @@ pub struct ResourceStatusUpdate {
 pub struct TranslationOutput {
     /// Compiled immutable data-plane snapshot.
     pub snapshot: GatewaySnapshot,
+    /// Desired `GatewayClass` status patches.
+    pub gateway_class_statuses: Vec<ResourceStatusUpdate>,
     /// Desired `Gateway` status patches.
     pub gateway_statuses: Vec<ResourceStatusUpdate>,
     /// Desired Route status patches.
@@ -125,15 +129,48 @@ impl GatewayTranslator {
         generation: u64,
         revision: u64,
     ) -> TranslationOutput {
-        let now_rfc3339 = OffsetDateTime::now_utc()
+        let now_sec = OffsetDateTime::now_utc();
+        let now_rfc3339 = now_sec
+            .replace_nanosecond(0)
+            .unwrap_or(now_sec)
             .format(&Rfc3339)
             .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned());
 
-        let owned_classes: HashSet<&str> = input
+        let owned_class_objs: Vec<&GatewayClass> = input
             .gateway_classes
             .iter()
             .filter(|gc| gc.spec.controller_name == cfg.controller_name)
+            .collect();
+        let owned_classes: HashSet<&str> = owned_class_objs
+            .iter()
             .map(|gc| gc.metadata.name.as_str())
+            .collect();
+        let gateway_class_statuses: Vec<ResourceStatusUpdate> = owned_class_objs
+            .iter()
+            .map(|gc| {
+                let gc_name = gc.metadata.name.as_str();
+                let gc_gen = gc.metadata.generation.unwrap_or(0);
+                ResourceStatusUpdate {
+                    resource_path: format!(
+                        "/apis/gateway.networking.k8s.io/v1/gatewayclasses/{gc_name}"
+                    ),
+                    observed_generation: gc_gen,
+                    status_json: json!({
+                        "status": {
+                            "conditions": [
+                                mk_cond(
+                                    "Accepted",
+                                    "True",
+                                    gc_gen,
+                                    &now_rfc3339,
+                                    "Accepted",
+                                    "GatewayClass accepted by nozdormu-edge"
+                                ),
+                            ]
+                        }
+                    }),
+                }
+            })
             .collect();
         let grants = ReferenceGrantIndex::from_grants(&input.reference_grants);
         let svc_map: HashMap<(&str, &str), &Service> = input
@@ -168,6 +205,72 @@ impl GatewayTranslator {
                 )
             })
             .collect();
+
+        let mut attached_counts: HashMap<(String, String, String), usize> = HashMap::new();
+        {
+            let mut bump = |route_ns: &str, parent_refs: &[crate::models::ParentReference]| {
+                let mut counted = HashSet::new();
+                for pref in parent_refs {
+                    let gw_ns = pref.namespace.as_deref().unwrap_or(route_ns);
+                    let Some(&gw) = gw_index.get(&(gw_ns, pref.name.as_str())) else {
+                        continue;
+                    };
+                    for l in &gw.spec.listeners {
+                        if let Some(sec) = pref.section_name.as_deref()
+                            && l.name != sec
+                        {
+                            continue;
+                        }
+                        let from_policy = l
+                            .allowed_routes
+                            .as_ref()
+                            .and_then(|ar| ar.namespaces.as_ref())
+                            .and_then(|ns| ns.from.as_deref())
+                            .unwrap_or("Same");
+                        let allowed = match from_policy {
+                            "All" => true,
+                            _ => gw_ns == route_ns,
+                        };
+                        if allowed {
+                            let key = (gw_ns.to_owned(), gw.metadata.name.clone(), l.name.clone());
+                            if counted.insert(key.clone()) {
+                                *attached_counts.entry(key).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+            };
+            for r in &input.http_routes {
+                bump(
+                    r.metadata.namespace.as_deref().unwrap_or("default"),
+                    &r.spec.parent_refs,
+                );
+            }
+            for r in &input.grpc_routes {
+                bump(
+                    r.metadata.namespace.as_deref().unwrap_or("default"),
+                    &r.spec.parent_refs,
+                );
+            }
+            for r in &input.tcp_routes {
+                bump(
+                    r.metadata.namespace.as_deref().unwrap_or("default"),
+                    &r.spec.parent_refs,
+                );
+            }
+            for r in &input.tls_routes {
+                bump(
+                    r.metadata.namespace.as_deref().unwrap_or("default"),
+                    &r.spec.parent_refs,
+                );
+            }
+            for r in &input.udp_routes {
+                bump(
+                    r.metadata.namespace.as_deref().unwrap_or("default"),
+                    &r.spec.parent_refs,
+                );
+            }
+        }
 
         let mut listeners = Vec::new();
         let mut certificates = Vec::new();
@@ -255,10 +358,14 @@ impl GatewayTranslator {
                     feature_defaults: GatewayFeatureDefaults::default(),
                 });
 
+                let attached = attached_counts
+                    .get(&(gw_ns.to_owned(), gw_name.to_owned(), l.name.clone()))
+                    .copied()
+                    .unwrap_or(0);
                 listener_statuses.push(json!({
                     "name": l.name,
                     "supportedKinds": supported_kinds_for(protocol),
-                    "attachedRoutes": 0,
+                    "attachedRoutes": attached,
                     "conditions": [
                         mk_cond("Accepted", "True", gw_gen, &now_rfc3339, "Accepted", "Listener accepted"),
                         mk_cond("Programmed", "True", gw_gen, &now_rfc3339, "Programmed", "Listener programmed"),
@@ -274,20 +381,27 @@ impl GatewayTranslator {
                 }));
             }
 
+            let mut gw_status_body = json!({
+                "conditions": [
+                    mk_cond("Accepted", "True", gw_gen, &now_rfc3339, "Accepted", "Gateway accepted"),
+                    mk_cond("Programmed", "True", gw_gen, &now_rfc3339, "Programmed", "Gateway programmed"),
+                ],
+                "listeners": listener_statuses,
+            });
+            if !cfg.gateway_addresses.is_empty() {
+                let addrs: Vec<serde_json::Value> = cfg
+                    .gateway_addresses
+                    .iter()
+                    .map(|v| json!({ "type": "IPAddress", "value": v }))
+                    .collect();
+                gw_status_body["addresses"] = serde_json::Value::Array(addrs);
+            }
             gateway_statuses.push(ResourceStatusUpdate {
                 resource_path: format!(
                     "/apis/gateway.networking.k8s.io/v1/namespaces/{gw_ns}/gateways/{gw_name}"
                 ),
                 observed_generation: gw_gen,
-                status_json: json!({
-                    "status": {
-                        "conditions": [
-                            mk_cond("Accepted", "True", gw_gen, &now_rfc3339, "Accepted", "Gateway accepted"),
-                            mk_cond("Programmed", "True", gw_gen, &now_rfc3339, "Programmed", "Gateway programmed"),
-                        ],
-                        "listeners": listener_statuses,
-                    }
-                }),
+                status_json: json!({ "status": gw_status_body }),
             });
         }
 
@@ -705,6 +819,7 @@ impl GatewayTranslator {
 
         TranslationOutput {
             snapshot,
+            gateway_class_statuses,
             gateway_statuses,
             route_statuses,
             policy_statuses: applied_policies.policy_statuses,

@@ -212,6 +212,26 @@ impl GatewayApplier {
         Ok(())
     }
 
+    /// Returns the deadline at which an inactive WAF profile pool grace window expires.
+    #[must_use]
+    pub fn next_waf_reclaim_deadline(&self) -> Option<std::time::Instant> {
+        self.waf_subsystem.next_grace_deadline()
+    }
+
+    /// Reclaims the compiled WAF profile pool if its grace window has elapsed, refreshing route
+    /// feature flags and Prometheus feature gauges.
+    pub async fn reclaim_expired_waf(&self) -> bool {
+        if !self.waf_subsystem.reclaim_if_grace_expired().await {
+            return false;
+        }
+        self.pipeline.refresh_feature_flags();
+        self.admin_status
+            .feature_waf_active
+            .store(self.waf_subsystem.is_active(), Ordering::Release);
+        tracing::info!("WAF grace period expired; released compiled WAF profile pool");
+        true
+    }
+
     /// Applies a lightweight [`EndpointDelta`] without rebuilding routes, WAF, or TLS certs.
     ///
     /// # Errors
@@ -232,5 +252,76 @@ impl GatewayApplier {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use nozdormu_edge_acme::AutoTlsSubsystem;
+    use nozdormu_edge_cache::{CacheConfig, CacheSubsystem};
+    use nozdormu_edge_tls::SniCertRouter;
+    use nozdormu_edge_waf::compute_bundle_sha256;
+    use nozdormu_proto::{WafProfileConfig, WafProfileId};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn reclaim_expired_waf_clears_admin_status_gauge() {
+        let upstreams = Arc::new(UpstreamPoolManager::new());
+        let tls_state = Arc::new(TlsIngressState::new(Arc::new(SniCertRouter::new())).unwrap());
+        let cache_subsystem = Arc::new(CacheSubsystem::dormant(CacheConfig::default()));
+        let waf_subsystem = Arc::new(WafSubsystem::dormant_with_grace(Duration::from_millis(30)));
+        let auto_tls = Arc::new(AutoTlsSubsystem::dormant());
+        let pipeline = Arc::new(
+            ProxyPipeline::new(Arc::clone(&upstreams), tls_state.http01_responder().clone())
+                .with_cache_subsystem(Arc::clone(&cache_subsystem))
+                .with_waf_subsystem(Arc::clone(&waf_subsystem)),
+        );
+        let listener_manager = Arc::new(ListenerManager::new(
+            Arc::clone(&pipeline),
+            Arc::clone(&tls_state),
+            Arc::clone(&upstreams),
+            false,
+            1,
+            Duration::from_secs(1),
+        ));
+        let admin_status = Arc::new(AgentStatus::default());
+        let applier = GatewayApplier::new(
+            pipeline,
+            upstreams,
+            tls_state,
+            cache_subsystem,
+            Arc::clone(&waf_subsystem),
+            listener_manager,
+            auto_tls,
+            Arc::clone(&admin_status),
+            Vec::new(),
+            None,
+        );
+
+        let bundle = vec![(
+            "/waf.conf".to_owned(),
+            b"SecRuleEngine On\nSecResponseBodyAccess Off\n".to_vec(),
+        )];
+        let profile = WafProfileConfig {
+            id: WafProfileId::new("p1"),
+            tenant_id: None,
+            content_sha256: compute_bundle_sha256(&bundle),
+            directives_bundle: bundle,
+        };
+        waf_subsystem.reconcile(true, vec![profile]).await.unwrap();
+        admin_status
+            .feature_waf_active
+            .store(true, Ordering::Release);
+
+        waf_subsystem.reconcile(false, Vec::new()).await.unwrap();
+        let deadline = applier.next_waf_reclaim_deadline().expect("grace deadline");
+        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+
+        assert!(applier.reclaim_expired_waf().await);
+        assert!(!waf_subsystem.is_active());
+        assert!(!admin_status.feature_waf_active.load(Ordering::Acquire));
     }
 }

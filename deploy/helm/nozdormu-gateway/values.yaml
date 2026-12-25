@@ -1,8 +1,12 @@
+fullnameOverride: ""
+
 replicaCount: 2
+
+logLevel: "info"
 
 image:
   repository: ghcr.io/nozdormucdn/nozdormu-edge
-  tag: "0.1.0"
+  tag: "0.1.1"
   pullPolicy: IfNotPresent
 
 gatewayClass:
@@ -10,12 +14,23 @@ gatewayClass:
   name: nozdormu
   controllerName: gateway.nozdormu.io/controller
 
+gatewayAddresses: []
+
+defaultGateway:
+  enabled: false
+  name: nozdormu
+  tlsSecretName: nozdormu-default-tls
+
 features:
   waf: on-demand
   cacheL1: on-demand
   cacheL2Nvme: on-demand
   originShield: on-demand
-  autoTls: off
+  autoTls: "off"
+
+accessLog:
+  enabled: true
+  format: json
 
 service:
   type: LoadBalancer
@@ -25,6 +40,9 @@ service:
 
 lease:
   name: nozdormu-gateway-leader
+
+priorityClassName: ""
+tolerations: []
 
 serviceMonitor:
   enabled: false

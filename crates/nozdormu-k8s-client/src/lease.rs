@@ -131,7 +131,7 @@ async fn try_acquire_or_renew(
     duration_secs: i32,
 ) -> bool {
     let now = OffsetDateTime::now_utc();
-    let now_str = now.format(&Rfc3339).unwrap_or_default();
+    let now_str = format_k8s_micro_time(now);
 
     match client.get_json::<Lease>(item_path).await {
         Ok(mut existing) => {
@@ -139,10 +139,19 @@ async fn try_acquire_or_renew(
             if holder == cfg.holder_identity {
                 existing.spec.renew_time = Some(now_str);
                 existing.spec.lease_duration_seconds = Some(duration_secs);
-                return client
-                    .replace_json::<_, Lease>(item_path, &existing)
-                    .await
-                    .is_ok();
+                return match client.replace_json::<_, Lease>(item_path, &existing).await {
+                    Ok(_) => true,
+                    Err(err) => {
+                        if !is_conflict_409(&err) {
+                            tracing::warn!(
+                                path = %item_path,
+                                error = %err,
+                                "failed to renew leader Lease"
+                            );
+                        }
+                        false
+                    }
+                };
             }
             if !holder.is_empty() && !is_lease_expired(&existing.spec, now) {
                 return false;
@@ -158,10 +167,19 @@ async fn try_acquire_or_renew(
                     .unwrap_or(0)
                     .saturating_add(1),
             );
-            client
-                .replace_json::<_, Lease>(item_path, &existing)
-                .await
-                .is_ok()
+            match client.replace_json::<_, Lease>(item_path, &existing).await {
+                Ok(_) => true,
+                Err(err) => {
+                    if !is_conflict_409(&err) {
+                        tracing::warn!(
+                            path = %item_path,
+                            error = %err,
+                            "failed to acquire leader Lease"
+                        );
+                    }
+                    false
+                }
+            }
         }
         Err(err) if err.is_not_found() => {
             let fresh = Lease {
@@ -180,13 +198,48 @@ async fn try_acquire_or_renew(
                     lease_transitions: Some(0),
                 },
             };
-            client
-                .create_json::<_, Lease>(collection, &fresh)
-                .await
-                .is_ok()
+            match client.create_json::<_, Lease>(collection, &fresh).await {
+                Ok(_) => true,
+                Err(err) => {
+                    if !is_conflict_409(&err) {
+                        tracing::warn!(
+                            collection = %collection,
+                            error = %err,
+                            "failed to create leader Lease"
+                        );
+                    }
+                    false
+                }
+            }
         }
-        Err(_) => false,
+        Err(err) => {
+            tracing::warn!(
+                path = %item_path,
+                error = %err,
+                "failed to get leader Lease"
+            );
+            false
+        }
     }
+}
+
+fn is_conflict_409(err: &crate::error::KubeError) -> bool {
+    matches!(err, crate::error::KubeError::ApiStatus { status: 409, .. })
+}
+
+fn format_k8s_micro_time(dt: OffsetDateTime) -> String {
+    let utc = dt.to_offset(time::UtcOffset::UTC);
+    let micros = utc.microsecond();
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}Z",
+        utc.year(),
+        u8::from(utc.month()),
+        utc.day(),
+        utc.hour(),
+        utc.minute(),
+        utc.second(),
+        micros,
+    )
 }
 
 async fn step_down(client: &KubeClient, item_path: &str, holder_identity: &str) {
@@ -211,4 +264,23 @@ fn is_lease_expired(spec: &LeaseSpec, now: OffsetDateTime) -> bool {
     now.unix_timestamp()
         .saturating_sub(renew_at.unix_timestamp())
         >= ttl_secs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn micro_time_has_exact_six_fractional_digits() {
+        let dt = OffsetDateTime::from_unix_timestamp_nanos(1_766_620_922_123_456_789).unwrap();
+        let formatted = format_k8s_micro_time(dt);
+        assert_eq!(formatted, "2025-12-25T00:02:02.123456Z");
+        assert!(OffsetDateTime::parse(&formatted, &Rfc3339).is_ok());
+
+        let zero_dt = OffsetDateTime::from_unix_timestamp_nanos(1_766_620_922_000_000_000).unwrap();
+        assert_eq!(
+            format_k8s_micro_time(zero_dt),
+            "2025-12-25T00:02:02.000000Z"
+        );
+    }
 }

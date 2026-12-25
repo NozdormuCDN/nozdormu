@@ -461,6 +461,7 @@ async fn policy_crds_hot_toggle_waf_cache_l2_shield_traffic_and_observability() 
             enable_status_updates: true,
             auto_tls: None,
             shield_headless_service: None,
+            gateway_addresses: Vec::new(),
         }),
         ..Default::default()
     };

@@ -793,6 +793,7 @@ async fn kube_embedded_provider_gateway_api_reference_grant_draining_and_readyz(
             enable_status_updates: true,
             auto_tls: None,
             shield_headless_service: None,
+            gateway_addresses: Vec::new(),
         }),
         ..Default::default()
     };

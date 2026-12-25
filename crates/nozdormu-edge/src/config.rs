@@ -184,6 +184,9 @@ pub struct KubernetesConfig {
     /// Optional Headless Shield `Service` `(namespace, name, port)` for Peer-Ring Origin Shield.
     #[serde(default)]
     pub shield_headless_service: Option<(String, String, u16)>,
+    /// Optional external `LoadBalancer` IP addresses reported in `Gateway.status.addresses`.
+    #[serde(default)]
+    pub gateway_addresses: Vec<String>,
 }
 
 impl Default for KubernetesConfig {
@@ -202,6 +205,7 @@ impl Default for KubernetesConfig {
             enable_status_updates: true,
             auto_tls: None,
             shield_headless_service: None,
+            gateway_addresses: Vec::new(),
         }
     }
 }

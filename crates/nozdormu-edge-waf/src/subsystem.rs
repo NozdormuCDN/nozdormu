@@ -152,6 +152,44 @@ impl WafSubsystem {
             self.epoch.fetch_add(bump, Ordering::Release);
         }
     }
+
+    /// Returns the deadline at which an active anti-flap grace window expires and the compiled
+    /// [`WafProfilePool`] can be reclaimed, or `None` when active or already dormant.
+    #[must_use]
+    pub fn next_grace_deadline(&self) -> Option<Instant> {
+        if self.active.load().is_none() {
+            return None;
+        }
+        (*self.dormant_since.lock()).map(|ts| ts + self.grace_period)
+    }
+
+    /// Reclaims the compiled [`WafProfilePool`] if the anti-flap grace window has expired.
+    ///
+    /// Returns `true` when the pool was actually released, or `false` if still active,
+    /// reactivated concurrently, or already dormant.
+    pub async fn reclaim_if_grace_expired(&self) -> bool {
+        let _guard = self.lifecycle_lock.lock().await;
+        if self.active.load().is_none() {
+            return false;
+        }
+        let should_drop = {
+            let mut since = self.dormant_since.lock();
+            if let Some(ts) = *since
+                && ts.elapsed() >= self.grace_period
+            {
+                *since = None;
+                true
+            } else {
+                false
+            }
+        };
+        if should_drop && let Some(old_pool) = self.active.swap(None) {
+            let bump = old_pool.epoch().saturating_add(1);
+            self.epoch.fetch_add(bump, Ordering::Release);
+            return true;
+        }
+        false
+    }
 }
 
 #[cfg(test)]
@@ -214,5 +252,42 @@ mod tests {
         assert!(sub.is_active());
         sub.reconcile(false, Vec::new()).await.expect("deactivate");
         assert!(!sub.is_active());
+    }
+
+    #[tokio::test]
+    async fn timed_grace_reclaim_drops_pool_after_deadline_and_cancels_on_reactivation() {
+        let sub = WafSubsystem::dormant_with_grace(Duration::from_millis(60));
+        assert!(sub.next_grace_deadline().is_none());
+
+        sub.reconcile(true, vec![sample_profile("p1")])
+            .await
+            .expect("activate");
+        assert!(sub.next_grace_deadline().is_none());
+
+        // Start grace window; reclaiming immediately must be a no-op.
+        sub.reconcile(false, Vec::new()).await.expect("grace start");
+        assert!(sub.next_grace_deadline().is_some());
+        assert!(!sub.reclaim_if_grace_expired().await);
+        assert!(sub.is_active());
+
+        // Reactivating cancels the pending grace deadline.
+        sub.reconcile(true, vec![sample_profile("p1")])
+            .await
+            .expect("reactivate");
+        assert!(sub.next_grace_deadline().is_none());
+        assert!(sub.is_active());
+
+        // Start grace window again and wait until deadline passes.
+        sub.reconcile(false, Vec::new())
+            .await
+            .expect("grace restart");
+        let deadline = sub.next_grace_deadline().expect("deadline set");
+        let e_before = sub.epoch();
+        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+        assert!(sub.reclaim_if_grace_expired().await);
+        assert!(!sub.is_active());
+        assert!(sub.current().is_none());
+        assert!(sub.next_grace_deadline().is_none());
+        assert!(sub.epoch() > e_before);
     }
 }

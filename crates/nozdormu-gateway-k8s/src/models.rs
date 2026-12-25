@@ -3,7 +3,15 @@
 use std::collections::BTreeMap;
 
 use nozdormu_k8s_client::{KubeResource, ObjectMeta};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 /// Canonical Gateway API controller identity claimed by `nozdormu-edge`.
 pub const CONTROLLER_NAME: &str = "gateway.nozdormu.io/controller";
@@ -55,7 +63,7 @@ pub struct GatewaySpec {
     #[serde(default)]
     pub gateway_class_name: String,
     /// Listener list.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub listeners: Vec<KubeListener>,
 }
 
@@ -88,7 +96,7 @@ pub struct GatewayTlsConfig {
     #[serde(default)]
     pub mode: Option<String>,
     /// Referenced TLS `Secret` objects.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub certificate_refs: Vec<SecretObjectReference>,
 }
 
@@ -196,13 +204,13 @@ pub struct HttpRoute {
 #[serde(rename_all = "camelCase")]
 pub struct HttpRouteSpec {
     /// Parent gateways.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub parent_refs: Vec<ParentReference>,
     /// Hostnames.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub hostnames: Vec<String>,
     /// Routing rules.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub rules: Vec<HttpRouteRule>,
 }
 
@@ -211,13 +219,13 @@ pub struct HttpRouteSpec {
 #[serde(rename_all = "camelCase")]
 pub struct HttpRouteRule {
     /// Match predicates.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub matches: Vec<HttpRouteMatch>,
     /// Filters.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub filters: Vec<HttpRouteFilter>,
     /// Backend refs.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub backend_refs: Vec<BackendObjectReference>,
     /// Optional timeouts.
     #[serde(default)]
@@ -702,7 +710,7 @@ pub struct ServiceSpec {
     #[serde(default, rename = "clusterIP")]
     pub cluster_ip: Option<String>,
     /// Service ports.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub ports: Vec<ServicePort>,
 }
 
@@ -743,10 +751,10 @@ pub struct EndpointSlice {
     #[serde(default)]
     pub address_type: String,
     /// Endpoints.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub endpoints: Vec<KubeEndpoint>,
     /// Ports.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub ports: Vec<EndpointPort>,
 }
 
@@ -755,7 +763,7 @@ pub struct EndpointSlice {
 #[serde(rename_all = "camelCase")]
 pub struct KubeEndpoint {
     /// IP addresses.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub addresses: Vec<String>,
     /// Lifecycle conditions.
     #[serde(default)]
@@ -818,7 +826,11 @@ pub struct Secret {
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     pub secret_type: Option<String>,
     /// Base64-encoded data map.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub data: BTreeMap<String, String>,
 }
 
@@ -836,7 +848,7 @@ pub struct ConfigMap {
     #[serde(default)]
     pub metadata: ObjectMeta,
     /// String data map.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub data: BTreeMap<String, String>,
 }
 
@@ -1129,5 +1141,25 @@ pub struct ClientMtlsPolicySpec {
 impl KubeResource for NozdormuTrafficPolicy {
     fn meta(&self) -> &ObjectMeta {
         &self.metadata
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_slice_tolerates_null_slices_from_k3s() {
+        let raw = r#"{
+            "metadata": { "name": "controlplane-dbwnk", "namespace": "dmit-ad", "labels": null, "annotations": null },
+            "addressType": "IPv4",
+            "endpoints": null,
+            "ports": null
+        }"#;
+        let es: EndpointSlice = serde_json::from_str(raw).expect("null slices must deserialize");
+        assert_eq!(es.endpoints, Vec::<KubeEndpoint>::new());
+        assert_eq!(es.ports, Vec::<EndpointPort>::new());
+        assert_eq!(es.metadata.labels, BTreeMap::new());
+        assert_eq!(es.metadata.annotations, BTreeMap::new());
     }
 }

@@ -42,6 +42,8 @@ pub struct KubeProviderConfig {
     pub auto_tls: Option<AutoTlsSpec>,
     /// Optional Headless Shield `Service` `(namespace, name, port)`.
     pub shield_headless_service: Option<(String, String, u16)>,
+    /// Optional external `LoadBalancer` IP addresses reported in `Gateway.status.addresses`.
+    pub gateway_addresses: Vec<String>,
     /// Enable `Lease` leader election and Gateway/Route Status writes.
     pub enable_status_updates: bool,
     /// Debounce window coalescing bursty Watch events.
@@ -64,6 +66,7 @@ impl Default for KubeProviderConfig {
             global_features: GlobalFeatureGates::on_demand(),
             auto_tls: None,
             shield_headless_service: None,
+            gateway_addresses: Vec::new(),
             enable_status_updates: true,
             debounce: Duration::from_millis(50),
             lease_duration: Duration::from_secs(15),
@@ -385,6 +388,7 @@ impl KubeEmbeddedProvider {
             pod_ip: cfg.pod_ip,
             auto_tls: cfg.auto_tls,
             shield_headless_service: cfg.shield_headless_service,
+            gateway_addresses: cfg.gateway_addresses,
         };
         let enable_status = cfg.enable_status_updates;
         let debounce = cfg.debounce;
@@ -413,8 +417,9 @@ impl KubeEmbeddedProvider {
                     }
                     if enable_status && leader {
                         for upd in out
-                            .gateway_statuses
+                            .gateway_class_statuses
                             .into_iter()
+                            .chain(out.gateway_statuses)
                             .chain(out.route_statuses)
                             .chain(out.policy_statuses)
                         {
@@ -426,7 +431,7 @@ impl KubeEmbeddedProvider {
                                 .patch_status_merge(&upd.resource_path, &upd.status_json)
                                 .await
                             {
-                                tracing::debug!(
+                                tracing::warn!(
                                     path = %upd.resource_path,
                                     error = %err,
                                     "failed to patch Gateway API status"

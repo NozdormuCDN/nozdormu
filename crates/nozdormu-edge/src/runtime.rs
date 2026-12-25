@@ -632,6 +632,7 @@ impl EdgeRuntime {
             global_features: config.features.clone(),
             auto_tls: kc.auto_tls,
             shield_headless_service: kc.shield_headless_service,
+            gateway_addresses: kc.gateway_addresses,
             enable_status_updates: kc.enable_status_updates,
             debounce: Duration::from_millis(50),
             lease_duration: Duration::from_secs(15),
@@ -660,6 +661,15 @@ impl EdgeRuntime {
         let mut applier_shutdown = shutdown_rx.clone();
         let applier_task = tokio::spawn(async move {
             loop {
+                let grace_sleep = async {
+                    match applier_bg.next_waf_reclaim_deadline() {
+                        Some(deadline) => {
+                            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline))
+                                .await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                };
                 tokio::select! {
                     ev = event_rx.recv() => {
                         let Some(ev) = ev else {
@@ -668,6 +678,9 @@ impl EdgeRuntime {
                         if let Err(err) = applier_bg.apply_event(ev).await {
                             tracing::warn!(error = %err, "failed to apply K8s gateway event");
                         }
+                    }
+                    () = grace_sleep => {
+                        let _ = applier_bg.reclaim_expired_waf().await;
                     }
                     changed = applier_shutdown.changed() => {
                         if changed.is_err() || *applier_shutdown.borrow() {
@@ -841,6 +854,15 @@ impl EdgeRuntime {
         let mut applier_shutdown = shutdown_rx.clone();
         let applier_task = tokio::spawn(async move {
             loop {
+                let grace_sleep = async {
+                    match applier_bg.next_waf_reclaim_deadline() {
+                        Some(deadline) => {
+                            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline))
+                                .await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                };
                 tokio::select! {
                     ev = event_rx.recv() => {
                         let Some(ev) = ev else {
@@ -849,6 +871,9 @@ impl EdgeRuntime {
                         if let Err(err) = applier_bg.apply_event(ev).await {
                             tracing::warn!(error = %err, "failed to apply gateway reload event");
                         }
+                    }
+                    () = grace_sleep => {
+                        let _ = applier_bg.reclaim_expired_waf().await;
                     }
                     changed = applier_shutdown.changed() => {
                         if changed.is_err() || *applier_shutdown.borrow() {
