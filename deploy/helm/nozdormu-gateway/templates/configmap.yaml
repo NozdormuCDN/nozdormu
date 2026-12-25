@@ -31,3 +31,8 @@ data:
     {{- if .Values.gatewayAddresses }}
     gateway_addresses = [{{- range $i, $addr := .Values.gatewayAddresses }}{{- if $i }}, {{ end }}"{{ $addr }}"{{- end }}]
     {{- end }}
+    {{- if and .Values.autoProvisionService .Values.autoProvisionService.enabled }}
+    auto_provision_service = true
+    service_type = "{{ .Values.autoProvisionService.type }}"
+    service_selector = { "app.kubernetes.io/name" = "nozdormu-gateway" }
+    {{- end }}

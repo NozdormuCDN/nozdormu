@@ -4,8 +4,13 @@ metadata:
   name: {{ include "nozdormu-gateway.fullname" . }}
 rules:
   - apiGroups: [""]
-    resources: ["services", "secrets", "configmaps"]
+    resources: ["services", "secrets", "configmaps", "namespaces"]
     verbs: ["get", "list", "watch"]
+  {{- if and .Values.autoProvisionService .Values.autoProvisionService.enabled }}
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["create", "update", "patch", "delete"]
+  {{- end }}
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["create", "update", "patch"]
@@ -33,6 +38,7 @@ rules:
       - "tcproutes/status"
       - "tlsroutes/status"
       - "udproutes/status"
+      - "backendtlspolicies/status"
     verbs: ["update", "patch"]
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]

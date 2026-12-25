@@ -2,6 +2,7 @@
 //! `Reflector`s, initial-sync readiness barrier, fast `EndpointDelta` routing, and Leader-only
 //! deduplicated `Status` updates.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -11,15 +12,19 @@ use nozdormu_k8s_client::{
     KubeClient, LeaseConfig, LeaseElector, LeaseHandle, Reflector, ReflectorStore,
     StatusDeduplicator,
 };
+use serde_json::json;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::models::{
     BackendTlsPolicy, CONTROLLER_NAME, ConfigMap, EndpointSlice, Gateway, GatewayClass, GrpcRoute,
-    HttpRoute, NozdormuCachePolicy, NozdormuShieldPolicy, NozdormuTrafficPolicy, NozdormuWafPolicy,
-    ReferenceGrant, Secret, Service, TcpRoute, TlsRoute, UdpRoute,
+    HttpRoute, KubeNamespace, NozdormuCachePolicy, NozdormuShieldPolicy, NozdormuTrafficPolicy,
+    NozdormuWafPolicy, ReferenceGrant, Secret, Service, TcpRoute, TlsRoute, UdpRoute,
 };
-use crate::translator::{ClusterSnapshotInput, GatewayTranslator, TranslatorConfig};
+use crate::translator::{
+    ClusterSnapshotInput, DesiredGatewayService, GatewayTranslator, MANAGED_BY_LABEL,
+    MANAGED_BY_VALUE, MANAGED_GW_NAME_LABEL, MANAGED_GW_NAMESPACE_LABEL, TranslatorConfig,
+};
 
 /// Configuration for [`KubeEmbeddedProvider`].
 #[derive(Debug, Clone)]
@@ -44,6 +49,13 @@ pub struct KubeProviderConfig {
     pub shield_headless_service: Option<(String, String, u16)>,
     /// Optional external `LoadBalancer` IP addresses reported in `Gateway.status.addresses`.
     pub gateway_addresses: Vec<String>,
+    /// Automatically create/reconcile one Kubernetes `Service` per owned `Gateway` so multiple
+    /// Gateways obtain distinct IPs and isolated internal listener ports.
+    pub auto_provision_service: bool,
+    /// Service type used when `auto_provision_service = true` (default `"ClusterIP"`).
+    pub service_type: String,
+    /// Pod selector labels written into auto-provisioned Gateway `Service`s.
+    pub service_selector: BTreeMap<String, String>,
     /// Enable `Lease` leader election and Gateway/Route Status writes.
     pub enable_status_updates: bool,
     /// Debounce window coalescing bursty Watch events.
@@ -67,6 +79,9 @@ impl Default for KubeProviderConfig {
             auto_tls: None,
             shield_headless_service: None,
             gateway_addresses: Vec::new(),
+            auto_provision_service: false,
+            service_type: "ClusterIP".to_owned(),
+            service_selector: BTreeMap::new(),
             enable_status_updates: true,
             debounce: Duration::from_millis(50),
             lease_duration: Duration::from_secs(15),
@@ -151,6 +166,7 @@ struct Stores {
     endpoint_slices: Arc<ReflectorStore<EndpointSlice>>,
     secrets: Arc<ReflectorStore<Secret>>,
     config_maps: Arc<ReflectorStore<ConfigMap>>,
+    namespaces: Arc<ReflectorStore<KubeNamespace>>,
     waf_policies: Arc<ReflectorStore<NozdormuWafPolicy>>,
     cache_policies: Arc<ReflectorStore<NozdormuCachePolicy>>,
     shield_policies: Arc<ReflectorStore<NozdormuShieldPolicy>>,
@@ -173,6 +189,7 @@ impl Stores {
             endpoint_slices: Arc::new(ReflectorStore::new()),
             secrets: Arc::new(ReflectorStore::new()),
             config_maps: Arc::new(ReflectorStore::new()),
+            namespaces: Arc::new(ReflectorStore::new()),
             waf_policies: Arc::new(ReflectorStore::new()),
             cache_policies: Arc::new(ReflectorStore::new()),
             shield_policies: Arc::new(ReflectorStore::new()),
@@ -194,6 +211,7 @@ impl Stores {
         self.endpoint_slices.wait_synced().await;
         self.secrets.wait_synced().await;
         self.config_maps.wait_synced().await;
+        self.namespaces.wait_synced().await;
         self.waf_policies.wait_synced().await;
         self.cache_policies.wait_synced().await;
         self.shield_policies.wait_synced().await;
@@ -215,6 +233,7 @@ impl Stores {
             endpoint_slices: self.endpoint_slices.list(),
             secrets: self.secrets.list(),
             config_maps: self.config_maps.list(),
+            namespaces: self.namespaces.list(),
             waf_policies: self.waf_policies.list(),
             cache_policies: self.cache_policies.list(),
             shield_policies: self.shield_policies.list(),
@@ -283,19 +302,19 @@ impl KubeEmbeddedProvider {
         );
         watch_col!(
             tcp_routes,
-            "/apis/gateway.networking.k8s.io/v1alpha2/tcproutes",
+            "/apis/gateway.networking.k8s.io/v1/tcproutes",
             "TCPRoute",
             true
         );
         watch_col!(
             tls_routes,
-            "/apis/gateway.networking.k8s.io/v1alpha2/tlsroutes",
+            "/apis/gateway.networking.k8s.io/v1/tlsroutes",
             "TLSRoute",
             true
         );
         watch_col!(
             udp_routes,
-            "/apis/gateway.networking.k8s.io/v1alpha2/udproutes",
+            "/apis/gateway.networking.k8s.io/v1/udproutes",
             "UDPRoute",
             true
         );
@@ -307,13 +326,14 @@ impl KubeEmbeddedProvider {
         );
         watch_col!(
             backend_tls_policies,
-            "/apis/gateway.networking.k8s.io/v1alpha3/backendtlspolicies",
+            "/apis/gateway.networking.k8s.io/v1/backendtlspolicies",
             "BackendTLSPolicy",
             true
         );
         watch_col!(services, "/api/v1/services", "Service", false);
         watch_col!(secrets, "/api/v1/secrets", "Secret", false);
         watch_col!(config_maps, "/api/v1/configmaps", "ConfigMap", true);
+        watch_col!(namespaces, "/api/v1/namespaces", "Namespace", true);
         watch_col!(
             waf_policies,
             "/apis/gateway.nozdormu.io/v1alpha1/nozdormuwafpolicies",
@@ -382,6 +402,18 @@ impl KubeEmbeddedProvider {
         let sync_notify_bg = Arc::clone(&sync_notify);
         let gen_bg = Arc::clone(&generation);
         let leader_bg = leader_rx.clone();
+        let auto_provision_service = cfg.auto_provision_service;
+        let service_type = if cfg.service_type.trim().is_empty() {
+            "ClusterIP".to_owned()
+        } else {
+            cfg.service_type
+        };
+        let service_selector = cfg.service_selector;
+        let service_namespace = if cfg.lease_namespace.trim().is_empty() {
+            None
+        } else {
+            Some(cfg.lease_namespace.clone())
+        };
         let trans_cfg = TranslatorConfig {
             controller_name: cfg.controller_name,
             global_features: cfg.global_features,
@@ -389,6 +421,9 @@ impl KubeEmbeddedProvider {
             auto_tls: cfg.auto_tls,
             shield_headless_service: cfg.shield_headless_service,
             gateway_addresses: cfg.gateway_addresses,
+            auto_provision_service,
+            service_type: service_type.clone(),
+            service_namespace,
         };
         let enable_status = cfg.enable_status_updates;
         let debounce = cfg.debounce;
@@ -408,6 +443,16 @@ impl KubeEmbeddedProvider {
                 async |gen_num: u64, dedup: &mut StatusDeduplicator, leader: bool| -> bool {
                     let input = stores.snapshot_input();
                     let out = GatewayTranslator::translate(&input, &trans_cfg, gen_num, gen_num);
+                    if auto_provision_service && leader {
+                        reconcile_managed_services(
+                            &client,
+                            &input.services,
+                            &out.managed_services,
+                            &service_type,
+                            &service_selector,
+                        )
+                        .await;
+                    }
                     if tx
                         .send(ProviderEvent::FullSnapshot(Box::new(out.snapshot)))
                         .await
@@ -499,6 +544,158 @@ impl KubeEmbeddedProvider {
             leader_rx,
             lease_handle,
             tasks,
+        }
+    }
+}
+
+fn sanitize_label_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(63));
+    for ch in raw.chars() {
+        if out.len() >= 63 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+            out.push(ch);
+        } else {
+            out.push('-');
+        }
+    }
+    out.trim_matches(|c: char| !c.is_ascii_alphanumeric())
+        .to_owned()
+}
+
+#[allow(clippy::too_many_lines)]
+async fn reconcile_managed_services(
+    client: &KubeClient,
+    existing_services: &[Service],
+    desired: &[DesiredGatewayService],
+    service_type: &str,
+    service_selector: &BTreeMap<String, String>,
+) {
+    let mut desired_keys = std::collections::HashSet::with_capacity(desired.len());
+    for d in desired {
+        desired_keys.insert((d.namespace.as_str(), d.service_name.as_str()));
+        let ports_json: Vec<serde_json::Value> = d
+            .ports
+            .iter()
+            .map(|(ext, int, proto)| {
+                json!({
+                    "name": format!("{}-{}", proto.to_ascii_lowercase(), ext),
+                    "port": ext,
+                    "targetPort": int,
+                    "protocol": proto,
+                })
+            })
+            .collect();
+        let existing = existing_services.iter().find(|s| {
+            s.metadata.namespace.as_deref().unwrap_or("default") == d.namespace
+                && s.metadata.name == d.service_name
+        });
+        if let Some(svc) = existing {
+            let mut cur_ports: Vec<(u16, u16, &str)> = svc
+                .spec
+                .ports
+                .iter()
+                .map(|p| {
+                    let tp = p
+                        .target_port
+                        .as_ref()
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|n| u16::try_from(n).ok())
+                        .unwrap_or(p.port);
+                    let proto = p.protocol.as_deref().unwrap_or("TCP");
+                    (p.port, tp, proto)
+                })
+                .collect();
+            cur_ports.sort_unstable();
+            let mut want_ports = d.ports.clone();
+            want_ports.sort_unstable();
+            let want_refs: Vec<(u16, u16, &str)> =
+                want_ports.iter().map(|(e, i, p)| (*e, *i, *p)).collect();
+            if cur_ports != want_refs || &svc.spec.selector != service_selector {
+                let patch = json!({
+                    "spec": {
+                        "selector": service_selector,
+                        "ports": ports_json,
+                    }
+                });
+                let svc_path = format!(
+                    "/api/v1/namespaces/{}/services/{}",
+                    d.namespace, d.service_name
+                );
+                if let Err(err) = client
+                    .patch_merge::<_, serde_json::Value>(&svc_path, &patch)
+                    .await
+                {
+                    tracing::warn!(path = %svc_path, error = %err, "failed to patch managed Gateway Service");
+                }
+            }
+        } else {
+            let mut owner_refs = Vec::new();
+            // Kubernetes rejects cross-namespace ownerReferences; orphan Services are deleted
+            // below when their owning Gateway disappears.
+            if d.namespace == d.gateway_namespace
+                && let Some(uid) = &d.owner_uid
+            {
+                owner_refs.push(json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "Gateway",
+                    "name": d.gateway_name,
+                    "uid": uid,
+                    "controller": true,
+                }));
+            }
+            let body = json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": d.service_name,
+                    "namespace": d.namespace,
+                    "labels": {
+                        MANAGED_BY_LABEL: MANAGED_BY_VALUE,
+                        MANAGED_GW_NAMESPACE_LABEL: d.gateway_namespace,
+                        MANAGED_GW_NAME_LABEL: sanitize_label_value(&d.gateway_name),
+                    },
+                    "annotations": {
+                        MANAGED_GW_NAME_LABEL: d.gateway_name,
+                    },
+                    "ownerReferences": owner_refs,
+                },
+                "spec": {
+                    "type": service_type,
+                    "selector": service_selector,
+                    "ports": ports_json,
+                }
+            });
+            let path = format!("/api/v1/namespaces/{}/services", d.namespace);
+            if let Err(err) = client
+                .create_json::<_, serde_json::Value>(&path, &body)
+                .await
+            {
+                tracing::warn!(path = %path, svc = %d.service_name, error = %err, "failed to create managed Gateway Service");
+            }
+        }
+    }
+
+    // Delete orphaned Services managed by us.
+    for svc in existing_services {
+        if svc
+            .metadata
+            .labels
+            .get(MANAGED_BY_LABEL)
+            .map(String::as_str)
+            != Some(MANAGED_BY_VALUE)
+        {
+            continue;
+        }
+        let ns = svc.metadata.namespace.as_deref().unwrap_or("default");
+        if !desired_keys.contains(&(ns, svc.metadata.name.as_str())) {
+            let path = format!("/api/v1/namespaces/{ns}/services/{}", svc.metadata.name);
+            if let Err(err) = client.delete(&path).await
+                && !err.to_string().contains("404")
+            {
+                tracing::warn!(path = %path, error = %err, "failed to delete orphaned managed Gateway Service");
+            }
         }
     }
 }

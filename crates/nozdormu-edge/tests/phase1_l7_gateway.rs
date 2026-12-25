@@ -222,6 +222,7 @@ fn base_route(id: &str, host: &str, path: PathMatch, pool: &str) -> L7RouteSpec 
         id: RouteId::new(id),
         site_id: SiteId::new(id),
         gateway_id: None,
+        listener_port: None,
         namespace: "prod".to_owned(),
         name: id.to_owned(),
         creation_timestamp_unix: 100,

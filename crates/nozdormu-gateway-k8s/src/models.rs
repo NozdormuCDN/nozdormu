@@ -26,6 +26,9 @@ pub struct GatewayClass {
     /// Spec.
     #[serde(default)]
     pub spec: GatewayClassSpec,
+    /// Current status (used to preserve foreign conditions and `lastTransitionTime`).
+    #[serde(default)]
+    pub status: Option<serde_json::Value>,
 }
 
 /// `GatewayClassSpec`.
@@ -53,6 +56,9 @@ pub struct Gateway {
     /// Spec.
     #[serde(default)]
     pub spec: GatewaySpec,
+    /// Current status (used to preserve foreign conditions and `lastTransitionTime`).
+    #[serde(default)]
+    pub status: Option<serde_json::Value>,
 }
 
 /// `GatewaySpec`.
@@ -124,6 +130,20 @@ pub struct AllowedRoutes {
     /// Namespace selection rule.
     #[serde(default)]
     pub namespaces: Option<RouteNamespaces>,
+    /// Allowed route kinds on this listener.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub kinds: Vec<RouteGroupKind>,
+}
+
+/// `RouteGroupKind` entry inside `AllowedRoutes.kinds`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteGroupKind {
+    /// API group (default `"gateway.networking.k8s.io"`).
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Route kind name (e.g. `"HTTPRoute"`, `"GRPCRoute"`, `"TLSRoute"`).
+    pub kind: String,
 }
 
 /// `RouteNamespaces`.
@@ -133,6 +153,49 @@ pub struct RouteNamespaces {
     /// `"All"`, `"Same"`, or `"Selector"`.
     #[serde(default)]
     pub from: Option<String>,
+    /// Label selector used when `from == "Selector"`.
+    #[serde(default)]
+    pub selector: Option<LabelSelector>,
+}
+
+/// Kubernetes `meta/v1` `LabelSelector`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LabelSelector {
+    /// Equality label pairs (`key = value`).
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub match_labels: BTreeMap<String, String>,
+    /// Set-based label requirements.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub match_expressions: Vec<LabelSelectorRequirement>,
+}
+
+/// Kubernetes `meta/v1` `LabelSelectorRequirement`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LabelSelectorRequirement {
+    /// Label key.
+    pub key: String,
+    /// Operator: `"In"`, `"NotIn"`, `"Exists"`, or `"DoesNotExist"`.
+    pub operator: String,
+    /// Values list for `"In"` / `"NotIn"`.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub values: Vec<String>,
+}
+
+/// Core `v1` `Namespace` resource (used for `allowedRoutes.namespaces.selector`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KubeNamespace {
+    /// Object metadata (carries namespace labels).
+    #[serde(default)]
+    pub metadata: ObjectMeta,
+}
+
+impl KubeResource for KubeNamespace {
+    fn meta(&self) -> &ObjectMeta {
+        &self.metadata
+    }
 }
 
 impl KubeResource for Gateway {
@@ -159,6 +222,9 @@ pub struct ParentReference {
     /// Optional listener section name.
     #[serde(default)]
     pub section_name: Option<String>,
+    /// Optional listener port.
+    #[serde(default)]
+    pub port: Option<u16>,
 }
 
 /// Reference to a backend `Service`.
@@ -197,6 +263,9 @@ pub struct HttpRoute {
     /// Spec.
     #[serde(default)]
     pub spec: HttpRouteSpec,
+    /// Current status (used to preserve foreign controller entries and `lastTransitionTime`).
+    #[serde(default)]
+    pub status: Option<serde_json::Value>,
 }
 
 /// `HttpRouteSpec`.
@@ -437,6 +506,9 @@ pub struct GrpcRoute {
     /// Spec.
     #[serde(default)]
     pub spec: GrpcRouteSpec,
+    /// Current status (used to preserve foreign controller entries and `lastTransitionTime`).
+    #[serde(default)]
+    pub status: Option<serde_json::Value>,
 }
 
 /// `GrpcRouteSpec`.
@@ -536,6 +608,9 @@ pub struct TcpRoute {
     /// Spec.
     #[serde(default)]
     pub spec: L4KubeRouteSpec,
+    /// Current status.
+    #[serde(default)]
+    pub status: Option<serde_json::Value>,
 }
 
 impl KubeResource for TcpRoute {
@@ -554,6 +629,9 @@ pub struct TlsRoute {
     /// Spec.
     #[serde(default)]
     pub spec: L4KubeRouteSpec,
+    /// Current status.
+    #[serde(default)]
+    pub status: Option<serde_json::Value>,
 }
 
 impl KubeResource for TlsRoute {
@@ -572,6 +650,9 @@ pub struct UdpRoute {
     /// Spec.
     #[serde(default)]
     pub spec: L4KubeRouteSpec,
+    /// Current status.
+    #[serde(default)]
+    pub status: Option<serde_json::Value>,
 }
 
 impl KubeResource for UdpRoute {
@@ -700,15 +781,24 @@ pub struct Service {
     /// Spec.
     #[serde(default)]
     pub spec: ServiceSpec,
+    /// Current status (used to read `loadBalancer.ingress[].ip`).
+    #[serde(default)]
+    pub status: Option<serde_json::Value>,
 }
 
 /// `ServiceSpec`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceSpec {
+    /// Service type (`ClusterIP`, `LoadBalancer`, `NodePort`).
+    #[serde(default, rename = "type")]
+    pub service_type: Option<String>,
     /// `ClusterIP` (`"None"` for headless Services).
     #[serde(default, rename = "clusterIP")]
     pub cluster_ip: Option<String>,
+    /// Pod selector labels.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub selector: BTreeMap<String, String>,
     /// Service ports.
     #[serde(default, deserialize_with = "null_as_default")]
     pub ports: Vec<ServicePort>,

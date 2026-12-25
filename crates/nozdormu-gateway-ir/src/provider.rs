@@ -99,6 +99,7 @@ impl LegacyCdnAdapter {
                     id: RouteId::new(format!("cdn-site:{}", site.id.as_str())),
                     site_id: site.id.clone(),
                     gateway_id: None,
+                    listener_port: None,
                     namespace: site.tenant_id.as_str().to_owned(),
                     name: site.id.as_str().to_owned(),
                     creation_timestamp_unix: 0,

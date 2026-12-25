@@ -187,6 +187,16 @@ pub struct KubernetesConfig {
     /// Optional external `LoadBalancer` IP addresses reported in `Gateway.status.addresses`.
     #[serde(default)]
     pub gateway_addresses: Vec<String>,
+    /// Automatically create/reconcile one Kubernetes `Service` per owned `Gateway` with isolated
+    /// internal listener ports.
+    #[serde(default)]
+    pub auto_provision_service: bool,
+    /// Service type used when `auto_provision_service = true` (default `"ClusterIP"`).
+    #[serde(default = "default_service_type")]
+    pub service_type: String,
+    /// Pod selector labels written into auto-provisioned Gateway `Service`s.
+    #[serde(default)]
+    pub service_selector: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for KubernetesConfig {
@@ -206,8 +216,15 @@ impl Default for KubernetesConfig {
             auto_tls: None,
             shield_headless_service: None,
             gateway_addresses: Vec::new(),
+            auto_provision_service: false,
+            service_type: default_service_type(),
+            service_selector: std::collections::BTreeMap::new(),
         }
     }
+}
+
+fn default_service_type() -> String {
+    "ClusterIP".to_owned()
 }
 
 fn default_controller_name() -> String {

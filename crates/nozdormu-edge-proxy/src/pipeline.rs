@@ -769,7 +769,13 @@ impl ProxyPipeline {
         let matched_route = if router_arc.is_single_catchall_host_only() {
             None
         } else {
-            router_arc.resolve_full(&norm_host_lookup, req.method(), req.uri(), req.headers())
+            router_arc.resolve_full(
+                Some(conn_ctx.local_addr.port()),
+                &norm_host_lookup,
+                req.method(),
+                req.uri(),
+                req.headers(),
+            )
         };
 
         let site_arc_fallback = if matched_route.is_some() {
@@ -884,6 +890,11 @@ impl ProxyPipeline {
                     .contains(RouteFeatureFlags::HAS_WEIGHTED_SPLIT)
                 || m.route.flags.contains(RouteFeatureFlags::HAS_RETRY_TIMEOUT)
                 || m.route.flags.contains(RouteFeatureFlags::IS_GRPC)
+                || m.route.spec.backends.is_empty()
+                || m.route.spec.backends.iter().any(|b| {
+                    b.weight == 0
+                        || b.pool_id.as_str() == nozdormu_gateway_ir::INVALID_BACKEND_POOL_ID
+                })
         });
 
         if self.hooks.is_none() && !waf_active && !cache_enabled && !is_ws && !route_has_gw_extras {
@@ -1061,7 +1072,23 @@ impl ProxyPipeline {
                 }
             }
 
-            if !m.route.spec.backends.is_empty() {
+            if m.route.spec.backends.is_empty() {
+                let resp = plain_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "no valid backend configured",
+                );
+                self.emit_ctx_telemetry(
+                    &ctx,
+                    orig_path,
+                    &resp,
+                    RequestOutcomeKind::UpstreamError,
+                    bytes_in,
+                    start,
+                );
+                return resp;
+            }
+
+            {
                 let Some(chosen) = select_weighted_backend(&m.route.spec.backends) else {
                     let resp = plain_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -1077,6 +1104,21 @@ impl ProxyPipeline {
                     );
                     return resp;
                 };
+                if chosen.pool_id.as_str() == nozdormu_gateway_ir::INVALID_BACKEND_POOL_ID {
+                    let resp = plain_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "invalid backend reference",
+                    );
+                    self.emit_ctx_telemetry(
+                        &ctx,
+                        orig_path,
+                        &resp,
+                        RequestOutcomeKind::UpstreamError,
+                        bytes_in,
+                        start,
+                    );
+                    return resp;
+                }
                 selected_weighted_pool = Some(chosen.pool_id.clone());
                 active_backend_filters = &chosen.filters;
                 if !active_backend_filters.is_empty() {

@@ -14,11 +14,11 @@ pub use provider::{IrError, LegacyCdnAdapter, ProviderEvent};
 pub use types::{
     AutoTlsSpec, ClientMtlsSpec, ClientMtlsVerifyMode, CorsPolicy, EndpointDelta, EndpointStatus,
     GatewayEndpointSpec, GatewayHealthCheckSpec, GatewayId, GatewayLbPolicy, GatewaySnapshot,
-    HeaderMatch, HeaderOp, HealthCheckProtocol, L4RouteKind, L4RouteSpec, L7RouteSpec, ListenerId,
-    ListenerProtocol, ListenerSpec, OutlierDetectionSpec, PathMatch, PathRewrite, QueryParamMatch,
-    RetryPolicy, RouteFeaturePolicy, RouteFilter, RouteId, RouteMatch, SessionAffinityPolicy,
-    ShieldMode, ShieldRingSpec, TimeoutPolicy, TlsMode, UpstreamPoolSpec, UpstreamProtocol,
-    WeightedBackendRef,
+    HeaderMatch, HeaderOp, HealthCheckProtocol, INVALID_BACKEND_POOL_ID, L4RouteKind, L4RouteSpec,
+    L7RouteSpec, ListenerId, ListenerProtocol, ListenerSpec, OutlierDetectionSpec, PathMatch,
+    PathRewrite, QueryParamMatch, RetryPolicy, RouteFeaturePolicy, RouteFilter, RouteId,
+    RouteMatch, SessionAffinityPolicy, ShieldMode, ShieldRingSpec, TimeoutPolicy, TlsMode,
+    UpstreamPoolSpec, UpstreamProtocol, WeightedBackendRef,
 };
 
 #[cfg(test)]
@@ -214,13 +214,18 @@ mod tests {
             id: RouteId::new(id),
             site_id: SiteId::new(site_id),
             gateway_id: None,
+            listener_port: None,
             namespace: "default".to_owned(),
             name: id.to_owned(),
             creation_timestamp_unix: 0,
             is_grpc: false,
             matches: Vec::new(),
             filters: Vec::new(),
-            backends: Vec::new(),
+            backends: vec![WeightedBackendRef {
+                pool_id: UpstreamPoolId::new("origin"),
+                weight: 1,
+                filters: Vec::new(),
+            }],
             timeouts: None,
             retry: None,
             policy: RouteFeaturePolicy {

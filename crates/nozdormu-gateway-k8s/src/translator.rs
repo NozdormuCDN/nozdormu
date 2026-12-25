@@ -1,5 +1,6 @@
-//! Gateway API v1.2+ resource translator converting K8s objects into immutable
-//! [`GatewaySnapshot`] + fast [`EndpointDelta`]s and generating deduplicated Status updates.
+//! Gateway API v1.7+ resource translator converting K8s objects into immutable
+//! [`GatewaySnapshot`] + fast [`EndpointDelta`]s, managed per-Gateway `Service` specs, and
+//! deduplicated Status updates preserving foreign conditions and `lastTransitionTime`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
@@ -9,28 +10,54 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use nozdormu_gateway_ir::{
     AutoTlsSpec, ClientMtlsSpec, CorsPolicy, EndpointDelta, EndpointStatus, GatewayEndpointSpec,
     GatewayFeatureDefaults, GatewayHealthCheckSpec, GatewayId, GatewaySnapshot, GlobalFeatureGates,
-    HeaderMatch, HeaderOp, L4RouteKind, L4RouteSpec, L7RouteSpec, ListenerId, ListenerProtocol,
-    ListenerSpec, PathMatch, PathRewrite, QueryParamMatch, RouteFeatureFlags, RouteFeaturePolicy,
-    RouteFilter, RouteId, RouteMatch, SessionAffinityPolicy, ShieldMode, ShieldRingSpec,
-    TimeoutPolicy, TlsMode, UpstreamPoolSpec, UpstreamProtocol, WeightedBackendRef,
+    HeaderMatch, HeaderOp, INVALID_BACKEND_POOL_ID, L4RouteKind, L4RouteSpec, L7RouteSpec,
+    ListenerId, ListenerProtocol, ListenerSpec, PathMatch, PathRewrite, QueryParamMatch,
+    RouteFeatureFlags, RouteFeaturePolicy, RouteFilter, RouteId, RouteMatch, SessionAffinityPolicy,
+    ShieldMode, ShieldRingSpec, TimeoutPolicy, TlsMode, UpstreamPoolSpec, UpstreamProtocol,
+    WeightedBackendRef,
 };
 use nozdormu_k8s_client::Condition;
 use nozdormu_proto::{
     CertId, CertSource, EdgeCertificateBundle, IpAclConfig, SecretText, SiteId, TenantId,
     UpstreamPoolId,
 };
-use serde_json::json;
+use rustls_pki_types::pem::PemObject as _;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::models::{
     BackendObjectReference, BackendTlsPolicy, ConfigMap, EndpointSlice, Gateway, GatewayClass,
-    GrpcRoute, HttpRoute, HttpRouteFilter, KubeHeaderFilter, KubePathModifier, NozdormuCachePolicy,
-    NozdormuShieldPolicy, NozdormuTrafficPolicy, NozdormuWafPolicy, ReferenceGrant, Secret,
-    Service, TcpRoute, TlsRoute, UdpRoute,
+    GrpcRoute, HttpRoute, HttpRouteFilter, KubeHeaderFilter, KubeListener, KubeNamespace,
+    KubePathModifier, LabelSelector, NozdormuCachePolicy, NozdormuShieldPolicy,
+    NozdormuTrafficPolicy, NozdormuWafPolicy, ParentReference, ReferenceGrant, Secret, Service,
+    TcpRoute, TlsRoute, UdpRoute,
 };
 use crate::policies::{apply_policy_crds, shield_lb_policy};
 use crate::reference_grant::ReferenceGrantIndex;
+
+/// Label key marking Kubernetes `Service`s managed by `nozdormu-edge`.
+pub const MANAGED_BY_LABEL: &str = "gateway.nozdormu.io/managed-by";
+/// Label value marking Kubernetes `Service`s managed by `nozdormu-edge`.
+pub const MANAGED_BY_VALUE: &str = "nozdormu-edge";
+/// Label key storing the owning `Gateway` name on managed `Service`s.
+pub const MANAGED_GW_NAME_LABEL: &str = "gateway.nozdormu.io/gateway-name";
+/// Label key storing the owning `Gateway` namespace on managed `Service`s.
+pub const MANAGED_GW_NAMESPACE_LABEL: &str = "gateway.nozdormu.io/gateway-namespace";
+
+const GATEWAY_OWNED_CONDS: &[&str] = &["Accepted", "Programmed", "ResolvedRefs", "Conflicted"];
+const GATEWAY_CLASS_OWNED_CONDS: &[&str] = &["Accepted"];
+const ROUTE_OWNED_CONDS: &[&str] = &["Accepted", "ResolvedRefs"];
+const SUPPORTED_FEATURES: &[&str] = &[
+    "Gateway",
+    "HTTPRoute",
+    "GRPCRoute",
+    "TLSRoute",
+    "ReferenceGrant",
+];
+const INTERNAL_PORT_BASE: u16 = 20_000;
+const INTERNAL_PORT_SPAN: u16 = 12_000;
 
 /// Snapshot of all watched Kubernetes resources passed into [`GatewayTranslator::translate`].
 #[derive(Debug, Default, Clone)]
@@ -61,6 +88,8 @@ pub struct ClusterSnapshotInput {
     pub secrets: Vec<Secret>,
     /// Core `ConfigMap` objects.
     pub config_maps: Vec<ConfigMap>,
+    /// Core `Namespace` objects (for `allowedRoutes.namespaces.selector`).
+    pub namespaces: Vec<KubeNamespace>,
     /// `NozdormuWafPolicy` CRDs.
     pub waf_policies: Vec<NozdormuWafPolicy>,
     /// `NozdormuCachePolicy` CRDs.
@@ -86,6 +115,30 @@ pub struct TranslatorConfig {
     pub shield_headless_service: Option<(String, String, u16)>,
     /// Optional external `LoadBalancer` IP addresses reported in `Gateway.status.addresses`.
     pub gateway_addresses: Vec<String>,
+    /// Automatically provision one `Service` per owned `Gateway` with isolated internal ports.
+    pub auto_provision_service: bool,
+    /// Service type used when `auto_provision_service = true` (default `"ClusterIP"`).
+    pub service_type: String,
+    /// Namespace in which auto-provisioned `Service`s are created so their `spec.selector`
+    /// matches the `nozdormu-edge` Pods. Falls back to each `Gateway`'s namespace when `None`.
+    pub service_namespace: Option<String>,
+}
+
+/// Desired Kubernetes `Service` synthesized for an owned `Gateway`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesiredGatewayService {
+    /// Target namespace where the `Service` is created.
+    pub namespace: String,
+    /// Deterministic managed Service name.
+    pub service_name: String,
+    /// Owning `Gateway` namespace.
+    pub gateway_namespace: String,
+    /// Owning `Gateway` name.
+    pub gateway_name: String,
+    /// Owning `Gateway` UID (for `ownerReferences`).
+    pub owner_uid: Option<String>,
+    /// Port mappings `(external_port, internal_bind_port, "TCP" | "UDP")`.
+    pub ports: Vec<(u16, u16, &'static str)>,
 }
 
 /// Deduplicated Kubernetes `/status` patch produced by translation.
@@ -96,7 +149,7 @@ pub struct ResourceStatusUpdate {
     /// `metadata.generation` reflected in conditions.
     pub observed_generation: i64,
     /// JSON merge-patch body (`{ "status": { ... } }`).
-    pub status_json: serde_json::Value,
+    pub status_json: Value,
 }
 
 /// Complete output of [`GatewayTranslator::translate`].
@@ -112,15 +165,66 @@ pub struct TranslationOutput {
     pub route_statuses: Vec<ResourceStatusUpdate>,
     /// Desired `gateway.nozdormu.io/v1alpha1` Policy status patches.
     pub policy_statuses: Vec<ResourceStatusUpdate>,
+    /// Desired managed per-Gateway `Service` definitions (empty when `auto_provision_service` is
+    /// `false`).
+    pub managed_services: Vec<DesiredGatewayService>,
 }
 
-/// Stateless Gateway API v1.2+ translator.
+struct EvaluatedListener<'a> {
+    listener: &'a KubeListener,
+    protocol: Option<ListenerProtocol>,
+    tls_mode: TlsMode,
+    internal_port: u16,
+    accepted_ok: bool,
+    accepted_reason: &'static str,
+    accepted_msg: String,
+    resolved_refs_ok: bool,
+    resolved_reason: &'static str,
+    resolved_msg: String,
+    conflicted: bool,
+    conflict_reason: &'static str,
+    conflict_msg: String,
+    supported_kinds: Vec<(&'static str, &'static str)>,
+}
+
+enum BackendResolveError {
+    InvalidKind(String),
+    RefNotPermitted(String),
+    BackendNotFound(String),
+}
+
+impl BackendResolveError {
+    const fn reason(&self) -> &'static str {
+        match self {
+            Self::InvalidKind(_) => "InvalidKind",
+            Self::RefNotPermitted(_) => "RefNotPermitted",
+            Self::BackendNotFound(_) => "BackendNotFound",
+        }
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            Self::InvalidKind(m) | Self::RefNotPermitted(m) | Self::BackendNotFound(m) => m,
+        }
+    }
+}
+
+struct ParentMatchResult<'a> {
+    gw_ns: &'a str,
+    gw_name: &'a str,
+    accepted_ok: bool,
+    accepted_reason: &'static str,
+    accepted_msg: String,
+    matched_listeners: Vec<(&'a EvaluatedListener<'a>, Vec<String>)>,
+}
+
+/// Stateless Gateway API v1.7+ translator.
 #[derive(Debug, Default)]
 pub struct GatewayTranslator;
 
 impl GatewayTranslator {
     /// Translates a full [`ClusterSnapshotInput`] into a validated [`GatewaySnapshot`] plus
-    /// desired Gateway and Route status updates.
+    /// desired Gateway, Route, and managed Service updates.
     #[must_use]
     #[allow(clippy::too_many_lines)]
     pub fn translate(
@@ -150,6 +254,23 @@ impl GatewayTranslator {
             .map(|gc| {
                 let gc_name = gc.metadata.name.as_str();
                 let gc_gen = gc.metadata.generation.unwrap_or(0);
+                let existing = extract_conditions(gc.status.as_ref());
+                let merged = merge_conditions(
+                    &existing,
+                    GATEWAY_CLASS_OWNED_CONDS,
+                    vec![mk_cond(
+                        "Accepted",
+                        "True",
+                        gc_gen,
+                        &now_rfc3339,
+                        "Accepted",
+                        "GatewayClass accepted by nozdormu-edge",
+                    )],
+                );
+                let supported_features: Vec<Value> = SUPPORTED_FEATURES
+                    .iter()
+                    .map(|name| json!({ "name": name }))
+                    .collect();
                 ResourceStatusUpdate {
                     resource_path: format!(
                         "/apis/gateway.networking.k8s.io/v1/gatewayclasses/{gc_name}"
@@ -157,21 +278,14 @@ impl GatewayTranslator {
                     observed_generation: gc_gen,
                     status_json: json!({
                         "status": {
-                            "conditions": [
-                                mk_cond(
-                                    "Accepted",
-                                    "True",
-                                    gc_gen,
-                                    &now_rfc3339,
-                                    "Accepted",
-                                    "GatewayClass accepted by nozdormu-edge"
-                                ),
-                            ]
+                            "conditions": merged,
+                            "supportedFeatures": supported_features,
                         }
                     }),
                 }
             })
             .collect();
+
         let grants = ReferenceGrantIndex::from_grants(&input.reference_grants);
         let svc_map: HashMap<(&str, &str), &Service> = input
             .services
@@ -188,14 +302,24 @@ impl GatewayTranslator {
             .iter()
             .map(|c| (ns_key(c.metadata.namespace.as_deref(), &c.metadata.name), c))
             .collect();
+        let ns_map: HashMap<&str, &KubeNamespace> = input
+            .namespaces
+            .iter()
+            .map(|ns| (ns.metadata.name.as_str(), ns))
+            .collect();
         let btp_map: HashMap<(&str, &str), &BackendTlsPolicy> = index_backend_tls_policies(input);
         let slices_by_svc = index_endpoint_slices(&input.endpoint_slices);
 
-        let owned_gateways: Vec<&Gateway> = input
+        let mut owned_gateways: Vec<&Gateway> = input
             .gateways
             .iter()
             .filter(|g| owned_classes.contains(g.spec.gateway_class_name.as_str()))
             .collect();
+        owned_gateways.sort_by(|a, b| {
+            ns_key(a.metadata.namespace.as_deref(), &a.metadata.name)
+                .cmp(&ns_key(b.metadata.namespace.as_deref(), &b.metadata.name))
+        });
+
         let gw_index: HashMap<(&str, &str), &Gateway> = owned_gateways
             .iter()
             .map(|g| {
@@ -206,278 +330,151 @@ impl GatewayTranslator {
             })
             .collect();
 
-        let mut attached_counts: HashMap<(String, String, String), usize> = HashMap::new();
-        {
-            let mut bump = |route_ns: &str, parent_refs: &[crate::models::ParentReference]| {
-                let mut counted = HashSet::new();
-                for pref in parent_refs {
-                    let gw_ns = pref.namespace.as_deref().unwrap_or(route_ns);
-                    let Some(&gw) = gw_index.get(&(gw_ns, pref.name.as_str())) else {
-                        continue;
-                    };
-                    for l in &gw.spec.listeners {
-                        if let Some(sec) = pref.section_name.as_deref()
-                            && l.name != sec
-                        {
-                            continue;
-                        }
-                        let from_policy = l
-                            .allowed_routes
-                            .as_ref()
-                            .and_then(|ar| ar.namespaces.as_ref())
-                            .and_then(|ns| ns.from.as_deref())
-                            .unwrap_or("Same");
-                        let allowed = match from_policy {
-                            "All" => true,
-                            _ => gw_ns == route_ns,
-                        };
-                        if allowed {
-                            let key = (gw_ns.to_owned(), gw.metadata.name.clone(), l.name.clone());
-                            if counted.insert(key.clone()) {
-                                *attached_counts.entry(key).or_insert(0) += 1;
-                            }
-                        }
-                    }
-                }
-            };
-            for r in &input.http_routes {
-                bump(
-                    r.metadata.namespace.as_deref().unwrap_or("default"),
-                    &r.spec.parent_refs,
-                );
-            }
-            for r in &input.grpc_routes {
-                bump(
-                    r.metadata.namespace.as_deref().unwrap_or("default"),
-                    &r.spec.parent_refs,
-                );
-            }
-            for r in &input.tcp_routes {
-                bump(
-                    r.metadata.namespace.as_deref().unwrap_or("default"),
-                    &r.spec.parent_refs,
-                );
-            }
-            for r in &input.tls_routes {
-                bump(
-                    r.metadata.namespace.as_deref().unwrap_or("default"),
-                    &r.spec.parent_refs,
-                );
-            }
-            for r in &input.udp_routes {
-                bump(
-                    r.metadata.namespace.as_deref().unwrap_or("default"),
-                    &r.spec.parent_refs,
-                );
-            }
-        }
+        // Allocate deterministic internal bind ports when auto-provisioning per-Gateway Services.
+        let port_alloc = allocate_internal_ports(&owned_gateways, cfg.auto_provision_service);
 
         let mut listeners = Vec::new();
         let mut certificates = Vec::new();
-        let mut seen_cert_ids = HashSet::new();
-        let mut gateway_statuses = Vec::new();
+        let mut eval_by_gw: HashMap<(&str, &str), Vec<EvaluatedListener<'_>>> = HashMap::new();
+        let mut gw_addresses_map: HashMap<(&str, &str), Vec<String>> = HashMap::new();
+        let mut managed_services = Vec::new();
 
         for gw in &owned_gateways {
             let gw_ns = gw.metadata.namespace.as_deref().unwrap_or("default");
             let gw_name = gw.metadata.name.as_str();
-            let gw_gen = gw.metadata.generation.unwrap_or(0);
-            let mut listener_statuses = Vec::new();
+            let key = (gw_ns, gw_name);
 
-            for l in &gw.spec.listeners {
-                let (protocol, tls_mode) = match l.protocol.to_ascii_uppercase().as_str() {
-                    "HTTP" => (ListenerProtocol::Http, TlsMode::Terminate),
-                    "HTTPS" => (ListenerProtocol::Https, TlsMode::Terminate),
-                    "TLS" => {
-                        let mode = l.tls.as_ref().and_then(|t| t.mode.as_deref()).map_or(
-                            TlsMode::Passthrough,
-                            |m| {
-                                if m.eq_ignore_ascii_case("Terminate") {
-                                    TlsMode::Terminate
-                                } else {
-                                    TlsMode::Passthrough
-                                }
-                            },
-                        );
-                        (ListenerProtocol::Tls, mode)
-                    }
-                    "TCP" => (ListenerProtocol::Tcp, TlsMode::Terminate),
-                    "UDP" => (ListenerProtocol::Udp, TlsMode::Terminate),
-                    _ => continue,
-                };
-
-                let mut resolved_refs_ok = true;
-                let mut resolved_msg = "Resolved all certificate references".to_owned();
-                if let Some(tls) = &l.tls
-                    && tls_mode == TlsMode::Terminate
-                {
-                    for sref in &tls.certificate_refs {
-                        let ref_ns = sref.namespace.as_deref().unwrap_or(gw_ns);
-                        let ref_group = sref.group.as_deref().unwrap_or("");
-                        let ref_kind = sref.kind.as_deref().unwrap_or("Secret");
-                        if !grants.is_allowed(
-                            "gateway.networking.k8s.io",
-                            "Gateway",
-                            gw_ns,
-                            ref_group,
-                            ref_kind,
-                            ref_ns,
-                            &sref.name,
-                        ) {
-                            resolved_refs_ok = false;
-                            resolved_msg =
-                                format!("ReferenceGrant missing for Secret {ref_ns}/{}", sref.name);
-                            continue;
-                        }
-                        let Some(secret) = secret_map.get(&(ref_ns, sref.name.as_str())) else {
-                            resolved_refs_ok = false;
-                            resolved_msg = format!("Secret {ref_ns}/{} not found", sref.name);
-                            continue;
-                        };
-                        let cert_key = format!("{ref_ns}/{}", sref.name);
-                        if seen_cert_ids.insert(cert_key.clone())
-                            && let Some(bundle) =
-                                decode_tls_secret(secret, l.hostname.as_deref(), &cert_key)
-                        {
-                            certificates.push(bundle);
-                        }
-                    }
+            let gw_addrs = if cfg.auto_provision_service {
+                let svc_ns = cfg
+                    .service_namespace
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(gw_ns);
+                let svc_name = managed_service_name(gw_ns, gw_name);
+                let addrs = svc_map
+                    .get(&(svc_ns, svc_name.as_str()))
+                    .map(|s| extract_service_addresses(s, &cfg.service_type))
+                    .unwrap_or_default();
+                let mut svc_ports: BTreeMap<(u16, &'static str), u16> = BTreeMap::new();
+                for l in &gw.spec.listeners {
+                    let p_proto = if l.protocol.eq_ignore_ascii_case("UDP") {
+                        "UDP"
+                    } else {
+                        "TCP"
+                    };
+                    let internal = port_alloc
+                        .get(&(gw_ns, gw_name, l.port))
+                        .copied()
+                        .unwrap_or(l.port);
+                    svc_ports.insert((l.port, p_proto), internal);
                 }
+                if !svc_ports.is_empty() {
+                    managed_services.push(DesiredGatewayService {
+                        namespace: svc_ns.to_owned(),
+                        service_name: svc_name,
+                        gateway_namespace: gw_ns.to_owned(),
+                        gateway_name: gw_name.to_owned(),
+                        owner_uid: gw.metadata.uid.clone(),
+                        ports: svc_ports
+                            .into_iter()
+                            .map(|((ext, proto), int)| (ext, int, proto))
+                            .collect(),
+                    });
+                }
+                addrs
+            } else {
+                cfg.gateway_addresses.clone()
+            };
+            gw_addresses_map.insert(key, gw_addrs);
 
-                let hostnames = l.hostname.iter().cloned().collect();
-                listeners.push(ListenerSpec {
-                    id: ListenerId::new(format!("{gw_ns}/{gw_name}/{}", l.name)),
-                    bind_addr: "0.0.0.0".to_owned(),
-                    port: l.port,
-                    protocol,
-                    hostnames,
-                    tls_mode,
-                    pqc_strict: false,
-                    client_mtls: ClientMtlsSpec::default(),
-                    proxy_protocol: false,
-                    trusted_proxy_cidrs: Vec::new(),
-                    feature_defaults: GatewayFeatureDefaults::default(),
-                });
+            let mut evaluated = evaluate_gateway_listeners(
+                gw,
+                gw_ns,
+                gw_name,
+                &grants,
+                &secret_map,
+                &port_alloc,
+                &mut certificates,
+            );
 
-                let attached = attached_counts
-                    .get(&(gw_ns.to_owned(), gw_name.to_owned(), l.name.clone()))
-                    .copied()
-                    .unwrap_or(0);
-                listener_statuses.push(json!({
-                    "name": l.name,
-                    "supportedKinds": supported_kinds_for(protocol),
-                    "attachedRoutes": attached,
-                    "conditions": [
-                        mk_cond("Accepted", "True", gw_gen, &now_rfc3339, "Accepted", "Listener accepted"),
-                        mk_cond("Programmed", "True", gw_gen, &now_rfc3339, "Programmed", "Listener programmed"),
-                        mk_cond(
-                            "ResolvedRefs",
-                            if resolved_refs_ok { "True" } else { "False" },
-                            gw_gen,
-                            &now_rfc3339,
-                            if resolved_refs_ok { "ResolvedRefs" } else { "RefNotPermitted" },
-                            &resolved_msg
-                        ),
-                    ]
-                }));
+            for ev in &evaluated {
+                if ev.accepted_ok
+                    && !ev.conflicted
+                    && let Some(protocol) = ev.protocol
+                {
+                    let hostnames = ev.listener.hostname.iter().cloned().collect();
+                    listeners.push(ListenerSpec {
+                        id: ListenerId::new(format!("{gw_ns}/{gw_name}/{}", ev.listener.name)),
+                        bind_addr: "0.0.0.0".to_owned(),
+                        port: ev.internal_port,
+                        protocol,
+                        hostnames,
+                        tls_mode: ev.tls_mode,
+                        pqc_strict: false,
+                        client_mtls: ClientMtlsSpec::default(),
+                        proxy_protocol: false,
+                        trusted_proxy_cidrs: Vec::new(),
+                        feature_defaults: GatewayFeatureDefaults::default(),
+                    });
+                }
             }
-
-            let mut gw_status_body = json!({
-                "conditions": [
-                    mk_cond("Accepted", "True", gw_gen, &now_rfc3339, "Accepted", "Gateway accepted"),
-                    mk_cond("Programmed", "True", gw_gen, &now_rfc3339, "Programmed", "Gateway programmed"),
-                ],
-                "listeners": listener_statuses,
-            });
-            if !cfg.gateway_addresses.is_empty() {
-                let addrs: Vec<serde_json::Value> = cfg
-                    .gateway_addresses
-                    .iter()
-                    .map(|v| json!({ "type": "IPAddress", "value": v }))
-                    .collect();
-                gw_status_body["addresses"] = serde_json::Value::Array(addrs);
-            }
-            gateway_statuses.push(ResourceStatusUpdate {
-                resource_path: format!(
-                    "/apis/gateway.networking.k8s.io/v1/namespaces/{gw_ns}/gateways/{gw_name}"
-                ),
-                observed_generation: gw_gen,
-                status_json: json!({ "status": gw_status_body }),
-            });
+            // Keep stable ordering matching spec.listeners.
+            let _ = &mut evaluated;
+            eval_by_gw.insert(key, evaluated);
         }
 
         let mut needed_pools: BTreeMap<UpstreamPoolId, (String, String, Option<u16>)> =
             BTreeMap::new();
+        let mut grpc_pools: HashSet<UpstreamPoolId> = HashSet::new();
         let mut http_routes = Vec::new();
         let mut l4_routes = Vec::new();
         let mut route_statuses = Vec::new();
+        let mut attached_dedup: HashSet<(&'static str, String, String, String, String, String)> =
+            HashSet::new();
+        let mut attached_counts: HashMap<(String, String, String), usize> = HashMap::new();
 
-        // HTTPRoutes
+        let mut bump_attached = |kind: &'static str,
+                                 r_ns: &str,
+                                 r_name: &str,
+                                 gw_ns: &str,
+                                 gw_name: &str,
+                                 listener_name: &str| {
+            if attached_dedup.insert((
+                kind,
+                r_ns.to_owned(),
+                r_name.to_owned(),
+                gw_ns.to_owned(),
+                gw_name.to_owned(),
+                listener_name.to_owned(),
+            )) {
+                *attached_counts
+                    .entry((
+                        gw_ns.to_owned(),
+                        gw_name.to_owned(),
+                        listener_name.to_owned(),
+                    ))
+                    .or_insert(0) += 1;
+            }
+        };
+
+        // 1. HTTPRoutes
         for hr in &input.http_routes {
             let r_ns = hr.metadata.namespace.as_deref().unwrap_or("default");
             let r_name = hr.metadata.name.as_str();
             let r_gen = hr.metadata.generation.unwrap_or(0);
             let ts = hr.metadata.creation_timestamp_unix();
-            let Some((gw_ns, gw_name, gw)) =
-                find_allowed_parent(r_ns, &hr.spec.parent_refs, &gw_index)
-            else {
-                continue;
-            };
-            let mut refs_ok = true;
-            let mut refs_msg = "All backend references resolved".to_owned();
-            let mut parents_json = Vec::new();
 
-            for (rule_idx, rule) in hr.spec.rules.iter().enumerate() {
-                let mut matches = Vec::new();
-                if rule.matches.is_empty() {
-                    matches.push(RouteMatch {
-                        hostnames: hr.spec.hostnames.clone(),
-                        path: Some(PathMatch::PathPrefix("/".to_owned())),
-                        ..Default::default()
-                    });
-                } else {
-                    for m in &rule.matches {
-                        let path = m.path.as_ref().map(|p| {
-                            let val = p.value.clone().unwrap_or_else(|| "/".to_owned());
-                            match p.match_type.as_deref().unwrap_or("PathPrefix") {
-                                "Exact" => PathMatch::Exact(val),
-                                "RegularExpression" => PathMatch::RegularExpression(val),
-                                _ => PathMatch::PathPrefix(val),
-                            }
-                        });
-                        let headers =
-                            m.headers
-                                .iter()
-                                .map(|h| HeaderMatch {
-                                    name: h.name.to_ascii_lowercase(),
-                                    value: h.value.clone(),
-                                    is_regex: h.match_type.as_deref().is_some_and(|t| {
-                                        t.eq_ignore_ascii_case("RegularExpression")
-                                    }),
-                                })
-                                .collect();
-                        let query_params =
-                            m.query_params
-                                .iter()
-                                .map(|q| QueryParamMatch {
-                                    name: q.name.clone(),
-                                    value: q.value.clone(),
-                                    is_regex: q.match_type.as_deref().is_some_and(|t| {
-                                        t.eq_ignore_ascii_case("RegularExpression")
-                                    }),
-                                })
-                                .collect();
-                        matches.push(RouteMatch {
-                            hostnames: hr.spec.hostnames.clone(),
-                            path,
-                            method: m.method.clone(),
-                            headers,
-                            query_params,
-                        });
-                    }
-                }
-
-                let filters =
-                    translate_http_filters(&rule.filters, r_ns, &grants, &mut needed_pools);
+            let mut refs_err: Option<(&'static str, String)> = None;
+            let mut compiled_rules = Vec::with_capacity(hr.spec.rules.len());
+            for rule in &hr.spec.rules {
+                let filters = translate_http_filters(
+                    &rule.filters,
+                    r_ns,
+                    &grants,
+                    &svc_map,
+                    &mut needed_pools,
+                    &mut refs_err,
+                );
                 let mut backends = Vec::new();
                 for bref in &rule.backend_refs {
                     match resolve_backend_ref(
@@ -493,7 +490,9 @@ impl GatewayTranslator {
                                 &bref.filters,
                                 r_ns,
                                 &grants,
+                                &svc_map,
                                 &mut needed_pools,
+                                &mut refs_err,
                             );
                             backends.push(WeightedBackendRef {
                                 pool_id,
@@ -501,13 +500,18 @@ impl GatewayTranslator {
                                 filters: b_filters,
                             });
                         }
-                        Err(msg) => {
-                            refs_ok = false;
-                            refs_msg = msg;
+                        Err(err) => {
+                            if refs_err.is_none() {
+                                refs_err = Some((err.reason(), err.message().to_owned()));
+                            }
+                            backends.push(WeightedBackendRef {
+                                pool_id: UpstreamPoolId::new(INVALID_BACKEND_POOL_ID),
+                                weight: bref.weight.unwrap_or(1),
+                                filters: Vec::new(),
+                            });
                         }
                     }
                 }
-
                 let timeouts = rule.timeouts.as_ref().map(|t| TimeoutPolicy {
                     request_ms: t.request.as_deref().and_then(parse_k8s_duration_ms),
                     backend_request_ms: t
@@ -516,127 +520,163 @@ impl GatewayTranslator {
                         .and_then(parse_k8s_duration_ms),
                     idle_ms: None,
                 });
-
-                let rid = format!("http:{r_ns}/{r_name}:{rule_idx}");
-                let listener_id = gw
-                    .spec
-                    .listeners
-                    .first()
-                    .map(|l| GatewayId::new(format!("{gw_ns}/{gw_name}/{}", l.name)));
-                http_routes.push(L7RouteSpec {
-                    id: RouteId::new(rid.clone()),
-                    site_id: SiteId::new(rid),
-                    gateway_id: listener_id,
-                    namespace: r_ns.to_owned(),
-                    name: r_name.to_owned(),
-                    creation_timestamp_unix: ts,
-                    is_grpc: false,
-                    matches,
-                    filters,
-                    backends,
-                    timeouts,
-                    retry: None,
-                    policy: RouteFeaturePolicy::default(),
-                    flags: RouteFeatureFlags::empty(),
-                });
+                compiled_rules.push((rule, filters, backends, timeouts));
             }
 
-            parents_json.push(json!({
-                "parentRef": {
-                    "group": "gateway.networking.k8s.io",
-                    "kind": "Gateway",
-                    "namespace": gw_ns,
-                    "name": gw_name,
-                },
-                "controllerName": cfg.controller_name,
-                "conditions": [
-                    mk_cond("Accepted", "True", r_gen, &now_rfc3339, "Accepted", "Route accepted"),
-                    mk_cond(
-                        "ResolvedRefs",
-                        if refs_ok { "True" } else { "False" },
-                        r_gen,
-                        &now_rfc3339,
-                        if refs_ok { "ResolvedRefs" } else { "RefNotPermitted" },
-                        &refs_msg
+            let existing_parents = extract_route_parents(hr.status.as_ref());
+            let mut our_parents = Vec::new();
+            for (pref_idx, pref) in hr.spec.parent_refs.iter().enumerate() {
+                let pm = evaluate_parent_ref(
+                    "HTTPRoute",
+                    r_ns,
+                    pref,
+                    &hr.spec.hostnames,
+                    &gw_index,
+                    &eval_by_gw,
+                    &ns_map,
+                    true,
+                );
+                let Some(pm) = pm else {
+                    continue;
+                };
+                if pm.accepted_ok {
+                    for (ev, eff_hosts) in &pm.matched_listeners {
+                        bump_attached(
+                            "HTTPRoute",
+                            r_ns,
+                            r_name,
+                            pm.gw_ns,
+                            pm.gw_name,
+                            &ev.listener.name,
+                        );
+                        for (rule_idx, (rule, filters, backends, timeouts)) in
+                            compiled_rules.iter().enumerate()
+                        {
+                            let mut matches = Vec::new();
+                            if rule.matches.is_empty() {
+                                matches.push(RouteMatch {
+                                    hostnames: eff_hosts.clone(),
+                                    path: Some(PathMatch::PathPrefix("/".to_owned())),
+                                    ..Default::default()
+                                });
+                            } else {
+                                for m in &rule.matches {
+                                    let path = m.path.as_ref().map(|p| {
+                                        let val = p.value.clone().unwrap_or_else(|| "/".to_owned());
+                                        match p.match_type.as_deref().unwrap_or("PathPrefix") {
+                                            "Exact" => PathMatch::Exact(val),
+                                            "RegularExpression" => {
+                                                PathMatch::RegularExpression(val)
+                                            }
+                                            _ => PathMatch::PathPrefix(val),
+                                        }
+                                    });
+                                    let headers = m
+                                        .headers
+                                        .iter()
+                                        .map(|h| HeaderMatch {
+                                            name: h.name.to_ascii_lowercase(),
+                                            value: h.value.clone(),
+                                            is_regex: h.match_type.as_deref().is_some_and(|t| {
+                                                t.eq_ignore_ascii_case("RegularExpression")
+                                            }),
+                                        })
+                                        .collect();
+                                    let query_params = m
+                                        .query_params
+                                        .iter()
+                                        .map(|q| QueryParamMatch {
+                                            name: q.name.clone(),
+                                            value: q.value.clone(),
+                                            is_regex: q.match_type.as_deref().is_some_and(|t| {
+                                                t.eq_ignore_ascii_case("RegularExpression")
+                                            }),
+                                        })
+                                        .collect();
+                                    matches.push(RouteMatch {
+                                        hostnames: eff_hosts.clone(),
+                                        path,
+                                        method: m.method.clone(),
+                                        headers,
+                                        query_params,
+                                    });
+                                }
+                            }
+                            let rid = format!(
+                                "http:{r_ns}/{r_name}:{pref_idx}:{}:{rule_idx}",
+                                ev.listener.name
+                            );
+                            let gid = GatewayId::new(format!(
+                                "{}/{}/{}",
+                                pm.gw_ns, pm.gw_name, ev.listener.name
+                            ));
+                            http_routes.push(L7RouteSpec {
+                                id: RouteId::new(rid.clone()),
+                                site_id: SiteId::new(rid),
+                                gateway_id: Some(gid),
+                                listener_port: cfg
+                                    .auto_provision_service
+                                    .then_some(ev.internal_port),
+                                namespace: r_ns.to_owned(),
+                                name: r_name.to_owned(),
+                                creation_timestamp_unix: ts,
+                                is_grpc: false,
+                                matches,
+                                filters: filters.clone(),
+                                backends: backends.clone(),
+                                timeouts: timeouts.clone(),
+                                retry: None,
+                                policy: RouteFeaturePolicy::default(),
+                                flags: RouteFeatureFlags::empty(),
+                            });
+                        }
+                    }
+                }
+                our_parents.push(build_parent_status_json(
+                    pref,
+                    pm.gw_ns,
+                    pm.gw_name,
+                    &cfg.controller_name,
+                    r_gen,
+                    &now_rfc3339,
+                    pm.accepted_ok,
+                    pm.accepted_reason,
+                    &pm.accepted_msg,
+                    refs_err.as_ref(),
+                    &existing_parents,
+                ));
+            }
+            if !our_parents.is_empty() {
+                let merged_parents =
+                    merge_route_parents(&existing_parents, &cfg.controller_name, our_parents);
+                route_statuses.push(ResourceStatusUpdate {
+                    resource_path: format!(
+                        "/apis/gateway.networking.k8s.io/v1/namespaces/{r_ns}/httproutes/{r_name}"
                     ),
-                ]
-            }));
-            route_statuses.push(ResourceStatusUpdate {
-                resource_path: format!(
-                    "/apis/gateway.networking.k8s.io/v1/namespaces/{r_ns}/httproutes/{r_name}"
-                ),
-                observed_generation: r_gen,
-                status_json: json!({ "status": { "parents": parents_json } }),
-            });
+                    observed_generation: r_gen,
+                    status_json: json!({ "status": { "parents": merged_parents } }),
+                });
+            }
         }
 
-        // GRPCRoutes
+        // 2. GRPCRoutes
         for gr in &input.grpc_routes {
             let r_ns = gr.metadata.namespace.as_deref().unwrap_or("default");
             let r_name = gr.metadata.name.as_str();
             let r_gen = gr.metadata.generation.unwrap_or(0);
             let ts = gr.metadata.creation_timestamp_unix();
-            let Some((gw_ns, gw_name, _)) =
-                find_allowed_parent(r_ns, &gr.spec.parent_refs, &gw_index)
-            else {
-                continue;
-            };
-            let mut refs_ok = true;
-            let mut refs_msg = "All backend references resolved".to_owned();
 
-            for (rule_idx, rule) in gr.spec.rules.iter().enumerate() {
-                let mut matches = Vec::new();
-                if rule.matches.is_empty() {
-                    matches.push(RouteMatch {
-                        hostnames: gr.spec.hostnames.clone(),
-                        path: Some(PathMatch::PathPrefix("/".to_owned())),
-                        ..Default::default()
-                    });
-                } else {
-                    for m in &rule.matches {
-                        let path = m.method.as_ref().map(|mm| {
-                            let is_rx = mm
-                                .match_type
-                                .as_deref()
-                                .is_some_and(|t| t.eq_ignore_ascii_case("RegularExpression"));
-                            match (mm.service.as_deref(), mm.method.as_deref(), is_rx) {
-                                (Some(svc), Some(meth), false) => {
-                                    PathMatch::Exact(format!("/{svc}/{meth}"))
-                                }
-                                (Some(svc), Some(meth), true) => {
-                                    PathMatch::RegularExpression(format!("^/{svc}/{meth}$"))
-                                }
-                                (Some(svc), None, _) => {
-                                    PathMatch::RegularExpression(format!("^/{svc}/"))
-                                }
-                                (None, Some(meth), _) => {
-                                    PathMatch::RegularExpression(format!("/{meth}$"))
-                                }
-                                (None, None, _) => PathMatch::PathPrefix("/".to_owned()),
-                            }
-                        });
-                        let headers =
-                            m.headers
-                                .iter()
-                                .map(|h| HeaderMatch {
-                                    name: h.name.to_ascii_lowercase(),
-                                    value: h.value.clone(),
-                                    is_regex: h.match_type.as_deref().is_some_and(|t| {
-                                        t.eq_ignore_ascii_case("RegularExpression")
-                                    }),
-                                })
-                                .collect();
-                        matches.push(RouteMatch {
-                            hostnames: gr.spec.hostnames.clone(),
-                            path,
-                            method: None,
-                            headers,
-                            query_params: Vec::new(),
-                        });
-                    }
-                }
-                let filters =
-                    translate_http_filters(&rule.filters, r_ns, &grants, &mut needed_pools);
+            let mut refs_err: Option<(&'static str, String)> = None;
+            let mut compiled_rules = Vec::with_capacity(gr.spec.rules.len());
+            for rule in &gr.spec.rules {
+                let filters = translate_http_filters(
+                    &rule.filters,
+                    r_ns,
+                    &grants,
+                    &svc_map,
+                    &mut needed_pools,
+                    &mut refs_err,
+                );
                 let mut backends = Vec::new();
                 for bref in &rule.backend_refs {
                     match resolve_backend_ref(
@@ -647,79 +687,369 @@ impl GatewayTranslator {
                         &svc_map,
                         &mut needed_pools,
                     ) {
-                        Ok(pool_id) => backends.push(WeightedBackendRef {
-                            pool_id,
-                            weight: bref.weight.unwrap_or(1),
-                            filters: Vec::new(),
-                        }),
-                        Err(msg) => {
-                            refs_ok = false;
-                            refs_msg = msg;
+                        Ok(pool_id) => {
+                            grpc_pools.insert(pool_id.clone());
+                            backends.push(WeightedBackendRef {
+                                pool_id,
+                                weight: bref.weight.unwrap_or(1),
+                                filters: Vec::new(),
+                            });
+                        }
+                        Err(err) => {
+                            if refs_err.is_none() {
+                                refs_err = Some((err.reason(), err.message().to_owned()));
+                            }
+                            backends.push(WeightedBackendRef {
+                                pool_id: UpstreamPoolId::new(INVALID_BACKEND_POOL_ID),
+                                weight: bref.weight.unwrap_or(1),
+                                filters: Vec::new(),
+                            });
                         }
                     }
                 }
-                let rid = format!("grpc:{r_ns}/{r_name}:{rule_idx}");
-                http_routes.push(L7RouteSpec {
-                    id: RouteId::new(rid.clone()),
-                    site_id: SiteId::new(rid),
-                    gateway_id: None,
-                    namespace: r_ns.to_owned(),
-                    name: r_name.to_owned(),
-                    creation_timestamp_unix: ts,
-                    is_grpc: true,
-                    matches,
-                    filters,
-                    backends,
-                    timeouts: None,
-                    retry: None,
-                    policy: RouteFeaturePolicy::default(),
-                    flags: RouteFeatureFlags::empty(),
-                });
+                compiled_rules.push((rule, filters, backends));
             }
 
-            route_statuses.push(ResourceStatusUpdate {
-                resource_path: format!(
-                    "/apis/gateway.networking.k8s.io/v1/namespaces/{r_ns}/grpcroutes/{r_name}"
-                ),
-                observed_generation: r_gen,
-                status_json: json!({
-                    "status": {
-                        "parents": [{
-                            "parentRef": {
-                                "group": "gateway.networking.k8s.io",
-                                "kind": "Gateway",
-                                "namespace": gw_ns,
-                                "name": gw_name,
-                            },
-                            "controllerName": cfg.controller_name,
-                            "conditions": [
-                                mk_cond("Accepted", "True", r_gen, &now_rfc3339, "Accepted", "GRPCRoute accepted"),
-                                mk_cond(
-                                    "ResolvedRefs",
-                                    if refs_ok { "True" } else { "False" },
-                                    r_gen,
-                                    &now_rfc3339,
-                                    if refs_ok { "ResolvedRefs" } else { "RefNotPermitted" },
-                                    &refs_msg
-                                ),
-                            ]
-                        }]
+            let existing_parents = extract_route_parents(gr.status.as_ref());
+            let mut our_parents = Vec::new();
+            for (pref_idx, pref) in gr.spec.parent_refs.iter().enumerate() {
+                let Some(pm) = evaluate_parent_ref(
+                    "GRPCRoute",
+                    r_ns,
+                    pref,
+                    &gr.spec.hostnames,
+                    &gw_index,
+                    &eval_by_gw,
+                    &ns_map,
+                    true,
+                ) else {
+                    continue;
+                };
+                if pm.accepted_ok {
+                    for (ev, eff_hosts) in &pm.matched_listeners {
+                        bump_attached(
+                            "GRPCRoute",
+                            r_ns,
+                            r_name,
+                            pm.gw_ns,
+                            pm.gw_name,
+                            &ev.listener.name,
+                        );
+                        for (rule_idx, (rule, filters, backends)) in
+                            compiled_rules.iter().enumerate()
+                        {
+                            let mut matches = Vec::new();
+                            if rule.matches.is_empty() {
+                                matches.push(RouteMatch {
+                                    hostnames: eff_hosts.clone(),
+                                    path: Some(PathMatch::PathPrefix("/".to_owned())),
+                                    ..Default::default()
+                                });
+                            } else {
+                                for m in &rule.matches {
+                                    let path = m.method.as_ref().map(|mm| {
+                                        let is_rx = mm.match_type.as_deref().is_some_and(|t| {
+                                            t.eq_ignore_ascii_case("RegularExpression")
+                                        });
+                                        match (mm.service.as_deref(), mm.method.as_deref(), is_rx) {
+                                            (Some(svc), Some(meth), false) => {
+                                                PathMatch::Exact(format!("/{svc}/{meth}"))
+                                            }
+                                            (Some(svc), Some(meth), true) => {
+                                                PathMatch::RegularExpression(format!(
+                                                    "^/{svc}/{meth}$"
+                                                ))
+                                            }
+                                            (Some(svc), None, _) => {
+                                                PathMatch::RegularExpression(format!("^/{svc}/"))
+                                            }
+                                            (None, Some(meth), _) => {
+                                                PathMatch::RegularExpression(format!("/{meth}$"))
+                                            }
+                                            (None, None, _) => {
+                                                PathMatch::PathPrefix("/".to_owned())
+                                            }
+                                        }
+                                    });
+                                    let headers = m
+                                        .headers
+                                        .iter()
+                                        .map(|h| HeaderMatch {
+                                            name: h.name.to_ascii_lowercase(),
+                                            value: h.value.clone(),
+                                            is_regex: h.match_type.as_deref().is_some_and(|t| {
+                                                t.eq_ignore_ascii_case("RegularExpression")
+                                            }),
+                                        })
+                                        .collect();
+                                    matches.push(RouteMatch {
+                                        hostnames: eff_hosts.clone(),
+                                        path,
+                                        method: None,
+                                        headers,
+                                        query_params: Vec::new(),
+                                    });
+                                }
+                            }
+                            let rid = format!(
+                                "grpc:{r_ns}/{r_name}:{pref_idx}:{}:{rule_idx}",
+                                ev.listener.name
+                            );
+                            let gid = GatewayId::new(format!(
+                                "{}/{}/{}",
+                                pm.gw_ns, pm.gw_name, ev.listener.name
+                            ));
+                            http_routes.push(L7RouteSpec {
+                                id: RouteId::new(rid.clone()),
+                                site_id: SiteId::new(rid),
+                                gateway_id: Some(gid),
+                                listener_port: cfg
+                                    .auto_provision_service
+                                    .then_some(ev.internal_port),
+                                namespace: r_ns.to_owned(),
+                                name: r_name.to_owned(),
+                                creation_timestamp_unix: ts,
+                                is_grpc: true,
+                                matches,
+                                filters: filters.clone(),
+                                backends: backends.clone(),
+                                timeouts: None,
+                                retry: None,
+                                policy: RouteFeaturePolicy::default(),
+                                flags: RouteFeatureFlags::empty(),
+                            });
+                        }
                     }
-                }),
-            });
+                }
+                our_parents.push(build_parent_status_json(
+                    pref,
+                    pm.gw_ns,
+                    pm.gw_name,
+                    &cfg.controller_name,
+                    r_gen,
+                    &now_rfc3339,
+                    pm.accepted_ok,
+                    pm.accepted_reason,
+                    &pm.accepted_msg,
+                    refs_err.as_ref(),
+                    &existing_parents,
+                ));
+            }
+            if !our_parents.is_empty() {
+                let merged_parents =
+                    merge_route_parents(&existing_parents, &cfg.controller_name, our_parents);
+                route_statuses.push(ResourceStatusUpdate {
+                    resource_path: format!(
+                        "/apis/gateway.networking.k8s.io/v1/namespaces/{r_ns}/grpcroutes/{r_name}"
+                    ),
+                    observed_generation: r_gen,
+                    status_json: json!({ "status": { "parents": merged_parents } }),
+                });
+            }
         }
 
-        // L4 Routes (TCPRoute, TLSRoute, UDPRoute)
+        // 3. L4 Routes (TCPRoute, TLSRoute, UDPRoute) with full per-parentRef Status emission.
         translate_l4_routes(
             input,
+            cfg,
+            &now_rfc3339,
             &gw_index,
+            &eval_by_gw,
+            &ns_map,
             &grants,
             &svc_map,
             &mut needed_pools,
             &mut l4_routes,
+            &mut route_statuses,
+            &mut bump_attached,
         );
 
-        // Peer-Ring Origin Shield (optional headless Service).
+        // 4. Emit Gateway statuses AFTER attachedRoutes counts are finalized.
+        let mut gateway_statuses = Vec::with_capacity(owned_gateways.len());
+        for gw in &owned_gateways {
+            let gw_ns = gw.metadata.namespace.as_deref().unwrap_or("default");
+            let gw_name = gw.metadata.name.as_str();
+            let gw_gen = gw.metadata.generation.unwrap_or(0);
+            let gw_addrs = gw_addresses_map
+                .get(&(gw_ns, gw_name))
+                .map_or(&[][..], Vec::as_slice);
+            let has_addr = !gw_addrs.is_empty();
+            let evaluated = eval_by_gw
+                .get(&(gw_ns, gw_name))
+                .map_or(&[][..], Vec::as_slice);
+
+            let mut listener_statuses = Vec::with_capacity(evaluated.len());
+            let mut any_listener_programmed = false;
+            let mut any_listener_accepted = false;
+            let mut all_listeners_accepted = true;
+            for ev in evaluated {
+                if ev.accepted_ok {
+                    any_listener_accepted = true;
+                } else {
+                    all_listeners_accepted = false;
+                }
+                let programmed_ok =
+                    ev.accepted_ok && ev.resolved_refs_ok && !ev.conflicted && has_addr;
+                if programmed_ok {
+                    any_listener_programmed = true;
+                }
+                let programmed_reason = if !ev.accepted_ok {
+                    ev.accepted_reason
+                } else if ev.conflicted {
+                    ev.conflict_reason
+                } else if !ev.resolved_refs_ok {
+                    ev.resolved_reason
+                } else if !has_addr {
+                    "Pending"
+                } else {
+                    "Programmed"
+                };
+                let programmed_msg = if !ev.accepted_ok {
+                    ev.accepted_msg.clone()
+                } else if ev.conflicted {
+                    ev.conflict_msg.clone()
+                } else if !ev.resolved_refs_ok {
+                    ev.resolved_msg.clone()
+                } else if !has_addr {
+                    "Waiting for Gateway Service address".to_owned()
+                } else {
+                    "Listener programmed".to_owned()
+                };
+
+                let supported_kinds_json: Vec<Value> = ev
+                    .supported_kinds
+                    .iter()
+                    .map(|(g, k)| json!({ "group": g, "kind": k }))
+                    .collect();
+                let attached = attached_counts
+                    .get(&(
+                        gw_ns.to_owned(),
+                        gw_name.to_owned(),
+                        ev.listener.name.clone(),
+                    ))
+                    .copied()
+                    .unwrap_or(0);
+                let existing_l_conds =
+                    extract_listener_conditions(gw.status.as_ref(), &ev.listener.name);
+                let merged_l_conds = merge_conditions(
+                    &existing_l_conds,
+                    GATEWAY_OWNED_CONDS,
+                    vec![
+                        mk_cond(
+                            "Accepted",
+                            if ev.accepted_ok { "True" } else { "False" },
+                            gw_gen,
+                            &now_rfc3339,
+                            ev.accepted_reason,
+                            &ev.accepted_msg,
+                        ),
+                        mk_cond(
+                            "Programmed",
+                            if programmed_ok { "True" } else { "False" },
+                            gw_gen,
+                            &now_rfc3339,
+                            programmed_reason,
+                            &programmed_msg,
+                        ),
+                        mk_cond(
+                            "ResolvedRefs",
+                            if ev.resolved_refs_ok { "True" } else { "False" },
+                            gw_gen,
+                            &now_rfc3339,
+                            ev.resolved_reason,
+                            &ev.resolved_msg,
+                        ),
+                        mk_cond(
+                            "Conflicted",
+                            if ev.conflicted { "True" } else { "False" },
+                            gw_gen,
+                            &now_rfc3339,
+                            ev.conflict_reason,
+                            &ev.conflict_msg,
+                        ),
+                    ],
+                );
+                listener_statuses.push(json!({
+                    "name": ev.listener.name,
+                    "supportedKinds": supported_kinds_json,
+                    "attachedRoutes": attached,
+                    "conditions": merged_l_conds,
+                }));
+            }
+
+            let gw_programmed = any_listener_programmed && has_addr;
+            let gw_accepted = any_listener_accepted;
+            let gw_accepted_reason = if gw_accepted && all_listeners_accepted {
+                "Accepted"
+            } else {
+                "ListenersNotValid"
+            };
+            let gw_accepted_msg = if gw_accepted && all_listeners_accepted {
+                "Gateway accepted".to_owned()
+            } else if gw_accepted {
+                "One or more listeners are invalid".to_owned()
+            } else {
+                "No valid listeners accepted".to_owned()
+            };
+            let gw_prog_reason = if gw_programmed {
+                "Programmed"
+            } else if !has_addr {
+                "AddressNotAssigned"
+            } else {
+                "ListenersNotValid"
+            };
+            let gw_prog_msg = if gw_programmed {
+                "Gateway programmed".to_owned()
+            } else if !has_addr {
+                "Waiting for Gateway Service address".to_owned()
+            } else {
+                "No valid listener programmed".to_owned()
+            };
+            let existing_gw_conds = extract_conditions(gw.status.as_ref());
+            let merged_gw_conds = merge_conditions(
+                &existing_gw_conds,
+                GATEWAY_OWNED_CONDS,
+                vec![
+                    mk_cond(
+                        "Accepted",
+                        if gw_accepted { "True" } else { "False" },
+                        gw_gen,
+                        &now_rfc3339,
+                        gw_accepted_reason,
+                        &gw_accepted_msg,
+                    ),
+                    mk_cond(
+                        "Programmed",
+                        if gw_programmed { "True" } else { "False" },
+                        gw_gen,
+                        &now_rfc3339,
+                        gw_prog_reason,
+                        &gw_prog_msg,
+                    ),
+                ],
+            );
+
+            let mut gw_status_body = json!({
+                "conditions": merged_gw_conds,
+                "listeners": listener_statuses,
+            });
+            if !gw_addrs.is_empty() {
+                let addrs: Vec<Value> = gw_addrs
+                    .iter()
+                    .map(|v| json!({ "type": "IPAddress", "value": v }))
+                    .collect();
+                gw_status_body["addresses"] = Value::Array(addrs);
+            }
+            gateway_statuses.push(ResourceStatusUpdate {
+                resource_path: format!(
+                    "/apis/gateway.networking.k8s.io/v1/namespaces/{gw_ns}/gateways/{gw_name}"
+                ),
+                observed_generation: gw_gen,
+                status_json: json!({ "status": gw_status_body }),
+            });
+        }
+
+        // 5. Peer-Ring Origin Shield (optional headless Service).
         let base_shield_ring = cfg
             .shield_headless_service
             .as_ref()
@@ -734,7 +1064,7 @@ impl GatewayTranslator {
                 }
             });
 
-        // Apply 4 Policy Attachment CRDs (Gateway tier -> Route tier precedence).
+        // 6. Apply 4 Policy Attachment CRDs (Gateway tier -> Route tier precedence).
         let applied_policies = apply_policy_crds(
             input,
             &cfg.controller_name,
@@ -749,7 +1079,7 @@ impl GatewayTranslator {
         );
         let shield_ring = applied_policies.shield_ring;
 
-        // Build UpstreamPoolSpecs from referenced Services + EndpointSlices + BackendTLSPolicy.
+        // 7. Build UpstreamPoolSpecs from referenced Services + EndpointSlices + BackendTLSPolicy.
         let mut upstreams = Vec::with_capacity(needed_pools.len());
         for (pool_id, (svc_ns, svc_name, port_opt)) in needed_pools {
             let svc = svc_map.get(&(svc_ns.as_str(), svc_name.as_str())).copied();
@@ -757,7 +1087,7 @@ impl GatewayTranslator {
                 .get(&(svc_ns.as_str(), svc_name.as_str()))
                 .map_or(&[][..], Vec::as_slice);
             let endpoints = collect_endpoints_for_service(slices, svc, port_opt);
-            let protocol = derive_upstream_protocol(svc, port_opt);
+            let mut protocol = derive_upstream_protocol(svc, port_opt);
             let btp = btp_map.get(&(svc_ns.as_str(), svc_name.as_str())).copied();
             let (origin_sni, origin_mtls, ep_tls) = match btp {
                 Some(policy) => {
@@ -777,6 +1107,13 @@ impl GatewayTranslator {
                 }
                 None => (None, None, false),
             };
+            if protocol == UpstreamProtocol::Auto && grpc_pools.contains(&pool_id) {
+                protocol = if ep_tls {
+                    UpstreamProtocol::H2Tls
+                } else {
+                    UpstreamProtocol::H2c
+                };
+            }
             let eps = endpoints
                 .into_iter()
                 .map(|mut ep| {
@@ -823,6 +1160,7 @@ impl GatewayTranslator {
             gateway_statuses,
             route_statuses,
             policy_statuses: applied_policies.policy_statuses,
+            managed_services,
         }
     }
 
@@ -886,132 +1224,990 @@ impl GatewayTranslator {
     }
 }
 
+#[allow(clippy::too_many_lines)]
+fn evaluate_gateway_listeners<'a>(
+    gw: &'a Gateway,
+    gw_ns: &str,
+    gw_name: &str,
+    grants: &ReferenceGrantIndex,
+    secret_map: &HashMap<(&str, &str), &Secret>,
+    port_alloc: &HashMap<(&str, &str, u16), u16>,
+    certificates: &mut Vec<EdgeCertificateBundle>,
+) -> Vec<EvaluatedListener<'a>> {
+    let mut out = Vec::with_capacity(gw.spec.listeners.len());
+    for l in &gw.spec.listeners {
+        let mut accepted_ok = true;
+        let mut accepted_reason = "Accepted";
+        let mut accepted_msg = "Listener accepted".to_owned();
+        let (protocol, tls_mode) = match l.protocol.to_ascii_uppercase().as_str() {
+            "HTTP" => (Some(ListenerProtocol::Http), TlsMode::Terminate),
+            "HTTPS" => (Some(ListenerProtocol::Https), TlsMode::Terminate),
+            "TLS" => {
+                let raw_mode = l.tls.as_ref().and_then(|t| t.mode.as_deref());
+                match raw_mode {
+                    None => (Some(ListenerProtocol::Tls), TlsMode::Passthrough),
+                    Some(m) if m.eq_ignore_ascii_case("Passthrough") => {
+                        (Some(ListenerProtocol::Tls), TlsMode::Passthrough)
+                    }
+                    Some(other) => {
+                        accepted_ok = false;
+                        accepted_reason = "UnsupportedValue";
+                        accepted_msg = format!(
+                            "TLS listener mode {other} is not supported; only Passthrough is supported"
+                        );
+                        (None, TlsMode::Passthrough)
+                    }
+                }
+            }
+            "TCP" => (Some(ListenerProtocol::Tcp), TlsMode::Terminate),
+            "UDP" => (Some(ListenerProtocol::Udp), TlsMode::Terminate),
+            other => {
+                accepted_ok = false;
+                accepted_reason = "UnsupportedProtocol";
+                accepted_msg = format!("Unsupported listener protocol {other}");
+                (None, TlsMode::Terminate)
+            }
+        };
+
+        let mut resolved_refs_ok = true;
+        let mut resolved_reason = "ResolvedRefs";
+        let mut resolved_msg = "Resolved all references".to_owned();
+
+        // Validate allowedRoutes.kinds against protocol defaults.
+        let mut supported_kinds = protocol
+            .map(default_kinds_for)
+            .map_or_else(Vec::new, <[(&'static str, &'static str)]>::to_vec);
+        if let Some(ar) = &l.allowed_routes
+            && !ar.kinds.is_empty()
+        {
+            let mut valid = Vec::new();
+            let mut any_invalid = false;
+            for rk in &ar.kinds {
+                let g = rk
+                    .group
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("gateway.networking.k8s.io");
+                if let Some(&(dg, dk)) = supported_kinds
+                    .iter()
+                    .find(|&&(dg, dk)| dg == g && dk == rk.kind)
+                {
+                    if !valid.contains(&(dg, dk)) {
+                        valid.push((dg, dk));
+                    }
+                } else {
+                    any_invalid = true;
+                }
+            }
+            supported_kinds = valid;
+            if any_invalid {
+                resolved_refs_ok = false;
+                resolved_reason = "InvalidRouteKinds";
+                "One or more allowedRoutes.kinds are invalid for this listener"
+                    .clone_into(&mut resolved_msg);
+            }
+        }
+
+        // Validate TLS certificateRefs for terminating HTTPS/TLS listeners.
+        let needs_tls_cert = matches!(
+            protocol,
+            Some(ListenerProtocol::Https | ListenerProtocol::Tls)
+                if tls_mode == TlsMode::Terminate
+        );
+        if needs_tls_cert {
+            let refs = l
+                .tls
+                .as_ref()
+                .map_or(&[][..], |t| t.certificate_refs.as_slice());
+            if refs.is_empty() {
+                if resolved_refs_ok {
+                    resolved_refs_ok = false;
+                    resolved_reason = "InvalidCertificateRef";
+                    "TLS listener requires at least one certificateRef"
+                        .clone_into(&mut resolved_msg);
+                }
+            } else {
+                for sref in refs {
+                    let ref_ns = sref.namespace.as_deref().unwrap_or(gw_ns);
+                    let ref_group = sref.group.as_deref().unwrap_or("");
+                    let ref_kind = sref.kind.as_deref().unwrap_or("Secret");
+                    if (!ref_group.is_empty() && ref_group != "core") || ref_kind != "Secret" {
+                        if resolved_refs_ok {
+                            resolved_refs_ok = false;
+                            resolved_reason = "InvalidCertificateRef";
+                            resolved_msg = format!(
+                                "Unsupported certificateRef group/kind {ref_group}/{ref_kind}"
+                            );
+                        }
+                        continue;
+                    }
+                    if !grants.is_allowed(
+                        "gateway.networking.k8s.io",
+                        "Gateway",
+                        gw_ns,
+                        ref_group,
+                        ref_kind,
+                        ref_ns,
+                        &sref.name,
+                    ) {
+                        if resolved_refs_ok {
+                            resolved_refs_ok = false;
+                            resolved_reason = "RefNotPermitted";
+                            resolved_msg =
+                                format!("ReferenceGrant missing for Secret {ref_ns}/{}", sref.name);
+                        }
+                        continue;
+                    }
+                    let Some(secret) = secret_map.get(&(ref_ns, sref.name.as_str())) else {
+                        if resolved_refs_ok {
+                            resolved_refs_ok = false;
+                            resolved_reason = "InvalidCertificateRef";
+                            resolved_msg = format!("Secret {ref_ns}/{} not found", sref.name);
+                        }
+                        continue;
+                    };
+                    let cert_key = format!("{gw_ns}/{gw_name}/{}/{}", l.name, sref.name);
+                    if let Some(bundle) =
+                        decode_and_validate_tls_secret(secret, l.hostname.as_deref(), &cert_key)
+                    {
+                        certificates.push(bundle);
+                    } else if resolved_refs_ok {
+                        resolved_refs_ok = false;
+                        resolved_reason = "InvalidCertificateRef";
+                        resolved_msg = format!(
+                            "Secret {ref_ns}/{} has invalid tls.crt or tls.key",
+                            sref.name
+                        );
+                    }
+                }
+            }
+        }
+
+        let internal_port = port_alloc
+            .get(&(gw_ns, gw_name, l.port))
+            .copied()
+            .unwrap_or(l.port);
+        out.push(EvaluatedListener {
+            listener: l,
+            protocol,
+            tls_mode,
+            internal_port,
+            accepted_ok,
+            accepted_reason,
+            accepted_msg,
+            resolved_refs_ok,
+            resolved_reason,
+            resolved_msg,
+            conflicted: false,
+            conflict_reason: "NoConflicts",
+            conflict_msg: "No listener conflicts".to_owned(),
+            supported_kinds,
+        });
+    }
+
+    // Detect protocol / hostname conflicts among listeners sharing the same port on this Gateway.
+    let len = out.len();
+    for i in 0..len {
+        for j in (i + 1)..len {
+            if out[i].listener.port != out[j].listener.port {
+                continue;
+            }
+            let proto_i = out[i].protocol;
+            let proto_j = out[j].protocol;
+            if proto_i != proto_j {
+                let compat_tls = matches!(
+                    (proto_i, proto_j),
+                    (Some(ListenerProtocol::Https), Some(ListenerProtocol::Tls))
+                        | (Some(ListenerProtocol::Tls), Some(ListenerProtocol::Https))
+                );
+                if !compat_tls {
+                    for idx in [i, j] {
+                        out[idx].conflicted = true;
+                        out[idx].conflict_reason = "ProtocolConflict";
+                        "Conflicting protocols on the same port"
+                            .clone_into(&mut out[idx].conflict_msg);
+                    }
+                    continue;
+                }
+            }
+            let hi = normalize_hostname_opt(out[i].listener.hostname.as_deref());
+            let hj = normalize_hostname_opt(out[j].listener.hostname.as_deref());
+            if hi == hj {
+                for idx in [i, j] {
+                    out[idx].conflicted = true;
+                    out[idx].conflict_reason = "HostnameConflict";
+                    "Duplicate hostname on listeners sharing the same port"
+                        .clone_into(&mut out[idx].conflict_msg);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_parent_ref<'a>(
+    route_kind: &str,
+    route_ns: &str,
+    pref: &ParentReference,
+    route_hostnames: &[String],
+    gw_index: &HashMap<(&'a str, &'a str), &'a Gateway>,
+    eval_by_gw: &'a HashMap<(&'a str, &'a str), Vec<EvaluatedListener<'a>>>,
+    ns_map: &HashMap<&str, &KubeNamespace>,
+    check_hostnames: bool,
+) -> Option<ParentMatchResult<'a>> {
+    let p_group = pref
+        .group
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("gateway.networking.k8s.io");
+    let p_kind = pref
+        .kind
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Gateway");
+    if p_group != "gateway.networking.k8s.io" || p_kind != "Gateway" {
+        return None;
+    }
+    let gw_ns = pref.namespace.as_deref().unwrap_or(route_ns);
+    let gw = gw_index.get(&(gw_ns, pref.name.as_str()))?;
+    let gw_key = ns_key(gw.metadata.namespace.as_deref(), &gw.metadata.name);
+    let listeners = eval_by_gw.get(&gw_key).map_or(&[][..], Vec::as_slice);
+
+    // 1. Filter by sectionName and port.
+    let by_ref: Vec<&EvaluatedListener<'a>> = listeners
+        .iter()
+        .filter(|ev| {
+            pref.section_name
+                .as_deref()
+                .is_none_or(|sec| ev.listener.name == sec)
+                && pref.port.is_none_or(|p| ev.listener.port == p)
+        })
+        .collect();
+    if by_ref.is_empty() {
+        return Some(ParentMatchResult {
+            gw_ns: gw_key.0,
+            gw_name: gw_key.1,
+            accepted_ok: false,
+            accepted_reason: "NoMatchingParent",
+            accepted_msg: "No listener matches parentRef sectionName/port".to_owned(),
+            matched_listeners: Vec::new(),
+        });
+    }
+
+    // 2. Filter by allowedRoutes.namespaces and allowedRoutes.kinds.
+    let by_allowed: Vec<&EvaluatedListener<'a>> = by_ref
+        .into_iter()
+        .filter(|ev| {
+            let ns_ok = namespace_allowed(gw_key.0, route_ns, ev.listener, ns_map);
+            let kind_ok = ev
+                .supported_kinds
+                .iter()
+                .any(|&(g, k)| g == "gateway.networking.k8s.io" && k == route_kind);
+            ns_ok && kind_ok
+        })
+        .collect();
+    if by_allowed.is_empty() {
+        return Some(ParentMatchResult {
+            gw_ns: gw_key.0,
+            gw_name: gw_key.1,
+            accepted_ok: false,
+            accepted_reason: "NotAllowedByListeners",
+            accepted_msg: "Route not allowed by any matching listener".to_owned(),
+            matched_listeners: Vec::new(),
+        });
+    }
+
+    // 3. Hostname intersection (HTTPRoute, GRPCRoute, TLSRoute).
+    let mut matched = Vec::new();
+    for ev in by_allowed {
+        if check_hostnames {
+            let hosts = intersect_hostnames(ev.listener.hostname.as_deref(), route_hostnames);
+            if !hosts.is_empty() {
+                matched.push((ev, hosts));
+            }
+        } else {
+            matched.push((ev, Vec::new()));
+        }
+    }
+    if matched.is_empty() {
+        return Some(ParentMatchResult {
+            gw_ns: gw_key.0,
+            gw_name: gw_key.1,
+            accepted_ok: false,
+            accepted_reason: "NoMatchingListenerHostname",
+            accepted_msg: "No listener hostname intersects with route hostnames".to_owned(),
+            matched_listeners: Vec::new(),
+        });
+    }
+
+    Some(ParentMatchResult {
+        gw_ns: gw_key.0,
+        gw_name: gw_key.1,
+        accepted_ok: true,
+        accepted_reason: "Accepted",
+        accepted_msg: "Route accepted".to_owned(),
+        matched_listeners: matched,
+    })
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn translate_l4_routes(
     input: &ClusterSnapshotInput,
+    cfg: &TranslatorConfig,
+    now_rfc3339: &str,
     gw_index: &HashMap<(&str, &str), &Gateway>,
+    eval_by_gw: &HashMap<(&str, &str), Vec<EvaluatedListener<'_>>>,
+    ns_map: &HashMap<&str, &KubeNamespace>,
     grants: &ReferenceGrantIndex,
     svc_map: &HashMap<(&str, &str), &Service>,
     needed_pools: &mut BTreeMap<UpstreamPoolId, (String, String, Option<u16>)>,
     out: &mut Vec<L4RouteSpec>,
+    route_statuses: &mut Vec<ResourceStatusUpdate>,
+    bump_attached: &mut impl FnMut(&'static str, &str, &str, &str, &str, &str),
 ) {
+    // TCPRoute
     for tr in &input.tcp_routes {
         let r_ns = tr.metadata.namespace.as_deref().unwrap_or("default");
-        let Some((_, _, gw)) = find_allowed_parent(r_ns, &tr.spec.parent_refs, gw_index) else {
-            continue;
-        };
-        let port = target_listener_port(gw, &tr.spec.parent_refs, ListenerProtocol::Tcp);
+        let r_name = tr.metadata.name.as_str();
+        let r_gen = tr.metadata.generation.unwrap_or(0);
+        let mut refs_err = None;
         let mut backends = Vec::new();
         for rule in &tr.spec.rules {
             for bref in &rule.backend_refs {
-                if let Ok(pid) =
-                    resolve_backend_ref("TCPRoute", r_ns, bref, grants, svc_map, needed_pools)
-                {
-                    backends.push(WeightedBackendRef {
+                match resolve_backend_ref("TCPRoute", r_ns, bref, grants, svc_map, needed_pools) {
+                    Ok(pid) => backends.push(WeightedBackendRef {
                         pool_id: pid,
                         weight: bref.weight.unwrap_or(1),
                         filters: Vec::new(),
-                    });
+                    }),
+                    Err(err) => {
+                        if refs_err.is_none() {
+                            refs_err = Some((err.reason(), err.message().to_owned()));
+                        }
+                    }
                 }
             }
         }
-        out.push(L4RouteSpec {
-            id: RouteId::new(format!("tcp:{r_ns}/{}", tr.metadata.name)),
-            listener_port: port,
-            kind: L4RouteKind::Tcp,
-            backends,
-            acl: IpAclConfig::default(),
-            max_connections_per_ip: 0,
-            idle_timeout_secs: 0,
-        });
+        let existing_parents = extract_route_parents(tr.status.as_ref());
+        let mut our_parents = Vec::new();
+        for pref in &tr.spec.parent_refs {
+            let Some(pm) = evaluate_parent_ref(
+                "TCPRoute",
+                r_ns,
+                pref,
+                &[],
+                gw_index,
+                eval_by_gw,
+                ns_map,
+                false,
+            ) else {
+                continue;
+            };
+            if pm.accepted_ok {
+                for (ev, _) in &pm.matched_listeners {
+                    bump_attached(
+                        "TCPRoute",
+                        r_ns,
+                        r_name,
+                        pm.gw_ns,
+                        pm.gw_name,
+                        &ev.listener.name,
+                    );
+                    out.push(L4RouteSpec {
+                        id: RouteId::new(format!("tcp:{r_ns}/{r_name}:{}", ev.listener.name)),
+                        listener_port: ev.internal_port,
+                        kind: L4RouteKind::Tcp,
+                        backends: backends.clone(),
+                        acl: IpAclConfig::default(),
+                        max_connections_per_ip: 0,
+                        idle_timeout_secs: 0,
+                    });
+                }
+            }
+            our_parents.push(build_parent_status_json(
+                pref,
+                pm.gw_ns,
+                pm.gw_name,
+                &cfg.controller_name,
+                r_gen,
+                now_rfc3339,
+                pm.accepted_ok,
+                pm.accepted_reason,
+                &pm.accepted_msg,
+                refs_err.as_ref(),
+                &existing_parents,
+            ));
+        }
+        if !our_parents.is_empty() {
+            let merged = merge_route_parents(&existing_parents, &cfg.controller_name, our_parents);
+            route_statuses.push(ResourceStatusUpdate {
+                resource_path: format!(
+                    "/apis/gateway.networking.k8s.io/v1/namespaces/{r_ns}/tcproutes/{r_name}"
+                ),
+                observed_generation: r_gen,
+                status_json: json!({ "status": { "parents": merged } }),
+            });
+        }
     }
+
+    // TLSRoute
     for tr in &input.tls_routes {
         let r_ns = tr.metadata.namespace.as_deref().unwrap_or("default");
-        let Some((_, _, gw)) = find_allowed_parent(r_ns, &tr.spec.parent_refs, gw_index) else {
-            continue;
-        };
-        let port = target_listener_port(gw, &tr.spec.parent_refs, ListenerProtocol::Tls);
+        let r_name = tr.metadata.name.as_str();
+        let r_gen = tr.metadata.generation.unwrap_or(0);
+        let mut refs_err = None;
         let mut backends = Vec::new();
         for rule in &tr.spec.rules {
             for bref in &rule.backend_refs {
-                if let Ok(pid) =
-                    resolve_backend_ref("TLSRoute", r_ns, bref, grants, svc_map, needed_pools)
-                {
-                    backends.push(WeightedBackendRef {
+                match resolve_backend_ref("TLSRoute", r_ns, bref, grants, svc_map, needed_pools) {
+                    Ok(pid) => backends.push(WeightedBackendRef {
                         pool_id: pid,
                         weight: bref.weight.unwrap_or(1),
                         filters: Vec::new(),
-                    });
+                    }),
+                    Err(err) => {
+                        if refs_err.is_none() {
+                            refs_err = Some((err.reason(), err.message().to_owned()));
+                        }
+                    }
                 }
             }
         }
-        out.push(L4RouteSpec {
-            id: RouteId::new(format!("tls:{r_ns}/{}", tr.metadata.name)),
-            listener_port: port,
-            kind: L4RouteKind::TlsPassthrough {
-                sni_hostnames: tr.spec.hostnames.clone(),
-            },
-            backends,
-            acl: IpAclConfig::default(),
-            max_connections_per_ip: 0,
-            idle_timeout_secs: 0,
-        });
+        let existing_parents = extract_route_parents(tr.status.as_ref());
+        let mut our_parents = Vec::new();
+        for pref in &tr.spec.parent_refs {
+            let Some(pm) = evaluate_parent_ref(
+                "TLSRoute",
+                r_ns,
+                pref,
+                &tr.spec.hostnames,
+                gw_index,
+                eval_by_gw,
+                ns_map,
+                true,
+            ) else {
+                continue;
+            };
+            if pm.accepted_ok {
+                for (ev, eff_hosts) in &pm.matched_listeners {
+                    bump_attached(
+                        "TLSRoute",
+                        r_ns,
+                        r_name,
+                        pm.gw_ns,
+                        pm.gw_name,
+                        &ev.listener.name,
+                    );
+                    out.push(L4RouteSpec {
+                        id: RouteId::new(format!("tls:{r_ns}/{r_name}:{}", ev.listener.name)),
+                        listener_port: ev.internal_port,
+                        kind: L4RouteKind::TlsPassthrough {
+                            sni_hostnames: eff_hosts.clone(),
+                        },
+                        backends: backends.clone(),
+                        acl: IpAclConfig::default(),
+                        max_connections_per_ip: 0,
+                        idle_timeout_secs: 0,
+                    });
+                }
+            }
+            our_parents.push(build_parent_status_json(
+                pref,
+                pm.gw_ns,
+                pm.gw_name,
+                &cfg.controller_name,
+                r_gen,
+                now_rfc3339,
+                pm.accepted_ok,
+                pm.accepted_reason,
+                &pm.accepted_msg,
+                refs_err.as_ref(),
+                &existing_parents,
+            ));
+        }
+        if !our_parents.is_empty() {
+            let merged = merge_route_parents(&existing_parents, &cfg.controller_name, our_parents);
+            route_statuses.push(ResourceStatusUpdate {
+                resource_path: format!(
+                    "/apis/gateway.networking.k8s.io/v1/namespaces/{r_ns}/tlsroutes/{r_name}"
+                ),
+                observed_generation: r_gen,
+                status_json: json!({ "status": { "parents": merged } }),
+            });
+        }
     }
+
+    // UDPRoute
     for ur in &input.udp_routes {
         let r_ns = ur.metadata.namespace.as_deref().unwrap_or("default");
-        let Some((_, _, gw)) = find_allowed_parent(r_ns, &ur.spec.parent_refs, gw_index) else {
-            continue;
-        };
-        let port = target_listener_port(gw, &ur.spec.parent_refs, ListenerProtocol::Udp);
+        let r_name = ur.metadata.name.as_str();
+        let r_gen = ur.metadata.generation.unwrap_or(0);
+        let mut refs_err = None;
         let mut backends = Vec::new();
         for rule in &ur.spec.rules {
             for bref in &rule.backend_refs {
-                if let Ok(pid) =
-                    resolve_backend_ref("UDPRoute", r_ns, bref, grants, svc_map, needed_pools)
-                {
-                    backends.push(WeightedBackendRef {
+                match resolve_backend_ref("UDPRoute", r_ns, bref, grants, svc_map, needed_pools) {
+                    Ok(pid) => backends.push(WeightedBackendRef {
                         pool_id: pid,
                         weight: bref.weight.unwrap_or(1),
                         filters: Vec::new(),
-                    });
+                    }),
+                    Err(err) => {
+                        if refs_err.is_none() {
+                            refs_err = Some((err.reason(), err.message().to_owned()));
+                        }
+                    }
                 }
             }
         }
-        out.push(L4RouteSpec {
-            id: RouteId::new(format!("udp:{r_ns}/{}", ur.metadata.name)),
-            listener_port: port,
-            kind: L4RouteKind::Udp,
-            backends,
-            acl: IpAclConfig::default(),
-            max_connections_per_ip: 0,
-            idle_timeout_secs: 0,
-        });
+        let existing_parents = extract_route_parents(ur.status.as_ref());
+        let mut our_parents = Vec::new();
+        for pref in &ur.spec.parent_refs {
+            let Some(pm) = evaluate_parent_ref(
+                "UDPRoute",
+                r_ns,
+                pref,
+                &[],
+                gw_index,
+                eval_by_gw,
+                ns_map,
+                false,
+            ) else {
+                continue;
+            };
+            if pm.accepted_ok {
+                for (ev, _) in &pm.matched_listeners {
+                    bump_attached(
+                        "UDPRoute",
+                        r_ns,
+                        r_name,
+                        pm.gw_ns,
+                        pm.gw_name,
+                        &ev.listener.name,
+                    );
+                    out.push(L4RouteSpec {
+                        id: RouteId::new(format!("udp:{r_ns}/{r_name}:{}", ev.listener.name)),
+                        listener_port: ev.internal_port,
+                        kind: L4RouteKind::Udp,
+                        backends: backends.clone(),
+                        acl: IpAclConfig::default(),
+                        max_connections_per_ip: 0,
+                        idle_timeout_secs: 0,
+                    });
+                }
+            }
+            our_parents.push(build_parent_status_json(
+                pref,
+                pm.gw_ns,
+                pm.gw_name,
+                &cfg.controller_name,
+                r_gen,
+                now_rfc3339,
+                pm.accepted_ok,
+                pm.accepted_reason,
+                &pm.accepted_msg,
+                refs_err.as_ref(),
+                &existing_parents,
+            ));
+        }
+        if !our_parents.is_empty() {
+            let merged = merge_route_parents(&existing_parents, &cfg.controller_name, our_parents);
+            route_statuses.push(ResourceStatusUpdate {
+                resource_path: format!(
+                    "/apis/gateway.networking.k8s.io/v1/namespaces/{r_ns}/udproutes/{r_name}"
+                ),
+                observed_generation: r_gen,
+                status_json: json!({ "status": { "parents": merged } }),
+            });
+        }
     }
 }
 
-fn target_listener_port(
-    gw: &Gateway,
-    parent_refs: &[crate::models::ParentReference],
-    proto: ListenerProtocol,
-) -> u16 {
-    if let Some(sec) = parent_refs.iter().find_map(|p| p.section_name.as_deref())
-        && let Some(l) = gw.spec.listeners.iter().find(|l| l.name == sec)
-    {
-        return l.port;
+fn allocate_internal_ports<'a>(
+    owned_gateways: &[&'a Gateway],
+    auto_provision: bool,
+) -> HashMap<(&'a str, &'a str, u16), u16> {
+    let mut alloc = HashMap::new();
+    let mut used: HashSet<u16> = HashSet::new();
+    let mut keys: Vec<(&'a str, &'a str, u16)> = Vec::new();
+    for gw in owned_gateways {
+        let gw_ns = gw.metadata.namespace.as_deref().unwrap_or("default");
+        let gw_name = gw.metadata.name.as_str();
+        for l in &gw.spec.listeners {
+            keys.push((gw_ns, gw_name, l.port));
+        }
     }
-    let want = match proto {
-        ListenerProtocol::Tcp => "TCP",
-        ListenerProtocol::Tls => "TLS",
-        ListenerProtocol::Udp => "UDP",
-        _ => "HTTP",
+    keys.sort_unstable();
+    keys.dedup();
+    for (gw_ns, gw_name, ext_port) in keys {
+        if !auto_provision {
+            alloc.insert((gw_ns, gw_name, ext_port), ext_port);
+            continue;
+        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in format!("{gw_ns}/{gw_name}:{ext_port}").bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        let start_off = u16::try_from(h % u64::from(INTERNAL_PORT_SPAN)).unwrap_or(0);
+        let mut chosen = INTERNAL_PORT_BASE + start_off;
+        for step in 0..INTERNAL_PORT_SPAN {
+            let cand = INTERNAL_PORT_BASE + ((start_off + step) % INTERNAL_PORT_SPAN);
+            if used.insert(cand) {
+                chosen = cand;
+                break;
+            }
+        }
+        alloc.insert((gw_ns, gw_name, ext_port), chosen);
+    }
+    alloc
+}
+
+fn managed_service_name(gw_ns: &str, gw_name: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in format!("{gw_ns}/{gw_name}").bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    let hash8 = format!("{:08x}", h & 0xffff_ffff);
+    let mut out = format!("nozdormu-gw-{hash8}-");
+    for ch in gw_name.chars() {
+        if out.len() >= 63 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '-' {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push('-');
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+fn extract_service_addresses(svc: &Service, service_type: &str) -> Vec<String> {
+    if service_type.eq_ignore_ascii_case("LoadBalancer") {
+        let mut out = Vec::new();
+        if let Some(ingress) = svc
+            .status
+            .as_ref()
+            .and_then(|st| st.get("loadBalancer"))
+            .and_then(|lb| lb.get("ingress"))
+            .and_then(Value::as_array)
+        {
+            for item in ingress {
+                if let Some(ip) = item.get("ip").and_then(Value::as_str)
+                    && !ip.is_empty()
+                {
+                    out.push(ip.to_owned());
+                }
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    svc.spec
+        .cluster_ip
+        .as_deref()
+        .filter(|ip| !ip.is_empty() && !ip.eq_ignore_ascii_case("None"))
+        .map(|ip| vec![ip.to_owned()])
+        .unwrap_or_default()
+}
+
+fn namespace_allowed(
+    gw_ns: &str,
+    route_ns: &str,
+    listener: &KubeListener,
+    ns_map: &HashMap<&str, &KubeNamespace>,
+) -> bool {
+    let Some(ns_cfg) = listener
+        .allowed_routes
+        .as_ref()
+        .and_then(|a| a.namespaces.as_ref())
+    else {
+        return gw_ns == route_ns;
     };
-    gw.spec
-        .listeners
+    match ns_cfg.from.as_deref().unwrap_or("Same") {
+        "All" => true,
+        "Selector" => {
+            let Some(selector) = ns_cfg.selector.as_ref() else {
+                return true;
+            };
+            let mut synthesized;
+            let labels = if let Some(ns_obj) = ns_map.get(route_ns) {
+                &ns_obj.metadata.labels
+            } else {
+                synthesized = BTreeMap::new();
+                synthesized.insert(
+                    "kubernetes.io/metadata.name".to_owned(),
+                    route_ns.to_owned(),
+                );
+                &synthesized
+            };
+            label_selector_matches(selector, labels)
+        }
+        _ => gw_ns == route_ns,
+    }
+}
+
+fn label_selector_matches(selector: &LabelSelector, labels: &BTreeMap<String, String>) -> bool {
+    for (k, v) in &selector.match_labels {
+        if labels.get(k) != Some(v) {
+            return false;
+        }
+    }
+    for req in &selector.match_expressions {
+        let actual = labels.get(&req.key);
+        let ok = match req.operator.as_str() {
+            "In" => actual.is_some_and(|val| req.values.contains(val)),
+            "NotIn" => actual.is_none_or(|val| !req.values.contains(val)),
+            "Exists" => actual.is_some(),
+            "DoesNotExist" => actual.is_none(),
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn normalize_hostname_opt(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return None;
+    }
+    Some(
+        trimmed
+            .strip_suffix('.')
+            .unwrap_or(trimmed)
+            .to_ascii_lowercase(),
+    )
+}
+
+/// Computes Gateway API hostname intersection between an optional listener hostname and a route's
+/// `spec.hostnames`. Returns `["*"]` when both are empty/wildcard.
+#[must_use]
+pub(crate) fn intersect_hostnames(
+    listener_hostname: Option<&str>,
+    route_hostnames: &[String],
+) -> Vec<String> {
+    let l_norm = normalize_hostname_opt(listener_hostname);
+    let r_norms: Vec<String> = route_hostnames
         .iter()
-        .find(|l| {
-            l.protocol.eq_ignore_ascii_case(want)
-                || (proto == ListenerProtocol::Tls && l.protocol.eq_ignore_ascii_case("HTTPS"))
+        .filter_map(|h| normalize_hostname_opt(Some(h.as_str())))
+        .collect();
+    match (l_norm, r_norms.is_empty()) {
+        (None, true) => vec!["*".to_owned()],
+        (None, false) => dedup_strings(r_norms),
+        (Some(lh), true) => vec![lh],
+        (Some(lh), false) => {
+            let mut out = Vec::new();
+            for rh in &r_norms {
+                if let Some(hit) = intersect_hostname_pair(&lh, rh) {
+                    out.push(hit);
+                }
+            }
+            dedup_strings(out)
+        }
+    }
+}
+
+fn intersect_hostname_pair(a: &str, b: &str) -> Option<String> {
+    match (a.strip_prefix("*."), b.strip_prefix("*.")) {
+        (None, None) => (a == b).then(|| a.to_owned()),
+        (Some(suf), None) => wildcard_matches(suf, b).then(|| b.to_owned()),
+        (None, Some(suf)) => wildcard_matches(suf, a).then(|| a.to_owned()),
+        (Some(sa), Some(sb)) => {
+            if sa == sb || wildcard_matches(sb, sa) {
+                Some(format!("*.{sa}"))
+            } else if wildcard_matches(sa, sb) {
+                Some(format!("*.{sb}"))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn wildcard_matches(suffix: &str, candidate: &str) -> bool {
+    candidate.len() > suffix.len() + 1
+        && candidate.ends_with(suffix)
+        && candidate.as_bytes()[candidate.len() - suffix.len() - 1] == b'.'
+}
+
+fn dedup_strings(items: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    items
+        .into_iter()
+        .filter(|s| seen.insert(s.clone()))
+        .collect()
+}
+
+fn extract_conditions(status: Option<&Value>) -> Vec<Condition> {
+    status
+        .and_then(|s| s.get("conditions"))
+        .and_then(|c| serde_json::from_value::<Vec<Condition>>(c.clone()).ok())
+        .unwrap_or_default()
+}
+
+fn extract_listener_conditions(status: Option<&Value>, listener_name: &str) -> Vec<Condition> {
+    let Some(listeners) = status
+        .and_then(|s| s.get("listeners"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    for item in listeners {
+        if item.get("name").and_then(Value::as_str) == Some(listener_name) {
+            return item
+                .get("conditions")
+                .and_then(|c| serde_json::from_value::<Vec<Condition>>(c.clone()).ok())
+                .unwrap_or_default();
+        }
+    }
+    Vec::new()
+}
+
+fn merge_conditions(
+    existing: &[Condition],
+    owned_types: &[&str],
+    mut desired: Vec<Condition>,
+) -> Vec<Condition> {
+    for d in &mut desired {
+        if let Some(prev) = existing
+            .iter()
+            .find(|e| e.condition_type == d.condition_type)
+            && prev.status == d.status
+            && !prev.last_transition_time.is_empty()
+        {
+            d.last_transition_time
+                .clone_from(&prev.last_transition_time);
+        }
+    }
+    for prev in existing {
+        if !owned_types.contains(&prev.condition_type.as_str()) {
+            desired.push(prev.clone());
+        }
+    }
+    desired
+}
+
+fn extract_route_parents(status: Option<&Value>) -> Vec<Value> {
+    status
+        .and_then(|s| s.get("parents"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn parent_ref_matches_json(
+    pref_json: &Value,
+    gw_ns: &str,
+    gw_name: &str,
+    pref: &ParentReference,
+) -> bool {
+    let j_ns = pref_json
+        .get("namespace")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let j_name = pref_json.get("name").and_then(Value::as_str).unwrap_or("");
+    let j_sec = pref_json.get("sectionName").and_then(Value::as_str);
+    let j_port = pref_json
+        .get("port")
+        .and_then(Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok());
+    j_ns == gw_ns
+        && j_name == gw_name
+        && j_sec == pref.section_name.as_deref()
+        && j_port == pref.port
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_parent_status_json(
+    pref: &ParentReference,
+    gw_ns: &str,
+    gw_name: &str,
+    controller_name: &str,
+    observed_generation: i64,
+    now_rfc3339: &str,
+    accepted_ok: bool,
+    accepted_reason: &'static str,
+    accepted_msg: &str,
+    refs_err: Option<&(&'static str, String)>,
+    existing_parents: &[Value],
+) -> Value {
+    let existing_conds: Vec<Condition> = existing_parents
+        .iter()
+        .find(|p| {
+            p.get("controllerName").and_then(Value::as_str) == Some(controller_name)
+                && p.get("parentRef")
+                    .is_some_and(|pr| parent_ref_matches_json(pr, gw_ns, gw_name, pref))
         })
-        .map_or(0, |l| l.port)
+        .and_then(|p| p.get("conditions"))
+        .and_then(|c| serde_json::from_value::<Vec<Condition>>(c.clone()).ok())
+        .unwrap_or_default();
+
+    let (rr_status, rr_reason, rr_msg) = match refs_err {
+        None => ("True", "ResolvedRefs", "All backend references resolved"),
+        Some((reason, msg)) => ("False", *reason, msg.as_str()),
+    };
+    let merged_conds = merge_conditions(
+        &existing_conds,
+        ROUTE_OWNED_CONDS,
+        vec![
+            mk_cond(
+                "Accepted",
+                if accepted_ok { "True" } else { "False" },
+                observed_generation,
+                now_rfc3339,
+                accepted_reason,
+                accepted_msg,
+            ),
+            mk_cond(
+                "ResolvedRefs",
+                rr_status,
+                observed_generation,
+                now_rfc3339,
+                rr_reason,
+                rr_msg,
+            ),
+        ],
+    );
+    let mut pr_json = json!({
+        "group": "gateway.networking.k8s.io",
+        "kind": "Gateway",
+        "namespace": gw_ns,
+        "name": gw_name,
+    });
+    if let Some(sec) = &pref.section_name {
+        pr_json["sectionName"] = Value::String(sec.clone());
+    }
+    if let Some(port) = pref.port {
+        pr_json["port"] = Value::from(port);
+    }
+    json!({
+        "parentRef": pr_json,
+        "controllerName": controller_name,
+        "conditions": merged_conds,
+    })
+}
+
+fn merge_route_parents(
+    existing_parents: &[Value],
+    controller_name: &str,
+    mut our_parents: Vec<Value>,
+) -> Vec<Value> {
+    for prev in existing_parents {
+        if prev.get("controllerName").and_then(Value::as_str) != Some(controller_name) {
+            our_parents.push(prev.clone());
+        }
+    }
+    our_parents
 }
 
 fn ns_key<'a>(ns: Option<&'a str>, name: &'a str) -> (&'a str, &'a str) {
@@ -1025,40 +2221,6 @@ pub(crate) fn service_pool_id(ns: &str, name: &str, port: Option<u16>) -> Upstre
     }
 }
 
-fn find_allowed_parent<'a>(
-    route_ns: &'a str,
-    parent_refs: &'a [crate::models::ParentReference],
-    gw_index: &HashMap<(&'a str, &'a str), &'a Gateway>,
-) -> Option<(&'a str, &'a str, &'a Gateway)> {
-    for pref in parent_refs {
-        let gw_ns = pref.namespace.as_deref().unwrap_or(route_ns);
-        let Some(&gw) = gw_index.get(&(gw_ns, pref.name.as_str())) else {
-            continue;
-        };
-        let listener_opt = match pref.section_name.as_deref() {
-            Some(sec) => gw.spec.listeners.iter().find(|l| l.name == sec),
-            None => gw.spec.listeners.first(),
-        };
-        let Some(listener) = listener_opt else {
-            continue;
-        };
-        let from_policy = listener
-            .allowed_routes
-            .as_ref()
-            .and_then(|ar| ar.namespaces.as_ref())
-            .and_then(|ns| ns.from.as_deref())
-            .unwrap_or("Same");
-        let allowed = match from_policy {
-            "All" => true,
-            _ => gw_ns == route_ns,
-        };
-        if allowed {
-            return Some((gw_ns, gw.metadata.name.as_str(), gw));
-        }
-    }
-    None
-}
-
 fn resolve_backend_ref(
     from_kind: &str,
     from_ns: &str,
@@ -1066,10 +2228,15 @@ fn resolve_backend_ref(
     grants: &ReferenceGrantIndex,
     svc_map: &HashMap<(&str, &str), &Service>,
     needed_pools: &mut BTreeMap<UpstreamPoolId, (String, String, Option<u16>)>,
-) -> Result<UpstreamPoolId, String> {
-    let to_ns = bref.namespace.as_deref().unwrap_or(from_ns);
+) -> Result<UpstreamPoolId, BackendResolveError> {
     let to_group = bref.group.as_deref().unwrap_or("");
     let to_kind = bref.kind.as_deref().unwrap_or("Service");
+    if (!to_group.is_empty() && to_group != "core") || to_kind != "Service" {
+        return Err(BackendResolveError::InvalidKind(format!(
+            "Unsupported backendRef group/kind {to_group}/{to_kind}"
+        )));
+    }
+    let to_ns = bref.namespace.as_deref().unwrap_or(from_ns);
     if !grants.is_allowed(
         "gateway.networking.k8s.io",
         from_kind,
@@ -1079,13 +2246,25 @@ fn resolve_backend_ref(
         to_ns,
         &bref.name,
     ) {
-        return Err(format!(
+        return Err(BackendResolveError::RefNotPermitted(format!(
             "ReferenceGrant missing for backend Service {to_ns}/{}",
             bref.name
-        ));
+        )));
     }
-    if !svc_map.contains_key(&(to_ns, bref.name.as_str())) {
-        return Err(format!("Service {to_ns}/{} not found", bref.name));
+    let Some(svc) = svc_map.get(&(to_ns, bref.name.as_str())) else {
+        return Err(BackendResolveError::BackendNotFound(format!(
+            "Service {to_ns}/{} not found",
+            bref.name
+        )));
+    };
+    if let Some(p) = bref.port
+        && !svc.spec.ports.is_empty()
+        && !svc.spec.ports.iter().any(|sp| sp.port == p)
+    {
+        return Err(BackendResolveError::BackendNotFound(format!(
+            "Port {p} not found on Service {to_ns}/{}",
+            bref.name
+        )));
     }
     let pool_id = service_pool_id(to_ns, &bref.name, bref.port);
     needed_pools.insert(
@@ -1099,7 +2278,9 @@ fn translate_http_filters(
     filters: &[HttpRouteFilter],
     from_ns: &str,
     grants: &ReferenceGrantIndex,
+    svc_map: &HashMap<(&str, &str), &Service>,
     needed_pools: &mut BTreeMap<UpstreamPoolId, (String, String, Option<u16>)>,
+    refs_err: &mut Option<(&'static str, String)>,
 ) -> Vec<RouteFilter> {
     let mut out = Vec::new();
     for f in filters {
@@ -1135,30 +2316,26 @@ fn translate_http_filters(
             }
             "RequestMirror" => {
                 if let Some(mr) = &f.request_mirror {
-                    let to_ns = mr.backend_ref.namespace.as_deref().unwrap_or(from_ns);
-                    if grants.is_allowed(
-                        "gateway.networking.k8s.io",
+                    match resolve_backend_ref(
                         "HTTPRoute",
                         from_ns,
-                        mr.backend_ref.group.as_deref().unwrap_or(""),
-                        mr.backend_ref.kind.as_deref().unwrap_or("Service"),
-                        to_ns,
-                        &mr.backend_ref.name,
+                        &mr.backend_ref,
+                        grants,
+                        svc_map,
+                        needed_pools,
                     ) {
-                        let pid = service_pool_id(to_ns, &mr.backend_ref.name, mr.backend_ref.port);
-                        needed_pools.insert(
-                            pid.clone(),
-                            (
-                                to_ns.to_owned(),
-                                mr.backend_ref.name.clone(),
-                                mr.backend_ref.port,
-                            ),
-                        );
-                        let frac = mr.percent.unwrap_or(100).min(100) * 10;
-                        out.push(RouteFilter::RequestMirror {
-                            backend_pool: pid,
-                            fraction_per_mille: frac,
-                        });
+                        Ok(pid) => {
+                            let frac = mr.percent.unwrap_or(100).min(100) * 10;
+                            out.push(RouteFilter::RequestMirror {
+                                backend_pool: pid,
+                                fraction_per_mille: frac,
+                            });
+                        }
+                        Err(err) => {
+                            if refs_err.is_none() {
+                                *refs_err = Some((err.reason(), err.message().to_owned()));
+                            }
+                        }
                     }
                 }
             }
@@ -1249,7 +2426,7 @@ fn collect_endpoints_for_service(
     let target_port_hint = svc_port.and_then(|sp| {
         sp.target_port
             .as_ref()
-            .and_then(serde_json::Value::as_u64)
+            .and_then(Value::as_u64)
             .and_then(|n| u16::try_from(n).ok())
     });
     let port_name_hint = svc_port.and_then(|sp| sp.name.as_deref());
@@ -1317,15 +2494,31 @@ fn derive_upstream_protocol(
     }
 }
 
-fn decode_tls_secret(
+fn decode_and_validate_tls_secret(
     secret: &Secret,
     hostname: Option<&str>,
     cert_id: &str,
 ) -> Option<EdgeCertificateBundle> {
     let crt_b64 = secret.data.get("tls.crt")?;
     let key_b64 = secret.data.get("tls.key")?;
-    let chain_pem = String::from_utf8(BASE64_STANDARD.decode(crt_b64.trim()).ok()?).ok()?;
-    let key_pem = String::from_utf8(BASE64_STANDARD.decode(key_b64.trim()).ok()?).ok()?;
+    let crt_bytes = BASE64_STANDARD.decode(crt_b64.trim()).ok()?;
+    let key_bytes = BASE64_STANDARD.decode(key_b64.trim()).ok()?;
+    let chain_pem = String::from_utf8(crt_bytes).ok()?;
+    let key_pem = String::from_utf8(key_bytes).ok()?;
+
+    // Strictly validate at least one PEM certificate and a valid private key.
+    let mut cert_count = 0usize;
+    for item in CertificateDer::pem_slice_iter(chain_pem.as_bytes()) {
+        if item.is_err() {
+            return None;
+        }
+        cert_count += 1;
+    }
+    if cert_count == 0 {
+        return None;
+    }
+    let _key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).ok()?;
+
     let subjects = match hostname {
         Some(h) if !h.trim().is_empty() => vec![h.trim().to_owned()],
         _ => vec!["*".to_owned()],
@@ -1367,21 +2560,17 @@ fn resolve_btp_ca_pem(
     }
 }
 
-fn supported_kinds_for(proto: ListenerProtocol) -> serde_json::Value {
+const fn default_kinds_for(proto: ListenerProtocol) -> &'static [(&'static str, &'static str)] {
     match proto {
-        ListenerProtocol::Http | ListenerProtocol::Https => json!([
-            { "group": "gateway.networking.k8s.io", "kind": "HTTPRoute" },
-            { "group": "gateway.networking.k8s.io", "kind": "GRPCRoute" }
-        ]),
-        ListenerProtocol::Tls => json!([
-            { "group": "gateway.networking.k8s.io", "kind": "TLSRoute" }
-        ]),
-        ListenerProtocol::Tcp => json!([
-            { "group": "gateway.networking.k8s.io", "kind": "TCPRoute" }
-        ]),
-        ListenerProtocol::Udp | ListenerProtocol::H3 => json!([
-            { "group": "gateway.networking.k8s.io", "kind": "UDPRoute" }
-        ]),
+        ListenerProtocol::Http | ListenerProtocol::Https => &[
+            ("gateway.networking.k8s.io", "HTTPRoute"),
+            ("gateway.networking.k8s.io", "GRPCRoute"),
+        ],
+        ListenerProtocol::Tls => &[("gateway.networking.k8s.io", "TLSRoute")],
+        ListenerProtocol::Tcp => &[("gateway.networking.k8s.io", "TCPRoute")],
+        ListenerProtocol::Udp | ListenerProtocol::H3 => {
+            &[("gateway.networking.k8s.io", "UDPRoute")]
+        }
     }
 }
 
@@ -1428,4 +2617,492 @@ pub fn parse_k8s_duration_ms(raw: &str) -> Option<u64> {
         .ok()
         .map(|f| Duration::from_secs_f64(f.max(0.0)))
         .and_then(|d| u64::try_from(d.as_millis()).ok())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use nozdormu_k8s_client::ObjectMeta;
+
+    use super::*;
+    use crate::models::{
+        AllowedRoutes, GatewayClassSpec, GatewaySpec, HttpRouteRule, HttpRouteSpec,
+        LabelSelectorRequirement, RouteGroupKind, RouteNamespaces, ServicePort, ServiceSpec,
+    };
+
+    #[test]
+    fn hostname_intersection_rules() {
+        assert_eq!(intersect_hostnames(None, &[]), vec!["*"]);
+        assert_eq!(
+            intersect_hostnames(Some("very.specific.com"), &[]),
+            vec!["very.specific.com"]
+        );
+        assert_eq!(
+            intersect_hostnames(
+                Some("*.wildcard.io"),
+                &[
+                    "non.matching.com".to_owned(),
+                    "a.wildcard.io".to_owned(),
+                    "deep.sub.wildcard.io".to_owned(),
+                ]
+            ),
+            vec!["a.wildcard.io", "deep.sub.wildcard.io"]
+        );
+        assert_eq!(
+            intersect_hostnames(Some("*.com"), &["*.example.com".to_owned()]),
+            vec!["*.example.com"]
+        );
+        assert_eq!(
+            intersect_hostnames(Some("*.example.com"), &["*.com".to_owned()]),
+            vec!["*.example.com"]
+        );
+        assert_eq!(
+            intersect_hostnames(Some("foo.com"), &["bar.com".to_owned()]),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn merge_conditions_preserves_foreign_and_transition_time() {
+        let existing = vec![
+            mk_cond(
+                "Accepted",
+                "True",
+                1,
+                "2026-01-01T00:00:00Z",
+                "Accepted",
+                "old",
+            ),
+            mk_cond(
+                "conformance.gateway.networking.k8s.io/StaleCondition",
+                "True",
+                1,
+                "2026-01-02T00:00:00Z",
+                "Stale",
+                "foreign",
+            ),
+        ];
+        let merged = merge_conditions(
+            &existing,
+            GATEWAY_OWNED_CONDS,
+            vec![
+                mk_cond(
+                    "Accepted",
+                    "True",
+                    2,
+                    "2026-12-25T00:00:00Z",
+                    "Accepted",
+                    "new",
+                ),
+                mk_cond(
+                    "Programmed",
+                    "True",
+                    2,
+                    "2026-12-25T00:00:00Z",
+                    "Programmed",
+                    "ok",
+                ),
+            ],
+        );
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].last_transition_time, "2026-01-01T00:00:00Z");
+        assert_eq!(merged[1].condition_type, "Programmed");
+        assert_eq!(
+            merged[2].condition_type,
+            "conformance.gateway.networking.k8s.io/StaleCondition"
+        );
+    }
+
+    #[test]
+    fn namespace_selector_labels_and_expressions() {
+        let mut labels = BTreeMap::new();
+        labels.insert(
+            "kubernetes.io/metadata.name".to_owned(),
+            "team-a".to_owned(),
+        );
+        labels.insert("env".to_owned(), "prod".to_owned());
+        let mut ns_map = HashMap::new();
+        let ns_obj = KubeNamespace {
+            metadata: ObjectMeta {
+                name: "team-a".to_owned(),
+                labels,
+                ..Default::default()
+            },
+        };
+        ns_map.insert("team-a", &ns_obj);
+        let listener = KubeListener {
+            name: "http".to_owned(),
+            port: 80,
+            protocol: "HTTP".to_owned(),
+            allowed_routes: Some(AllowedRoutes {
+                namespaces: Some(RouteNamespaces {
+                    from: Some("Selector".to_owned()),
+                    selector: Some(LabelSelector {
+                        match_labels: BTreeMap::from([(
+                            "kubernetes.io/metadata.name".to_owned(),
+                            "team-a".to_owned(),
+                        )]),
+                        match_expressions: vec![LabelSelectorRequirement {
+                            key: "env".to_owned(),
+                            operator: "In".to_owned(),
+                            values: vec!["prod".to_owned(), "staging".to_owned()],
+                        }],
+                    }),
+                }),
+                kinds: vec![RouteGroupKind {
+                    group: None,
+                    kind: "HTTPRoute".to_owned(),
+                }],
+            }),
+            ..Default::default()
+        };
+        assert!(namespace_allowed("infra", "team-a", &listener, &ns_map));
+        assert!(!namespace_allowed("infra", "team-b", &listener, &ns_map));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn translator_emits_exact_reasons_and_invalid_backend_500_sentinel() {
+        let cfg = TranslatorConfig {
+            controller_name: "gw.test/ctrl".to_owned(),
+            global_features: GlobalFeatureGates::on_demand(),
+            pod_ip: None,
+            auto_tls: None,
+            shield_headless_service: None,
+            gateway_addresses: vec!["10.0.0.1".to_owned()],
+            auto_provision_service: true,
+            service_type: "ClusterIP".to_owned(),
+            service_namespace: Some("gateway-system".to_owned()),
+        };
+        let input = ClusterSnapshotInput {
+            gateway_classes: vec![GatewayClass {
+                metadata: ObjectMeta {
+                    name: "cls".to_owned(),
+                    generation: Some(1),
+                    ..Default::default()
+                },
+                spec: GatewayClassSpec {
+                    controller_name: "gw.test/ctrl".to_owned(),
+                },
+                status: None,
+            }],
+            gateways: vec![Gateway {
+                metadata: ObjectMeta {
+                    name: "gw".to_owned(),
+                    namespace: Some("infra".to_owned()),
+                    generation: Some(1),
+                    ..Default::default()
+                },
+                spec: GatewaySpec {
+                    gateway_class_name: "cls".to_owned(),
+                    listeners: vec![KubeListener {
+                        name: "http".to_owned(),
+                        port: 80,
+                        protocol: "HTTP".to_owned(),
+                        hostname: Some("*.example.com".to_owned()),
+                        ..Default::default()
+                    }],
+                },
+                status: None,
+            }],
+            http_routes: vec![
+                HttpRoute {
+                    metadata: ObjectMeta {
+                        name: "bad-kind".to_owned(),
+                        namespace: Some("infra".to_owned()),
+                        generation: Some(1),
+                        ..Default::default()
+                    },
+                    spec: HttpRouteSpec {
+                        parent_refs: vec![ParentReference {
+                            name: "gw".to_owned(),
+                            section_name: Some("http".to_owned()),
+                            ..Default::default()
+                        }],
+                        hostnames: vec!["app.example.com".to_owned()],
+                        rules: vec![HttpRouteRule {
+                            backend_refs: vec![BackendObjectReference {
+                                kind: Some("ConfigMap".to_owned()),
+                                name: "cm".to_owned(),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }],
+                    },
+                    status: None,
+                },
+                HttpRoute {
+                    metadata: ObjectMeta {
+                        name: "missing-svc".to_owned(),
+                        namespace: Some("infra".to_owned()),
+                        generation: Some(1),
+                        ..Default::default()
+                    },
+                    spec: HttpRouteSpec {
+                        parent_refs: vec![ParentReference {
+                            name: "gw".to_owned(),
+                            section_name: Some("missing".to_owned()),
+                            ..Default::default()
+                        }],
+                        hostnames: Vec::new(),
+                        rules: vec![HttpRouteRule {
+                            backend_refs: vec![BackendObjectReference {
+                                name: "does-not-exist".to_owned(),
+                                port: Some(8080),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }],
+                    },
+                    status: None,
+                },
+            ],
+            services: vec![Service {
+                metadata: ObjectMeta {
+                    name: managed_service_name("infra", "gw"),
+                    namespace: Some("gateway-system".to_owned()),
+                    ..Default::default()
+                },
+                spec: ServiceSpec {
+                    cluster_ip: Some("10.43.0.99".to_owned()),
+                    ports: vec![ServicePort {
+                        port: 80,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                status: None,
+            }],
+            ..Default::default()
+        };
+
+        let out = GatewayTranslator::translate(&input, &cfg, 1, 1);
+        assert_eq!(out.managed_services.len(), 1);
+        assert_eq!(out.managed_services[0].namespace, "gateway-system");
+        assert_eq!(out.managed_services[0].gateway_namespace, "infra");
+        assert_eq!(out.snapshot.http_routes.len(), 1);
+        assert_eq!(
+            out.snapshot.http_routes[0].backends[0].pool_id.as_str(),
+            INVALID_BACKEND_POOL_ID
+        );
+        assert!(
+            !out.snapshot.http_routes[0]
+                .flags
+                .contains(RouteFeatureFlags::DIRECT_H1_ELIGIBLE)
+        );
+
+        let bad_kind = out
+            .route_statuses
+            .iter()
+            .find(|u| u.resource_path.ends_with("/bad-kind"))
+            .expect("bad-kind status");
+        assert_eq!(
+            bad_kind.status_json["status"]["parents"][0]["conditions"][1]["reason"],
+            "InvalidKind"
+        );
+        assert_eq!(
+            bad_kind.status_json["status"]["parents"][0]["parentRef"]["sectionName"],
+            "http"
+        );
+
+        let missing = out
+            .route_statuses
+            .iter()
+            .find(|u| u.resource_path.ends_with("/missing-svc"))
+            .expect("missing-svc status");
+        assert_eq!(
+            missing.status_json["status"]["parents"][0]["conditions"][0]["reason"],
+            "NoMatchingParent"
+        );
+        assert_eq!(
+            missing.status_json["status"]["parents"][0]["conditions"][1]["reason"],
+            "BackendNotFound"
+        );
+
+        // Only Accepted route (bad-kind) is counted in AttachedRoutes.
+        assert_eq!(
+            out.gateway_statuses[0].status_json["status"]["listeners"][0]["attachedRoutes"],
+            1
+        );
+        assert_eq!(
+            out.gateway_statuses[0].status_json["status"]["addresses"][0]["value"],
+            "10.43.0.99"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn gateway_accepted_condition_tracks_valid_listeners() {
+        let cfg = TranslatorConfig {
+            controller_name: "gw.test/ctrl".to_owned(),
+            global_features: GlobalFeatureGates::on_demand(),
+            pod_ip: None,
+            auto_tls: None,
+            shield_headless_service: None,
+            gateway_addresses: vec!["10.0.0.1".to_owned()],
+            auto_provision_service: false,
+            service_type: "ClusterIP".to_owned(),
+            service_namespace: None,
+        };
+        let input = ClusterSnapshotInput {
+            gateway_classes: vec![GatewayClass {
+                metadata: ObjectMeta {
+                    name: "cls".to_owned(),
+                    generation: Some(1),
+                    ..Default::default()
+                },
+                spec: GatewayClassSpec {
+                    controller_name: "gw.test/ctrl".to_owned(),
+                },
+                status: None,
+            }],
+            gateways: vec![
+                Gateway {
+                    metadata: ObjectMeta {
+                        name: "mixed".to_owned(),
+                        namespace: Some("infra".to_owned()),
+                        generation: Some(1),
+                        ..Default::default()
+                    },
+                    spec: GatewaySpec {
+                        gateway_class_name: "cls".to_owned(),
+                        listeners: vec![
+                            KubeListener {
+                                name: "bad".to_owned(),
+                                port: 80,
+                                protocol: "FOO".to_owned(),
+                                ..Default::default()
+                            },
+                            KubeListener {
+                                name: "ok".to_owned(),
+                                port: 8080,
+                                protocol: "HTTP".to_owned(),
+                                ..Default::default()
+                            },
+                        ],
+                    },
+                    status: None,
+                },
+                Gateway {
+                    metadata: ObjectMeta {
+                        name: "all-bad".to_owned(),
+                        namespace: Some("infra".to_owned()),
+                        generation: Some(1),
+                        ..Default::default()
+                    },
+                    spec: GatewaySpec {
+                        gateway_class_name: "cls".to_owned(),
+                        listeners: vec![KubeListener {
+                            name: "bad".to_owned(),
+                            port: 80,
+                            protocol: "BAR".to_owned(),
+                            ..Default::default()
+                        }],
+                    },
+                    status: None,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let out = GatewayTranslator::translate(&input, &cfg, 1, 1);
+        let mixed = out
+            .gateway_statuses
+            .iter()
+            .find(|u| u.resource_path.ends_with("/mixed"))
+            .expect("mixed status");
+        assert_eq!(
+            mixed.status_json["status"]["conditions"][0]["status"],
+            "True"
+        );
+        assert_eq!(
+            mixed.status_json["status"]["conditions"][0]["reason"],
+            "ListenersNotValid"
+        );
+
+        let all_bad = out
+            .gateway_statuses
+            .iter()
+            .find(|u| u.resource_path.ends_with("/all-bad"))
+            .expect("all-bad status");
+        assert_eq!(
+            all_bad.status_json["status"]["conditions"][0]["status"],
+            "False"
+        );
+        assert_eq!(
+            all_bad.status_json["status"]["conditions"][0]["reason"],
+            "ListenersNotValid"
+        );
+        assert_eq!(
+            all_bad.status_json["status"]["listeners"][0]["conditions"][0]["status"],
+            "False"
+        );
+        assert_eq!(
+            all_bad.status_json["status"]["listeners"][0]["conditions"][0]["reason"],
+            "UnsupportedProtocol"
+        );
+    }
+
+    #[test]
+    fn tls_listener_terminate_mode_rejected_with_unsupported_value() {
+        let cfg = TranslatorConfig {
+            controller_name: "gw.test/ctrl".to_owned(),
+            global_features: GlobalFeatureGates::on_demand(),
+            pod_ip: None,
+            auto_tls: None,
+            shield_headless_service: None,
+            gateway_addresses: vec!["10.0.0.1".to_owned()],
+            auto_provision_service: false,
+            service_type: "ClusterIP".to_owned(),
+            service_namespace: None,
+        };
+        let input = ClusterSnapshotInput {
+            gateway_classes: vec![GatewayClass {
+                metadata: ObjectMeta {
+                    name: "cls".to_owned(),
+                    generation: Some(1),
+                    ..Default::default()
+                },
+                spec: GatewayClassSpec {
+                    controller_name: "gw.test/ctrl".to_owned(),
+                },
+                status: None,
+            }],
+            gateways: vec![Gateway {
+                metadata: ObjectMeta {
+                    name: "tls-term".to_owned(),
+                    namespace: Some("infra".to_owned()),
+                    generation: Some(1),
+                    ..Default::default()
+                },
+                spec: GatewaySpec {
+                    gateway_class_name: "cls".to_owned(),
+                    listeners: vec![KubeListener {
+                        name: "tls".to_owned(),
+                        port: 443,
+                        protocol: "TLS".to_owned(),
+                        tls: Some(crate::models::GatewayTlsConfig {
+                            mode: Some("Terminate".to_owned()),
+                            certificate_refs: Vec::new(),
+                        }),
+                        ..Default::default()
+                    }],
+                },
+                status: None,
+            }],
+            ..Default::default()
+        };
+
+        let out = GatewayTranslator::translate(&input, &cfg, 1, 1);
+        assert_eq!(out.snapshot.listeners.len(), 0);
+        let st = &out.gateway_statuses[0].status_json["status"];
+        assert_eq!(st["conditions"][0]["status"], "False");
+        assert_eq!(st["conditions"][0]["reason"], "ListenersNotValid");
+        assert_eq!(st["listeners"][0]["conditions"][0]["status"], "False");
+        assert_eq!(
+            st["listeners"][0]["conditions"][0]["reason"],
+            "UnsupportedValue"
+        );
+        assert_eq!(st["listeners"][0]["supportedKinds"], json!([]));
+    }
 }

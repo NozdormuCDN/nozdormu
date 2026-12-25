@@ -1016,7 +1016,7 @@ fn parse_gateway_site_labels(raw: &str) -> (&str, &str) {
         .or_else(|| raw.strip_prefix("grpc:"))
         .unwrap_or(raw);
     let without_rule = stripped
-        .rsplit_once(':')
+        .split_once(':')
         .map_or(stripped, |(prefix, _)| prefix);
     without_rule
         .split_once('/')

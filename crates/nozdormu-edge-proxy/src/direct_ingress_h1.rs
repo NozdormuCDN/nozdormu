@@ -289,7 +289,9 @@ pub(crate) async fn serve_direct_h1_connection<G>(
             }
             let refresh = pipeline.with_router_snapshot(|router| {
                 if !router.is_single_catchall_host_only() {
-                    let Some(m) = router.resolve_fast(host_str, req_path_slice) else {
+                    let Some(m) =
+                        router.resolve_fast(Some(local_addr.port()), host_str, req_path_slice)
+                    else {
                         return RouteRefresh::FallbackToHyper;
                     };
                     if !m
@@ -453,11 +455,19 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                 RouteRefresh::PoolMissing(site_id, pool_id) => {
                     let close_client =
                         !client_keep_alive || req_cl.is_some_and(|n| n > 0) || req_chunked;
+                    let is_invalid = pool_id.as_str()
+                        == nozdormu_gateway_ir::INVALID_BACKEND_POOL_ID
+                        || pool_id.as_str() == "none";
+                    let status = if is_invalid {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    };
                     let msg = format!("upstream pool not found: {}", pool_id.as_str());
                     let _ = write_plain_error(
                         &mut client_stream,
                         &mut write_buf,
-                        StatusCode::SERVICE_UNAVAILABLE,
+                        status,
                         &msg,
                         close_client,
                     )
@@ -467,7 +477,7 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                         &site_id,
                         client_addr,
                         method_bytes,
-                        StatusCode::SERVICE_UNAVAILABLE,
+                        status,
                         RequestOutcomeKind::UpstreamError,
                         req_cl.unwrap_or(0),
                         msg.len() as u64,

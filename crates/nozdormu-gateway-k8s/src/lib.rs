@@ -20,17 +20,19 @@ pub use models::{
     GrpcMethodMatch, GrpcRoute, GrpcRouteMatch, GrpcRouteRule, GrpcRouteSpec, HttpRoute,
     HttpRouteFilter, HttpRouteMatch, HttpRouteRule, HttpRouteSpec, HttpRouteTimeouts,
     IpAclPolicySpec, KubeCorsFilter, KubeEndpoint, KubeHeaderFilter, KubeHeaderPair,
-    KubeKeyValueMatch, KubeListener, KubePathMatch, KubePathModifier, KubeRequestMirror,
-    KubeRequestRedirect, KubeUrlRewrite, L4KubeRouteRule, L4KubeRouteSpec, NozdormuCachePolicy,
-    NozdormuShieldPolicy, NozdormuTrafficPolicy, NozdormuWafPolicy, ParentReference,
-    PolicyTargetRef, RateLimitPolicySpec, ReferenceGrant, ReferenceGrantFrom, ReferenceGrantSpec,
-    ReferenceGrantTo, RetryPolicySpec, RouteNamespaces, Secret, SecretObjectReference, Service,
+    KubeKeyValueMatch, KubeListener, KubeNamespace, KubePathMatch, KubePathModifier,
+    KubeRequestMirror, KubeRequestRedirect, KubeUrlRewrite, L4KubeRouteRule, L4KubeRouteSpec,
+    LabelSelector, LabelSelectorRequirement, NozdormuCachePolicy, NozdormuShieldPolicy,
+    NozdormuTrafficPolicy, NozdormuWafPolicy, ParentReference, PolicyTargetRef,
+    RateLimitPolicySpec, ReferenceGrant, ReferenceGrantFrom, ReferenceGrantSpec, ReferenceGrantTo,
+    RetryPolicySpec, RouteGroupKind, RouteNamespaces, Secret, SecretObjectReference, Service,
     ServicePort, ServiceSpec, ShieldPolicySpec, TcpRoute, TlsRoute, TrafficPolicySpec, UdpRoute,
     WafPolicySpec,
 };
 pub use provider::{KubeEmbeddedProvider, KubeProviderConfig, KubeProviderHandle};
 pub use reference_grant::ReferenceGrantIndex;
 pub use translator::{
-    ClusterSnapshotInput, GatewayTranslator, ResourceStatusUpdate, TranslationOutput,
-    TranslatorConfig, parse_k8s_duration_ms,
+    ClusterSnapshotInput, DesiredGatewayService, GatewayTranslator, MANAGED_BY_LABEL,
+    MANAGED_BY_VALUE, MANAGED_GW_NAME_LABEL, MANAGED_GW_NAMESPACE_LABEL, ResourceStatusUpdate,
+    TranslationOutput, TranslatorConfig, parse_k8s_duration_ms,
 };

@@ -110,8 +110,12 @@ impl ListenerManager {
 
         let mut stats = ListenerReconcileStats::default();
         let mut guard = self.active.lock().await;
+
+        // Group listeners sharing the same bind socket `(bind_addr, port, transport_kind)` so
+        // multiple Gateway listeners on one port (e.g. SNI-muxed HTTPS on `:443`) bind once.
+        let desired_groups = merge_listener_groups(&snapshot.listeners);
         let desired_ids: HashSet<ListenerId> =
-            snapshot.listeners.iter().map(|l| l.id.clone()).collect();
+            desired_groups.iter().map(|s| s.id.clone()).collect();
 
         // Collect removed listeners first so we release bind ports promptly on rebind.
         let mut removed_handles = Vec::new();
@@ -119,7 +123,7 @@ impl ListenerManager {
         for (id, entry) in guard.iter() {
             if !desired_ids.contains(id) {
                 remove_keys.push(id.clone());
-            } else if let Some(spec) = snapshot.listeners.iter().find(|s| &s.id == id)
+            } else if let Some(spec) = desired_groups.iter().find(|s| &s.id == id)
                 && (spec.bind_addr != entry.declared_bind
                     || spec.port != entry.declared_port
                     || spec.protocol != entry.protocol
@@ -139,7 +143,7 @@ impl ListenerManager {
 
         // Start new listeners and hot-swap unchanged ones.
         let mut h3_port: Option<u16> = None;
-        for spec in &snapshot.listeners {
+        for spec in &desired_groups {
             let rt_cfg = build_runtime_config(spec)?;
             if let Some(existing) = guard.get(&spec.id) {
                 existing.runtime_cfg.store(Arc::new(rt_cfg));
@@ -321,6 +325,72 @@ impl ListenerManager {
             tasks,
         })
     }
+}
+
+fn transport_kind(proto: ListenerProtocol) -> u8 {
+    match proto {
+        ListenerProtocol::Http
+        | ListenerProtocol::Https
+        | ListenerProtocol::Tls
+        | ListenerProtocol::Tcp => 0,
+        ListenerProtocol::H3 => 1,
+        ListenerProtocol::Udp => 2,
+    }
+}
+
+fn merge_listener_groups(listeners: &[ListenerSpec]) -> Vec<ListenerSpec> {
+    let mut out: Vec<ListenerSpec> = Vec::with_capacity(listeners.len());
+    let mut by_key: HashMap<(String, u16, u8), usize> = HashMap::new();
+    for spec in listeners {
+        if spec.port == 0 {
+            out.push(spec.clone());
+            continue;
+        }
+        let key = (
+            spec.bind_addr.clone(),
+            spec.port,
+            transport_kind(spec.protocol),
+        );
+        if let Some(&idx) = by_key.get(&key) {
+            let entry = &mut out[idx];
+            // Escalate protocol on shared TCP socket: Https > Tls > Http > Tcp.
+            match (entry.protocol, spec.protocol) {
+                (_, ListenerProtocol::Https) => {
+                    entry.protocol = ListenerProtocol::Https;
+                    entry.tls_mode = nozdormu_gateway_ir::TlsMode::Terminate;
+                }
+                (ListenerProtocol::Http | ListenerProtocol::Tcp, ListenerProtocol::Tls) => {
+                    entry.protocol = ListenerProtocol::Tls;
+                    entry.tls_mode = spec.tls_mode;
+                }
+                (ListenerProtocol::Tls, ListenerProtocol::Tls)
+                    if spec.tls_mode == nozdormu_gateway_ir::TlsMode::Terminate =>
+                {
+                    entry.tls_mode = nozdormu_gateway_ir::TlsMode::Terminate;
+                }
+                (ListenerProtocol::Tcp, ListenerProtocol::Http) => {
+                    entry.protocol = ListenerProtocol::Http;
+                }
+                _ => {}
+            }
+            if spec.pqc_strict {
+                entry.pqc_strict = true;
+            }
+            if spec.proxy_protocol {
+                entry.proxy_protocol = true;
+                for cidr in &spec.trusted_proxy_cidrs {
+                    if !entry.trusted_proxy_cidrs.contains(cidr) {
+                        entry.trusted_proxy_cidrs.push(cidr.clone());
+                    }
+                }
+            }
+        } else {
+            let idx = out.len();
+            by_key.insert(key, idx);
+            out.push(spec.clone());
+        }
+    }
+    out
 }
 
 fn build_runtime_config(spec: &ListenerSpec) -> Result<ListenerRuntimeConfig, L4Error> {

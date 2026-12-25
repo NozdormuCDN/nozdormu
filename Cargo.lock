@@ -2116,6 +2116,7 @@ dependencies = [
  "nozdormu-proto",
  "parking_lot",
  "rcgen",
+ "rustls-pki-types",
  "secrecy",
  "serde",
  "serde_json",

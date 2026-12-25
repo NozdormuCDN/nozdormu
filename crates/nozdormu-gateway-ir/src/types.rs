@@ -585,6 +585,10 @@ impl Default for RouteFeaturePolicy {
     }
 }
 
+/// Sentinel backend pool identifier attached when a Gateway API `backendRef` is invalid (unknown
+/// kind, missing `ReferenceGrant`, or nonexistent `Service`/port) so the data plane returns `500`.
+pub const INVALID_BACKEND_POOL_ID: &str = "__nozdormu_invalid_backend__";
+
 /// Compiled L7 HTTP/gRPC route specification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct L7RouteSpec {
@@ -595,6 +599,9 @@ pub struct L7RouteSpec {
     /// Owning Gateway identifier (if attached to a Gateway).
     #[serde(default)]
     pub gateway_id: Option<GatewayId>,
+    /// Internal listener bind port this route is scoped to (`None` for global/legacy routes).
+    #[serde(default)]
+    pub listener_port: Option<u16>,
     /// Kubernetes namespace (or `"default"` / `"standalone"` outside K8s).
     #[serde(default)]
     pub namespace: String,
@@ -878,9 +885,15 @@ impl GatewaySnapshot {
                 flags = flags.with(RouteFeatureFlags::IS_GRPC);
             }
 
+            let has_invalid_backend = route.backends.is_empty()
+                || route
+                    .backends
+                    .iter()
+                    .any(|b| b.weight == 0 || b.pool_id.as_str() == INVALID_BACKEND_POOL_ID);
             let waf_blocks_direct = flags.contains(RouteFeatureFlags::WAF_ACTIVE)
                 && !flags.contains(RouteFeatureFlags::WAF_INBOUND_ONLY);
-            let direct_ok = !waf_blocks_direct
+            let direct_ok = !has_invalid_backend
+                && !waf_blocks_direct
                 && !flags.contains(RouteFeatureFlags::CACHE_L1)
                 && !flags.contains(RouteFeatureFlags::ORIGIN_SHIELD)
                 && !flags.contains(RouteFeatureFlags::COMPRESSION)

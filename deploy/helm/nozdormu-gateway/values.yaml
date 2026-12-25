@@ -6,7 +6,7 @@ logLevel: "info"
 
 image:
   repository: ghcr.io/nozdormucdn/nozdormu-edge
-  tag: "0.1.1"
+  tag: "0.1.8"
   pullPolicy: IfNotPresent
 
 gatewayClass:
@@ -15,6 +15,10 @@ gatewayClass:
   controllerName: gateway.nozdormu.io/controller
 
 gatewayAddresses: []
+
+autoProvisionService:
+  enabled: false
+  type: ClusterIP
 
 defaultGateway:
   enabled: false

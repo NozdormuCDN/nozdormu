@@ -123,11 +123,14 @@ impl PortTlsRoutes {
             if let Some(r) = self.exact.get(&norm) {
                 return Some(r);
             }
-            if let Some((label, parent)) = norm.split_once('.')
-                && !label.is_empty()
-                && let Some(r) = self.wildcard.get(parent)
-            {
-                return Some(r);
+            let mut rest = norm.as_str();
+            while let Some((label, parent)) = rest.split_once('.') {
+                if !label.is_empty()
+                    && let Some(r) = self.wildcard.get(parent)
+                {
+                    return Some(r);
+                }
+                rest = parent;
             }
         }
         self.catchall.as_ref()

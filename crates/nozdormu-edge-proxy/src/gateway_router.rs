@@ -333,12 +333,62 @@ impl HostRouteTable {
     }
 }
 
-/// Dual-tier immutable L7 Gateway Router.
 #[derive(Debug, Default)]
-pub struct GatewayRouter {
+struct HostTableSet {
     exact_hosts: FxHashMap<String, HostRouteTable>,
     wildcard_hosts: FxHashMap<String, HostRouteTable>,
     default_host: Option<HostRouteTable>,
+}
+
+impl HostTableSet {
+    fn select_host_table(&self, normalized_host: &str) -> Option<&HostRouteTable> {
+        if let Some(tbl) = self.exact_hosts.get(normalized_host) {
+            return Some(tbl);
+        }
+        let mut rest = normalized_host;
+        while let Some((label, parent)) = rest.split_once('.') {
+            if !label.is_empty()
+                && let Some(tbl) = self.wildcard_hosts.get(parent)
+            {
+                return Some(tbl);
+            }
+            rest = parent;
+        }
+        self.default_host.as_ref()
+    }
+}
+
+#[derive(Default)]
+struct HostSetBuilder {
+    exact: FxHashMap<String, (HostRouteTable, Vec<(u32, String)>)>,
+    wildcard: FxHashMap<String, (HostRouteTable, Vec<(u32, String)>)>,
+    default: Option<(HostRouteTable, Vec<(u32, String)>)>,
+}
+
+impl HostSetBuilder {
+    fn finalize(self) -> Result<HostTableSet, String> {
+        let mut set = HostTableSet::default();
+        for (h, (mut tbl, rx)) in self.exact {
+            tbl.finalize(&rx)?;
+            set.exact_hosts.insert(h, tbl);
+        }
+        for (h, (mut tbl, rx)) in self.wildcard {
+            tbl.finalize(&rx)?;
+            set.wildcard_hosts.insert(h, tbl);
+        }
+        if let Some((mut tbl, rx)) = self.default {
+            tbl.finalize(&rx)?;
+            set.default_host = Some(tbl);
+        }
+        Ok(set)
+    }
+}
+
+/// Dual-tier immutable L7 Gateway Router.
+#[derive(Debug, Default)]
+pub struct GatewayRouter {
+    port_tables: FxHashMap<u16, HostTableSet>,
+    global_tables: HostTableSet,
     by_site_id: FxHashMap<String, Arc<EdgeSiteConfig>>,
     all_sites: Vec<EdgeSiteConfig>,
     any_direct_h1: bool,
@@ -436,15 +486,15 @@ impl GatewayRouter {
 
         for (h, (mut tbl, rx)) in by_host_tables_exact {
             let _ = tbl.finalize(&rx);
-            router.exact_hosts.insert(h, tbl);
+            router.global_tables.exact_hosts.insert(h, tbl);
         }
         for (h, (mut tbl, rx)) in by_host_tables_wc {
             let _ = tbl.finalize(&rx);
-            router.wildcard_hosts.insert(h, tbl);
+            router.global_tables.wildcard_hosts.insert(h, tbl);
         }
         if let Some((mut tbl, rx)) = default_pair {
             let _ = tbl.finalize(&rx);
-            router.default_host = Some(tbl);
+            router.global_tables.default_host = Some(tbl);
         }
         router.any_direct_h1 = !all.is_empty();
         router.is_single_catchall_host_only = true;
@@ -461,11 +511,8 @@ impl GatewayRouter {
     #[allow(clippy::too_many_lines)]
     pub fn from_routes(routes: &[L7RouteSpec]) -> Result<Self, String> {
         let mut built = Self::new();
-        let mut exact_builders: FxHashMap<String, (HostRouteTable, Vec<(u32, String)>)> =
-            FxHashMap::default();
-        let mut wc_builders: FxHashMap<String, (HostRouteTable, Vec<(u32, String)>)> =
-            FxHashMap::default();
-        let mut default_builder: Option<(HostRouteTable, Vec<(u32, String)>)> = None;
+        let mut port_builders: FxHashMap<u16, HostSetBuilder> = FxHashMap::default();
+        let mut global_builder = HostSetBuilder::default();
 
         let mut all_simple_catchall = true;
         let mut any_direct = false;
@@ -488,6 +535,14 @@ impl GatewayRouter {
             {
                 any_direct = true;
             }
+            if spec.listener_port.is_some() {
+                all_simple_catchall = false;
+            }
+
+            let set_builder = match spec.listener_port {
+                Some(port) => port_builders.entry(port).or_default(),
+                None => &mut global_builder,
+            };
 
             let effective_matches = if spec.matches.is_empty() {
                 vec![nozdormu_gateway_ir::RouteMatch::default()]
@@ -518,16 +573,20 @@ impl GatewayRouter {
                 for raw_host in &hosts {
                     let norm = normalize_host(raw_host);
                     let target = if norm == "*" {
-                        default_builder.get_or_insert_with(|| (HostRouteTable::new(), Vec::new()))
+                        set_builder
+                            .default
+                            .get_or_insert_with(|| (HostRouteTable::new(), Vec::new()))
                     } else if let Some(base) = norm.strip_prefix("*.") {
                         if base.is_empty() || base.contains('*') {
                             continue;
                         }
-                        wc_builders
+                        set_builder
+                            .wildcard
                             .entry(base.to_owned())
                             .or_insert_with(|| (HostRouteTable::new(), Vec::new()))
                     } else if !norm.is_empty() {
-                        exact_builders
+                        set_builder
+                            .exact
                             .entry(norm)
                             .or_insert_with(|| (HostRouteTable::new(), Vec::new()))
                     } else {
@@ -664,35 +723,30 @@ impl GatewayRouter {
             }
         }
 
-        for (h, (mut tbl, rx)) in exact_builders {
-            tbl.finalize(&rx)?;
-            built.exact_hosts.insert(h, tbl);
+        for (port, builder) in port_builders {
+            built.port_tables.insert(port, builder.finalize()?);
         }
-        for (h, (mut tbl, rx)) in wc_builders {
-            tbl.finalize(&rx)?;
-            built.wildcard_hosts.insert(h, tbl);
-        }
-        if let Some((mut tbl, rx)) = default_builder {
-            tbl.finalize(&rx)?;
-            built.default_host = Some(tbl);
-        }
+        built.global_tables = global_builder.finalize()?;
         built.all_sites = built.by_site_id.values().map(|s| (**s).clone()).collect();
         built.any_direct_h1 = any_direct;
         built.is_single_catchall_host_only = all_simple_catchall;
         Ok(built)
     }
 
-    fn select_host_table(&self, normalized_host: &str) -> Option<&HostRouteTable> {
-        if let Some(tbl) = self.exact_hosts.get(normalized_host) {
-            return Some(tbl);
-        }
-        if let Some((label, parent)) = normalized_host.split_once('.')
-            && !label.is_empty()
-            && let Some(tbl) = self.wildcard_hosts.get(parent)
+    fn select_host_table(
+        &self,
+        listener_port: Option<u16>,
+        normalized_host: &str,
+    ) -> Option<&HostRouteTable> {
+        if let Some(port) = listener_port
+            && !self.port_tables.is_empty()
         {
-            return Some(tbl);
+            if let Some(set) = self.port_tables.get(&port) {
+                return set.select_host_table(normalized_host);
+            }
+            return self.global_tables.select_host_table(normalized_host);
         }
-        self.default_host.as_ref()
+        self.global_tables.select_host_table(normalized_host)
     }
 
     /// Zero-allocation Tier 1 lookup for `direct_ingress_h1`.
@@ -700,8 +754,13 @@ impl GatewayRouter {
     /// Returns `None` if the matched host has Tier 2 complex predicates (signaling the caller to
     /// fall back losslessly to full evaluation via `PrefixedIo`).
     #[must_use]
-    pub fn resolve_fast(&self, normalized_host: &str, path: &str) -> Option<FastRouteMatch<'_>> {
-        let tbl = self.select_host_table(normalized_host)?;
+    pub fn resolve_fast(
+        &self,
+        listener_port: Option<u16>,
+        normalized_host: &str,
+        path: &str,
+    ) -> Option<FastRouteMatch<'_>> {
+        let tbl = self.select_host_table(listener_port, normalized_host)?;
         if tbl.has_complex {
             return None;
         }
@@ -724,12 +783,13 @@ impl GatewayRouter {
     #[must_use]
     pub fn resolve_full(
         &self,
+        listener_port: Option<u16>,
         normalized_host: &str,
         method: &Method,
         uri: &Uri,
         headers: &HeaderMap,
     ) -> Option<FullRouteMatch> {
-        let tbl = self.select_host_table(normalized_host)?;
+        let tbl = self.select_host_table(listener_port, normalized_host)?;
         let path = uri.path();
         let query = uri.query().unwrap_or("");
 
@@ -883,6 +943,7 @@ fn site_to_l7_route(site: &EdgeSiteConfig) -> L7RouteSpec {
         id: nozdormu_gateway_ir::RouteId::new(format!("site:{}", site.id.as_str())),
         site_id: site.id.clone(),
         gateway_id: None,
+        listener_port: None,
         namespace: site.tenant_id.as_str().to_owned(),
         name: site.id.as_str().to_owned(),
         creation_timestamp_unix: 0,
@@ -924,11 +985,14 @@ fn l7_route_to_site(route: &L7RouteSpec) -> EdgeSiteConfig {
         .iter()
         .find(|b| b.weight > 0)
         .map_or_else(|| UpstreamPoolId::new("none"), |b| b.pool_id.clone());
-    let hosts = route
+    let mut hosts: Vec<String> = route
         .matches
         .iter()
         .flat_map(|m| m.hostnames.iter().cloned())
         .collect();
+    if hosts.is_empty() {
+        hosts.push("*".to_owned());
+    }
     EdgeSiteConfig {
         id: route.site_id.clone(),
         tenant_id: TenantId::new(if route.namespace.is_empty() {
@@ -972,6 +1036,7 @@ mod tests {
             id: RouteId::new(id),
             site_id: SiteId::new(id),
             gateway_id: None,
+            listener_port: None,
             namespace: "default".to_owned(),
             name: id.to_owned(),
             creation_timestamp_unix: ts,
@@ -1023,7 +1088,7 @@ mod tests {
 
         assert_eq!(
             router
-                .resolve_fast("gw.local", "/foo")
+                .resolve_fast(None, "gw.local", "/foo")
                 .expect("match")
                 .route
                 .spec
@@ -1033,7 +1098,7 @@ mod tests {
         );
         assert_eq!(
             router
-                .resolve_fast("gw.local", "/foo/baz")
+                .resolve_fast(None, "gw.local", "/foo/baz")
                 .expect("match")
                 .route
                 .spec
@@ -1044,7 +1109,7 @@ mod tests {
         // Segment boundary: /foobar MUST NOT match /foo!
         assert_eq!(
             router
-                .resolve_fast("gw.local", "/foobar")
+                .resolve_fast(None, "gw.local", "/foobar")
                 .expect("match")
                 .route
                 .spec
@@ -1055,7 +1120,7 @@ mod tests {
         // Exact beats prefix!
         assert_eq!(
             router
-                .resolve_fast("gw.local", "/foo/bar")
+                .resolve_fast(None, "gw.local", "/foo/bar")
                 .expect("match")
                 .route
                 .spec
@@ -1107,14 +1172,18 @@ mod tests {
         let router = GatewayRouter::from_routes(&[r_rx, r_hdr, r_prefix]).expect("compile");
 
         // Fast path defers because host has complex rules.
-        assert!(router.resolve_fast("api.local", "/v1/items").is_none());
+        assert!(
+            router
+                .resolve_fast(None, "api.local", "/v1/items")
+                .is_none()
+        );
 
         let mut hdrs = HeaderMap::new();
         hdrs.insert("x-canary", http::HeaderValue::from_static("true"));
         let uri: Uri = "/v1/items?env=beta".parse().expect("uri");
         assert_eq!(
             router
-                .resolve_full("api.local", &Method::POST, &uri, &hdrs)
+                .resolve_full(None, "api.local", &Method::POST, &uri, &hdrs)
                 .expect("match")
                 .route
                 .spec
@@ -1126,6 +1195,7 @@ mod tests {
         assert_eq!(
             router
                 .resolve_full(
+                    None,
                     "api.local",
                     &Method::GET,
                     &"/v1/items".parse().expect("uri"),
@@ -1142,6 +1212,7 @@ mod tests {
         assert_eq!(
             router
                 .resolve_full(
+                    None,
                     "api.local",
                     &Method::GET,
                     &"/v2/items".parse().expect("uri"),
@@ -1153,6 +1224,59 @@ mod tests {
                 .id
                 .as_str(),
             "regex"
+        );
+    }
+
+    #[test]
+    fn listener_port_isolation_and_multilevel_wildcard() {
+        let mut r_p1 = mk_route(
+            "gw1",
+            RouteMatch {
+                hostnames: vec!["*.bar.com".to_owned()],
+                path: Some(PathMatch::PathPrefix("/".to_owned())),
+                ..Default::default()
+            },
+            1,
+        );
+        r_p1.listener_port = Some(20001);
+        let mut r_p2 = mk_route(
+            "gw2",
+            RouteMatch {
+                hostnames: vec!["*.sub.bar.com".to_owned()],
+                path: Some(PathMatch::PathPrefix("/".to_owned())),
+                ..Default::default()
+            },
+            1,
+        );
+        r_p2.listener_port = Some(20002);
+        let router = GatewayRouter::from_routes(&[r_p1, r_p2]).expect("compile");
+
+        // Multi-level wildcard matches on its own port.
+        assert_eq!(
+            router
+                .resolve_fast(Some(20001), "multiple.prefixes.bar.com", "/")
+                .expect("match")
+                .route
+                .spec
+                .id
+                .as_str(),
+            "gw1"
+        );
+        // Port 20002 does NOT see port 20001's route.
+        assert!(
+            router
+                .resolve_fast(Some(20002), "foo.bar.com", "/")
+                .is_none()
+        );
+        assert_eq!(
+            router
+                .resolve_fast(Some(20002), "a.sub.bar.com", "/")
+                .expect("match")
+                .route
+                .spec
+                .id
+                .as_str(),
+            "gw2"
         );
     }
 }
