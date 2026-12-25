@@ -156,6 +156,18 @@ impl CircuitBreaker {
         self.phase = BreakerPhase::Open { opened_at: now };
     }
 
+    /// Releases an in-flight `HalfOpen` probe slot when an attempt was aborted before producing an
+    /// upstream success or failure signal (for example, a stale pooled socket retry or client
+    /// disconnect).
+    pub(crate) fn release_half_open_probe(&mut self) {
+        if let BreakerPhase::HalfOpen {
+            in_flight_probe, ..
+        } = &mut self.phase
+        {
+            *in_flight_probe = false;
+        }
+    }
+
     pub(crate) fn is_open(&self) -> bool {
         matches!(self.phase, BreakerPhase::Open { .. })
     }
@@ -197,5 +209,29 @@ mod tests {
         assert!(cb.allow_request(t2));
         cb.record_failure(t2);
         assert!(cb.is_open());
+    }
+
+    #[test]
+    fn half_open_probe_release_allows_subsequent_probe() {
+        let t0 = Instant::now();
+        let mut cb = CircuitBreaker::new(1, 1, Duration::from_secs(5));
+
+        cb.record_failure(t0);
+        assert!(cb.is_open());
+
+        let t1 = t0 + Duration::from_secs(6);
+        assert!(cb.allow_request(t1));
+        // Concurrent request is blocked while the single probe is in flight.
+        assert!(!cb.allow_request(t1));
+        assert!(!cb.is_selectable(t1));
+
+        // Releasing the aborted probe allows the next request to probe immediately.
+        cb.release_half_open_probe();
+        assert!(cb.is_selectable(t1));
+        assert!(cb.allow_request(t1));
+
+        cb.record_success();
+        assert!(!cb.is_open());
+        assert!(cb.is_clean_closed());
     }
 }

@@ -304,6 +304,9 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                         return RouteRefresh::FallbackToHyper;
                     }
                     let inbound_waf = if pipeline.global_features().waf.allows_activation()
+                        && m.route
+                            .flags
+                            .contains(nozdormu_gateway_ir::RouteFeatureFlags::WAF_ACTIVE)
                         && site.waf.mode != WafMode::Off
                         && site.waf.profile_id.is_some()
                     {
@@ -808,7 +811,10 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                 Err(RelayError::UpstreamBeforeHeaders(e)) => {
                     break Err(ForwardError::UpstreamBeforeResponse(e));
                 }
-                Err(RelayError::MidStreamError) => break Err(ForwardError::ClientOrMidStream),
+                Err(RelayError::UpstreamMidStream) => {
+                    break Err(ForwardError::UpstreamMidStream);
+                }
+                Err(RelayError::ClientDisconnect) => break Err(ForwardError::ClientAbort),
             }
         };
 
@@ -880,9 +886,15 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                     return;
                 }
             }
-            Err(ForwardError::ClientOrMidStream) => {
+            Err(ForwardError::UpstreamMidStream) => {
                 if let Some(lease) = lease_opt.take() {
                     lease.discard_on_error();
+                }
+                return;
+            }
+            Err(ForwardError::ClientAbort) => {
+                if let Some(lease) = lease_opt.take() {
+                    lease.discard_client_abort();
                 }
                 return;
             }
@@ -1052,6 +1064,7 @@ fn classify_parsed_req(
     let mut has_upgrade = false;
     let mut has_expect = false;
     let mut has_shield_hop = false;
+    let mut has_traceparent = false;
     let mut has_dynamic_connection_hops = false;
     let mut header_spans = [HeaderSpan::default(); MAX_SPAN_CACHE];
     let mut span_count = 0usize;
@@ -1097,6 +1110,9 @@ fn classify_parsed_req(
                     }
                 }
             }
+            11 if name.eq_ignore_ascii_case(b"traceparent") => {
+                has_traceparent = true;
+            }
             14 if name.eq_ignore_ascii_case(b"content-length") => {
                 let trimmed = trim_ascii(val);
                 let s = std::str::from_utf8(trimmed).map_err(|_| ClassifyError::BadRequest)?;
@@ -1134,7 +1150,7 @@ fn classify_parsed_req(
 
     let effective_host = uri_auth_span.or(host_span);
     let client_keep_alive = !conn_close && (version == 1 || conn_keep_alive);
-    let needs_hyper_fallback = has_upgrade || has_expect || has_shield_hop;
+    let needs_hyper_fallback = has_upgrade || has_expect || has_shield_hop || has_traceparent;
 
     Ok(ClassifiedRequest {
         method_span,
@@ -1423,7 +1439,8 @@ fn serialize_outbound_request_head(
 
 enum ForwardError {
     UpstreamBeforeResponse(UpstreamError),
-    ClientOrMidStream,
+    UpstreamMidStream,
+    ClientAbort,
 }
 
 async fn forward_large_fixed_request_body(
@@ -1460,16 +1477,16 @@ async fn forward_large_fixed_request_body(
                 client_read_buf.reserve(want - client_read_buf.capacity());
             }
             match client_stream.read_buf(client_read_buf).await {
-                Ok(0) | Err(_) => return Err(ForwardError::ClientOrMidStream),
+                Ok(0) | Err(_) => return Err(ForwardError::ClientAbort),
                 Ok(_) => {}
             }
             // Opportunistically drain already-queued loopback segments up to `STREAM_READ_BUF_CAP`.
             while client_read_buf.len() < want {
                 match client_stream.try_read_buf(client_read_buf) {
-                    Ok(0) => return Err(ForwardError::ClientOrMidStream),
+                    Ok(0) => return Err(ForwardError::ClientAbort),
                     Ok(_) => {}
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(_) => return Err(ForwardError::ClientOrMidStream),
+                    Err(_) => return Err(ForwardError::ClientAbort),
                 }
             }
         }
@@ -1478,7 +1495,7 @@ async fn forward_large_fixed_request_body(
         up_stream
             .write_all(&client_read_buf[..take])
             .await
-            .map_err(|_| ForwardError::ClientOrMidStream)?;
+            .map_err(|_| ForwardError::UpstreamMidStream)?;
         client_read_buf.advance(take);
         remaining -= take as u64;
     }
@@ -1507,7 +1524,7 @@ async fn forward_chunked_request_body(
                         up_stream
                             .write_all(&client_read_buf[..forward_len])
                             .await
-                            .map_err(|_| ForwardError::ClientOrMidStream)?;
+                            .map_err(|_| ForwardError::UpstreamMidStream)?;
                         client_read_buf.advance(forward_len);
                     }
                     body_bytes = body_bytes.saturating_add(data_bytes);
@@ -1515,14 +1532,14 @@ async fn forward_chunked_request_body(
                         return Ok(body_bytes);
                     }
                 }
-                Err(()) => return Err(ForwardError::ClientOrMidStream),
+                Err(()) => return Err(ForwardError::ClientAbort),
             }
         }
         if client_read_buf.capacity() - client_read_buf.len() < 4096 {
             client_read_buf.reserve(STREAM_READ_BUF_CAP);
         }
         match client_stream.read_buf(client_read_buf).await {
-            Ok(0) | Err(_) => return Err(ForwardError::ClientOrMidStream),
+            Ok(0) | Err(_) => return Err(ForwardError::ClientAbort),
             Ok(_) => {}
         }
     }
@@ -1538,7 +1555,8 @@ struct RelayOutcome {
 enum RelayError {
     StaleEof,
     UpstreamBeforeHeaders(UpstreamError),
-    MidStreamError,
+    UpstreamMidStream,
+    ClientDisconnect,
 }
 
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
@@ -1621,7 +1639,7 @@ async fn read_and_relay_response(
             client_stream
                 .write_all(&up_read_buf[..total])
                 .await
-                .map_err(|_| RelayError::MidStreamError)?;
+                .map_err(|_| RelayError::ClientDisconnect)?;
             up_read_buf.advance(total);
             return Ok(RelayOutcome {
                 status: meta.status,
@@ -1638,7 +1656,7 @@ async fn read_and_relay_response(
         client_stream
             .write_all(&up_read_buf[..first_total])
             .await
-            .map_err(|_| RelayError::MidStreamError)?;
+            .map_err(|_| RelayError::ClientDisconnect)?;
         up_read_buf.advance(first_total);
 
         let mut remaining = cl - first_body_take;
@@ -1677,7 +1695,7 @@ async fn read_and_relay_response(
         client_stream
             .write_all(client_write_buf)
             .await
-            .map_err(|_| RelayError::MidStreamError)?;
+            .map_err(|_| RelayError::ClientDisconnect)?;
         return Ok(RelayOutcome {
             status: meta.status,
             bytes_out: 0,
@@ -1695,13 +1713,13 @@ async fn read_and_relay_response(
         if take > 0 {
             write_vectored_pair(client_stream, client_write_buf, &up_read_buf[..take])
                 .await
-                .map_err(|_| RelayError::MidStreamError)?;
+                .map_err(|_| RelayError::ClientDisconnect)?;
             up_read_buf.advance(take);
         } else {
             client_stream
                 .write_all(client_write_buf)
                 .await
-                .map_err(|_| RelayError::MidStreamError)?;
+                .map_err(|_| RelayError::ClientDisconnect)?;
         }
         let mut remaining = cl - take_u64;
         stream_fixed_body(
@@ -1724,7 +1742,7 @@ async fn read_and_relay_response(
         client_stream
             .write_all(client_write_buf)
             .await
-            .map_err(|_| RelayError::MidStreamError)?;
+            .map_err(|_| RelayError::ClientDisconnect)?;
         let mut decoder = RawChunkTracker::new();
         let mut bytes_out = 0u64;
         loop {
@@ -1735,7 +1753,7 @@ async fn read_and_relay_response(
                             client_stream
                                 .write_all(&up_read_buf[..forward_len])
                                 .await
-                                .map_err(|_| RelayError::MidStreamError)?;
+                                .map_err(|_| RelayError::ClientDisconnect)?;
                             up_read_buf.advance(forward_len);
                         }
                         bytes_out = bytes_out.saturating_add(data_bytes);
@@ -1749,14 +1767,14 @@ async fn read_and_relay_response(
                             });
                         }
                     }
-                    Err(()) => return Err(RelayError::MidStreamError),
+                    Err(()) => return Err(RelayError::UpstreamMidStream),
                 }
             }
             if up_read_buf.capacity() - up_read_buf.len() < 4096 {
                 up_read_buf.reserve(STREAM_READ_BUF_CAP);
             }
             match up_stream.read_buf(up_read_buf).await {
-                Ok(0) | Err(_) => return Err(RelayError::MidStreamError),
+                Ok(0) | Err(_) => return Err(RelayError::UpstreamMidStream),
                 Ok(_) => {}
             }
         }
@@ -1767,11 +1785,11 @@ async fn read_and_relay_response(
         client_stream
             .write_all(client_write_buf)
             .await
-            .map_err(|_| RelayError::MidStreamError)?;
+            .map_err(|_| RelayError::ClientDisconnect)?;
     } else {
         write_vectored_pair(client_stream, client_write_buf, up_read_buf)
             .await
-            .map_err(|_| RelayError::MidStreamError)?;
+            .map_err(|_| RelayError::ClientDisconnect)?;
     }
     let mut bytes_out = up_read_buf.len() as u64;
     up_read_buf.clear();
@@ -1792,11 +1810,11 @@ async fn read_and_relay_response(
                 client_stream
                     .write_all(&up_read_buf[..n])
                     .await
-                    .map_err(|_| RelayError::MidStreamError)?;
+                    .map_err(|_| RelayError::ClientDisconnect)?;
                 bytes_out = bytes_out.saturating_add(n as u64);
                 up_read_buf.clear();
             }
-            Err(_) => return Err(RelayError::MidStreamError),
+            Err(_) => return Err(RelayError::UpstreamMidStream),
         }
     }
 }
@@ -1817,7 +1835,7 @@ async fn stream_fixed_body(
                 up_read_buf.reserve(want - up_read_buf.capacity());
             }
             match up_stream.read_buf(up_read_buf).await {
-                Ok(0) | Err(_) => return Err(RelayError::MidStreamError),
+                Ok(0) | Err(_) => return Err(RelayError::UpstreamMidStream),
                 Ok(_) => {}
             }
         }
@@ -1826,7 +1844,7 @@ async fn stream_fixed_body(
         client_stream
             .write_all(&up_read_buf[..take])
             .await
-            .map_err(|_| RelayError::MidStreamError)?;
+            .map_err(|_| RelayError::ClientDisconnect)?;
         up_read_buf.advance(take);
         *remaining -= take as u64;
     }

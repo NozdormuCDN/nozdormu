@@ -207,4 +207,56 @@ mod tests {
         assert!(!ir_off.any_cache_l2_active());
         assert!(!ir_off.any_shield_active());
     }
+
+    #[test]
+    fn recompute_route_flags_with_inbound_only_waf_enables_direct_h1() {
+        let make_route = |id: &str, site_id: &str, profile: &str| L7RouteSpec {
+            id: RouteId::new(id),
+            site_id: SiteId::new(site_id),
+            gateway_id: None,
+            namespace: "default".to_owned(),
+            name: id.to_owned(),
+            creation_timestamp_unix: 0,
+            is_grpc: false,
+            matches: Vec::new(),
+            filters: Vec::new(),
+            backends: Vec::new(),
+            timeouts: None,
+            retry: None,
+            policy: RouteFeaturePolicy {
+                waf: SiteWafBinding {
+                    profile_id: Some(WafProfileId::new(profile)),
+                    mode: WafMode::On,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            flags: RouteFeatureFlags::empty(),
+        };
+
+        let mut snap = GatewaySnapshot {
+            features: GlobalFeatureGates::on_demand(),
+            http_routes: vec![
+                make_route("inbound-waf", "s_inbound", "zephrys-fast-semantic"),
+                make_route("response-waf", "s_resp", "phase3-custom"),
+            ],
+            ..Default::default()
+        };
+
+        snap.recompute_all_route_flags_with_waf(|id| id.as_str() == "zephrys-fast-semantic");
+
+        let inbound = &snap.http_routes[0];
+        assert!(inbound.flags.contains(RouteFeatureFlags::WAF_ACTIVE));
+        assert!(inbound.flags.contains(RouteFeatureFlags::WAF_INBOUND_ONLY));
+        assert!(
+            inbound
+                .flags
+                .contains(RouteFeatureFlags::DIRECT_H1_ELIGIBLE)
+        );
+
+        let resp = &snap.http_routes[1];
+        assert!(resp.flags.contains(RouteFeatureFlags::WAF_ACTIVE));
+        assert!(!resp.flags.contains(RouteFeatureFlags::WAF_INBOUND_ONLY));
+        assert!(!resp.flags.contains(RouteFeatureFlags::DIRECT_H1_ELIGIBLE));
+    }
 }

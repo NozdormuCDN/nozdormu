@@ -616,6 +616,7 @@ pub struct DirectH1Lease {
     from_pool: bool,
     started: Option<Instant>,
     track_inflight: bool,
+    settled: bool,
 }
 
 impl std::fmt::Debug for DirectH1Lease {
@@ -641,6 +642,7 @@ impl DirectH1Lease {
             from_pool,
             started,
             track_inflight,
+            settled: false,
         }
     }
 
@@ -693,6 +695,7 @@ impl DirectH1Lease {
 
     /// Returns the connection to the two-tier pool and records a successful request completion.
     pub fn return_to_pool(mut self) {
+        self.settled = true;
         self.endpoint
             .record_success_fast(self.started.map(|s| s.elapsed()));
         if let Some(c) = self.conn.take() {
@@ -703,6 +706,7 @@ impl DirectH1Lease {
     /// Closes the connection cleanly without tripping the circuit breaker (e.g. `Connection: close`
     /// or soft recycling), and records a successful request completion.
     pub fn finish_close(mut self) {
+        self.settled = true;
         self.endpoint
             .record_success_fast(self.started.map(|s| s.elapsed()));
         if let Some(c) = self.conn.take() {
@@ -712,7 +716,18 @@ impl DirectH1Lease {
 
     /// Closes the connection and records a transport failure on the endpoint circuit breaker.
     pub fn discard_on_error(mut self) {
+        self.settled = true;
         self.endpoint.record_failure();
+        if let Some(c) = self.conn.take() {
+            discard_conn(c);
+        }
+    }
+
+    /// Closes the connection silently after a downstream client disconnect or abort
+    /// without penalizing the upstream endpoint's circuit breaker.
+    pub fn discard_client_abort(mut self) {
+        self.settled = true;
+        self.endpoint.release_half_open_probe();
         if let Some(c) = self.conn.take() {
             discard_conn(c);
         }
@@ -721,6 +736,8 @@ impl DirectH1Lease {
     /// Closes a stale pooled connection silently without recording a failure (used prior to a
     /// transparent 1-shot retry on a fresh connection).
     pub fn discard_stale(mut self) {
+        self.settled = true;
+        self.endpoint.release_half_open_probe();
         if let Some(c) = self.conn.take() {
             discard_conn(c);
         }
@@ -731,6 +748,9 @@ impl Drop for DirectH1Lease {
     fn drop(&mut self) {
         if let Some(c) = self.conn.take() {
             discard_conn(c);
+        }
+        if !self.settled {
+            self.endpoint.release_half_open_probe();
         }
         if self.track_inflight {
             self.endpoint.inflight.fetch_sub(1, Ordering::Relaxed);

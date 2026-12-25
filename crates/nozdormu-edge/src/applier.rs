@@ -112,6 +112,10 @@ impl GatewayApplier {
             self.waf_subsystem
                 .reconcile(true, snapshot.waf_profiles.clone())
                 .await?;
+            if let Some(waf_pool) = self.waf_subsystem.current() {
+                snapshot
+                    .recompute_all_route_flags_with_waf(|id| waf_pool.is_inbound_only_profile(id));
+            }
         }
 
         // 3. Reconcile lazy Cache subsystem (L1 + L2 NVMe).

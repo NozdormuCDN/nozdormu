@@ -234,6 +234,7 @@ async fn spawn_boundary_origin() -> (SocketAddr, Arc<AtomicUsize>) {
                                 Ok::<_, Infallible>(
                                     Response::builder()
                                         .status(StatusCode::OK)
+                                        .header("content-type", "text/plain")
                                         .header(CACHE_CONTROL, "no-store")
                                         .body(ChannelBody(rx).boxed())
                                         .unwrap(),

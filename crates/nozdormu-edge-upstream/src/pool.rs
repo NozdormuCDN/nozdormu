@@ -335,6 +335,16 @@ impl EndpointState {
         self.breaker_clean.store(false, Ordering::Relaxed);
     }
 
+    pub(crate) fn release_half_open_probe(&self) {
+        if self.breaker_clean.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut guard = self.breaker.lock();
+        guard.release_half_open_probe();
+        self.breaker_clean
+            .store(guard.is_clean_closed(), Ordering::Relaxed);
+    }
+
     pub(crate) fn record_latency(&self, elapsed: Duration) {
         let sample = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX).max(1);
         let _ = self
@@ -391,11 +401,43 @@ impl EndpointState {
     }
 }
 
-struct InflightGuard<'a>(&'a EndpointState);
+struct CircuitAttemptGuard<'a> {
+    endpoint: &'a EndpointState,
+    track_inflight: bool,
+    settled: bool,
+}
 
-impl Drop for InflightGuard<'_> {
+impl<'a> CircuitAttemptGuard<'a> {
+    const fn new(endpoint: &'a EndpointState, track_inflight: bool) -> Self {
+        Self {
+            endpoint,
+            track_inflight,
+            settled: false,
+        }
+    }
+
+    const fn set_track_inflight(&mut self, track_inflight: bool) {
+        self.track_inflight = track_inflight;
+    }
+
+    const fn settle(&mut self) {
+        self.settled = true;
+    }
+
+    const fn disarm(&mut self) {
+        self.track_inflight = false;
+        self.settled = true;
+    }
+}
+
+impl Drop for CircuitAttemptGuard<'_> {
     fn drop(&mut self) {
-        self.0.inflight.fetch_sub(1, Ordering::Relaxed);
+        if self.track_inflight {
+            self.endpoint.inflight.fetch_sub(1, Ordering::Relaxed);
+        }
+        if !self.settled {
+            self.endpoint.release_half_open_probe();
+        }
     }
 }
 
@@ -786,19 +828,24 @@ impl UpstreamPool {
         let endpoint = self
             .select_endpoint(lb_key, None)
             .ok_or_else(|| UpstreamError::NoHealthyEndpoints(self.id.clone()))?;
+        let mut attempt_guard = CircuitAttemptGuard::new(endpoint, false);
         let timeout = connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT);
         let tcp = match tokio::time::timeout(timeout, TcpStream::connect(&endpoint.addr)).await {
             Ok(Ok(stream)) => {
                 let _ = stream.set_nodelay(true);
+                endpoint.record_success_fast(None);
+                attempt_guard.settle();
                 stream
             }
             Ok(Err(err)) => {
                 endpoint.record_failure();
+                attempt_guard.settle();
                 endpoint.record_outlier_connect_err(self.outlier_detection.as_ref());
                 return Err(UpstreamError::Connect(err));
             }
             Err(_) => {
                 endpoint.record_failure();
+                attempt_guard.settle();
                 endpoint.record_outlier_connect_err(self.outlier_detection.as_ref());
                 return Err(UpstreamError::Timeout);
             }
@@ -900,6 +947,7 @@ impl UpstreamPool {
         let endpoint = self
             .select_endpoint(lb_key, None)
             .ok_or_else(|| UpstreamError::NoHealthyEndpoints(self.id.clone()))?;
+        let mut attempt_guard = CircuitAttemptGuard::new(endpoint, false);
 
         if endpoint.tls {
             return Ok(None);
@@ -916,6 +964,7 @@ impl UpstreamPool {
         let track_inflight = !single_ep;
         if track_inflight {
             endpoint.inflight.fetch_add(1, Ordering::Relaxed);
+            attempt_guard.set_track_inflight(true);
         }
 
         let timeout = connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT);
@@ -930,12 +979,13 @@ impl UpstreamPool {
         )
         .await
         {
-            Ok(lease) => Ok(Some(lease)),
+            Ok(lease) => {
+                attempt_guard.disarm();
+                Ok(Some(lease))
+            }
             Err(err) => {
-                if track_inflight {
-                    endpoint.inflight.fetch_sub(1, Ordering::Relaxed);
-                }
                 endpoint.record_failure();
+                attempt_guard.settle();
                 Err(err)
             }
         }
@@ -988,16 +1038,15 @@ impl UpstreamPool {
         } else {
             None
         };
-        let _inflight_guard = if single_ep {
-            None
-        } else {
+        let mut attempt_guard = CircuitAttemptGuard::new(endpoint, !single_ep);
+        if !single_ep {
             endpoint.inflight.fetch_add(1, Ordering::Relaxed);
-            Some(InflightGuard(endpoint))
-        };
+        }
 
         match self.dispatch_to_endpoint(endpoint, req, options).await {
             Ok((response, is_h2)) => {
                 endpoint.record_success_fast(started.map(|s| s.elapsed()));
+                attempt_guard.settle();
                 endpoint.record_outlier_status(
                     response.status().as_u16(),
                     self.outlier_detection.as_ref(),
@@ -1006,6 +1055,7 @@ impl UpstreamPool {
             }
             Err(err) => {
                 endpoint.record_failure();
+                attempt_guard.settle();
                 if matches!(err, UpstreamError::Connect(_) | UpstreamError::Timeout) {
                     endpoint.record_outlier_connect_err(self.outlier_detection.as_ref());
                 }

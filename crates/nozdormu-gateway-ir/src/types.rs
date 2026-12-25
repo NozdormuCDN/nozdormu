@@ -536,8 +536,8 @@ pub struct RouteFeaturePolicy {
     /// Optional Origin Shield pool identifier.
     #[serde(default)]
     pub origin_shield_pool: Option<UpstreamPoolId>,
-    /// Pure-Rust Gzip/Brotli compression configuration.
-    #[serde(default)]
+    /// Pure-Rust Gzip/Brotli compression configuration (disabled by default for Gateway routes).
+    #[serde(default = "default_disabled_compression")]
     pub compression: CompressionConfig,
     /// IPv4/IPv6 CIDR access control list.
     #[serde(default)]
@@ -556,6 +556,15 @@ pub struct RouteFeaturePolicy {
     pub h3_alt_svc: bool,
 }
 
+fn default_disabled_compression() -> CompressionConfig {
+    CompressionConfig {
+        gzip: false,
+        brotli: false,
+        min_bytes: 1024,
+        level: 5,
+    }
+}
+
 impl Default for RouteFeaturePolicy {
     fn default() -> Self {
         Self {
@@ -566,7 +575,7 @@ impl Default for RouteFeaturePolicy {
             cache_policy: default_disabled_cache_policy(),
             origin_shield_override: FeatureOverride::default(),
             origin_shield_pool: None,
-            compression: CompressionConfig::default(),
+            compression: default_disabled_compression(),
             acl: IpAclConfig::default(),
             rate_limit: None,
             url_auth: None,
@@ -750,8 +759,18 @@ pub struct GatewaySnapshot {
 impl GatewaySnapshot {
     /// Resolves `Global -> Gateway -> Route` toggles for every L7 route and writes its
     /// pre-computed [`RouteFeatureFlags`] bitmask.
-    #[allow(clippy::too_many_lines)]
     pub fn recompute_all_route_flags(&mut self) {
+        self.recompute_all_route_flags_with_waf(|_| false);
+    }
+
+    /// Resolves `Global -> Gateway -> Route` toggles for every L7 route, consulting
+    /// `is_waf_inbound_only` so strictly inbound-only WAF profiles can unlock the zero-`HeaderMap`
+    /// `direct_ingress_h1` fast path.
+    #[allow(clippy::too_many_lines)]
+    pub fn recompute_all_route_flags_with_waf(
+        &mut self,
+        mut is_waf_inbound_only: impl FnMut(&nozdormu_proto::WafProfileId) -> bool,
+    ) {
         let mut gateway_defaults: HashMap<&str, GatewayFeatureDefaults> =
             HashMap::with_capacity(self.listeners.len());
         for listener in &self.listeners {
@@ -778,6 +797,15 @@ impl GatewaySnapshot {
             let waf_on = waf_requested && resolve_three_tier(global.waf, gw.waf, waf_route_ov);
             if waf_on {
                 flags = flags.with(RouteFeatureFlags::WAF_ACTIVE);
+                if route
+                    .policy
+                    .waf
+                    .profile_id
+                    .as_ref()
+                    .is_some_and(&mut is_waf_inbound_only)
+                {
+                    flags = flags.with(RouteFeatureFlags::WAF_INBOUND_ONLY);
+                }
             }
 
             let cache_l1_route_ov = match route.policy.cache_l1_override {

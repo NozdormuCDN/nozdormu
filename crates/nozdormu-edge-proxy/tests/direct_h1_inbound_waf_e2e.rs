@@ -361,3 +361,220 @@ async fn direct_h1_inbound_waf_keepalive_bodies_and_fallbacks() {
 
     let _ = shutdown_tx.send(true);
 }
+
+fn make_pure_site() -> EdgeSiteConfig {
+    EdgeSiteConfig {
+        id: SiteId::new("site_pure"),
+        tenant_id: TenantId::new("t1"),
+        hosts: vec!["*".to_owned()],
+        upstream_pool: UpstreamPoolId::new("origin"),
+        origin_shield: None,
+        cache_policy: CachePolicyConfig::default(),
+        rules: Vec::new(),
+        acl: IpAclConfig::default(),
+        rate_limit: None,
+        url_auth: None,
+        compression: CompressionConfig {
+            gzip: false,
+            brotli: false,
+            ..Default::default()
+        },
+        waf: SiteWafBinding::default(),
+        h3_alt_svc: false,
+    }
+}
+
+async fn setup_pure_edge(
+    origin_addr: SocketAddr,
+    unhealthy_threshold: u32,
+) -> (
+    SocketAddr,
+    Arc<ProxyPipeline>,
+    Arc<UpstreamPoolManager>,
+    watch::Sender<bool>,
+) {
+    let pools = vec![EdgeUpstreamPoolConfig {
+        id: UpstreamPoolId::new("origin"),
+        endpoints: vec![UpstreamEndpoint {
+            addr: origin_addr.to_string(),
+            weight: 1,
+            tls: false,
+        }],
+        lb_policy: LbPolicy::P2cEwma,
+        health_check: HealthCheckConfig {
+            enabled: false,
+            unhealthy_threshold,
+            ..Default::default()
+        },
+        origin_sni: None,
+        origin_mtls: None,
+        pqc_strict: false,
+    }];
+    let upstreams = Arc::new(UpstreamPoolManager::from_configs(&pools).unwrap());
+    let pipeline = Arc::new(ProxyPipeline::new(
+        Arc::clone(&upstreams),
+        Http01Responder::new(),
+    ));
+    pipeline.reload_sites(SiteTable::from_sites(&[make_pure_site()]));
+    assert!(pipeline.is_direct_h1_eligible());
+    assert!(pipeline.is_pure_passthrough_mode());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = watch::channel(false);
+    tokio::spawn(serve_http_listener(
+        listener,
+        Arc::clone(&pipeline),
+        rx,
+        ServerDrainConfig::default(),
+    ));
+    (addr, pipeline, upstreams, tx)
+}
+
+#[tokio::test]
+async fn direct_h1_client_disconnect_mid_large_response_does_not_trip_circuit_breaker() {
+    const BODY_LEN: usize = 1_048_576;
+    const CHUNK_LEN: usize = 16 * 1024;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let chunk = vec![b'a'; CHUNK_LEN];
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let chunk = chunk.clone();
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 4096];
+                loop {
+                    let mut filled = 0usize;
+                    let found = loop {
+                        match stream.read(&mut req_buf[filled..]).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                filled += n;
+                                if req_buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break true;
+                                }
+                                if filled == req_buf.len() {
+                                    break false;
+                                }
+                            }
+                        }
+                    };
+                    if !found {
+                        return;
+                    }
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {BODY_LEN}\r\nDate: Wed, 23 Dec 2026 00:00:00 GMT\r\n\r\n"
+                    );
+                    if stream.write_all(hdr.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let mut sent = 0usize;
+                    while sent < BODY_LEN {
+                        let take = (BODY_LEN - sent).min(CHUNK_LEN);
+                        if stream.write_all(&chunk[..take]).await.is_err() {
+                            return;
+                        }
+                        sent += take;
+                        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let (edge, _pipeline, upstreams, shutdown_tx) = setup_pure_edge(origin_addr, 3).await;
+
+    let mut handles = Vec::new();
+    for _ in 0..12 {
+        handles.push(tokio::spawn(async move {
+            let mut s = TcpStream::connect(edge).await.unwrap();
+            s.write_all(b"GET /1m HTTP/1.1\r\nHost: example.com\r\n\r\n")
+                .await
+                .unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = s.read(&mut buf).await;
+            // Immediately abort socket with RST while 1 MiB response is still streaming.
+            #[allow(deprecated)]
+            let _ = s.set_linger(Some(std::time::Duration::ZERO));
+            drop(s);
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let pool = upstreams.get(&UpstreamPoolId::new("origin")).unwrap();
+    assert_eq!(
+        pool.endpoint_status(&origin_addr.to_string()),
+        Some((true, false)),
+        "client disconnects mid-stream must not open the upstream circuit breaker"
+    );
+
+    // Follow-up full 1 MiB request must succeed with 200 OK and exact length.
+    let mut s = TcpStream::connect(edge).await.unwrap();
+    s.write_all(b"GET /1m HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    let (status, body) = read_one_h1_response(&mut s, &mut buf).await;
+    assert_eq!(status, 200);
+    assert_eq!(body.len(), BODY_LEN);
+
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn direct_h1_upstream_mid_stream_eof_still_trips_circuit_breaker() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 4096];
+                let _ = stream.read(&mut req_buf).await;
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1048576\r\nDate: Wed, 23 Dec 2026 00:00:00 GMT\r\n\r\n";
+                let _ = stream.write_all(hdr.as_bytes()).await;
+                let _ = stream.write_all(&[b'z'; 4096]).await;
+                // Premature EOF mid-body simulates a broken upstream.
+                drop(stream);
+            });
+        }
+    });
+
+    let (edge, _pipeline, upstreams, shutdown_tx) = setup_pure_edge(origin_addr, 3).await;
+
+    for _ in 0..3 {
+        let mut s = TcpStream::connect(edge).await.unwrap();
+        s.write_all(b"GET /1m HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let mut drain = Vec::new();
+        let _ = s.read_to_end(&mut drain).await;
+    }
+
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let pool = upstreams.get(&UpstreamPoolId::new("origin")).unwrap();
+    assert_eq!(
+        pool.endpoint_status(&origin_addr.to_string()),
+        Some((true, true)),
+        "repeated upstream mid-stream EOFs must open the circuit breaker"
+    );
+
+    let mut s = TcpStream::connect(edge).await.unwrap();
+    s.write_all(b"GET /1m HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    let (status, _) = read_one_h1_response(&mut s, &mut buf).await;
+    assert_eq!(status, 503);
+
+    let _ = shutdown_tx.send(true);
+}

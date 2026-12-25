@@ -8,7 +8,9 @@ use brotli::CompressorWriter;
 use bytes::{Bytes, BytesMut};
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use http::header::{CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, HeaderMap, HeaderValue, VARY};
+use http::header::{
+    CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderValue, VARY,
+};
 use http::{Method, Response, StatusCode};
 use http_body_util::BodyExt as _;
 use hyper::body::{Body, Frame};
@@ -159,6 +161,10 @@ fn is_response_eligible(
         return false;
     }
 
+    if !is_compressible_content_type(headers) {
+        return false;
+    }
+
     if let Some(cl) = headers
         .get(CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
@@ -169,6 +175,34 @@ fn is_response_eligible(
     }
 
     true
+}
+
+fn is_compressible_content_type(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let mime = raw
+        .split(';')
+        .next()
+        .map_or("", str::trim)
+        .to_ascii_lowercase();
+    if mime.is_empty() || mime == "text/event-stream" {
+        return false;
+    }
+    mime.starts_with("text/")
+        || mime == "application/json"
+        || mime.ends_with("+json")
+        || mime == "application/javascript"
+        || mime == "application/x-javascript"
+        || mime == "application/ecmascript"
+        || mime == "application/xml"
+        || mime == "application/xhtml+xml"
+        || mime == "application/rss+xml"
+        || mime == "application/atom+xml"
+        || mime.ends_with("+xml")
+        || mime == "application/wasm"
+        || mime == "application/x-www-form-urlencoded"
+        || mime == "application/graphql"
 }
 
 fn apply_compression_headers(
@@ -367,6 +401,7 @@ mod tests {
 
         let mut resp_br = Response::builder()
             .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/plain")
             .header(CONTENT_LENGTH, payload.len())
             .body(full_body(Bytes::from(payload.clone())))
             .unwrap();
@@ -397,6 +432,7 @@ mod tests {
         let stream_body = BoxBody::boxed(CompressedStreamBody { rx: rx_test });
         let mut resp_gz = Response::builder()
             .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/plain")
             .header(CONTENT_LENGTH, payload.len())
             .header(VARY, "Origin")
             .body(stream_body)
@@ -451,6 +487,7 @@ mod tests {
 
         let mut resp = Response::builder()
             .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/plain")
             .header(CONTENT_LENGTH, 2048)
             .body(BoxBody::boxed(CompressedStreamBody { rx }))
             .unwrap();
@@ -461,5 +498,56 @@ mod tests {
         assert_eq!(first.into_data().unwrap().as_ref(), b"partial-prefix");
         let second = out_body.frame().await.unwrap();
         assert!(matches!(second, Err(UpstreamError::Timeout)));
+    }
+
+    #[tokio::test]
+    async fn skips_incompressible_and_missing_content_types() {
+        let payload = "A".repeat(2048);
+        let cfg = CompressionConfig {
+            gzip: true,
+            brotli: true,
+            min_bytes: 128,
+            level: 4,
+        };
+        let mut req_hdrs = HeaderMap::new();
+        req_hdrs.insert("accept-encoding", HeaderValue::from_static("gzip, br"));
+        let accepted = parse_accept_encoding(&req_hdrs);
+
+        for ct in [
+            None,
+            Some("application/octet-stream"),
+            Some("image/png"),
+            Some("text/event-stream"),
+            Some("video/mp4"),
+            Some("application/zip"),
+        ] {
+            let mut b = Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_LENGTH, payload.len());
+            if let Some(val) = ct {
+                b = b.header(CONTENT_TYPE, val);
+            }
+            let mut resp = b.body(full_body(Bytes::from(payload.clone()))).unwrap();
+            maybe_compress_response(&Method::GET, &cfg, accepted, &mut resp).await;
+            assert!(
+                resp.headers().get(CONTENT_ENCODING).is_none(),
+                "expected no compression for Content-Type {ct:?}"
+            );
+        }
+
+        for ct in ["application/json; charset=utf-8", "image/svg+xml"] {
+            let mut resp = Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, ct)
+                .header(CONTENT_LENGTH, payload.len())
+                .body(full_body(Bytes::from(payload.clone())))
+                .unwrap();
+            maybe_compress_response(&Method::GET, &cfg, accepted, &mut resp).await;
+            assert_eq!(
+                resp.headers().get(CONTENT_ENCODING).unwrap(),
+                "br",
+                "expected compression for Content-Type {ct}"
+            );
+        }
     }
 }
