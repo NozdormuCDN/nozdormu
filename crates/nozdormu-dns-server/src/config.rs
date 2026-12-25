@@ -2,10 +2,12 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use crate::cookie::DnsCookieConfig;
 use crate::error::ServerError;
+use crate::forward::ForwardConfig;
 use crate::rrl::RrlConfig;
 use crate::tls::{HotReloadableCertResolver, TlsIdentityConfig};
 
@@ -46,6 +48,10 @@ pub struct DnsServerConfig {
     pub rrl: RrlConfig,
     /// `RFC 7873` / `RFC 9018` `DNS` Server Cookie settings.
     pub cookies: DnsCookieConfig,
+    /// Recursive upstream forwarding and sharded TTL cache configuration.
+    pub forward: ForwardConfig,
+    /// Optional external readiness flag exposed by `GET /readyz` (e.g. K8s initial sync).
+    pub readiness_gate: Option<Arc<AtomicBool>>,
     /// Idle read timeout for `TCP` DNS connections.
     pub tcp_idle_timeout: Duration,
     /// Idle read timeout for `DoT` connections.
@@ -78,6 +84,8 @@ impl Default for DnsServerConfig {
             pqc_strict: false,
             rrl: RrlConfig::default(),
             cookies: DnsCookieConfig::default(),
+            forward: ForwardConfig::default(),
+            readiness_gate: None,
             tcp_idle_timeout: Duration::from_secs(10),
             dot_idle_timeout: Duration::from_secs(10),
             max_tcp_connections: 4096,

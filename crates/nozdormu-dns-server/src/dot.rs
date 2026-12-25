@@ -11,6 +11,7 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, warn};
 
 use crate::drain::DrainTracker;
+use crate::forward::UpstreamForwarder;
 use crate::metrics::ServerMetrics;
 use crate::stream::{StreamProtocol, serve_dns_stream};
 
@@ -19,6 +20,7 @@ pub(crate) fn spawn_dot_listener(
     listener: TcpListener,
     acceptor: TlsAcceptor,
     engine: Arc<AuthoritativeEngine>,
+    forwarder: Option<Arc<UpstreamForwarder>>,
     metrics: Arc<ServerMetrics>,
     conn_limit: Arc<Semaphore>,
     idle_timeout: Duration,
@@ -48,6 +50,7 @@ pub(crate) fn spawn_dot_listener(
                             let drain_guard = drain.enter();
                             let acceptor = acceptor.clone();
                             let engine = Arc::clone(&engine);
+                            let forwarder = forwarder.clone();
                             let metrics = Arc::clone(&metrics);
                             let shutdown_rx = shutdown.clone();
                             tokio::spawn(async move {
@@ -71,6 +74,7 @@ pub(crate) fn spawn_dot_listener(
                                     tls_stream,
                                     peer_addr,
                                     engine,
+                                    forwarder,
                                     metrics,
                                     StreamProtocol::Dot,
                                     idle_timeout,

@@ -1627,6 +1627,7 @@ dependencies = [
  "nozdormu-proto",
  "parking_lot",
  "rustc-hash",
+ "smallvec",
  "thiserror",
  "tokio",
  "tracing",
@@ -1636,6 +1637,7 @@ dependencies = [
 name = "nozdormu-dns-k8s"
 version = "0.1.0"
 dependencies = [
+ "nozdormu-dns-gslb",
  "nozdormu-k8s-client",
  "nozdormu-proto",
  "serde",
@@ -1678,6 +1680,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "webpki-roots",
 ]
 
 [[package]]

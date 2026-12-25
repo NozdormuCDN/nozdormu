@@ -6,9 +6,10 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::BytesMut;
-use nozdormu_dns_gslb::{AuthoritativeEngine, QueryContext};
+use nozdormu_dns_gslb::{AuthoritativeEngine, ClusterResolution, QueryContext};
 use nozdormu_dns_wire::{
-    DnsHeader, MAX_TCP_FRAME_LEN, decode_message, encode_message, encode_tcp_frame,
+    DnsHeader, DnsMessage, FastPacketDisposition, MAX_TCP_FRAME_LEN, RCode, decode_message,
+    encode_message_into, inspect_fast_query,
 };
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -18,8 +19,131 @@ use tracing::debug;
 
 use crate::drain::DrainGuard;
 use crate::error::ServerError;
+use crate::forward::UpstreamForwarder;
 use crate::metrics::ServerMetrics;
 use crate::udp::build_formerr_from_header;
+
+/// Unified 3-tier async resolution: Cluster DNS -> Authoritative/GSLB -> Forwarder/Cache.
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn resolve_unified_async(
+    engine: &AuthoritativeEngine,
+    forwarder: Option<&UpstreamForwarder>,
+    query: &DnsMessage,
+    ctx: QueryContext,
+) -> DnsMessage {
+    let ra_avail = forwarder.is_some();
+
+    // Tier 1: Kubernetes Cluster DNS, NodeHosts, and reverse PTR.
+    let cluster_opt = engine.load_cluster_dns_snapshot().as_ref().clone();
+    if let Some(cluster) = cluster_opt {
+        match cluster.resolve(query, ra_avail) {
+            ClusterResolution::Answered(resp) => {
+                engine
+                    .metrics()
+                    .cluster_queries_total
+                    .fetch_add(1, Ordering::Relaxed);
+                engine
+                    .metrics()
+                    .queries_total
+                    .fetch_add(1, Ordering::Relaxed);
+                if resp.header.rcode == RCode::NxDomain {
+                    engine
+                        .metrics()
+                        .cluster_nxdomain_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    engine
+                        .metrics()
+                        .nxdomain_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                return resp;
+            }
+            ClusterResolution::ChaseExternalCname {
+                query_id,
+                rd,
+                cd,
+                question,
+                cname_record,
+                target,
+                qtype,
+                client_edns,
+            } => {
+                engine
+                    .metrics()
+                    .cluster_queries_total
+                    .fetch_add(1, Ordering::Relaxed);
+                engine
+                    .metrics()
+                    .queries_total
+                    .fetch_add(1, Ordering::Relaxed);
+                if let Some(fwd) = forwarder
+                    && rd
+                {
+                    return fwd
+                        .chase_external_cname(
+                            query_id,
+                            rd,
+                            cd,
+                            question,
+                            cname_record,
+                            target,
+                            qtype,
+                            client_edns,
+                        )
+                        .await;
+                }
+                return DnsMessage {
+                    header: DnsHeader {
+                        id: query_id,
+                        qr: true,
+                        opcode: query.header.opcode,
+                        aa: true,
+                        tc: false,
+                        rd,
+                        ra: ra_avail && rd,
+                        z: false,
+                        ad: false,
+                        cd,
+                        rcode: RCode::NoError,
+                        qd_count: 1,
+                        an_count: 1,
+                        ns_count: 0,
+                        ar_count: u16::from(client_edns.is_some()),
+                    },
+                    questions: vec![question],
+                    answers: vec![cname_record],
+                    authorities: Vec::new(),
+                    additionals: Vec::new(),
+                    edns: client_edns,
+                };
+            }
+            ClusterResolution::Fallthrough => {}
+        }
+    }
+
+    // Tier 2: Existing Authoritative zones + GSLB + DNSSEC.
+    let zone_match = query
+        .questions
+        .first()
+        .is_some_and(|q| engine.load_zone_snapshot().find_zone(&q.name).is_some());
+    if zone_match || forwarder.is_none() || !query.header.rd {
+        let mut resp = engine.resolve(query, ctx);
+        if ra_avail && query.header.rd {
+            resp.header.ra = true;
+        }
+        return resp;
+    }
+
+    // Tier 3: Sharded Forward Cache + Singleflight Upstream Forwarder (UDP+TC->TCP / TCP / DoT).
+    engine
+        .metrics()
+        .queries_total
+        .fetch_add(1, Ordering::Relaxed);
+    if let Some(fwd) = forwarder {
+        return fwd.forward_query(query).await;
+    }
+    engine.resolve(query, ctx)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StreamProtocol {
@@ -127,6 +251,7 @@ pub(crate) async fn serve_dns_stream<S>(
     mut stream: S,
     peer_addr: SocketAddr,
     engine: Arc<AuthoritativeEngine>,
+    forwarder: Option<Arc<UpstreamForwarder>>,
     metrics: Arc<ServerMetrics>,
     protocol: StreamProtocol,
     idle_timeout: Duration,
@@ -139,6 +264,8 @@ pub(crate) async fn serve_dns_stream<S>(
     let _conn_metric = ActiveConnMetricGuard::new(Arc::clone(&metrics), protocol);
     let mut read_buf = BytesMut::with_capacity(4096);
     let mut write_buf = Vec::with_capacity(4096);
+    let mut msg_scratch = Vec::with_capacity(512);
+    let mut fast_tx = [0u8; 512];
     let mut chunk = [0u8; 4096];
 
     loop {
@@ -156,10 +283,15 @@ pub(crate) async fn serve_dns_stream<S>(
                 &payload,
                 peer_addr,
                 &engine,
+                forwarder.as_deref(),
                 &metrics,
                 protocol,
                 &mut write_buf,
-            ) {
+                &mut msg_scratch,
+                &mut fast_tx,
+            )
+            .await
+            {
                 saw_invalid_unrecoverable = true;
             }
         }
@@ -218,13 +350,17 @@ pub(crate) async fn serve_dns_stream<S>(
     let _ = stream.shutdown().await;
 }
 
-fn process_single_frame(
+#[allow(clippy::too_many_arguments)]
+async fn process_single_frame(
     payload: &[u8],
     peer_addr: SocketAddr,
     engine: &AuthoritativeEngine,
+    forwarder: Option<&UpstreamForwarder>,
     metrics: &ServerMetrics,
     protocol: StreamProtocol,
     write_buf: &mut Vec<u8>,
+    msg_scratch: &mut Vec<u8>,
+    fast_tx: &mut [u8; 512],
 ) -> bool {
     match protocol {
         StreamProtocol::Tcp => {
@@ -235,17 +371,52 @@ fn process_single_frame(
         }
     }
 
+    if let FastPacketDisposition::Fast(fast) = inspect_fast_query(payload)
+        && let Some(cluster) = engine.load_cluster_dns_snapshot().as_ref().as_deref()
+        && let Some((len, is_nx)) =
+            cluster.try_resolve_fast_udp_into(&fast, forwarder.is_some(), 512, fast_tx)
+        && let Ok(len_u16) = u16::try_from(len)
+    {
+        engine
+            .metrics()
+            .cluster_queries_total
+            .fetch_add(1, Ordering::Relaxed);
+        if is_nx {
+            engine
+                .metrics()
+                .cluster_nxdomain_total
+                .fetch_add(1, Ordering::Relaxed);
+            engine
+                .metrics()
+                .nxdomain_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        let total = engine
+            .metrics()
+            .queries_total
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        metrics.observe_query_spike(total);
+        write_buf.extend_from_slice(&len_u16.to_be_bytes());
+        write_buf.extend_from_slice(&fast_tx[..len]);
+        return true;
+    }
+
     match decode_message(payload) {
         Ok(query) => {
             if query.header.qr {
                 return true;
             }
-            let response = engine.resolve(&query, QueryContext::new(peer_addr.ip()));
+            let response =
+                resolve_unified_async(engine, forwarder, &query, QueryContext::new(peer_addr.ip()))
+                    .await;
             metrics.observe_query_spike(engine.metrics().queries_total.load(Ordering::Relaxed));
-            if let Ok(wire) = encode_message(&response, MAX_TCP_FRAME_LEN)
-                && let Ok(framed) = encode_tcp_frame(&wire)
+            msg_scratch.clear();
+            if encode_message_into(&response, MAX_TCP_FRAME_LEN, msg_scratch).is_ok()
+                && let Ok(len_u16) = u16::try_from(msg_scratch.len())
             {
-                write_buf.extend_from_slice(&framed);
+                write_buf.extend_from_slice(&len_u16.to_be_bytes());
+                write_buf.extend_from_slice(msg_scratch);
             }
             true
         }
@@ -258,13 +429,15 @@ fn process_single_frame(
                 && !hdr.qr
             {
                 let formerr = build_formerr_from_header(hdr);
-                if let Ok(wire) = encode_message(&formerr, MAX_TCP_FRAME_LEN)
-                    && let Ok(framed) = encode_tcp_frame(&wire)
+                msg_scratch.clear();
+                if encode_message_into(&formerr, MAX_TCP_FRAME_LEN, msg_scratch).is_ok()
+                    && let Ok(len_u16) = u16::try_from(msg_scratch.len())
                 {
                     metrics
                         .formerr_responses_total
                         .fetch_add(1, Ordering::Relaxed);
-                    write_buf.extend_from_slice(&framed);
+                    write_buf.extend_from_slice(&len_u16.to_be_bytes());
+                    write_buf.extend_from_slice(msg_scratch);
                 }
                 return true;
             }

@@ -3,6 +3,7 @@
 //! flattening, dynamic `HTTPS` synthesis, multi-tier `GSLB` scheduler, and active `VIP` prober.
 
 pub mod challenge;
+pub mod cluster_dns;
 pub mod engine;
 pub mod error;
 pub mod metrics;
@@ -11,6 +12,12 @@ pub mod scheduler;
 pub mod snapshot;
 
 pub use challenge::{ActiveChallengeEntry, ChallengeOverlay, current_unix_secs};
+pub use cluster_dns::{
+    ClusterDnsConfig, ClusterDnsSnapshot, ClusterEndpointSpec, ClusterPortSpec, ClusterResolution,
+    ClusterServiceKind, ClusterServiceSpec, DEFAULT_CLUSTER_DOMAIN, DEFAULT_CLUSTER_TTL_SECS,
+    DEFAULT_NODE_HOSTS_TTL_SECS, K8S_DNS_SPEC_VERSION, NodeHostEntry, PodsMode,
+    parse_hosts_file_str,
+};
 pub use engine::{AuthoritativeEngine, MAX_ALIAS_HOPS, QueryContext};
 pub use error::GslbError;
 pub use metrics::{EngineMetrics, EngineMetricsSnapshot};

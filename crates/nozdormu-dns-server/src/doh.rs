@@ -27,7 +27,9 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, warn};
 
 use crate::drain::DrainTracker;
+use crate::forward::UpstreamForwarder;
 use crate::metrics::ServerMetrics;
+use crate::stream::resolve_unified_async;
 
 const DOH_PATH: &str = "/dns-query";
 const DNS_MESSAGE_MIME: &str = "application/dns-message";
@@ -62,6 +64,7 @@ pub(crate) fn spawn_doh_listener(
     listener: TcpListener,
     acceptor: TlsAcceptor,
     engine: Arc<AuthoritativeEngine>,
+    forwarder: Option<Arc<UpstreamForwarder>>,
     metrics: Arc<ServerMetrics>,
     conn_limit: Arc<Semaphore>,
     max_body_bytes: usize,
@@ -95,6 +98,7 @@ pub(crate) fn spawn_doh_listener(
                             let drain_guard = drain.enter();
                             let acceptor = acceptor.clone();
                             let engine = Arc::clone(&engine);
+                            let forwarder = forwarder.clone();
                             let metrics = Arc::clone(&metrics);
                             let builder = builder.clone();
                             let watcher = graceful.watcher();
@@ -123,6 +127,7 @@ pub(crate) fn spawn_doh_listener(
 
                                 let svc = service_fn(move |req: Request<Incoming>| {
                                     let engine = Arc::clone(&engine);
+                                    let forwarder = forwarder.clone();
                                     let metrics = Arc::clone(&metrics);
                                     async move {
                                         Ok::<_, Infallible>(
@@ -130,6 +135,7 @@ pub(crate) fn spawn_doh_listener(
                                                 req,
                                                 peer_addr,
                                                 &engine,
+                                                forwarder.as_deref(),
                                                 &metrics,
                                                 max_body_bytes,
                                             )
@@ -165,6 +171,7 @@ async fn handle_doh_request(
     req: Request<Incoming>,
     peer_addr: SocketAddr,
     engine: &AuthoritativeEngine,
+    forwarder: Option<&UpstreamForwarder>,
     metrics: &ServerMetrics,
     max_body_bytes: usize,
 ) -> Response<DohBody> {
@@ -194,7 +201,8 @@ async fn handle_doh_request(
     };
 
     metrics.doh_queries_total.fetch_add(1, Ordering::Relaxed);
-    let dns_resp = engine.resolve(&query, QueryContext::new(peer_addr.ip()));
+    let dns_resp =
+        resolve_unified_async(engine, forwarder, &query, QueryContext::new(peer_addr.ip())).await;
     metrics.observe_query_spike(engine.metrics().queries_total.load(Ordering::Relaxed));
     let min_ttl = dns_resp
         .answers

@@ -22,6 +22,7 @@ use parking_lot::Mutex;
 use tokio::sync::watch;
 
 use crate::challenge::{ChallengeOverlay, current_unix_secs};
+use crate::cluster_dns::ClusterDnsSnapshot;
 use crate::error::GslbError;
 use crate::metrics::EngineMetrics;
 use crate::prober::{ActiveVipProber, ActiveVipProberConfig, ProberHealthMap};
@@ -74,6 +75,7 @@ impl QueryContext {
 #[derive(Debug)]
 pub struct AuthoritativeEngine {
     zone_snapshot: Arc<ArcSwap<ZoneSnapshot>>,
+    cluster_dns: ArcSwap<Option<Arc<ClusterDnsSnapshot>>>,
     health_snapshot: ArcSwap<GslbHealthIndex>,
     geo: Arc<GeoEngine>,
     rrsig_cache: Arc<ShardedRrsigCache>,
@@ -95,6 +97,7 @@ impl AuthoritativeEngine {
     pub fn with_rrsig_cache(geo: Arc<GeoEngine>, rrsig_cache: Arc<ShardedRrsigCache>) -> Self {
         Self {
             zone_snapshot: Arc::new(ArcSwap::from_pointee(ZoneSnapshot::default())),
+            cluster_dns: ArcSwap::from_pointee(None),
             health_snapshot: ArcSwap::from_pointee(GslbHealthIndex::default()),
             geo,
             rrsig_cache,
@@ -234,6 +237,17 @@ impl AuthoritativeEngine {
         drop(guard);
         self.prober_health.prune_stale(&self.zone_snapshot.load());
         Ok(())
+    }
+
+    /// Atomically replaces the active [`ClusterDnsSnapshot`] for Kubernetes internal DNS.
+    pub fn set_cluster_dns_snapshot(&self, snapshot: Option<Arc<ClusterDnsSnapshot>>) {
+        self.cluster_dns.store(Arc::new(snapshot));
+    }
+
+    /// Loads a lock-free guard to the current [`ClusterDnsSnapshot`].
+    #[must_use]
+    pub fn load_cluster_dns_snapshot(&self) -> Guard<Arc<Option<Arc<ClusterDnsSnapshot>>>> {
+        self.cluster_dns.load()
     }
 
     /// Atomically replaces the active [`GslbHealthIndex`] from a control-plane [`GslbHealthSnapshot`].

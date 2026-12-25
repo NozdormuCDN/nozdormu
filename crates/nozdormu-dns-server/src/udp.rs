@@ -8,11 +8,14 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use nozdormu_dns_gslb::{AuthoritativeEngine, QueryContext, ZoneSnapshot, current_unix_secs};
+use nozdormu_dns_gslb::{
+    AuthoritativeEngine, ClusterDnsSnapshot, ClusterResolution, QueryContext, ZoneSnapshot,
+    current_unix_secs,
+};
 use nozdormu_dns_wire::{
-    DnsHeader, DnsMessage, FastPacketDisposition, RCode, decode_message, encode_formerr_into_slice,
-    encode_message_into, encode_simple_fast_response, encode_slip_fast_response,
-    inspect_fast_query,
+    DnsHeader, DnsMessage, DnsQuestion, FastPacketDisposition, MAX_TCP_FRAME_LEN, Opcode, RCode,
+    decode_message, encode_formerr_into_slice, encode_message_into, encode_simple_fast_response,
+    encode_slip_fast_response, inspect_fast_query,
 };
 use quinn_udp::{BATCH_SIZE, RecvMeta, UdpSocketState};
 use smallvec::SmallVec;
@@ -23,8 +26,10 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
+use crate::cache::ForwardCacheKey;
 use crate::cookie::DnsCookieEngine;
 use crate::error::ServerError;
+use crate::forward::UpstreamForwarder;
 use crate::metrics::ServerMetrics;
 use crate::rrl::{RrlDecision, RrlTarget, ShardedRrlLimiter, build_slip_response};
 
@@ -180,6 +185,8 @@ impl UdpWorkerScratch {
 struct BatchCounters {
     udp_queries: u64,
     engine_queries: u64,
+    cluster_queries: u64,
+    cluster_nxdomain: u64,
     malformed_packets: u64,
     formerr_responses: u64,
 }
@@ -191,6 +198,24 @@ impl BatchCounters {
                 .udp_queries_total
                 .fetch_add(self.udp_queries, Ordering::Relaxed);
             self.udp_queries = 0;
+        }
+        if self.cluster_queries > 0 {
+            engine
+                .metrics()
+                .cluster_queries_total
+                .fetch_add(self.cluster_queries, Ordering::Relaxed);
+            self.cluster_queries = 0;
+        }
+        if self.cluster_nxdomain > 0 {
+            engine
+                .metrics()
+                .cluster_nxdomain_total
+                .fetch_add(self.cluster_nxdomain, Ordering::Relaxed);
+            engine
+                .metrics()
+                .nxdomain_total
+                .fetch_add(self.cluster_nxdomain, Ordering::Relaxed);
+            self.cluster_nxdomain = 0;
         }
         if self.engine_queries > 0 {
             let total = engine
@@ -216,9 +241,11 @@ impl BatchCounters {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_udp_worker(
     worker: BoundUdpWorker,
     engine: Arc<AuthoritativeEngine>,
+    forwarder: Option<Arc<UpstreamForwarder>>,
     rrl: Arc<ShardedRrlLimiter>,
     cookies: Arc<DnsCookieEngine>,
     metrics: Arc<ServerMetrics>,
@@ -226,6 +253,7 @@ pub(crate) fn spawn_udp_worker(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let BoundUdpWorker { socket, state } = worker;
+        let socket = Arc::new(socket);
         let mut scratch = Box::new(UdpWorkerScratch::new());
 
         loop {
@@ -307,6 +335,7 @@ pub(crate) fn spawn_udp_worker(
                     msg_count,
                     &mut scratch,
                     &engine,
+                    forwarder.as_ref(),
                     &rrl,
                     &cookies,
                     &metrics,
@@ -366,10 +395,11 @@ fn recv_mmsg_into(
 
 #[allow(clippy::too_many_arguments)]
 async fn process_batch(
-    socket: &UdpSocket,
+    socket: &Arc<UdpSocket>,
     msg_count: usize,
     scratch: &mut UdpWorkerScratch,
     engine: &AuthoritativeEngine,
+    forwarder: Option<&Arc<UpstreamForwarder>>,
     rrl: &ShardedRrlLimiter,
     cookies: &DnsCookieEngine,
     metrics: &ServerMetrics,
@@ -387,6 +417,8 @@ async fn process_batch(
     while slot_idx < bound {
         {
             let snapshot = engine.load_zone_snapshot();
+            let cluster_guard = engine.load_cluster_dns_snapshot();
+            let cluster_ref = cluster_guard.as_ref().as_deref();
             while slot_idx < bound && tx_count < TX_BATCH_CAP {
                 let meta = scratch.rx_meta[slot_idx];
                 if meta.len == 0 {
@@ -396,7 +428,10 @@ async fn process_batch(
                         now_instant,
                         now_unix,
                         &snapshot,
+                        cluster_ref,
+                        socket,
                         engine,
+                        forwarder,
                         rrl,
                         cookies,
                         &mut counters,
@@ -428,7 +463,10 @@ async fn process_batch(
                         now_instant,
                         now_unix,
                         &snapshot,
+                        cluster_ref,
+                        socket,
                         engine,
+                        forwarder,
                         rrl,
                         cookies,
                         &mut counters,
@@ -462,14 +500,17 @@ async fn process_batch(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn handle_datagram_into(
     packet: &[u8],
     peer_addr: SocketAddr,
     now_instant: Instant,
     now_unix: u32,
     snapshot: &ZoneSnapshot,
+    cluster_dns: Option<&ClusterDnsSnapshot>,
+    socket: &Arc<UdpSocket>,
     engine: &AuthoritativeEngine,
+    forwarder: Option<&Arc<UpstreamForwarder>>,
     rrl: &ShardedRrlLimiter,
     cookies: &DnsCookieEngine,
     counters: &mut BatchCounters,
@@ -477,6 +518,7 @@ fn handle_datagram_into(
     encode_scratch: &mut Vec<u8>,
 ) -> Option<usize> {
     counters.udp_queries += 1;
+    let ra_avail = forwarder.is_some();
 
     match inspect_fast_query(packet) {
         FastPacketDisposition::InboundResponse => None,
@@ -495,6 +537,82 @@ fn handle_datagram_into(
         FastPacketDisposition::Fast(fast) => {
             let max_bytes = fast.clamped_udp_max_bytes();
             let client_ip = peer_addr.ip();
+
+            // Tier 1: Kubernetes Cluster DNS, NodeHosts, and reverse PTR.
+            if let Some(cluster) = cluster_dns {
+                if let Some((len, is_nx)) =
+                    cluster.try_resolve_fast_udp_into(&fast, ra_avail, max_bytes, tx_out)
+                {
+                    counters.cluster_queries += 1;
+                    counters.engine_queries += 1;
+                    if is_nx {
+                        counters.cluster_nxdomain += 1;
+                    }
+                    return Some(len);
+                }
+
+                // Fallback to full cluster resolution for SRV, multi-IP RR, pods insecure,
+                // ExternalName CNAME chasing, NodeHosts, and reverse PTR.
+                let query_msg = fast_query_to_message(&fast);
+                match cluster.resolve(&query_msg, ra_avail) {
+                    ClusterResolution::Answered(resp) => {
+                        counters.cluster_queries += 1;
+                        counters.engine_queries += 1;
+                        if resp.header.rcode == RCode::NxDomain {
+                            counters.cluster_nxdomain += 1;
+                        }
+                        encode_scratch.clear();
+                        encode_message_into(&resp, max_bytes, encode_scratch).ok()?;
+                        let len = encode_scratch.len();
+                        if len > tx_out.len() {
+                            return None;
+                        }
+                        tx_out[..len].copy_from_slice(encode_scratch);
+                        return Some(len);
+                    }
+                    ClusterResolution::ChaseExternalCname {
+                        query_id,
+                        rd,
+                        cd,
+                        question,
+                        cname_record,
+                        target,
+                        qtype,
+                        client_edns,
+                    } => {
+                        counters.cluster_queries += 1;
+                        counters.engine_queries += 1;
+                        if let Some(fwd) = forwarder
+                            && rd
+                            && let Some(permit) = fwd.try_acquire_inflight()
+                        {
+                            let fwd = Arc::clone(fwd);
+                            let sock = Arc::clone(socket);
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                let resp = fwd
+                                    .chase_external_cname(
+                                        query_id,
+                                        rd,
+                                        cd,
+                                        question,
+                                        cname_record,
+                                        target,
+                                        qtype,
+                                        client_edns,
+                                    )
+                                    .await;
+                                if let Ok(wire) = encode_message_owned(&resp, max_bytes) {
+                                    let _ = sock.send_to(&wire, peer_addr).await;
+                                }
+                            });
+                            return None;
+                        }
+                    }
+                    ClusterResolution::Fallthrough => {}
+                }
+            }
+
             let cookie_eval =
                 cookies.evaluate(fast.edns.and_then(|e| e.cookie), client_ip, now_unix);
 
@@ -513,6 +631,53 @@ fn handle_datagram_into(
             }
 
             let matched_zone = snapshot.find_zone_canonical_wire(fast.canonical_qname.as_wire());
+
+            // Tier 3: ForwardCache fast hit or async UpstreamForwarder miss (non-authoritative + RD=1).
+            if matched_zone.is_none()
+                && let Some(fwd) = forwarder
+                && fast.header.rd
+            {
+                let do_bit = fast.do_bit();
+                let key =
+                    ForwardCacheKey::new(&fast.canonical_qname, fast.qtype, fast.qclass, do_bit);
+                let q = DnsQuestion {
+                    name: fast.canonical_qname.clone(),
+                    qtype: fast.qtype,
+                    qclass: fast.qclass,
+                };
+                if let Some(len) = fwd.cache().try_encode_udp_into(
+                    &key,
+                    fast.header.id,
+                    fast.header.rd,
+                    fast.header.cd,
+                    q,
+                    fast.edns.is_some(),
+                    max_bytes,
+                    now_instant,
+                    tx_out,
+                    encode_scratch,
+                ) {
+                    counters.engine_queries += 1;
+                    fwd.record_udp_cache_hit();
+                    return Some(len);
+                }
+
+                // Cache miss -> spawn async singleflight forward without blocking UDP batch loop.
+                counters.engine_queries += 1;
+                if let Some(permit) = fwd.try_acquire_inflight() {
+                    let query_msg = fast_query_to_message(&fast);
+                    let fwd = Arc::clone(fwd);
+                    let sock = Arc::clone(socket);
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let resp = fwd.forward_query(&query_msg).await;
+                        if let Ok(wire) = encode_message_owned(&resp, max_bytes) {
+                            let _ = sock.send_to(&wire, peer_addr).await;
+                        }
+                    });
+                }
+                return None;
+            }
 
             if rrl.is_enabled() && !(cookie_eval.verified && cookies.bypass_rrl_on_valid_cookie()) {
                 let target = match matched_zone {
@@ -548,7 +713,7 @@ fn handle_datagram_into(
             }
 
             let ctx = QueryContext::with_time(client_ip, now_unix);
-            engine.resolve_fast_udp_into(
+            let res = engine.resolve_fast_udp_into(
                 snapshot,
                 matched_zone,
                 &fast,
@@ -558,7 +723,14 @@ fn handle_datagram_into(
                 tx_out,
                 encode_scratch,
                 Some(&mut counters.engine_queries),
-            )
+            );
+            if let Some(len) = res {
+                if ra_avail && fast.header.rd && len >= 4 {
+                    tx_out[3] |= 0x80;
+                }
+                return Some(len);
+            }
+            None
         }
         FastPacketDisposition::FallbackDecode => handle_fallback_datagram_into(
             packet,
@@ -566,7 +738,10 @@ fn handle_datagram_into(
             now_instant,
             now_unix,
             snapshot,
+            cluster_dns,
+            socket,
             engine,
+            forwarder,
             rrl,
             counters,
             tx_out,
@@ -582,7 +757,10 @@ fn handle_fallback_datagram_into(
     now_instant: Instant,
     now_unix: u32,
     snapshot: &ZoneSnapshot,
+    cluster_dns: Option<&ClusterDnsSnapshot>,
+    socket: &Arc<UdpSocket>,
     engine: &AuthoritativeEngine,
+    forwarder: Option<&Arc<UpstreamForwarder>>,
     rrl: &ShardedRrlLimiter,
     counters: &mut BatchCounters,
     tx_out: &mut [u8; MAX_UDP_SEND_BUF],
@@ -611,6 +789,45 @@ fn handle_fallback_datagram_into(
     let max_bytes = query.edns.as_ref().map_or(512, |opt| {
         usize::from(opt.udp_payload_size.clamp(512, 1232))
     });
+    let ra_avail = forwarder.is_some();
+
+    if let Some(cluster) = cluster_dns
+        && let ClusterResolution::Answered(resp) = cluster.resolve(&query, ra_avail)
+    {
+        counters.cluster_queries += 1;
+        counters.engine_queries += 1;
+        if resp.header.rcode == RCode::NxDomain {
+            counters.cluster_nxdomain += 1;
+        }
+        encode_scratch.clear();
+        encode_message_into(&resp, max_bytes, encode_scratch).ok()?;
+        let len = encode_scratch.len();
+        if len > tx_out.len() {
+            return None;
+        }
+        tx_out[..len].copy_from_slice(encode_scratch);
+        return Some(len);
+    }
+
+    if let Some(q) = query.questions.first()
+        && snapshot.find_zone(&q.name).is_none()
+        && let Some(fwd) = forwarder
+        && query.header.rd
+    {
+        counters.engine_queries += 1;
+        if let Some(permit) = fwd.try_acquire_inflight() {
+            let fwd = Arc::clone(fwd);
+            let sock = Arc::clone(socket);
+            tokio::spawn(async move {
+                let _permit = permit;
+                let resp = fwd.forward_query(&query).await;
+                if let Ok(wire) = encode_message_owned(&resp, max_bytes) {
+                    let _ = sock.send_to(&wire, peer_addr).await;
+                }
+            });
+        }
+        return None;
+    }
 
     if rrl.is_enabled()
         && let Some(question) = query.questions.first()
@@ -632,7 +849,10 @@ fn handle_fallback_datagram_into(
         }
     }
 
-    let response = engine.resolve(&query, QueryContext::with_time(peer_addr.ip(), now_unix));
+    let mut response = engine.resolve(&query, QueryContext::with_time(peer_addr.ip(), now_unix));
+    if ra_avail && query.header.rd {
+        response.header.ra = true;
+    }
     match encode_message_into(&response, max_bytes, encode_scratch) {
         Ok(()) => {
             let len = encode_scratch.len();
@@ -647,6 +867,53 @@ fn handle_fallback_datagram_into(
             None
         }
     }
+}
+
+fn fast_query_to_message(fast: &nozdormu_dns_wire::FastQuery<'_>) -> DnsMessage {
+    let edns = fast.edns.map(|e| nozdormu_dns_wire::Edns0Opt {
+        udp_payload_size: e.udp_payload_size,
+        extended_rcode: e.extended_rcode,
+        version: e.version,
+        do_bit: e.do_bit,
+        options: Vec::new(),
+    });
+    DnsMessage {
+        header: DnsHeader {
+            id: fast.header.id,
+            qr: false,
+            opcode: Opcode::Query,
+            aa: false,
+            tc: false,
+            rd: fast.header.rd,
+            ra: false,
+            z: false,
+            ad: fast.header.ad,
+            cd: fast.header.cd,
+            rcode: RCode::NoError,
+            qd_count: 1,
+            an_count: 0,
+            ns_count: 0,
+            ar_count: u16::from(edns.is_some()),
+        },
+        questions: vec![DnsQuestion {
+            name: fast.canonical_qname.clone(),
+            qtype: fast.qtype,
+            qclass: fast.qclass,
+        }],
+        answers: Vec::new(),
+        authorities: Vec::new(),
+        additionals: Vec::new(),
+        edns,
+    }
+}
+
+fn encode_message_owned(
+    msg: &DnsMessage,
+    max_bytes: usize,
+) -> Result<Vec<u8>, nozdormu_dns_wire::WireError> {
+    let mut out = Vec::with_capacity(max_bytes.min(512));
+    encode_message_into(msg, max_bytes.min(MAX_TCP_FRAME_LEN), &mut out)?;
+    Ok(out)
 }
 
 #[cfg(target_os = "linux")]

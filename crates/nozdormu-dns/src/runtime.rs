@@ -1,13 +1,15 @@
 //! `DnsRuntime` orchestrating `Standalone` and `Cluster` `nozdormu-dns` instances with
 //! `ActiveVipProber`, `DnsAgent`, multi-protocol `DnsServer`, and graceful drain.
 
+use std::fs;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use nozdormu_dns_agent::{DnsAgent, DnsAgentHandle};
 use nozdormu_dns_geo::GeoEngine;
-use nozdormu_dns_gslb::AuthoritativeEngine;
+use nozdormu_dns_gslb::{AuthoritativeEngine, parse_hosts_file_str};
 use nozdormu_dns_k8s::{
     DnsTranslatorConfig, KubeDnsProvider, KubeDnsProviderConfig, KubeDnsProviderHandle,
 };
@@ -116,7 +118,9 @@ impl DnsRuntime {
     /// socket binding fails.
     #[allow(clippy::too_many_lines)]
     pub async fn start(config: &DnsConfig) -> Result<DnsDaemonHandle, DnsError> {
-        let server_cfg = config.to_server_config()?;
+        let mut server_cfg = config.to_server_config()?;
+        let readiness_gate = Arc::new(AtomicBool::new(config.mode != DnsMode::Kubernetes));
+        server_cfg.readiness_gate = Some(Arc::clone(&readiness_gate));
         let geo = Arc::new(if let Some(mmdb_path) = &config.geo.mmdb_path {
             GeoEngine::open_mmdb(mmdb_path)?
         } else {
@@ -159,8 +163,24 @@ impl DnsRuntime {
             };
             let kube_client =
                 KubeClient::new(kube_cfg).map_err(|e| DnsError::Config(e.to_string()))?;
+            let static_hosts = if let Some(ref c) = kc.cluster_dns
+                && let Some(ref hp) = c.hosts_file
+                && hp.is_file()
+            {
+                fs::read_to_string(hp)
+                    .map(|raw| parse_hosts_file_str(&raw))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let cluster_dns_cfg = kc
+                .cluster_dns
+                .as_ref()
+                .filter(|c| c.enabled)
+                .map(crate::config::DnsClusterDnsConfig::to_gslb_config);
+            let watch_nodes = kc.cluster_dns.as_ref().is_none_or(|c| c.watch_nodes);
             let (snap_tx, mut snap_rx) = mpsc::channel(32);
-            let kp = KubeDnsProvider::spawn(
+            let kp = KubeDnsProvider::spawn_unified(
                 &kube_client,
                 KubeDnsProviderConfig {
                     translator: DnsTranslatorConfig {
@@ -168,30 +188,43 @@ impl DnsRuntime {
                         default_ttl: kc.default_ttl,
                         enable_https_alpn_h3: kc.enable_https_alpn_h3,
                     },
+                    enable_external_dns: kc.enable_external_dns,
+                    cluster_dns: cluster_dns_cfg,
+                    watch_nodes,
+                    static_hosts,
                     debounce: Duration::from_millis(50),
                 },
                 snap_tx,
                 prober_shutdown_rx.clone(),
             );
-            if let Some(first_snap) = tokio::time::timeout(Duration::from_secs(30), snap_rx.recv())
+            if let Some(first_upd) = tokio::time::timeout(Duration::from_secs(30), snap_rx.recv())
                 .await
                 .ok()
                 .flatten()
             {
-                engine.apply_cluster_snapshot(first_snap)?;
+                engine.apply_cluster_snapshot(first_upd.external)?;
+                if let Some(cdns) = first_upd.cluster_dns {
+                    engine.set_cluster_dns_snapshot(Some(cdns));
+                }
+                readiness_gate.store(true, Ordering::Release);
             }
             let eng_bg = Arc::clone(&engine);
+            let ready_bg = Arc::clone(&readiness_gate);
             let mut stop_bg = prober_shutdown_rx.clone();
             let apply_task = tokio::spawn(async move {
                 loop {
                     tokio::select! {
-                        maybe_snap = snap_rx.recv() => {
-                            let Some(snap) = maybe_snap else {
+                        maybe_upd = snap_rx.recv() => {
+                            let Some(upd) = maybe_upd else {
                                 break;
                             };
-                            if let Err(err) = eng_bg.apply_cluster_snapshot(snap) {
+                            if let Err(err) = eng_bg.apply_cluster_snapshot(upd.external) {
                                 tracing::warn!(error = %err, "failed to apply K8s DNS snapshot");
                             }
+                            if let Some(cdns) = upd.cluster_dns {
+                                eng_bg.set_cluster_dns_snapshot(Some(cdns));
+                            }
+                            ready_bg.store(true, Ordering::Release);
                         }
                         changed = stop_bg.changed() => {
                             if changed.is_err() || *stop_bg.borrow() {

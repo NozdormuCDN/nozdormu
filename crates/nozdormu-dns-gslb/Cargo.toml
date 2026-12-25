@@ -15,6 +15,7 @@ nozdormu-dns-wire.workspace = true
 nozdormu-proto.workspace = true
 parking_lot.workspace = true
 rustc-hash.workspace = true
+smallvec.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 tracing.workspace = true

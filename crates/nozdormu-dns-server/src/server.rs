@@ -17,6 +17,7 @@ use crate::doh::spawn_doh_listener;
 use crate::dot::spawn_dot_listener;
 use crate::drain::DrainTracker;
 use crate::error::ServerError;
+use crate::forward::UpstreamForwarder;
 use crate::metrics::ServerMetrics;
 use crate::rrl::ShardedRrlLimiter;
 use crate::stream::bind_reuseport_tcp;
@@ -64,6 +65,12 @@ impl DnsServer {
         let metrics = Arc::new(ServerMetrics::new());
         let rrl = Arc::new(ShardedRrlLimiter::new(self.config.rrl));
         let cookies = Arc::new(DnsCookieEngine::new(self.config.cookies));
+        let forwarder = if self.config.forward.enabled {
+            Some(Arc::new(UpstreamForwarder::new(&self.config.forward)?))
+        } else {
+            None
+        };
+        let readiness_gate = self.config.readiness_gate.clone();
         let drain = DrainTracker::new();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -175,6 +182,7 @@ impl DnsServer {
                 tasks.push(spawn_udp_worker(
                     worker,
                     Arc::clone(&self.engine),
+                    forwarder.clone(),
                     Arc::clone(&rrl),
                     Arc::clone(&cookies),
                     Arc::clone(&metrics),
@@ -192,6 +200,7 @@ impl DnsServer {
                 tasks.push(spawn_tcp_listener(
                     listener,
                     Arc::clone(&self.engine),
+                    forwarder.clone(),
                     Arc::clone(&metrics),
                     Arc::clone(&tcp_sem),
                     self.config.tcp_idle_timeout,
@@ -208,6 +217,7 @@ impl DnsServer {
                     listener,
                     acceptor.clone(),
                     Arc::clone(&self.engine),
+                    forwarder.clone(),
                     Arc::clone(&metrics),
                     Arc::clone(&dot_sem),
                     self.config.dot_idle_timeout,
@@ -224,6 +234,7 @@ impl DnsServer {
                     listener,
                     acceptor.clone(),
                     Arc::clone(&self.engine),
+                    forwarder.clone(),
                     Arc::clone(&metrics),
                     Arc::clone(&doh_sem),
                     self.config.doh_max_body_bytes,
@@ -246,6 +257,8 @@ impl DnsServer {
                 Arc::clone(&self.engine),
                 Arc::clone(&metrics),
                 Arc::clone(&rrl),
+                forwarder.clone(),
+                readiness_gate,
                 protocols,
                 Arc::clone(&drain),
                 shutdown_rx,
@@ -353,6 +366,7 @@ impl DnsServerHandle {
     /// Stops accepting new connections and waits up to `timeout` for all in-flight requests and
     /// connections to drain cleanly.
     pub async fn shutdown_and_drain(mut self, timeout: Duration) -> DrainReport {
+        self.drain.mark_draining();
         let _ = self.shutdown_tx.send(true);
         let deadline = tokio::time::Instant::now() + timeout;
 

@@ -1,7 +1,15 @@
 //! Typed Kubernetes `Gateway`, `HTTPRoute`, and `dns.nozdormu.io/v1alpha1` CRD models.
 
 use nozdormu_k8s_client::{KubeResource, ObjectMeta};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 /// Minimal Gateway API `Gateway` projection reading `.status.addresses[]` `LoadBalancer` VIPs.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -217,6 +225,165 @@ pub struct GslbEndpointSpec {
     /// Optional active TCP/TLS probe port.
     #[serde(default)]
     pub probe_port: Option<u16>,
+}
+
+/// Core `v1/Service` projection for Kubernetes Cluster DNS compilation.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KubeService {
+    /// Object metadata.
+    #[serde(default)]
+    pub metadata: ObjectMeta,
+    /// Service spec.
+    #[serde(default)]
+    pub spec: KubeServiceSpec,
+}
+
+/// `Service.spec` projection.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KubeServiceSpec {
+    /// Service type (`ClusterIP`, `NodePort`, `LoadBalancer`, `ExternalName`).
+    #[serde(rename = "type", default)]
+    pub service_type: Option<String>,
+    /// Primary `ClusterIP` (`"None"` for Headless Services).
+    #[serde(rename = "clusterIP", default)]
+    pub cluster_ip: Option<String>,
+    /// Dual-stack `ClusterIPs` (`["None"]` for Headless).
+    #[serde(rename = "clusterIPs", default, deserialize_with = "null_as_default")]
+    pub cluster_ips: Vec<String>,
+    /// Target hostname when `type == "ExternalName"`.
+    #[serde(default)]
+    pub external_name: Option<String>,
+    /// When `true`, include non-Ready endpoints in Headless Service DNS answers.
+    #[serde(default)]
+    pub publish_not_ready_addresses: bool,
+    /// Exposed ports (used for `SRV` records).
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub ports: Vec<KubeServicePort>,
+}
+
+/// Single port entry in `Service.spec.ports[]`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KubeServicePort {
+    /// Optional port name (required for `SRV` owner `_name._proto`).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Protocol (`TCP`, `UDP`, `SCTP`; defaults to `TCP`).
+    #[serde(default)]
+    pub protocol: Option<String>,
+    /// Service port number.
+    #[serde(default)]
+    pub port: u16,
+}
+
+impl KubeResource for KubeService {
+    fn meta(&self) -> &ObjectMeta {
+        &self.metadata
+    }
+}
+
+/// `discovery.k8s.io/v1/EndpointSlice` projection.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KubeEndpointSlice {
+    /// Object metadata (matches parent Service via `labels["kubernetes.io/service-name"]`).
+    #[serde(default)]
+    pub metadata: ObjectMeta,
+    /// Address family (`IPv4`, `IPv6`, `FQDN`).
+    #[serde(default)]
+    pub address_type: Option<String>,
+    /// Endpoints belonging to this slice.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub endpoints: Vec<KubeEndpointEntry>,
+    /// Ports exposed by this slice.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub ports: Vec<KubeEndpointPort>,
+}
+
+/// Single endpoint entry inside `EndpointSlice.endpoints[]`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KubeEndpointEntry {
+    /// Endpoint IP addresses.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub addresses: Vec<String>,
+    /// Optional endpoint hostname (used for `StatefulSet` `<pod>.<svc>.<ns>.svc.<domain>`).
+    #[serde(default)]
+    pub hostname: Option<String>,
+    /// Endpoint readiness conditions.
+    #[serde(default)]
+    pub conditions: Option<KubeEndpointConditions>,
+}
+
+/// `EndpointSlice.endpoints[].conditions`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KubeEndpointConditions {
+    /// Whether the endpoint is ready to serve traffic.
+    #[serde(default)]
+    pub ready: Option<bool>,
+}
+
+/// `EndpointSlice.ports[]`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KubeEndpointPort {
+    /// Optional port name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Protocol (`TCP`, `UDP`, `SCTP`).
+    #[serde(default)]
+    pub protocol: Option<String>,
+    /// Target port number.
+    #[serde(default)]
+    pub port: Option<u16>,
+}
+
+impl KubeResource for KubeEndpointSlice {
+    fn meta(&self) -> &ObjectMeta {
+        &self.metadata
+    }
+}
+
+/// Core `v1/Node` projection for replacing K3s `NodeHosts`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KubeNode {
+    /// Object metadata (`metadata.name` is the node hostname).
+    #[serde(default)]
+    pub metadata: ObjectMeta,
+    /// Node status containing `addresses[]`.
+    #[serde(default)]
+    pub status: KubeNodeStatus,
+}
+
+/// `Node.status` projection.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KubeNodeStatus {
+    /// Node network addresses.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub addresses: Vec<KubeNodeAddress>,
+}
+
+/// Single `Node.status.addresses[]` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KubeNodeAddress {
+    /// Address type (`InternalIP`, `ExternalIP`, `Hostname`).
+    #[serde(rename = "type", default)]
+    pub addr_type: String,
+    /// Address string.
+    #[serde(default)]
+    pub address: String,
+}
+
+impl KubeResource for KubeNode {
+    fn meta(&self) -> &ObjectMeta {
+        &self.metadata
+    }
 }
 
 impl KubeResource for NozdormuGslbPool {

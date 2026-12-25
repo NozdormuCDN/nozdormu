@@ -10,12 +10,15 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::drain::DrainTracker;
+use crate::forward::UpstreamForwarder;
 use crate::metrics::ServerMetrics;
 use crate::stream::{StreamProtocol, serve_dns_stream};
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_tcp_listener(
     listener: TcpListener,
     engine: Arc<AuthoritativeEngine>,
+    forwarder: Option<Arc<UpstreamForwarder>>,
     metrics: Arc<ServerMetrics>,
     conn_limit: Arc<Semaphore>,
     idle_timeout: Duration,
@@ -44,6 +47,7 @@ pub(crate) fn spawn_tcp_listener(
                             let _ = stream.set_nodelay(true);
                             let drain_guard = drain.enter();
                             let engine = Arc::clone(&engine);
+                            let forwarder = forwarder.clone();
                             let metrics = Arc::clone(&metrics);
                             let shutdown_rx = shutdown.clone();
                             tokio::spawn(async move {
@@ -51,6 +55,7 @@ pub(crate) fn spawn_tcp_listener(
                                     stream,
                                     peer_addr,
                                     engine,
+                                    forwarder,
                                     metrics,
                                     StreamProtocol::Tcp,
                                     idle_timeout,

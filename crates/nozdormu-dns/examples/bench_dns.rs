@@ -454,6 +454,7 @@ async fn start_standalone_bench_dns(
             enabled: false,
             ..Default::default()
         },
+        forward: nozdormu_dns::DnsForwardConfig::default(),
         limits: DnsLimitsConfig::default(),
         geo: DnsGeoConfig {
             mmdb_path: Some(mmdb_path),
@@ -1083,6 +1084,7 @@ async fn measure_gslb_failover_convergence() -> BenchResult<ConvergenceReport> {
             enabled: false,
             ..Default::default()
         },
+        forward: nozdormu_dns::DnsForwardConfig::default(),
         prober: DnsProberConfig {
             enabled: false,
             ..Default::default()

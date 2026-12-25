@@ -11,8 +11,14 @@ use nozdormu_dns_dnssec::{
     DNSKEY_FLAGS_KSK, DNSKEY_FLAGS_ZSK, DNSSEC_ALG_ECDSAP256SHA256, DnssecKeyPair, compute_key_tag,
     dnskey_wire_rdata,
 };
-use nozdormu_dns_gslb::ActiveVipProberConfig;
-use nozdormu_dns_server::{DnsServerConfig, RrlConfig, TlsIdentityConfig, TlsKeySource};
+use nozdormu_dns_gslb::{
+    ActiveVipProberConfig, ClusterDnsConfig, DEFAULT_CLUSTER_DOMAIN, DEFAULT_CLUSTER_TTL_SECS,
+    PodsMode,
+};
+use nozdormu_dns_server::{
+    DEFAULT_FORWARD_CACHE_MAX_ENTRIES, DEFAULT_FORWARD_MAX_INFLIGHT, DnsServerConfig,
+    ForwardConfig, RrlConfig, TlsIdentityConfig, TlsKeySource,
+};
 use nozdormu_proto::{
     DnsClusterSnapshot, DnsRecordConfig, DnsRecordData, DnsRecordId, DnsZoneConfig, DnsZoneId,
     EdgeDnssecKeyMaterial, GeoOverrideRule, GslbEndpoint, GslbPoolConfig, GslbPoolId,
@@ -177,7 +183,200 @@ pub enum DnsMode {
     Kubernetes,
 }
 
-/// Kubernetes `ExternalDNS` / `GSLB` configuration (`[kubernetes]`).
+const fn default_cluster_ttl_secs() -> u32 {
+    DEFAULT_CLUSTER_TTL_SECS
+}
+
+const fn default_forward_cache_max_entries() -> usize {
+    DEFAULT_FORWARD_CACHE_MAX_ENTRIES
+}
+
+const fn default_forward_max_inflight() -> usize {
+    DEFAULT_FORWARD_MAX_INFLIGHT
+}
+
+const fn default_forward_min_ttl_secs() -> u32 {
+    1
+}
+
+const fn default_forward_max_ttl_secs() -> u32 {
+    30
+}
+
+const fn default_forward_timeout_ms() -> u64 {
+    2000
+}
+
+fn default_cluster_domain() -> String {
+    DEFAULT_CLUSTER_DOMAIN.to_owned()
+}
+
+fn default_resolv_conf_path() -> PathBuf {
+    PathBuf::from("/etc/resolv.conf")
+}
+
+/// Pods DNS synthesis mode inside `[kubernetes.cluster_dns]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DnsPodsMode {
+    /// Synthesize `<ip-dashed>.<ns>.pod.<cluster-domain>` (`pods insecure`).
+    #[default]
+    Insecure,
+    /// Disable synthetic pod DNS records.
+    Disabled,
+}
+
+impl From<DnsPodsMode> for PodsMode {
+    fn from(m: DnsPodsMode) -> Self {
+        match m {
+            DnsPodsMode::Insecure => Self::Insecure,
+            DnsPodsMode::Disabled => Self::Disabled,
+        }
+    }
+}
+
+/// Kubernetes internal Cluster DNS configuration (`[kubernetes.cluster_dns]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsClusterDnsConfig {
+    /// Enable Cluster DNS (`cluster.local` + `NodeHosts` + reverse `PTR`).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Cluster domain origin (default `"cluster.local"`).
+    #[serde(default = "default_cluster_domain")]
+    pub cluster_domain: String,
+    /// Synthesized record TTL in seconds (default `5`).
+    #[serde(default = "default_cluster_ttl_secs")]
+    pub ttl_secs: u32,
+    /// Pod hostname synthesis mode (`insecure` or `disabled`).
+    #[serde(default)]
+    pub pods_mode: DnsPodsMode,
+    /// Watch `/api/v1/nodes` to synthesize K3s/K8s node hostnames without `CoreDNS` `NodeHosts`.
+    #[serde(default = "default_true")]
+    pub watch_nodes: bool,
+    /// Optional path to an `/etc/hosts`-format file merged into node hostnames.
+    #[serde(default)]
+    pub hosts_file: Option<PathBuf>,
+    /// Optional IPv4 address advertised for `ns.dns.<cluster-domain>` (defaults to `10.43.0.10`).
+    #[serde(default)]
+    pub ns_ip: Option<Ipv4Addr>,
+}
+
+impl Default for DnsClusterDnsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            cluster_domain: default_cluster_domain(),
+            ttl_secs: default_cluster_ttl_secs(),
+            pods_mode: DnsPodsMode::Insecure,
+            watch_nodes: true,
+            hosts_file: None,
+            ns_ip: None,
+        }
+    }
+}
+
+impl DnsClusterDnsConfig {
+    /// Converts to [`ClusterDnsConfig`].
+    #[must_use]
+    pub fn to_gslb_config(&self) -> ClusterDnsConfig {
+        ClusterDnsConfig {
+            cluster_domain: self.cluster_domain.clone(),
+            ttl_secs: self.ttl_secs,
+            pods_mode: self.pods_mode.into(),
+            ns_ip: self.ns_ip,
+        }
+    }
+}
+
+/// Upstream recursive forwarding and TTL cache settings (`[forward]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsForwardConfig {
+    /// Enable recursive forwarding + sharded TTL cache for non-authoritative `RD=1` queries.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Path to `resolv.conf` used when `upstreams` is empty.
+    #[serde(default = "default_resolv_conf_path")]
+    pub resolv_conf_path: PathBuf,
+    /// Explicit upstream targets (`"223.5.5.5"`, `"udp://..."`, `"tcp://..."`, `"tls://ip:853#sni"`).
+    #[serde(default)]
+    pub upstreams: Vec<String>,
+    /// Additional IP addresses excluded from `resolv.conf` (prevents self-forwarding loops).
+    #[serde(default)]
+    pub exclude_ips: Vec<std::net::IpAddr>,
+    /// Optional PEM root CA certificate file for verifying encrypted DoT upstreams.
+    #[serde(default)]
+    pub ca_cert_path: Option<PathBuf>,
+    /// Maximum cached entries across 64 shards.
+    #[serde(default = "default_forward_cache_max_entries")]
+    pub cache_max_entries: usize,
+    /// Minimum positive cache TTL in seconds.
+    #[serde(default = "default_forward_min_ttl_secs")]
+    pub min_ttl_secs: u32,
+    /// Maximum positive cache TTL in seconds.
+    #[serde(default = "default_forward_max_ttl_secs")]
+    pub max_ttl_secs: u32,
+    /// Maximum RFC 2308 negative cache TTL (`NXDOMAIN`/`NODATA`) in seconds.
+    #[serde(default = "default_forward_max_ttl_secs")]
+    pub negative_ttl_secs: u32,
+    /// Per-upstream timeout in milliseconds.
+    #[serde(default = "default_forward_timeout_ms")]
+    pub timeout_ms: u64,
+    /// Maximum concurrent in-flight forwarded queries.
+    #[serde(default = "default_forward_max_inflight")]
+    pub max_inflight: usize,
+}
+
+impl Default for DnsForwardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            resolv_conf_path: default_resolv_conf_path(),
+            upstreams: Vec::new(),
+            exclude_ips: Vec::new(),
+            ca_cert_path: None,
+            cache_max_entries: default_forward_cache_max_entries(),
+            min_ttl_secs: default_forward_min_ttl_secs(),
+            max_ttl_secs: default_forward_max_ttl_secs(),
+            negative_ttl_secs: default_forward_max_ttl_secs(),
+            timeout_ms: default_forward_timeout_ms(),
+            max_inflight: default_forward_max_inflight(),
+        }
+    }
+}
+
+impl DnsForwardConfig {
+    /// Converts to [`ForwardConfig`], reading `ca_cert_path` if configured.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DnsError::Config`] if `ca_cert_path` cannot be read.
+    pub fn to_forward_config(&self) -> Result<ForwardConfig, DnsError> {
+        let ca_pem = match &self.ca_cert_path {
+            Some(path) => Some(fs::read_to_string(path).map_err(|e| {
+                DnsError::Config(format!(
+                    "failed to read forward.ca_cert_path `{}`: {e}",
+                    path.display()
+                ))
+            })?),
+            None => None,
+        };
+        Ok(ForwardConfig {
+            enabled: self.enabled,
+            resolv_conf_path: self.resolv_conf_path.clone(),
+            upstreams: self.upstreams.clone(),
+            exclude_ips: self.exclude_ips.clone(),
+            ca_pem,
+            cache_max_entries: self.cache_max_entries,
+            min_ttl_secs: self.min_ttl_secs,
+            max_ttl_secs: self.max_ttl_secs,
+            negative_ttl_secs: self.negative_ttl_secs,
+            timeout: Duration::from_millis(self.timeout_ms.max(100)),
+            max_inflight: self.max_inflight,
+        })
+    }
+}
+
+/// Kubernetes `ExternalDNS` / `GSLB` / Cluster DNS configuration (`[kubernetes]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DnsKubernetesConfig {
     /// Optional path to a YAML kubeconfig file (uses In-Cluster `ServiceAccount` when absent).
@@ -201,6 +400,12 @@ pub struct DnsKubernetesConfig {
     /// Synthesize RFC 9460 `HTTPS(alpn=["h3","h2"])` records automatically.
     #[serde(default = "default_true")]
     pub enable_https_alpn_h3: bool,
+    /// Enable watching `Gateway`, `HTTPRoute`, `NozdormuDnsZone`, and `NozdormuGslbPool`.
+    #[serde(default = "default_true")]
+    pub enable_external_dns: bool,
+    /// Optional internal Kubernetes Cluster DNS configuration (`CoreDNS` replacement).
+    #[serde(default)]
+    pub cluster_dns: Option<DnsClusterDnsConfig>,
 }
 
 impl Default for DnsKubernetesConfig {
@@ -213,6 +418,8 @@ impl Default for DnsKubernetesConfig {
             default_zone_origin: None,
             default_ttl: default_record_ttl(),
             enable_https_alpn_h3: true,
+            enable_external_dns: true,
+            cluster_dns: None,
         }
     }
 }
@@ -241,6 +448,9 @@ pub struct DnsConfig {
     /// `UDP` Response Rate Limiting (`RRL`) settings.
     #[serde(default)]
     pub rrl: DnsRrlConfig,
+    /// Recursive upstream forwarding and TTL cache settings (`[forward]`).
+    #[serde(default)]
+    pub forward: DnsForwardConfig,
     /// Connection concurrency and idle timeout limits.
     #[serde(default)]
     pub limits: DnsLimitsConfig,
@@ -274,6 +484,7 @@ impl Default for DnsConfig {
             listeners: DnsListenersConfig::default(),
             tls: DnsTlsConfig::default(),
             rrl: DnsRrlConfig::default(),
+            forward: DnsForwardConfig::default(),
             limits: DnsLimitsConfig::default(),
             geo: DnsGeoConfig::default(),
             prober: DnsProberConfig::default(),
@@ -1128,6 +1339,8 @@ impl DnsConfig {
             tls_resolver: None,
             pqc_strict: self.tls.pqc_strict,
             rrl: self.rrl.into(),
+            forward: self.forward.to_forward_config()?,
+            readiness_gate: None,
             tcp_idle_timeout: Duration::from_secs(self.limits.tcp_idle_timeout_secs.max(1)),
             dot_idle_timeout: Duration::from_secs(self.limits.dot_idle_timeout_secs.max(1)),
             max_tcp_connections: self.limits.max_tcp_connections,

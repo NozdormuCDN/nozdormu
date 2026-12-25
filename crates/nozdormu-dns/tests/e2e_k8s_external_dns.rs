@@ -262,6 +262,8 @@ async fn k8s_external_dns_https_svcb_gslb_acme_txt_and_live_watch_vip_update() {
             default_zone_origin: Some("example.com".to_owned()),
             default_ttl: 60,
             enable_https_alpn_h3: true,
+            enable_external_dns: true,
+            cluster_dns: None,
         }),
         ..DnsConfig::default()
     };

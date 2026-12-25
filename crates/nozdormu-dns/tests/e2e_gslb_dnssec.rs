@@ -397,6 +397,7 @@ async fn start_gslb_dnssec_runtime(
             enabled: false,
             ..Default::default()
         },
+        forward: nozdormu_dns::DnsForwardConfig::default(),
         limits: DnsLimitsConfig::default(),
         geo: DnsGeoConfig {
             mmdb_path: Some(mmdb_path),

@@ -1,7 +1,7 @@
 //! In-flight connection tracking and graceful drain coordination.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::sync::Notify;
@@ -10,12 +10,21 @@ use tokio::sync::Notify;
 #[derive(Debug, Default)]
 pub(crate) struct DrainTracker {
     active: AtomicUsize,
+    draining: AtomicBool,
     zero_notify: Notify,
 }
 
 impl DrainTracker {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    pub(crate) fn mark_draining(&self) {
+        self.draining.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
     }
 
     pub(crate) fn enter(self: &Arc<Self>) -> DrainGuard {

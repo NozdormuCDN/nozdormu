@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock};
 use nozdormu_dns_gslb::AuthoritativeEngine;
 use nozdormu_proto::{ObservationSessionRegistry, current_open_fds};
 
+use crate::forward::ForwardMetricsSnapshot;
 use crate::rrl::ShardedRrlLimiter;
 
 /// Atomic transport and protocol metrics maintained by [`crate::DnsServer`].
@@ -32,6 +33,8 @@ pub struct ServerMetrics {
     pub active_doh_connections: AtomicUsize,
     /// Total live `TLS` certificate reloads performed via [`crate::HotReloadableCertResolver`].
     pub tls_cert_reloads_total: AtomicU64,
+    /// Number of active `/obs/<session>` sessions (guards `current_open_fds()` on hot path).
+    pub(crate) active_obs_sessions: AtomicUsize,
     /// Shared per-run read-only [`ObservationSessionRegistry`] (`D4`).
     pub obs: OnceLock<Arc<ObservationSessionRegistry>>,
 }
@@ -76,6 +79,7 @@ impl ServerMetrics {
             active_dot_connections: AtomicUsize::new(0),
             active_doh_connections: AtomicUsize::new(0),
             tls_cert_reloads_total: AtomicU64::new(0),
+            active_obs_sessions: AtomicUsize::new(0),
             obs: OnceLock::new(),
         }
     }
@@ -99,6 +103,9 @@ impl ServerMetrics {
     }
 
     pub(crate) fn observe_conn_change(&self) {
+        if self.active_obs_sessions.load(Ordering::Relaxed) == 0 {
+            return;
+        }
         if let Some(obs) = self.obs.get() {
             obs.observe_all(&[
                 ("active_connections", self.total_active_connections()),
@@ -108,6 +115,9 @@ impl ServerMetrics {
     }
 
     pub(crate) fn observe_query_spike(&self, engine_queries: u64) {
+        if self.active_obs_sessions.load(Ordering::Relaxed) == 0 {
+            return;
+        }
         if let Some(obs) = self.obs.get() {
             obs.observe_all(&[
                 ("queries_total", engine_queries),
@@ -142,20 +152,81 @@ pub fn render_prometheus_metrics(
     server_metrics: &ServerMetrics,
     rrl: &ShardedRrlLimiter,
 ) -> String {
+    render_prometheus_metrics_with_forward(engine, server_metrics, rrl, None)
+}
+
+/// Renders engine, transport, `RRL`, cluster DNS, and forwarder metrics in `Prometheus` format.
+#[must_use]
+pub fn render_prometheus_metrics_with_forward(
+    engine: &AuthoritativeEngine,
+    server_metrics: &ServerMetrics,
+    rrl: &ShardedRrlLimiter,
+    forward: Option<ForwardMetricsSnapshot>,
+) -> String {
     let eng = engine.metrics().snapshot();
     let srv = server_metrics.snapshot();
-    let mut out = String::with_capacity(2048);
+    let cluster_records = engine
+        .load_cluster_dns_snapshot()
+        .as_ref()
+        .as_ref()
+        .map_or(0, |s| s.record_count() as u64);
+    let mut out = String::with_capacity(3072);
 
-    render_engine_metrics(&mut out, &eng, engine.revision().0, engine.zones_count());
+    render_engine_metrics(
+        &mut out,
+        &eng,
+        engine.revision().0,
+        engine.zones_count(),
+        cluster_records,
+    );
     render_transport_metrics(&mut out, &srv, rrl.slipped_total(), rrl.dropped_total());
+    if let Some(fwd) = forward {
+        write_metric(
+            &mut out,
+            "nozdormu_dns_forward_queries_total",
+            "Total non-authoritative queries routed to the forwarder.",
+            "counter",
+            fwd.forward_queries_total,
+        );
+        write_metric(
+            &mut out,
+            "nozdormu_dns_forward_cache_hits_total",
+            "Total forwarded queries served from the TTL cache.",
+            "counter",
+            fwd.forward_cache_hits_total,
+        );
+        write_metric(
+            &mut out,
+            "nozdormu_dns_forward_upstream_queries_total",
+            "Total upstream recursive queries dispatched.",
+            "counter",
+            fwd.forward_upstream_queries_total,
+        );
+        write_metric(
+            &mut out,
+            "nozdormu_dns_forward_upstream_errors_total",
+            "Total upstream recursive query errors or timeouts.",
+            "counter",
+            fwd.forward_upstream_errors_total,
+        );
+        write_metric(
+            &mut out,
+            "nozdormu_dns_forward_coalesced_total",
+            "Total concurrent cache misses coalesced via Singleflight.",
+            "counter",
+            fwd.forward_coalesced_total,
+        );
+    }
     out
 }
 
+#[allow(clippy::too_many_lines)]
 fn render_engine_metrics(
     out: &mut String,
     eng: &nozdormu_dns_gslb::EngineMetricsSnapshot,
     revision: u64,
     zones_count: usize,
+    cluster_records: u64,
 ) {
     write_metric(
         out,
@@ -240,6 +311,27 @@ fn render_engine_metrics(
         "Number of enabled authoritative zones loaded.",
         "gauge",
         zones_count as u64,
+    );
+    write_metric(
+        out,
+        "nozdormu_dns_cluster_queries_total",
+        "Total queries answered by Kubernetes Cluster DNS.",
+        "counter",
+        eng.cluster_queries_total,
+    );
+    write_metric(
+        out,
+        "nozdormu_dns_cluster_nxdomain_total",
+        "Total NXDOMAIN answers returned by Kubernetes Cluster DNS.",
+        "counter",
+        eng.cluster_nxdomain_total,
+    );
+    write_metric(
+        out,
+        "nozdormu_dns_cluster_records",
+        "Total compiled records in the active ClusterDnsSnapshot.",
+        "gauge",
+        cluster_records,
     );
 }
 

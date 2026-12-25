@@ -1,0 +1,52 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "nozdormu-dns.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+data:
+  dns.toml: |
+    mode = "kubernetes"
+    workers = {{ .Values.workers }}
+    log_level = "{{ .Values.logLevel }}"
+    drain_timeout_secs = 5
+
+    [listeners]
+    udp = ["0.0.0.0:53"]
+    udp_workers = {{ .Values.udpWorkers }}
+    tcp = ["0.0.0.0:53"]
+    admin = "0.0.0.0:{{ .Values.service.metricsPort }}"
+
+    [rrl]
+    enabled = false
+
+    [forward]
+    enabled = {{ .Values.forward.enabled }}
+    resolv_conf_path = "{{ .Values.forward.resolvConfPath }}"
+    upstreams = [{{- range $i, $u := .Values.forward.upstreams }}{{- if $i }}, {{ end }}"{{ $u }}"{{- end }}]
+    exclude_ips = [{{- range $i, $ip := .Values.forward.excludeIps }}{{- if $i }}, {{ end }}"{{ $ip }}"{{- end }}]
+    cache_max_entries = {{ .Values.forward.cacheMaxEntries }}
+    min_ttl_secs = {{ .Values.forward.minTtlSecs }}
+    max_ttl_secs = {{ .Values.forward.maxTtlSecs }}
+    negative_ttl_secs = {{ .Values.forward.negativeTtlSecs }}
+    timeout_ms = {{ .Values.forward.timeoutMs }}
+    max_inflight = {{ .Values.forward.maxInflight }}
+
+    [kubernetes]
+    {{- if .Values.kubernetes.apiServerHost }}
+    in_cluster_host = "{{ .Values.kubernetes.apiServerHost }}"
+    {{- end }}
+    {{- if .Values.kubernetes.apiServerPort }}
+    in_cluster_port = "{{ .Values.kubernetes.apiServerPort }}"
+    {{- end }}
+    enable_external_dns = {{ .Values.externalDns.enabled }}
+    enable_https_alpn_h3 = {{ .Values.externalDns.enableHttpsAlpnH3 }}
+
+    [kubernetes.cluster_dns]
+    enabled = {{ .Values.clusterDns.enabled }}
+    cluster_domain = "{{ .Values.clusterDns.clusterDomain }}"
+    ttl_secs = {{ .Values.clusterDns.ttlSecs }}
+    pods_mode = "{{ .Values.clusterDns.podsMode }}"
+    watch_nodes = {{ .Values.clusterDns.watchNodes }}
+    {{- if .Values.clusterDns.nsIp }}
+    ns_ip = "{{ .Values.clusterDns.nsIp }}"
+    {{- end }}

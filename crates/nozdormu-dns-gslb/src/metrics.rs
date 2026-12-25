@@ -25,6 +25,10 @@ pub struct EngineMetrics {
     pub gslb_fail_open_total: AtomicU64,
     /// Total queries served from the ephemeral `ACME` `DNS-01` `_acme-challenge` `TXT` overlay.
     pub acme_challenge_hits_total: AtomicU64,
+    /// Total queries answered by the Kubernetes Cluster DNS engine.
+    pub cluster_queries_total: AtomicU64,
+    /// Total `NXDOMAIN` responses returned by the Kubernetes Cluster DNS engine.
+    pub cluster_nxdomain_total: AtomicU64,
 }
 
 /// Plain-value snapshot of [`EngineMetrics`].
@@ -50,6 +54,10 @@ pub struct EngineMetricsSnapshot {
     pub gslb_fail_open_total: u64,
     /// Total `ACME` `DNS-01` challenge hits.
     pub acme_challenge_hits_total: u64,
+    /// Total queries answered by the Kubernetes Cluster DNS engine.
+    pub cluster_queries_total: u64,
+    /// Total `NXDOMAIN` responses returned by the Kubernetes Cluster DNS engine.
+    pub cluster_nxdomain_total: u64,
 }
 
 impl EngineMetrics {
@@ -67,6 +75,8 @@ impl EngineMetrics {
             gslb_backup_fallback_total: AtomicU64::new(0),
             gslb_fail_open_total: AtomicU64::new(0),
             acme_challenge_hits_total: AtomicU64::new(0),
+            cluster_queries_total: AtomicU64::new(0),
+            cluster_nxdomain_total: AtomicU64::new(0),
         }
     }
 
@@ -84,6 +94,8 @@ impl EngineMetrics {
             gslb_backup_fallback_total: self.gslb_backup_fallback_total.load(Ordering::Relaxed),
             gslb_fail_open_total: self.gslb_fail_open_total.load(Ordering::Relaxed),
             acme_challenge_hits_total: self.acme_challenge_hits_total.load(Ordering::Relaxed),
+            cluster_queries_total: self.cluster_queries_total.load(Ordering::Relaxed),
+            cluster_nxdomain_total: self.cluster_nxdomain_total.load(Ordering::Relaxed),
         }
     }
 

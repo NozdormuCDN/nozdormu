@@ -1,0 +1,68 @@
+fullnameOverride: "nozdormu-dns"
+
+replicaCount: 2
+
+logLevel: "info"
+
+workers: 2
+udpWorkers: 2
+
+image:
+  repository: ghcr.io/nozdormucdn/nozdormu-dns
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+priorityClassName: system-cluster-critical
+
+tolerations:
+  - key: CriticalAddonsOnly
+    operator: Exists
+  - key: node-role.kubernetes.io/control-plane
+    operator: Exists
+    effect: NoSchedule
+
+clusterDns:
+  enabled: true
+  clusterDomain: "cluster.local"
+  ttlSecs: 5
+  podsMode: "insecure"
+  watchNodes: true
+  nsIp: "10.43.0.10"
+
+externalDns:
+  enabled: true
+  enableHttpsAlpnH3: true
+
+kubernetes:
+  # Must be an IP address (ClusterIP of `default/kubernetes`) because DNS pods run
+  # with `dnsPolicy: Default` to avoid circular forwarding loops through 10.43.0.10.
+  apiServerHost: "10.43.0.1"
+  apiServerPort: "443"
+
+forward:
+  enabled: true
+  resolvConfPath: "/etc/resolv.conf"
+  upstreams: []
+  excludeIps:
+    - "10.43.0.10"
+  cacheMaxEntries: 65536
+  minTtlSecs: 1
+  maxTtlSecs: 30
+  negativeTtlSecs: 30
+  timeoutMs: 2000
+  maxInflight: 2048
+
+service:
+  # When true, manages kube-system/kube-dns (ClusterIP 10.43.0.10) directly.
+  manageKubeDns: false
+  kubeDnsClusterIP: "10.43.0.10"
+  # Optional shadow service name for zero-risk side-by-side testing before cutover.
+  shadowName: ""
+  metricsPort: 9153
+
+resources:
+  requests:
+    cpu: "100m"
+    memory: "64Mi"
+  limits:
+    memory: "512Mi"
