@@ -18,7 +18,7 @@ pub use types::{
     L7RouteSpec, ListenerId, ListenerProtocol, ListenerSpec, OutlierDetectionSpec, PathMatch,
     PathRewrite, QueryParamMatch, RetryPolicy, RouteFeaturePolicy, RouteFilter, RouteId,
     RouteMatch, SessionAffinityPolicy, ShieldMode, ShieldRingSpec, TimeoutPolicy, TlsMode,
-    UpstreamPoolSpec, UpstreamProtocol, WeightedBackendRef,
+    UpstreamPoolSpec, UpstreamProtocol, WeightedBackendRef, hostname_precedence_rank,
 };
 
 #[cfg(test)]

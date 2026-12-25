@@ -3273,3 +3273,46 @@ fn write_4d(dst: &mut [u8], v: u64) {
     dst[2] = b'0' + u8::try_from((v / 10) % 10).unwrap_or(0);
     dst[3] = b'0' + u8::try_from(v % 10).unwrap_or(0);
 }
+
+/// Internal fuzzing entrypoint validating zero-copy request classification spans and response
+/// head parsing/filtering invariants without panics or out-of-bounds slicing.
+#[doc(hidden)]
+pub fn fuzz_direct_ingress_h1_parsers(req_bytes: &[u8], resp_bytes: &[u8]) {
+    if let Ok(c) = parse_and_classify_request(req_bytes) {
+        let check_span = |s: Span| {
+            assert!(s.start <= s.end && s.end <= req_bytes.len());
+        };
+        check_span(c.method_span);
+        check_span(c.origin_path_span);
+        if let Some(s) = c.uri_auth_span {
+            check_span(s);
+        }
+        if let Some(s) = c.host_span {
+            check_span(s);
+        }
+        for hs in &c.header_spans[..c.span_count] {
+            check_span(hs.name);
+            check_span(hs.val);
+        }
+        assert!(!(c.is_chunked && c.content_length.is_some()));
+    }
+
+    if let Ok(Some((len, meta))) = parse_response_head_stream(resp_bytes) {
+        assert!(len <= resp_bytes.len());
+        let mut out = BytesMut::new();
+        serialize_filtered_response_head(
+            &mut out,
+            &resp_bytes[..len],
+            meta.has_date,
+            false,
+            meta.is_chunked,
+        );
+        serialize_filtered_response_head(
+            &mut out,
+            &resp_bytes[..len],
+            meta.has_date,
+            true,
+            meta.is_chunked,
+        );
+    }
+}

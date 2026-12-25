@@ -1,0 +1,60 @@
+[package]
+name = "nozdormu-edge-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+bytes = "1.12"
+http = "1.4"
+libfuzzer-sys = "0.4"
+nozdormu-edge-proxy = { path = "../crates/nozdormu-edge-proxy" }
+nozdormu-edge-upstream = { path = "../crates/nozdormu-edge-upstream" }
+nozdormu-gateway-ir = { path = "../crates/nozdormu-gateway-ir" }
+nozdormu-gateway-k8s = { path = "../crates/nozdormu-gateway-k8s" }
+nozdormu-gateway-l4 = { path = "../crates/nozdormu-gateway-l4" }
+nozdormu-k8s-client = { path = "../crates/nozdormu-k8s-client" }
+nozdormu-proto = { path = "../../nozdormu-ctrl/crates/nozdormu-proto" }
+serde_json = "1.0"
+tokio = { version = "1.54", default-features = false, features = ["io-util", "macros", "rt", "time"] }
+
+[[bin]]
+name = "fuzz_direct_ingress_h1"
+path = "fuzz_targets/fuzz_direct_ingress_h1.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_direct_h1_upstream"
+path = "fuzz_targets/fuzz_direct_h1_upstream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_l4_parsers"
+path = "fuzz_targets/fuzz_l4_parsers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_gateway_router_filters"
+path = "fuzz_targets/fuzz_gateway_router_filters.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_k8s_translator"
+path = "fuzz_targets/fuzz_k8s_translator.rs"
+test = false
+doc = false
+bench = false

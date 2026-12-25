@@ -1633,3 +1633,61 @@ fn format_hex_crlf(buf: &mut [u8; 20], mut v: usize) -> &[u8] {
     }
     &buf[i..]
 }
+
+/// Internal fuzzing entrypoint exercising response-head parsing and differential one-shot vs
+/// incremental streaming self-equivalence on `ChunkDecoder`.
+#[doc(hidden)]
+pub fn fuzz_direct_h1_response_and_chunks(raw: &[u8], split_step: usize) {
+    if let Ok(Some(meta)) = try_parse_head(raw) {
+        assert!(meta.hdr_len <= raw.len());
+    }
+
+    let step = split_step.max(1);
+    let mut oneshot_buf = BytesMut::from(raw);
+    let mut oneshot_out = VecDeque::new();
+    let mut oneshot_dec = ChunkDecoder::new();
+    let oneshot_res = oneshot_dec.decode(&mut oneshot_buf, &mut oneshot_out);
+
+    let mut inc_buf = BytesMut::new();
+    let mut inc_out = VecDeque::new();
+    let mut inc_dec = ChunkDecoder::new();
+    let mut inc_done = false;
+    let mut inc_err = false;
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let end = pos.saturating_add(step).min(raw.len());
+        inc_buf.extend_from_slice(&raw[pos..end]);
+        pos = end;
+        match inc_dec.decode(&mut inc_buf, &mut inc_out) {
+            Ok(true) => {
+                inc_done = true;
+                inc_buf.extend_from_slice(&raw[pos..]);
+                break;
+            }
+            Ok(false) => {}
+            Err(_) => {
+                inc_err = true;
+                break;
+            }
+        }
+    }
+
+    if let Ok(true) = oneshot_res {
+        assert!(
+            !inc_err,
+            "incremental chunk decoder errored where oneshot succeeded"
+        );
+        assert!(
+            inc_done,
+            "incremental chunk decoder did not finish where oneshot succeeded"
+        );
+        let a: Vec<u8> = oneshot_out.into_iter().flat_map(|b| b.to_vec()).collect();
+        let b: Vec<u8> = inc_out.into_iter().flat_map(|b| b.to_vec()).collect();
+        assert_eq!(a, b, "differential chunk decode payload mismatch");
+        assert_eq!(
+            oneshot_buf.as_ref(),
+            inc_buf.as_ref(),
+            "differential chunk decode trailing bytes mismatch"
+        );
+    }
+}

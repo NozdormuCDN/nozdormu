@@ -31,6 +31,8 @@ pub use body_spool::{
     DEFAULT_WAF_IN_MEMORY_LIMIT_BYTES, DEFAULT_WAF_SPOOL_DIR, WafOverflowMode, WafSpoolConfig,
     WafSpoolGovernor,
 };
+#[doc(hidden)]
+pub use direct_ingress_h1::fuzz_direct_ingress_h1_parsers;
 
 pub use filters::{
     FilterOutcome, apply_request_filters, apply_response_filters, is_method_idempotent,

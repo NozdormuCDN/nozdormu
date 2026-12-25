@@ -10,7 +10,7 @@ use http::header::{
     HeaderName, HeaderValue, LOCATION, ORIGIN, VARY,
 };
 use http::{Method, Request, Response, StatusCode, Uri};
-use nozdormu_edge_upstream::{BoxBody, SendOptions, UpstreamPoolManager, empty_body};
+use nozdormu_edge_upstream::{BoxBody, SendOptions, UpstreamPoolManager, empty_body, full_body};
 use nozdormu_gateway_ir::{CorsPolicy, HeaderOp, PathRewrite, RouteFilter, WeightedBackendRef};
 use nozdormu_proto::UpstreamPoolId;
 use tokio::sync::Semaphore;
@@ -52,6 +52,7 @@ pub enum FilterOutcome {
 }
 
 /// Applies ordered request-side [`RouteFilter`]s in place.
+#[allow(clippy::too_many_lines)]
 pub fn apply_request_filters(
     req: &mut Request<BoxBody>,
     filters: &[RouteFilter],
@@ -105,10 +106,20 @@ pub fn apply_request_filters(
                     .headers()
                     .get(HOST)
                     .and_then(|v| v.to_str().ok())
+                    .or_else(|| req.uri().authority().map(http::uri::Authority::as_str))
                     .unwrap_or("localhost");
-                let host_no_port = strip_port(fallback_host);
+                let (host_no_port, req_port) = split_host_port_opt(fallback_host);
                 let target_host = hostname.as_deref().unwrap_or(host_no_port);
-                let port_suffix = match (port, target_scheme) {
+                let effective_port = port.or_else(|| {
+                    if scheme.is_none() {
+                        req_port
+                            .and_then(|p| p.parse::<u16>().ok())
+                            .or_else(|| req.uri().port_u16())
+                    } else {
+                        None
+                    }
+                });
+                let port_suffix = match (effective_port, target_scheme) {
                     (Some(80), "http") | (Some(443), "https") | (None, _) => String::new(),
                     (Some(p), _) => format!(":{p}"),
                 };
@@ -131,14 +142,31 @@ pub fn apply_request_filters(
                 return FilterOutcome::Respond(resp);
             }
             RouteFilter::Cors(cors) => {
+                let ac_req_method = req
+                    .headers()
+                    .get("access-control-request-method")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let ac_req_headers = req
+                    .headers()
+                    .get("access-control-request-headers")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
                 if req.method() == Method::OPTIONS
-                    && req_origin
-                        .as_deref()
-                        .is_some_and(|o| origin_allowed(cors, o))
+                    && let Some(origin) = req_origin.as_deref()
                 {
                     let mut resp = Response::new(empty_body());
                     *resp.status_mut() = StatusCode::NO_CONTENT;
-                    write_cors_headers(&mut resp, cors, req_origin.as_deref(), true);
+                    if origin_allowed(cors, origin) {
+                        write_cors_headers(
+                            &mut resp,
+                            cors,
+                            Some(origin),
+                            true,
+                            ac_req_method.as_deref(),
+                            ac_req_headers.as_deref(),
+                        );
+                    }
                     return FilterOutcome::Respond(resp);
                 }
             }
@@ -174,7 +202,7 @@ pub fn apply_response_filters(
                 if let Some(origin) = req_origin
                     && origin_allowed(cors, origin)
                 {
-                    write_cors_headers(resp, cors, Some(origin), false);
+                    write_cors_headers(resp, cors, Some(origin), false, None, None);
                 }
             }
             _ => {}
@@ -215,6 +243,8 @@ pub(crate) fn spawn_request_mirror(
     method: Method,
     uri: Uri,
     headers: http::HeaderMap,
+    host: String,
+    body_bytes: bytes::Bytes,
 ) {
     let Ok(permit) = Arc::clone(mirror_semaphore()).try_acquire_owned() else {
         return;
@@ -225,11 +255,17 @@ pub(crate) fn spawn_request_mirror(
         for (name, val) in &headers {
             builder = builder.header(name, val);
         }
-        let Ok(req) = builder.body(empty_body()) else {
+        if !headers.contains_key(HOST)
+            && !host.is_empty()
+            && let Ok(hv) = HeaderValue::from_str(&host)
+        {
+            builder = builder.header(HOST, hv);
+        }
+        let Ok(req) = builder.body(full_body(body_bytes)) else {
             return;
         };
         let _ = upstreams
-            .send_request_fast(&pool_id, "", req, SendOptions::default())
+            .send_request_fast(&pool_id, &host, req, SendOptions::default())
             .await;
     });
 }
@@ -294,20 +330,52 @@ fn rewrite_path(current_path: &str, rw: &PathRewrite, matched_prefix_len: usize)
     }
 }
 
-fn strip_port(host: &str) -> &str {
-    if let Some(rest) = host.strip_prefix('[') {
-        if let Some((ip, _)) = rest.split_once(']') {
-            return &host[..=ip.len() + 1];
-        }
-        return host;
-    }
-    host.rsplit_once(':').map_or(host, |(h, _)| h)
-}
-
 fn origin_allowed(cors: &CorsPolicy, origin: &str) -> bool {
     cors.allow_origins
         .iter()
-        .any(|o| o == "*" || o.eq_ignore_ascii_case(origin))
+        .any(|pat| origin_pattern_matches(pat, origin))
+}
+
+fn origin_pattern_matches(pattern: &str, origin: &str) -> bool {
+    let pat = pattern.trim();
+    if pat == "*" || pat.eq_ignore_ascii_case(origin) {
+        return true;
+    }
+    let (Some((p_scheme, p_auth)), Some((o_scheme, o_auth))) =
+        (pat.split_once("://"), origin.split_once("://"))
+    else {
+        return false;
+    };
+    if !p_scheme.eq_ignore_ascii_case(o_scheme) {
+        return false;
+    }
+    let (p_host, p_port) = split_host_port_opt(p_auth);
+    let (o_host, o_port) = split_host_port_opt(o_auth);
+    if p_port != o_port {
+        return false;
+    }
+    if let Some(suffix) = p_host.strip_prefix("*.") {
+        let o_lower = o_host.to_ascii_lowercase();
+        let s_lower = suffix.to_ascii_lowercase();
+        o_lower.len() > s_lower.len() + 1
+            && o_lower.ends_with(&s_lower)
+            && o_lower.as_bytes()[o_lower.len() - s_lower.len() - 1] == b'.'
+    } else {
+        p_host.eq_ignore_ascii_case(o_host)
+    }
+}
+
+fn split_host_port_opt(authority: &str) -> (&str, Option<&str>) {
+    if let Some(rest) = authority.strip_prefix('[') {
+        if let Some((ip, tail)) = rest.split_once(']') {
+            let port = tail.strip_prefix(':');
+            return (&authority[..=ip.len() + 1], port);
+        }
+        return (authority, None);
+    }
+    authority
+        .rsplit_once(':')
+        .map_or((authority, None), |(h, p)| (h, Some(p)))
 }
 
 fn write_cors_headers(
@@ -315,6 +383,8 @@ fn write_cors_headers(
     cors: &CorsPolicy,
     origin: Option<&str>,
     is_preflight: bool,
+    ac_req_method: Option<&str>,
+    ac_req_headers: Option<&str>,
 ) {
     let headers = resp.headers_mut();
     let allow_all = cors.allow_origins.iter().any(|o| o == "*");
@@ -335,14 +405,33 @@ fn write_cors_headers(
             HeaderValue::from_static("true"),
         );
     }
+    if !cors.expose_headers.is_empty()
+        && let Ok(hv) = HeaderValue::from_str(&cors.expose_headers.join(", "))
+    {
+        headers.insert(ACCESS_CONTROL_EXPOSE_HEADERS, hv);
+    }
     if is_preflight {
-        if !cors.allow_methods.is_empty()
-            && let Ok(hv) = HeaderValue::from_str(&cors.allow_methods.join(", "))
+        let methods_val = if cors.allow_methods.iter().any(|m| m == "*") && cors.allow_credentials {
+            ac_req_method.map(str::to_owned)
+        } else if !cors.allow_methods.is_empty() {
+            Some(cors.allow_methods.join(", "))
+        } else {
+            None
+        };
+        if let Some(m) = methods_val
+            && let Ok(hv) = HeaderValue::from_str(&m)
         {
             headers.insert(ACCESS_CONTROL_ALLOW_METHODS, hv);
         }
-        if !cors.allow_headers.is_empty()
-            && let Ok(hv) = HeaderValue::from_str(&cors.allow_headers.join(", "))
+        let hdrs_val = if cors.allow_headers.iter().any(|h| h == "*") && cors.allow_credentials {
+            ac_req_headers.map(str::to_owned)
+        } else if !cors.allow_headers.is_empty() {
+            Some(cors.allow_headers.join(", "))
+        } else {
+            None
+        };
+        if let Some(h) = hdrs_val
+            && let Ok(hv) = HeaderValue::from_str(&h)
         {
             headers.insert(ACCESS_CONTROL_ALLOW_HEADERS, hv);
         }
@@ -351,10 +440,6 @@ fn write_cors_headers(
         {
             headers.insert(ACCESS_CONTROL_MAX_AGE, hv);
         }
-    } else if !cors.expose_headers.is_empty()
-        && let Ok(hv) = HeaderValue::from_str(&cors.expose_headers.join(", "))
-    {
-        headers.insert(ACCESS_CONTROL_EXPOSE_HEADERS, hv);
     }
 }
 
@@ -460,5 +545,120 @@ mod tests {
             }
         }
         assert!(seen_a > 0 && seen_b > 0);
+    }
+
+    #[test]
+    fn cors_wildcard_origin_credentials_and_expose_headers() {
+        let cors = CorsPolicy {
+            allow_origins: vec![
+                "https://www.foo.com".to_owned(),
+                "https://*.bar.com".to_owned(),
+            ],
+            allow_methods: vec!["*".to_owned()],
+            allow_headers: vec!["*".to_owned()],
+            expose_headers: vec!["x-exp-1".to_owned()],
+            allow_credentials: true,
+            max_age_secs: Some(3600),
+        };
+        let mut req = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/cors")
+            .header(ORIGIN, "https://xpto.www.bar.com")
+            .header("access-control-request-method", "PUT")
+            .header("access-control-request-headers", "x-h1, x-h2")
+            .body(empty_body())
+            .expect("req");
+        let FilterOutcome::Respond(resp) =
+            apply_request_filters(&mut req, &[RouteFilter::Cors(cors.clone())], 0, false)
+        else {
+            panic!("expected preflight response");
+        };
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            resp.headers()
+                .get(ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://xpto.www.bar.com")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(ACCESS_CONTROL_ALLOW_METHODS)
+                .and_then(|v| v.to_str().ok()),
+            Some("PUT")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(ACCESS_CONTROL_ALLOW_HEADERS)
+                .and_then(|v| v.to_str().ok()),
+            Some("x-h1, x-h2")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(ACCESS_CONTROL_EXPOSE_HEADERS)
+                .and_then(|v| v.to_str().ok()),
+            Some("x-exp-1")
+        );
+
+        let mut bad_req = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/cors")
+            .header(ORIGIN, "https://evil.example")
+            .header("access-control-request-method", "GET")
+            .body(empty_body())
+            .expect("bad_req");
+        let FilterOutcome::Respond(bad_resp) =
+            apply_request_filters(&mut bad_req, &[RouteFilter::Cors(cors)], 0, false)
+        else {
+            panic!("expected preflight rejection");
+        };
+        assert!(!bad_resp.headers().contains_key(ACCESS_CONTROL_ALLOW_ORIGIN));
+    }
+
+    #[test]
+    fn redirect_preserves_non_default_request_port_when_scheme_and_port_omitted() {
+        let filter = RouteFilter::RequestRedirect {
+            scheme: None,
+            hostname: None,
+            path: None,
+            port: None,
+            status_code: 302,
+        };
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri("/scheme-nil-and-port-nil")
+            .header(HOST, "10.43.71.207:8080")
+            .body(empty_body())
+            .expect("req");
+        let FilterOutcome::Respond(resp) = apply_request_filters(&mut req, &[filter], 0, false)
+        else {
+            panic!("expected redirect response");
+        };
+        assert_eq!(
+            resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()),
+            Some("http://10.43.71.207:8080/scheme-nil-and-port-nil")
+        );
+
+        let filter_change_scheme = RouteFilter::RequestRedirect {
+            scheme: Some("https".to_owned()),
+            hostname: None,
+            path: None,
+            port: None,
+            status_code: 302,
+        };
+        let mut req2 = Request::builder()
+            .method(Method::GET)
+            .uri("/to-https")
+            .header(HOST, "10.43.71.207:8080")
+            .body(empty_body())
+            .expect("req2");
+        let FilterOutcome::Respond(resp2) =
+            apply_request_filters(&mut req2, &[filter_change_scheme], 0, false)
+        else {
+            panic!("expected redirect response");
+        };
+        assert_eq!(
+            resp2.headers().get(LOCATION).and_then(|v| v.to_str().ok()),
+            Some("https://10.43.71.207/to-https")
+        );
     }
 }

@@ -12,9 +12,9 @@ use nozdormu_gateway_ir::{
     GatewayFeatureDefaults, GatewayHealthCheckSpec, GatewayId, GatewaySnapshot, GlobalFeatureGates,
     HeaderMatch, HeaderOp, INVALID_BACKEND_POOL_ID, L4RouteKind, L4RouteSpec, L7RouteSpec,
     ListenerId, ListenerProtocol, ListenerSpec, PathMatch, PathRewrite, QueryParamMatch,
-    RouteFeatureFlags, RouteFeaturePolicy, RouteFilter, RouteId, RouteMatch, SessionAffinityPolicy,
-    ShieldMode, ShieldRingSpec, TimeoutPolicy, TlsMode, UpstreamPoolSpec, UpstreamProtocol,
-    WeightedBackendRef,
+    RetryPolicy, RouteFeatureFlags, RouteFeaturePolicy, RouteFilter, RouteId, RouteMatch,
+    SessionAffinityPolicy, ShieldMode, ShieldRingSpec, TimeoutPolicy, TlsMode, UpstreamPoolSpec,
+    UpstreamProtocol, WeightedBackendRef,
 };
 use nozdormu_k8s_client::Condition;
 use nozdormu_proto::{
@@ -36,6 +36,7 @@ use crate::models::{
 };
 use crate::policies::{apply_policy_crds, shield_lb_policy};
 use crate::reference_grant::ReferenceGrantIndex;
+use nozdormu_gateway_ir::hostname_precedence_rank;
 
 /// Label key marking Kubernetes `Service`s managed by `nozdormu-edge`.
 pub const MANAGED_BY_LABEL: &str = "gateway.nozdormu.io/managed-by";
@@ -50,11 +51,49 @@ const GATEWAY_OWNED_CONDS: &[&str] = &["Accepted", "Programmed", "ResolvedRefs",
 const GATEWAY_CLASS_OWNED_CONDS: &[&str] = &["Accepted"];
 const ROUTE_OWNED_CONDS: &[&str] = &["Accepted", "ResolvedRefs"];
 const SUPPORTED_FEATURES: &[&str] = &[
+    // Core
     "Gateway",
     "HTTPRoute",
     "GRPCRoute",
     "TLSRoute",
+    "TCPRoute",
+    "UDPRoute",
     "ReferenceGrant",
+    // Gateway Extended
+    "GatewayPort8080",
+    "GatewayHTTPListenerIsolation",
+    "GatewayHTTPSListenerDetectMisdirectedRequests",
+    "GatewayRouteHostnameIntersectionPrecedence",
+    // HTTPRoute Extended
+    "HTTPRouteQueryParamMatching",
+    "HTTPRouteMethodMatching",
+    "HTTPRouteResponseHeaderModification",
+    "HTTPRoutePortRedirect",
+    "HTTPRouteSchemeRedirect",
+    "HTTPRoutePathRedirect",
+    "HTTPRouteHostRewrite",
+    "HTTPRoutePathRewrite",
+    "HTTPRoute303RedirectStatusCode",
+    "HTTPRoute307RedirectStatusCode",
+    "HTTPRoute308RedirectStatusCode",
+    "HTTPRouteRequestMirror",
+    "HTTPRouteRequestMultipleMirrors",
+    "HTTPRouteRequestPercentageMirror",
+    "HTTPRouteRequestTimeout",
+    "HTTPRouteBackendTimeout",
+    "HTTPRouteParentRefPort",
+    "HTTPRouteDestinationPortMatching",
+    "HTTPRouteBackendRequestHeaderModification",
+    "HTTPRouteBackendProtocolH2C",
+    "HTTPRouteBackendProtocolWebSocket",
+    "HTTPRouteBackendURLRewrite",
+    "HTTPRouteNamedRouteRule",
+    "HTTPRouteCORS",
+    "HTTPRouteRetryCodes",
+    "HTTPRouteRetryConnectionError",
+    // GRPCRoute Extended
+    "GRPCRouteNamedRouteRule",
+    "GRPCRouteRequestHeaderModifier",
 ];
 const INTERNAL_PORT_BASE: u16 = 20_000;
 const INTERNAL_PORT_SPAN: u16 = 12_000;
@@ -468,6 +507,7 @@ impl GatewayTranslator {
             let mut compiled_rules = Vec::with_capacity(hr.spec.rules.len());
             for rule in &hr.spec.rules {
                 let filters = translate_http_filters(
+                    "HTTPRoute",
                     &rule.filters,
                     r_ns,
                     &grants,
@@ -487,6 +527,7 @@ impl GatewayTranslator {
                     ) {
                         Ok(pool_id) => {
                             let b_filters = translate_http_filters(
+                                "HTTPRoute",
                                 &bref.filters,
                                 r_ns,
                                 &grants,
@@ -520,7 +561,18 @@ impl GatewayTranslator {
                         .and_then(parse_k8s_duration_ms),
                     idle_ms: None,
                 });
-                compiled_rules.push((rule, filters, backends, timeouts));
+                let retry = rule.retry.as_ref().map(|r| RetryPolicy {
+                    max_attempts: r.attempts.unwrap_or(2),
+                    retry_on_statuses: r.codes.clone(),
+                    retry_on_connect_error: true,
+                    retry_non_idempotent: true,
+                    backoff_base_ms: r
+                        .backoff
+                        .as_deref()
+                        .and_then(parse_k8s_duration_ms)
+                        .unwrap_or(0),
+                });
+                compiled_rules.push((rule, filters, backends, timeouts, retry));
             }
 
             let existing_parents = extract_route_parents(hr.status.as_ref());
@@ -549,13 +601,19 @@ impl GatewayTranslator {
                             pm.gw_name,
                             &ev.listener.name,
                         );
-                        for (rule_idx, (rule, filters, backends, timeouts)) in
+                        let ranked = intersect_hostnames_ranked(
+                            ev.listener.hostname.as_deref(),
+                            &hr.spec.hostnames,
+                        );
+                        let host_ranks: Vec<u32> = ranked.iter().map(|(_, r)| *r).collect();
+                        for (rule_idx, (rule, filters, backends, timeouts, retry)) in
                             compiled_rules.iter().enumerate()
                         {
                             let mut matches = Vec::new();
                             if rule.matches.is_empty() {
                                 matches.push(RouteMatch {
                                     hostnames: eff_hosts.clone(),
+                                    host_precedence_ranks: host_ranks.clone(),
                                     path: Some(PathMatch::PathPrefix("/".to_owned())),
                                     ..Default::default()
                                 });
@@ -595,6 +653,7 @@ impl GatewayTranslator {
                                         .collect();
                                     matches.push(RouteMatch {
                                         hostnames: eff_hosts.clone(),
+                                        host_precedence_ranks: host_ranks.clone(),
                                         path,
                                         method: m.method.clone(),
                                         headers,
@@ -625,7 +684,7 @@ impl GatewayTranslator {
                                 filters: filters.clone(),
                                 backends: backends.clone(),
                                 timeouts: timeouts.clone(),
-                                retry: None,
+                                retry: retry.clone(),
                                 policy: RouteFeaturePolicy::default(),
                                 flags: RouteFeatureFlags::empty(),
                             });
@@ -670,6 +729,7 @@ impl GatewayTranslator {
             let mut compiled_rules = Vec::with_capacity(gr.spec.rules.len());
             for rule in &gr.spec.rules {
                 let filters = translate_http_filters(
+                    "GRPCRoute",
                     &rule.filters,
                     r_ns,
                     &grants,
@@ -735,6 +795,11 @@ impl GatewayTranslator {
                             pm.gw_name,
                             &ev.listener.name,
                         );
+                        let ranked = intersect_hostnames_ranked(
+                            ev.listener.hostname.as_deref(),
+                            &gr.spec.hostnames,
+                        );
+                        let host_ranks: Vec<u32> = ranked.iter().map(|(_, r)| *r).collect();
                         for (rule_idx, (rule, filters, backends)) in
                             compiled_rules.iter().enumerate()
                         {
@@ -742,6 +807,7 @@ impl GatewayTranslator {
                             if rule.matches.is_empty() {
                                 matches.push(RouteMatch {
                                     hostnames: eff_hosts.clone(),
+                                    host_precedence_ranks: host_ranks.clone(),
                                     path: Some(PathMatch::PathPrefix("/".to_owned())),
                                     ..Default::default()
                                 });
@@ -784,6 +850,7 @@ impl GatewayTranslator {
                                         .collect();
                                     matches.push(RouteMatch {
                                         hostnames: eff_hosts.clone(),
+                                        host_precedence_ranks: host_ranks.clone(),
                                         path,
                                         method: None,
                                         headers,
@@ -1551,6 +1618,13 @@ fn evaluate_parent_ref<'a>(
     })
 }
 
+type TlsSortKey = (
+    u32,
+    std::cmp::Reverse<i64>,
+    std::cmp::Reverse<String>,
+    std::cmp::Reverse<String>,
+);
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn translate_l4_routes(
     input: &ClusterSnapshotInput,
@@ -1567,10 +1641,12 @@ fn translate_l4_routes(
     bump_attached: &mut impl FnMut(&'static str, &str, &str, &str, &str, &str),
 ) {
     // TCPRoute
+    let mut tcp_entries: Vec<((i64, String, String), L4RouteSpec)> = Vec::new();
     for tr in &input.tcp_routes {
         let r_ns = tr.metadata.namespace.as_deref().unwrap_or("default");
         let r_name = tr.metadata.name.as_str();
         let r_gen = tr.metadata.generation.unwrap_or(0);
+        let ts = tr.metadata.creation_timestamp_unix();
         let mut refs_err = None;
         let mut backends = Vec::new();
         for rule in &tr.spec.rules {
@@ -1614,15 +1690,18 @@ fn translate_l4_routes(
                         pm.gw_name,
                         &ev.listener.name,
                     );
-                    out.push(L4RouteSpec {
-                        id: RouteId::new(format!("tcp:{r_ns}/{r_name}:{}", ev.listener.name)),
-                        listener_port: ev.internal_port,
-                        kind: L4RouteKind::Tcp,
-                        backends: backends.clone(),
-                        acl: IpAclConfig::default(),
-                        max_connections_per_ip: 0,
-                        idle_timeout_secs: 0,
-                    });
+                    tcp_entries.push((
+                        (ts, r_ns.to_owned(), r_name.to_owned()),
+                        L4RouteSpec {
+                            id: RouteId::new(format!("tcp:{r_ns}/{r_name}:{}", ev.listener.name)),
+                            listener_port: ev.internal_port,
+                            kind: L4RouteKind::Tcp,
+                            backends: backends.clone(),
+                            acl: IpAclConfig::default(),
+                            max_connections_per_ip: 0,
+                            idle_timeout_secs: 0,
+                        },
+                    ));
                 }
             }
             our_parents.push(build_parent_status_json(
@@ -1650,12 +1729,17 @@ fn translate_l4_routes(
             });
         }
     }
+    // Emit newest first so oldest (highest precedence) overwrites in L4RouteTable::compile.
+    tcp_entries.sort_by(|a, b| b.0.cmp(&a.0));
+    out.extend(tcp_entries.into_iter().map(|(_, s)| s));
 
     // TLSRoute
+    let mut tls_entries: Vec<(TlsSortKey, L4RouteSpec)> = Vec::new();
     for tr in &input.tls_routes {
         let r_ns = tr.metadata.namespace.as_deref().unwrap_or("default");
         let r_name = tr.metadata.name.as_str();
         let r_gen = tr.metadata.generation.unwrap_or(0);
+        let ts = tr.metadata.creation_timestamp_unix();
         let mut refs_err = None;
         let mut backends = Vec::new();
         for rule in &tr.spec.rules {
@@ -1690,7 +1774,7 @@ fn translate_l4_routes(
                 continue;
             };
             if pm.accepted_ok {
-                for (ev, eff_hosts) in &pm.matched_listeners {
+                for (ev, _) in &pm.matched_listeners {
                     bump_attached(
                         "TLSRoute",
                         r_ns,
@@ -1699,17 +1783,34 @@ fn translate_l4_routes(
                         pm.gw_name,
                         &ev.listener.name,
                     );
-                    out.push(L4RouteSpec {
-                        id: RouteId::new(format!("tls:{r_ns}/{r_name}:{}", ev.listener.name)),
-                        listener_port: ev.internal_port,
-                        kind: L4RouteKind::TlsPassthrough {
-                            sni_hostnames: eff_hosts.clone(),
-                        },
-                        backends: backends.clone(),
-                        acl: IpAclConfig::default(),
-                        max_connections_per_ip: 0,
-                        idle_timeout_secs: 0,
-                    });
+                    let ranked = intersect_hostnames_ranked(
+                        ev.listener.hostname.as_deref(),
+                        &tr.spec.hostnames,
+                    );
+                    for (host, rank) in ranked {
+                        tls_entries.push((
+                            (
+                                rank,
+                                std::cmp::Reverse(ts),
+                                std::cmp::Reverse(r_ns.to_owned()),
+                                std::cmp::Reverse(r_name.to_owned()),
+                            ),
+                            L4RouteSpec {
+                                id: RouteId::new(format!(
+                                    "tls:{r_ns}/{r_name}:{}:{host}",
+                                    ev.listener.name
+                                )),
+                                listener_port: ev.internal_port,
+                                kind: L4RouteKind::TlsPassthrough {
+                                    sni_hostnames: vec![host],
+                                },
+                                backends: backends.clone(),
+                                acl: IpAclConfig::default(),
+                                max_connections_per_ip: 0,
+                                idle_timeout_secs: 0,
+                            },
+                        ));
+                    }
                 }
             }
             our_parents.push(build_parent_status_json(
@@ -1737,12 +1838,18 @@ fn translate_l4_routes(
             });
         }
     }
+    // Emit lowest precedence first so highest (most-specific original hostname, oldest timestamp,
+    // smallest ns/name) wins in L4RouteTable::compile.
+    tls_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    out.extend(tls_entries.into_iter().map(|(_, s)| s));
 
     // UDPRoute
+    let mut udp_entries: Vec<((i64, String, String), L4RouteSpec)> = Vec::new();
     for ur in &input.udp_routes {
         let r_ns = ur.metadata.namespace.as_deref().unwrap_or("default");
         let r_name = ur.metadata.name.as_str();
         let r_gen = ur.metadata.generation.unwrap_or(0);
+        let ts = ur.metadata.creation_timestamp_unix();
         let mut refs_err = None;
         let mut backends = Vec::new();
         for rule in &ur.spec.rules {
@@ -1786,15 +1893,18 @@ fn translate_l4_routes(
                         pm.gw_name,
                         &ev.listener.name,
                     );
-                    out.push(L4RouteSpec {
-                        id: RouteId::new(format!("udp:{r_ns}/{r_name}:{}", ev.listener.name)),
-                        listener_port: ev.internal_port,
-                        kind: L4RouteKind::Udp,
-                        backends: backends.clone(),
-                        acl: IpAclConfig::default(),
-                        max_connections_per_ip: 0,
-                        idle_timeout_secs: 0,
-                    });
+                    udp_entries.push((
+                        (ts, r_ns.to_owned(), r_name.to_owned()),
+                        L4RouteSpec {
+                            id: RouteId::new(format!("udp:{r_ns}/{r_name}:{}", ev.listener.name)),
+                            listener_port: ev.internal_port,
+                            kind: L4RouteKind::Udp,
+                            backends: backends.clone(),
+                            acl: IpAclConfig::default(),
+                            max_connections_per_ip: 0,
+                            idle_timeout_secs: 0,
+                        },
+                    ));
                 }
             }
             our_parents.push(build_parent_status_json(
@@ -1822,6 +1932,8 @@ fn translate_l4_routes(
             });
         }
     }
+    udp_entries.sort_by(|a, b| b.0.cmp(&a.0));
+    out.extend(udp_entries.into_iter().map(|(_, s)| s));
 }
 
 fn allocate_internal_ports<'a>(
@@ -1996,24 +2108,54 @@ pub(crate) fn intersect_hostnames(
     listener_hostname: Option<&str>,
     route_hostnames: &[String],
 ) -> Vec<String> {
+    intersect_hostnames_ranked(listener_hostname, route_hostnames)
+        .into_iter()
+        .map(|(h, _)| h)
+        .collect()
+}
+
+/// Computes Gateway API hostname intersections paired with the maximum original route hostname
+/// specificity rank contributing to each intersection.
+pub(crate) fn intersect_hostnames_ranked(
+    listener_hostname: Option<&str>,
+    route_hostnames: &[String],
+) -> Vec<(String, u32)> {
     let l_norm = normalize_hostname_opt(listener_hostname);
     let r_norms: Vec<String> = route_hostnames
         .iter()
         .filter_map(|h| normalize_hostname_opt(Some(h.as_str())))
         .collect();
     match (l_norm, r_norms.is_empty()) {
-        (None, true) => vec!["*".to_owned()],
-        (None, false) => dedup_strings(r_norms),
-        (Some(lh), true) => vec![lh],
+        (None, true) => vec![("*".to_owned(), 0)],
+        (None, false) => {
+            let mut out = Vec::new();
+            for rh in r_norms {
+                let rank = hostname_precedence_rank(&rh);
+                push_ranked_unique(&mut out, rh, rank);
+            }
+            out
+        }
+        (Some(lh), true) => vec![(lh, 0)],
         (Some(lh), false) => {
             let mut out = Vec::new();
             for rh in &r_norms {
                 if let Some(hit) = intersect_hostname_pair(&lh, rh) {
-                    out.push(hit);
+                    let rank = hostname_precedence_rank(rh);
+                    push_ranked_unique(&mut out, hit, rank);
                 }
             }
-            dedup_strings(out)
+            out
         }
+    }
+}
+
+fn push_ranked_unique(out: &mut Vec<(String, u32)>, host: String, rank: u32) {
+    if let Some((_, existing_rank)) = out.iter_mut().find(|(h, _)| h == &host) {
+        if rank > *existing_rank {
+            *existing_rank = rank;
+        }
+    } else {
+        out.push((host, rank));
     }
 }
 
@@ -2038,14 +2180,6 @@ fn wildcard_matches(suffix: &str, candidate: &str) -> bool {
     candidate.len() > suffix.len() + 1
         && candidate.ends_with(suffix)
         && candidate.as_bytes()[candidate.len() - suffix.len() - 1] == b'.'
-}
-
-fn dedup_strings(items: Vec<String>) -> Vec<String> {
-    let mut seen = HashSet::new();
-    items
-        .into_iter()
-        .filter(|s| seen.insert(s.clone()))
-        .collect()
 }
 
 fn extract_conditions(status: Option<&Value>) -> Vec<Condition> {
@@ -2275,6 +2409,7 @@ fn resolve_backend_ref(
 }
 
 fn translate_http_filters(
+    from_kind: &str,
     filters: &[HttpRouteFilter],
     from_ns: &str,
     grants: &ReferenceGrantIndex,
@@ -2317,7 +2452,7 @@ fn translate_http_filters(
             "RequestMirror" => {
                 if let Some(mr) = &f.request_mirror {
                     match resolve_backend_ref(
-                        "HTTPRoute",
+                        from_kind,
                         from_ns,
                         &mr.backend_ref,
                         grants,
@@ -2325,7 +2460,13 @@ fn translate_http_filters(
                         needed_pools,
                     ) {
                         Ok(pid) => {
-                            let frac = mr.percent.unwrap_or(100).min(100) * 10;
+                            let frac = if let Some(fr) = &mr.fraction {
+                                let denom = u64::from(fr.denominator.unwrap_or(100).max(1));
+                                let pm = (u64::from(fr.numerator) * 1000) / denom;
+                                u32::try_from(pm.min(1000)).unwrap_or(1000)
+                            } else {
+                                mr.percent.unwrap_or(100).min(100) * 10
+                            };
                             out.push(RouteFilter::RequestMirror {
                                 backend_pool: pid,
                                 fraction_per_mille: frac,
@@ -2592,31 +2733,51 @@ fn mk_cond(
     }
 }
 
-/// Parses simple Gateway API duration strings (`"250ms"`, `"5s"`, `"2m"`).
+/// Parses Gateway API (GEP-2257) duration strings supporting compound `h`, `m`, `s`, and `ms`
+/// units (e.g. `"1h30m"`, `"500ms"`, `"2s"`, `"0s"`). Returns `None` for zero durations (`"0s"`
+/// disables timeouts per Gateway API semantics) or malformed input.
 #[must_use]
 pub fn parse_k8s_duration_ms(raw: &str) -> Option<u64> {
     let s = raw.trim();
-    if let Some(ms) = s.strip_suffix("ms") {
-        return ms.trim().parse::<u64>().ok();
+    if s.is_empty() {
+        return None;
     }
-    if let Some(sec) = s.strip_suffix('s') {
-        return sec
-            .trim()
-            .parse::<u64>()
-            .ok()
-            .map(|n| n.saturating_mul(1000));
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut total_ms: u64 = 0;
+    let mut saw_part = false;
+    while i < bytes.len() {
+        let num_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+            i += 1;
+        }
+        if i == num_start {
+            return None;
+        }
+        let num_str = std::str::from_utf8(&bytes[num_start..i]).ok()?;
+        let val: f64 = num_str.parse().ok()?;
+        if !val.is_finite() || val < 0.0 {
+            return None;
+        }
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let unit = std::str::from_utf8(&bytes[unit_start..i]).ok()?;
+        let mult_ms: f64 = match unit {
+            "h" => 3_600_000.0,
+            "m" => 60_000.0,
+            "s" => 1_000.0,
+            "ms" => 1.0,
+            "" if !saw_part && i == bytes.len() => 1_000.0,
+            _ => return None,
+        };
+        let part_ms = Duration::from_secs_f64((val * mult_ms) / 1_000.0);
+        let part_ms_u64 = u64::try_from(part_ms.as_millis()).ok()?;
+        total_ms = total_ms.saturating_add(part_ms_u64);
+        saw_part = true;
     }
-    if let Some(min) = s.strip_suffix('m') {
-        return min
-            .trim()
-            .parse::<u64>()
-            .ok()
-            .map(|n| n.saturating_mul(60_000));
-    }
-    s.parse::<f64>()
-        .ok()
-        .map(|f| Duration::from_secs_f64(f.max(0.0)))
-        .and_then(|d| u64::try_from(d.as_millis()).ok())
+    (saw_part && total_ms > 0).then_some(total_ms)
 }
 
 #[cfg(test)]
@@ -3104,5 +3265,22 @@ mod tests {
             "UnsupportedValue"
         );
         assert_eq!(st["listeners"][0]["supportedKinds"], json!([]));
+    }
+
+    #[test]
+    fn duration_parser_and_ranked_hostname_intersection() {
+        assert_eq!(parse_k8s_duration_ms("0s"), None);
+        assert_eq!(parse_k8s_duration_ms("0ms"), None);
+        assert_eq!(parse_k8s_duration_ms("500ms"), Some(500));
+        assert_eq!(parse_k8s_duration_ms("1m30s"), Some(90_000));
+        assert_eq!(parse_k8s_duration_ms("1h2m3s4ms"), Some(3_723_004));
+        assert_eq!(parse_k8s_duration_ms("bad"), None);
+
+        let exact =
+            intersect_hostnames_ranked(Some("abc.example.com"), &["abc.example.com".to_owned()]);
+        let wc = intersect_hostnames_ranked(Some("abc.example.com"), &["*.example.com".to_owned()]);
+        assert_eq!(exact[0].0, "abc.example.com");
+        assert_eq!(wc[0].0, "abc.example.com");
+        assert!(exact[0].1 > wc[0].1);
     }
 }

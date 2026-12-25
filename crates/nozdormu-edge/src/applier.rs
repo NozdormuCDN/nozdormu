@@ -152,7 +152,7 @@ impl GatewayApplier {
             .unwrap_or_default();
         self.pipeline.set_self_endpoints(self_eps);
         self.pipeline
-            .reload_gateway_routes(&snapshot.http_routes)
+            .reload_gateway_routes_with_listeners(&snapshot.http_routes, &snapshot.listeners)
             .map_err(EdgeError::Config)?;
 
         // 6. Tear down inactive lazy subsystems AFTER routes no longer reference them.

@@ -6,7 +6,7 @@ use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, LOCATION, TRANSFER_ENCODING};
-use http::{HeaderValue, Method, Request, Response, StatusCode};
+use http::{HeaderValue, Request, Response, StatusCode};
 use http_body_util::BodyExt as _;
 use hyper::body::{Body, Frame};
 use nozdormu_edge_upstream::{BoxBody, UpstreamError, empty_body, full_body};
@@ -19,17 +19,18 @@ use crate::body_spool::{
 use crate::hooks::PipelineContext;
 
 /// Returns `true` when Phase 2 must asynchronously buffer and inspect the request body.
+///
+/// Inspects bodies on **all** HTTP methods (including `GET`/`HEAD`) whenever the client actually
+/// supplies a non-empty request body stream (`!req.body().is_end_stream()`), closing the
+/// `GET`-with-body WAF bypass while keeping zero overhead on normal empty `GET`/`HEAD` requests.
 #[inline]
 pub(crate) fn should_read_waf_request_body(
     ctx: &PipelineContext<'_>,
     req: &Request<BoxBody>,
 ) -> bool {
-    ctx.waf_tx.as_ref().is_some_and(|waf_tx| {
-        waf_tx.is_request_body_accessible()
-            && *req.method() != Method::GET
-            && *req.method() != Method::HEAD
-            && !req.body().is_end_stream()
-    })
+    ctx.waf_tx
+        .as_ref()
+        .is_some_and(|waf_tx| waf_tx.is_request_body_accessible() && !req.body().is_end_stream())
 }
 
 /// Synchronous zero-allocation WAF Phase 2 fast path when no request body needs buffering.

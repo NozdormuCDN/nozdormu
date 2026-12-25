@@ -287,6 +287,9 @@ pub struct HttpRouteSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HttpRouteRule {
+    /// Optional rule name.
+    #[serde(default)]
+    pub name: Option<String>,
     /// Match predicates.
     #[serde(default, deserialize_with = "null_as_default")]
     pub matches: Vec<HttpRouteMatch>,
@@ -299,6 +302,24 @@ pub struct HttpRouteRule {
     /// Optional timeouts.
     #[serde(default)]
     pub timeouts: Option<HttpRouteTimeouts>,
+    /// Optional retry configuration.
+    #[serde(default)]
+    pub retry: Option<KubeHttpRouteRetry>,
+}
+
+/// `KubeHttpRouteRetry` (`HTTPRoute.spec.rules[].retry`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KubeHttpRouteRetry {
+    /// HTTP status codes triggering retry.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub codes: Vec<u16>,
+    /// Maximum number of attempts.
+    #[serde(default)]
+    pub attempts: Option<u32>,
+    /// Minimum backoff duration string between retries.
+    #[serde(default)]
+    pub backoff: Option<String>,
 }
 
 /// `HttpRouteMatch`.
@@ -443,6 +464,17 @@ pub struct KubePathModifier {
     pub replace_prefix_match: Option<String>,
 }
 
+/// `KubeFraction` (`numerator / denominator`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KubeFraction {
+    /// Numerator.
+    pub numerator: u32,
+    /// Denominator (defaults to `100` in Gateway API).
+    #[serde(default)]
+    pub denominator: Option<u32>,
+}
+
 /// `KubeRequestMirror`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -452,6 +484,9 @@ pub struct KubeRequestMirror {
     /// Optional percent (`0..=100`).
     #[serde(default)]
     pub percent: Option<u32>,
+    /// Optional fraction (`numerator / denominator`).
+    #[serde(default)]
+    pub fraction: Option<KubeFraction>,
 }
 
 /// `KubeCorsFilter`.
@@ -530,6 +565,9 @@ pub struct GrpcRouteSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GrpcRouteRule {
+    /// Optional rule name.
+    #[serde(default)]
+    pub name: Option<String>,
     /// Matches.
     #[serde(default)]
     pub matches: Vec<GrpcRouteMatch>,

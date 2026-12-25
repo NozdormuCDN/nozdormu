@@ -2,7 +2,7 @@
 //! `Reflector`s, initial-sync readiness barrier, fast `EndpointDelta` routing, and Leader-only
 //! deduplicated `Status` updates.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -439,53 +439,59 @@ impl KubeEmbeddedProvider {
             }
 
             let mut dedup = StatusDeduplicator::new();
-            let emit_full =
-                async |gen_num: u64, dedup: &mut StatusDeduplicator, leader: bool| -> bool {
-                    let input = stores.snapshot_input();
-                    let out = GatewayTranslator::translate(&input, &trans_cfg, gen_num, gen_num);
-                    if auto_provision_service && leader {
-                        reconcile_managed_services(
-                            &client,
-                            &input.services,
-                            &out.managed_services,
-                            &service_type,
-                            &service_selector,
-                        )
-                        .await;
-                    }
-                    if tx
-                        .send(ProviderEvent::FullSnapshot(Box::new(out.snapshot)))
-                        .await
-                        .is_err()
+            let emit_full = async |gen_num: u64,
+                                   dedup: &mut StatusDeduplicator,
+                                   leader: bool|
+                   -> bool {
+                let input = stores.snapshot_input();
+                let out = GatewayTranslator::translate(&input, &trans_cfg, gen_num, gen_num);
+                if auto_provision_service && leader {
+                    reconcile_managed_services(
+                        &client,
+                        &input.services,
+                        &out.managed_services,
+                        &service_type,
+                        &service_selector,
+                    )
+                    .await;
+                }
+                if tx
+                    .send(ProviderEvent::FullSnapshot(Box::new(out.snapshot)))
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+                if enable_status && leader {
+                    let uid_map = collect_status_uids(&input);
+                    let mut live_keys = HashSet::new();
+                    for upd in out
+                        .gateway_class_statuses
+                        .into_iter()
+                        .chain(out.gateway_statuses)
+                        .chain(out.route_statuses)
+                        .chain(out.policy_statuses)
                     {
-                        return false;
-                    }
-                    if enable_status && leader {
-                        for upd in out
-                            .gateway_class_statuses
-                            .into_iter()
-                            .chain(out.gateway_statuses)
-                            .chain(out.route_statuses)
-                            .chain(out.policy_statuses)
-                        {
-                            if dedup.should_patch(
-                                &upd.resource_path,
-                                upd.observed_generation,
-                                &upd.status_json,
-                            ) && let Err(err) = client
+                        let uid = uid_map.get(&upd.resource_path).map_or("", String::as_str);
+                        let dedup_key = format!("{}#{uid}", upd.resource_path);
+                        live_keys.insert(dedup_key.clone());
+                        if dedup.should_patch(&dedup_key, upd.observed_generation, &upd.status_json)
+                            && let Err(err) = client
                                 .patch_status_merge(&upd.resource_path, &upd.status_json)
                                 .await
-                            {
-                                tracing::warn!(
-                                    path = %upd.resource_path,
-                                    error = %err,
-                                    "failed to patch Gateway API status"
-                                );
-                            }
+                        {
+                            dedup.forget(&dedup_key);
+                            tracing::warn!(
+                                path = %upd.resource_path,
+                                error = %err,
+                                "failed to patch Gateway API status"
+                            );
                         }
                     }
-                    true
-                };
+                    dedup.retain_keys(&live_keys);
+                }
+                true
+            };
 
             let g1 = gen_bg.fetch_add(1, Ordering::AcqRel) + 1;
             let initial_leader = *leader_bg.borrow();
@@ -698,4 +704,56 @@ async fn reconcile_managed_services(
             }
         }
     }
+}
+
+fn collect_status_uids(input: &ClusterSnapshotInput) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for gc in &input.gateway_classes {
+        let path = format!(
+            "/apis/gateway.networking.k8s.io/v1/gatewayclasses/{}",
+            gc.metadata.name
+        );
+        map.insert(path, gc.metadata.uid.clone().unwrap_or_default());
+    }
+    let mut insert_ns = |prefix: &str, plural: &str, meta: &nozdormu_k8s_client::ObjectMeta| {
+        let ns = meta.namespace.as_deref().unwrap_or("default");
+        let path = format!("{prefix}/namespaces/{ns}/{plural}/{}", meta.name);
+        map.insert(path, meta.uid.clone().unwrap_or_default());
+    };
+    let gw_prefix = "/apis/gateway.networking.k8s.io/v1";
+    for r in &input.gateways {
+        insert_ns(gw_prefix, "gateways", &r.metadata);
+    }
+    for r in &input.http_routes {
+        insert_ns(gw_prefix, "httproutes", &r.metadata);
+    }
+    for r in &input.grpc_routes {
+        insert_ns(gw_prefix, "grpcroutes", &r.metadata);
+    }
+    for r in &input.tcp_routes {
+        insert_ns(gw_prefix, "tcproutes", &r.metadata);
+    }
+    for r in &input.tls_routes {
+        insert_ns(gw_prefix, "tlsroutes", &r.metadata);
+    }
+    for r in &input.udp_routes {
+        insert_ns(gw_prefix, "udproutes", &r.metadata);
+    }
+    for r in &input.backend_tls_policies {
+        insert_ns(gw_prefix, "backendtlspolicies", &r.metadata);
+    }
+    let pol_prefix = "/apis/gateway.nozdormu.io/v1alpha1";
+    for r in &input.waf_policies {
+        insert_ns(pol_prefix, "nozdormuwafpolicies", &r.metadata);
+    }
+    for r in &input.cache_policies {
+        insert_ns(pol_prefix, "nozdormucachepolicies", &r.metadata);
+    }
+    for r in &input.shield_policies {
+        insert_ns(pol_prefix, "nozdormushieldpolicies", &r.metadata);
+    }
+    for r in &input.traffic_policies {
+        insert_ns(pol_prefix, "nozdormutrafficpolicies", &r.metadata);
+    }
+    map
 }

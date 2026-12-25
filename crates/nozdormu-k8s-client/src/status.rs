@@ -1,10 +1,10 @@
 //! `observedGeneration` + SHA-256 `Status` diff suppressor preventing redundant `APIServer` status patches.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use aws_lc_rs::digest::{SHA256, digest};
 
-/// Tracks the last-written `(observed_generation, payload_sha256)` per resource path.
+/// Tracks the last-written `(observed_generation, payload_sha256)` per resource key.
 #[derive(Debug, Default)]
 pub struct StatusDeduplicator {
     seen: HashMap<String, (i64, [u8; 32])>,
@@ -42,8 +42,45 @@ impl StatusDeduplicator {
         true
     }
 
-    /// Removes cached status tracking for a deleted resource.
+    /// Removes cached status tracking for a deleted or failed resource write.
     pub fn forget(&mut self, resource_key: &str) {
         self.seen.remove(resource_key);
+    }
+
+    /// Retains only entries present in `live_keys`, evicting deleted resources.
+    pub fn retain_keys(&mut self, live_keys: &HashSet<String>) {
+        self.seen.retain(|k, _| live_keys.contains(k));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn uid_keyed_dedup_prevents_aba_and_evicts_stale_keys() {
+        let mut dedup = StatusDeduplicator::new();
+        let body = json!({ "status": { "parents": [] } });
+        let path = "/apis/gateway.networking.k8s.io/v1/namespaces/ns/httproutes/r";
+        let key_a = format!("{path}#uid-1");
+        let key_b = format!("{path}#uid-2");
+
+        assert!(dedup.should_patch(&key_a, 1, &body));
+        assert!(!dedup.should_patch(&key_a, 1, &body));
+
+        // Recreated object with same path & generation=1 but new UID MUST patch.
+        assert!(dedup.should_patch(&key_b, 1, &body));
+
+        // Forgetting a failed write forces retry on next reconcile.
+        dedup.forget(&key_b);
+        assert!(dedup.should_patch(&key_b, 1, &body));
+
+        // Retain only live keys evicts deleted uid-1.
+        let live = HashSet::from([key_b.clone()]);
+        dedup.retain_keys(&live);
+        assert!(dedup.should_patch(&key_a, 1, &body));
+        assert!(!dedup.should_patch(&key_b, 1, &body));
     }
 }

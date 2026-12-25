@@ -6,7 +6,7 @@ logLevel: "info"
 
 image:
   repository: ghcr.io/nozdormucdn/nozdormu-edge
-  tag: "0.1.8"
+  tag: "0.1.9"
   pullPolicy: IfNotPresent
 
 gatewayClass:

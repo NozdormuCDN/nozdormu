@@ -106,6 +106,7 @@ impl LegacyCdnAdapter {
                     is_grpc: false,
                     matches: vec![RouteMatch {
                         hostnames: site.hosts.clone(),
+                        host_precedence_ranks: Vec::new(),
                         path: None,
                         method: None,
                         headers: Vec::new(),

@@ -173,6 +173,10 @@ pub struct RouteMatch {
     /// Allowed hostnames (exact, single-label wildcard `*.example.com`, or `*`).
     #[serde(default)]
     pub hostnames: Vec<String>,
+    /// Original route hostname precedence ranks parallel to `hostnames` (used for
+    /// `GatewayRouteHostnameIntersectionPrecedence`; empty computes rank from `hostnames`).
+    #[serde(default)]
+    pub host_precedence_ranks: Vec<u32>,
     /// Optional path match condition.
     #[serde(default)]
     pub path: Option<PathMatch>,
@@ -185,6 +189,23 @@ pub struct RouteMatch {
     /// Query parameter match conditions (logical AND).
     #[serde(default)]
     pub query_params: Vec<QueryParamMatch>,
+}
+
+/// Computes Gateway API hostname specificity rank (exact > longer wildcard > shorter wildcard >
+/// catch-all).
+#[must_use]
+pub fn hostname_precedence_rank(raw_host: &str) -> u32 {
+    let trimmed = raw_host
+        .trim()
+        .strip_suffix('.')
+        .unwrap_or_else(|| raw_host.trim());
+    if trimmed.is_empty() || trimmed == "*" {
+        0
+    } else if trimmed.starts_with("*.") {
+        1_000_000 + u32::try_from(trimmed.len()).unwrap_or(0)
+    } else {
+        2_000_000 + u32::try_from(trimmed.len()).unwrap_or(0)
+    }
 }
 
 /// Header mutation directives for request/response modifier filters.

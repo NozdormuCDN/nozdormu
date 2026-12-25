@@ -19,7 +19,8 @@ use nozdormu_edge_cache::{
     CacheConfig, CacheEngine, CacheStatus, CacheSubsystem, PrefetchFetcher, X_CACHE_HEADER,
 };
 use nozdormu_edge_rules::{
-    AcceptedEncodings, RateLimitDecision, SiteGovernanceTable, canonicalize_request_accept_encoding,
+    AcceptedEncodings, RateLimitDecision, SiteGovernanceTable,
+    canonicalize_request_accept_encoding, parse_accept_encoding,
 };
 use nozdormu_edge_upstream::{
     BoxBody, SendOptions, UpstreamError, UpstreamPoolManager, empty_body, full_body,
@@ -549,7 +550,22 @@ impl ProxyPipeline {
     ///
     /// Returns an error string if route path/header/query regex compilation fails.
     pub fn reload_gateway_routes(&self, routes: &[L7RouteSpec]) -> Result<(), String> {
-        let compiled_router = GatewayRouter::from_routes(routes)?;
+        self.reload_gateway_routes_with_listeners(routes, &[])
+    }
+
+    /// Atomically compiles and activates Gateway IR [`L7RouteSpec`] routes together with
+    /// [`nozdormu_gateway_ir::ListenerSpec`] metadata so multi-listener ports enforce listener
+    /// isolation and HTTPS `421 Misdirected Request` checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if route path/header/query regex compilation fails.
+    pub fn reload_gateway_routes_with_listeners(
+        &self,
+        routes: &[L7RouteSpec],
+        listeners: &[nozdormu_gateway_ir::ListenerSpec],
+    ) -> Result<(), String> {
+        let compiled_router = GatewayRouter::from_routes_and_listeners(routes, listeners)?;
         let sites = compiled_router.all_sites();
         let table = SiteTable::from_sites(&sites);
         let table_arc = Arc::new(table);
@@ -765,6 +781,29 @@ impl ProxyPipeline {
             .map(|h| h.as_str().to_owned())
             .or_else(|| sni_borrow.map(str::to_ascii_lowercase))
             .unwrap_or_default();
+
+        if conn_ctx.is_tls
+            && conn_ctx.tls_sni.is_some()
+            && router_arc.is_misdirected_https(
+                Some(conn_ctx.local_addr.port()),
+                conn_ctx.tls_sni.as_deref(),
+                &norm_host_lookup,
+            )
+        {
+            let resp = plain_error(StatusCode::MISDIRECTED_REQUEST, "misdirected request");
+            self.emit_simple_telemetry(
+                "_unknown",
+                conn_ctx,
+                req.method(),
+                norm_host_lookup,
+                orig_path,
+                &resp,
+                RequestOutcomeKind::UnknownSite,
+                bytes_in,
+                start,
+            );
+            return resp;
+        }
 
         let matched_route = if router_arc.is_single_catchall_host_only() {
             None
@@ -1272,57 +1311,82 @@ impl ProxyPipeline {
             }
         }
 
-        ctx.accepted_encodings =
-            if cache_enabled || site.compression.gzip || site.compression.brotli {
-                canonicalize_request_accept_encoding(req.headers_mut())
-            } else {
-                AcceptedEncodings::default()
-            };
+        let should_canon_ae = cache_enabled || site.compression.gzip || site.compression.brotli;
+        ctx.accepted_encodings = if !should_canon_ae {
+            AcceptedEncodings::default()
+        } else if waf_active {
+            // Preserve raw `Accept-Encoding` header values until after WAF Phase 1 runs so
+            // malicious payloads in `Accept-Encoding` cannot bypass rule inspection.
+            parse_accept_encoding(req.headers())
+        } else {
+            canonicalize_request_accept_encoding(req.headers_mut())
+        };
 
         // 4a-bis. Optional CDN L1 cache hit fast bypass (safe GET/HEAD before WAF transaction).
         if self.skip_waf_on_cache_hit.load(Ordering::Acquire)
             && !is_ws
             && (req.method() == Method::GET || req.method() == Method::HEAD)
             && let Some(cache) = &cache_engine_active
-            && let Some(mut hit) = try_serve_l1_fresh_hit_sync(
+        {
+            let saved_ae: Option<Vec<HeaderValue>> = (waf_active && should_canon_ae).then(|| {
+                let vals = req
+                    .headers()
+                    .get_all(http::header::ACCEPT_ENCODING)
+                    .iter()
+                    .cloned()
+                    .collect();
+                let _ = canonicalize_request_accept_encoding(req.headers_mut());
+                vals
+            });
+            if let Some(mut hit) = try_serve_l1_fresh_hit_sync(
                 cache,
                 site,
                 conn_ctx.is_tls,
                 &ctx.host,
                 &req,
                 ctx.bypass_cache,
-            )
-        {
-            apply_extra_response_headers(&mut hit, &ctx.extra_response_headers);
-            if !active_backend_filters.is_empty() {
-                apply_response_filters(
-                    &mut hit,
-                    active_backend_filters,
-                    cors_req_origin.as_deref(),
-                );
+            ) {
+                apply_extra_response_headers(&mut hit, &ctx.extra_response_headers);
+                if !active_backend_filters.is_empty() {
+                    apply_response_filters(
+                        &mut hit,
+                        active_backend_filters,
+                        cors_req_origin.as_deref(),
+                    );
+                }
+                if !active_route_filters.is_empty() {
+                    apply_response_filters(
+                        &mut hit,
+                        active_route_filters,
+                        cors_req_origin.as_deref(),
+                    );
+                }
+                self.maybe_inject_alt_svc(site, conn_ctx, &mut hit);
+                if (site.compression.gzip || site.compression.brotli)
+                    && (ctx.accepted_encodings.br || ctx.accepted_encodings.gzip)
+                {
+                    maybe_compress_response(
+                        &ctx.req_method,
+                        &site.compression,
+                        ctx.accepted_encodings,
+                        &mut hit,
+                    )
+                    .await;
+                }
+                if let Some(hooks) = &self.hooks {
+                    hooks.after_upstream(&mut ctx, &mut hit).await;
+                    hooks.on_finish(&ctx, hit.status()).await;
+                }
+                let kind = classify_ctx_outcome(&ctx);
+                self.emit_ctx_telemetry(&ctx, orig_path, &hit, kind, bytes_in, start);
+                return hit;
             }
-            if !active_route_filters.is_empty() {
-                apply_response_filters(&mut hit, active_route_filters, cors_req_origin.as_deref());
+            if let Some(orig_vals) = saved_ae {
+                req.headers_mut().remove(http::header::ACCEPT_ENCODING);
+                for v in orig_vals {
+                    req.headers_mut().append(http::header::ACCEPT_ENCODING, v);
+                }
             }
-            self.maybe_inject_alt_svc(site, conn_ctx, &mut hit);
-            if (site.compression.gzip || site.compression.brotli)
-                && (ctx.accepted_encodings.br || ctx.accepted_encodings.gzip)
-            {
-                maybe_compress_response(
-                    &ctx.req_method,
-                    &site.compression,
-                    ctx.accepted_encodings,
-                    &mut hit,
-                )
-                .await;
-            }
-            if let Some(hooks) = &self.hooks {
-                hooks.after_upstream(&mut ctx, &mut hit).await;
-                hooks.on_finish(&ctx, hit.status()).await;
-            }
-            let kind = classify_ctx_outcome(&ctx);
-            self.emit_ctx_telemetry(&ctx, orig_path, &hit, kind, bytes_in, start);
-            return hit;
         }
 
         // 4b. Zephrys WAF Phase 1 (request line + headers + per-site exemption overlay)
@@ -1360,6 +1424,12 @@ impl ProxyPipeline {
                 return resp;
             }
             ctx.waf_tx = Some(waf_tx);
+        }
+
+        // Canonicalize `Accept-Encoding` after WAF Phase 1 passes so downstream cache `Vary` keys
+        // remain compact without stripping malicious inbound header values before inspection.
+        if waf_active && should_canon_ae {
+            ctx.accepted_encodings = canonicalize_request_accept_encoding(req.headers_mut());
         }
 
         // 4c. Pre-upstream extension hooks
@@ -1517,18 +1587,6 @@ impl ProxyPipeline {
         }
 
         // 8. Dispatch to UpstreamPoolManager (with optional RequestMirror, Timeout & Retry)
-        if !mirror_targets.is_empty() {
-            for (mirror_pool, _) in mirror_targets {
-                spawn_request_mirror(
-                    Arc::clone(&self.upstreams),
-                    mirror_pool,
-                    req.method().clone(),
-                    req.uri().clone(),
-                    req.headers().clone(),
-                );
-            }
-        }
-
         let send_opts = SendOptions {
             force_h1: is_ws,
             connect_timeout: active_timeouts
@@ -1537,16 +1595,20 @@ impl ProxyPipeline {
                 .map(std::time::Duration::from_millis),
         };
 
-        let request_timeout = active_timeouts
+        let overall_timeout = active_timeouts
             .as_ref()
-            .and_then(|t| t.request_ms.or(t.backend_request_ms))
+            .and_then(|t| t.request_ms)
+            .map(std::time::Duration::from_millis);
+        let per_try_timeout = active_timeouts
+            .as_ref()
+            .and_then(|t| t.backend_request_ms)
             .map(std::time::Duration::from_millis);
         let max_attempts = active_retry
             .as_ref()
             .filter(|r| !is_ws && (r.retry_non_idempotent || is_method_idempotent(req.method())))
-            .map_or(1, |r| r.max_attempts.clamp(1, 5));
+            .map_or(1, |r| r.max_attempts.clamp(1, 128));
 
-        let send_res = if max_attempts > 1 {
+        let send_res = if max_attempts > 1 || !mirror_targets.is_empty() {
             let (parts, body) = req.into_parts();
             let can_buffer = body.size_hint().upper().is_none_or(|u| u <= 64 * 1024);
             if can_buffer {
@@ -1555,55 +1617,95 @@ impl ProxyPipeline {
                     Ok(c) => c.to_bytes(),
                     Err(_) => bytes::Bytes::new(),
                 };
+                if !mirror_targets.is_empty() {
+                    for (mirror_pool, _) in mirror_targets {
+                        spawn_request_mirror(
+                            Arc::clone(&self.upstreams),
+                            mirror_pool,
+                            parts.method.clone(),
+                            parts.uri.clone(),
+                            parts.headers.clone(),
+                            ctx.host.clone(),
+                            body_bytes.clone(),
+                        );
+                    }
+                }
                 let retry_statuses = active_retry
                     .as_ref()
                     .map_or(&[][..], |r| r.retry_on_statuses.as_slice());
                 let retry_conn = active_retry
                     .as_ref()
                     .is_some_and(|r| r.retry_on_connect_error);
-                let backoff_ms = active_retry.as_ref().map_or(25, |r| r.backoff_base_ms);
-                let mut last_res: Result<Response<BoxBody>, UpstreamError> =
-                    Err(UpstreamError::Timeout);
-                for attempt in 0..max_attempts {
-                    let mut attempt_req =
-                        Request::from_parts(parts.clone(), full_body(body_bytes.clone()));
-                    let _ = &mut attempt_req;
-                    let fut = self.upstreams.send_request_fast(
-                        &target_pool,
-                        &ctx.host,
-                        attempt_req,
-                        send_opts,
-                    );
-                    let res = if let Some(dur) = request_timeout {
-                        tokio::time::timeout(dur, fut)
-                            .await
-                            .unwrap_or(Err(UpstreamError::Timeout))
-                    } else {
-                        fut.await
-                    };
-                    let should_retry = attempt + 1 < max_attempts
-                        && match &res {
-                            Ok(r) => retry_statuses.contains(&r.status().as_u16()),
-                            Err(_) => retry_conn,
+                let backoff_ms = active_retry.as_ref().map_or(0, |r| r.backoff_base_ms);
+                let attempt_loop = async {
+                    let mut last_res: Result<Response<BoxBody>, UpstreamError> =
+                        Err(UpstreamError::Timeout);
+                    for attempt in 0..max_attempts {
+                        let attempt_req =
+                            Request::from_parts(parts.clone(), full_body(body_bytes.clone()));
+                        let fut = self.upstreams.send_request_fast(
+                            &target_pool,
+                            &ctx.host,
+                            attempt_req,
+                            send_opts,
+                        );
+                        let res = if let Some(dur) = per_try_timeout {
+                            tokio::time::timeout(dur, fut)
+                                .await
+                                .unwrap_or(Err(UpstreamError::Timeout))
+                        } else {
+                            fut.await
                         };
-                    last_res = res;
-                    if !should_retry {
-                        break;
+                        let should_retry = attempt + 1 < max_attempts
+                            && match &res {
+                                Ok(r) => retry_statuses.contains(&r.status().as_u16()),
+                                Err(UpstreamError::Timeout) => {
+                                    retry_statuses.contains(&504) || retry_conn
+                                }
+                                Err(_) => retry_conn,
+                            };
+                        last_res = res;
+                        if !should_retry {
+                            break;
+                        }
+                        if backoff_ms > 0 {
+                            let delay =
+                                backoff_ms.saturating_mul(u64::from(attempt + 1)).min(2_000);
+                            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                        }
                     }
-                    if backoff_ms > 0 {
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            backoff_ms.saturating_mul(u64::from(attempt + 1)),
-                        ))
-                        .await;
+                    last_res
+                };
+                if let Some(dur) = overall_timeout {
+                    tokio::time::timeout(dur, attempt_loop)
+                        .await
+                        .unwrap_or(Err(UpstreamError::Timeout))
+                } else {
+                    attempt_loop.await
+                }
+            } else {
+                if !mirror_targets.is_empty() {
+                    for (mirror_pool, _) in mirror_targets {
+                        spawn_request_mirror(
+                            Arc::clone(&self.upstreams),
+                            mirror_pool,
+                            parts.method.clone(),
+                            parts.uri.clone(),
+                            parts.headers.clone(),
+                            ctx.host.clone(),
+                            bytes::Bytes::new(),
+                        );
                     }
                 }
-                last_res
-            } else {
                 let rebuilt = Request::from_parts(parts, body);
                 let fut =
                     self.upstreams
                         .send_request_fast(&target_pool, &ctx.host, rebuilt, send_opts);
-                if let Some(dur) = request_timeout {
+                let single_timeout = match (overall_timeout, per_try_timeout) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                if let Some(dur) = single_timeout {
                     tokio::time::timeout(dur, fut)
                         .await
                         .unwrap_or(Err(UpstreamError::Timeout))
@@ -1615,7 +1717,11 @@ impl ProxyPipeline {
             let fut = self
                 .upstreams
                 .send_request_fast(&target_pool, &ctx.host, req, send_opts);
-            if let Some(dur) = request_timeout {
+            let single_timeout = match (overall_timeout, per_try_timeout) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            if let Some(dur) = single_timeout {
                 tokio::time::timeout(dur, fut)
                     .await
                     .unwrap_or(Err(UpstreamError::Timeout))

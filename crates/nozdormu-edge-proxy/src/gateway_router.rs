@@ -10,7 +10,10 @@ use std::sync::Arc;
 
 use dredge::{Block, Compiler, Database, Pattern, PatternFlags, ScanControl, Scratch};
 use http::{HeaderMap, Method, Uri};
-use nozdormu_gateway_ir::{L7RouteSpec, PathMatch, RouteFeatureFlags};
+use nozdormu_gateway_ir::{
+    L7RouteSpec, ListenerProtocol, ListenerSpec, PathMatch, RouteFeatureFlags,
+    hostname_precedence_rank,
+};
 use nozdormu_proto::{EdgeSiteConfig, TenantId, UpstreamPoolId};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
@@ -34,6 +37,8 @@ pub enum PathMatchRank {
 /// earlier `creation_timestamp` and lexicographically smaller `namespace/name` win tie-breaks).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutePrecedenceKey {
+    /// Original route hostname specificity rank (exact > longer wildcard > catch-all).
+    pub host_rank: u32,
     /// Path match class (`Exact > Prefix > Regex`).
     pub path_rank: PathMatchRank,
     /// Matched prefix length in bytes (`0` for regex).
@@ -55,18 +60,20 @@ pub struct RoutePrecedenceKey {
 impl RoutePrecedenceKey {
     fn beats(&self, other: &Self) -> bool {
         (
+            self.host_rank,
             self.path_rank,
             self.path_len,
+            self.has_method,
             self.header_count,
             self.query_count,
-            self.has_method,
         )
             .cmp(&(
+                other.host_rank,
                 other.path_rank,
                 other.path_len,
+                other.has_method,
                 other.header_count,
                 other.query_count,
-                other.has_method,
             ))
             .then_with(|| {
                 other
@@ -236,7 +243,9 @@ impl PrefixRadixTree {
         let Some(mut node) = self.segments.get(first) else {
             return best;
         };
-        if let Some((r, p, len)) = node.route.as_ref() {
+        if let Some((r, p, len)) = node.route.as_ref()
+            && best.is_none_or(|(_, cur, _)| p.beats(cur))
+        {
             best = Some((r, p, *len));
         }
         for seg in iter {
@@ -247,7 +256,9 @@ impl PrefixRadixTree {
                 break;
             };
             node = next;
-            if let Some((r, p, len)) = node.route.as_ref() {
+            if let Some((r, p, len)) = node.route.as_ref()
+                && best.is_none_or(|(_, cur, _)| p.beats(cur))
+            {
                 best = Some((r, p, *len));
             }
         }
@@ -384,9 +395,45 @@ impl HostSetBuilder {
     }
 }
 
+#[derive(Debug, Default)]
+struct PortListeners {
+    exact: FxHashMap<String, String>,
+    /// `(suffix_without_star_dot, listener_id)` sorted by suffix length descending.
+    wildcards: Vec<(String, String)>,
+    catchall: Option<String>,
+    has_https: bool,
+    has_named_host: bool,
+    listener_count: usize,
+}
+
+impl PortListeners {
+    fn select_listener(&self, normalized_host: &str) -> Option<&str> {
+        if !normalized_host.is_empty() {
+            if let Some(id) = self.exact.get(normalized_host) {
+                return Some(id.as_str());
+            }
+            for (suffix, id) in &self.wildcards {
+                if normalized_host.len() > suffix.len() + 1
+                    && normalized_host.ends_with(suffix.as_str())
+                    && normalized_host.as_bytes()[normalized_host.len() - suffix.len() - 1] == b'.'
+                {
+                    return Some(id.as_str());
+                }
+            }
+        }
+        self.catchall.as_deref()
+    }
+
+    fn requires_isolation(&self) -> bool {
+        self.listener_count > 1 || self.has_named_host
+    }
+}
+
 /// Dual-tier immutable L7 Gateway Router.
 #[derive(Debug, Default)]
 pub struct GatewayRouter {
+    port_listeners: FxHashMap<u16, PortListeners>,
+    listener_tables: FxHashMap<(u16, String), HostTableSet>,
     port_tables: FxHashMap<u16, HostTableSet>,
     global_tables: HostTableSet,
     by_site_id: FxHashMap<String, Arc<EdgeSiteConfig>>,
@@ -450,6 +497,7 @@ impl GatewayRouter {
                 site_projection: site_arc,
             });
             let prec = RoutePrecedenceKey {
+                host_rank: 0,
                 path_rank: PathMatchRank::Prefix,
                 path_len: 1,
                 header_count: 0,
@@ -502,19 +550,72 @@ impl GatewayRouter {
         router
     }
 
-    /// Compiles a full slice of Gateway IR [`L7RouteSpec`] entries into a dual-tier router.
+    /// Compiles a full slice of Gateway IR [`L7RouteSpec`] entries into a dual-tier router
+    /// without per-listener hostname isolation tables.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if any regular expression path, header, or query pattern fails
+    /// compilation.
+    pub fn from_routes(routes: &[L7RouteSpec]) -> Result<Self, String> {
+        Self::from_routes_and_listeners(routes, &[])
+    }
+
+    /// Compiles a full slice of Gateway IR [`L7RouteSpec`] entries together with [`ListenerSpec`]
+    /// metadata so multi-listener ports enforce strict listener isolation and HTTPS `421`
+    /// misdirected-request detection.
     ///
     /// # Errors
     ///
     /// Returns an error string if any regular expression path, header, or query pattern fails
     /// compilation.
     #[allow(clippy::too_many_lines)]
-    pub fn from_routes(routes: &[L7RouteSpec]) -> Result<Self, String> {
+    pub fn from_routes_and_listeners(
+        routes: &[L7RouteSpec],
+        listeners: &[ListenerSpec],
+    ) -> Result<Self, String> {
         let mut built = Self::new();
         let mut port_builders: FxHashMap<u16, HostSetBuilder> = FxHashMap::default();
+        let mut listener_builders: FxHashMap<(u16, String), HostSetBuilder> = FxHashMap::default();
         let mut global_builder = HostSetBuilder::default();
 
-        let mut all_simple_catchall = true;
+        for l in listeners {
+            if !matches!(
+                l.protocol,
+                ListenerProtocol::Http | ListenerProtocol::Https | ListenerProtocol::H3
+            ) {
+                continue;
+            }
+            let pl = built.port_listeners.entry(l.port).or_default();
+            pl.listener_count += 1;
+            if l.protocol == ListenerProtocol::Https {
+                pl.has_https = true;
+            }
+            let lid = l.id.as_str().to_owned();
+            if l.hostnames.is_empty() {
+                pl.catchall.get_or_insert(lid);
+            } else {
+                for raw in &l.hostnames {
+                    let norm = normalize_host(raw);
+                    if norm.is_empty() || norm == "*" {
+                        pl.catchall.get_or_insert_with(|| lid.clone());
+                    } else if let Some(suffix) = norm.strip_prefix("*.") {
+                        if !suffix.is_empty() && !suffix.contains('*') {
+                            pl.has_named_host = true;
+                            pl.wildcards.push((suffix.to_owned(), lid.clone()));
+                        }
+                    } else {
+                        pl.has_named_host = true;
+                        pl.exact.entry(norm).or_insert_with(|| lid.clone());
+                    }
+                }
+            }
+        }
+        for pl in built.port_listeners.values_mut() {
+            pl.wildcards.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+        }
+
+        let mut all_simple_catchall = built.port_listeners.is_empty();
         let mut any_direct = false;
 
         for spec in routes {
@@ -539,9 +640,11 @@ impl GatewayRouter {
                 all_simple_catchall = false;
             }
 
-            let set_builder = match spec.listener_port {
-                Some(port) => port_builders.entry(port).or_default(),
-                None => &mut global_builder,
+            let listener_key = match (spec.listener_port, &spec.gateway_id) {
+                (Some(port), Some(gid)) if built.port_listeners.contains_key(&port) => {
+                    Some((port, gid.as_str().to_owned()))
+                }
+                _ => None,
             };
 
             let effective_matches = if spec.matches.is_empty() {
@@ -570,154 +673,28 @@ impl GatewayRouter {
                     all_simple_catchall = false;
                 }
 
-                for raw_host in &hosts {
+                for (host_idx, raw_host) in hosts.iter().enumerate() {
                     let norm = normalize_host(raw_host);
-                    let target = if norm == "*" {
-                        set_builder
-                            .default
-                            .get_or_insert_with(|| (HostRouteTable::new(), Vec::new()))
-                    } else if let Some(base) = norm.strip_prefix("*.") {
-                        if base.is_empty() || base.contains('*') {
-                            continue;
-                        }
-                        set_builder
-                            .wildcard
-                            .entry(base.to_owned())
-                            .or_insert_with(|| (HostRouteTable::new(), Vec::new()))
-                    } else if !norm.is_empty() {
-                        set_builder
-                            .exact
-                            .entry(norm)
-                            .or_insert_with(|| (HostRouteTable::new(), Vec::new()))
-                    } else {
-                        continue;
+                    let host_rank = m
+                        .host_precedence_ranks
+                        .get(host_idx)
+                        .copied()
+                        .unwrap_or_else(|| hostname_precedence_rank(raw_host));
+                    let insert_into = |builder: &mut HostSetBuilder| -> Result<(), String> {
+                        insert_route_match(builder, &norm, host_rank, is_simple, m, spec, &compiled)
                     };
-
-                    if is_simple {
-                        match &m.path {
-                            Some(PathMatch::Exact(exact)) => {
-                                let prec = RoutePrecedenceKey {
-                                    path_rank: PathMatchRank::Exact,
-                                    path_len: exact.len(),
-                                    header_count: 0,
-                                    query_count: 0,
-                                    has_method: false,
-                                    creation_timestamp_unix: spec.creation_timestamp_unix,
-                                    namespace: spec.namespace.clone(),
-                                    name: spec.name.clone(),
-                                };
-                                target.0.insert_exact(exact, Arc::clone(&compiled), prec);
-                            }
-                            Some(PathMatch::PathPrefix(prefix)) => {
-                                let norm_p = normalize_prefix(prefix);
-                                let prec = RoutePrecedenceKey {
-                                    path_rank: PathMatchRank::Prefix,
-                                    path_len: norm_p.len(),
-                                    header_count: 0,
-                                    query_count: 0,
-                                    has_method: false,
-                                    creation_timestamp_unix: spec.creation_timestamp_unix,
-                                    namespace: spec.namespace.clone(),
-                                    name: spec.name.clone(),
-                                };
-                                target
-                                    .0
-                                    .prefix_radix
-                                    .insert(&norm_p, Arc::clone(&compiled), prec);
-                            }
-                            None => {
-                                let prec = RoutePrecedenceKey {
-                                    path_rank: PathMatchRank::Prefix,
-                                    path_len: 1,
-                                    header_count: 0,
-                                    query_count: 0,
-                                    has_method: false,
-                                    creation_timestamp_unix: spec.creation_timestamp_unix,
-                                    namespace: spec.namespace.clone(),
-                                    name: spec.name.clone(),
-                                };
-                                target
-                                    .0
-                                    .prefix_radix
-                                    .insert("/", Arc::clone(&compiled), prec);
-                            }
-                            Some(PathMatch::RegularExpression(_)) => {}
+                    match spec.listener_port {
+                        Some(port) => {
+                            let set_builder = port_builders.entry(port).or_default();
+                            insert_into(set_builder)?;
                         }
-                    } else {
-                        let (path_kind, path_rank, path_len) = match &m.path {
-                            None => (ComplexPathKind::Any, PathMatchRank::Prefix, 1),
-                            Some(PathMatch::Exact(e)) => (
-                                ComplexPathKind::Exact(e.clone()),
-                                PathMatchRank::Exact,
-                                e.len(),
-                            ),
-                            Some(PathMatch::PathPrefix(p)) => {
-                                let np = normalize_prefix(p);
-                                let len = np.len();
-                                (ComplexPathKind::Prefix(np), PathMatchRank::Prefix, len)
-                            }
-                            Some(PathMatch::RegularExpression(expr)) => {
-                                let idx = target.1.len();
-                                let idx_u32 = u32::try_from(idx)
-                                    .map_err(|_| "too many regex routes".to_owned())?;
-                                target.1.push((idx_u32, expr.clone()));
-                                (ComplexPathKind::RegexIdx(idx), PathMatchRank::Regex, 0)
-                            }
-                        };
-                        let method = m
-                            .method
-                            .as_deref()
-                            .map(|s| {
-                                Method::from_bytes(s.trim().to_ascii_uppercase().as_bytes())
-                                    .map_err(|_| format!("invalid HTTP method `{s}`"))
-                            })
-                            .transpose()?;
-                        let mut headers = Vec::with_capacity(m.headers.len());
-                        for h in &m.headers {
-                            let regex = if h.is_regex {
-                                Some(compile_single_regex(&h.value)?)
-                            } else {
-                                None
-                            };
-                            headers.push(CompiledHeaderPred {
-                                name: h.name.trim().to_ascii_lowercase(),
-                                value: h.value.clone(),
-                                is_regex: h.is_regex,
-                                regex,
-                            });
+                        None => {
+                            insert_into(&mut global_builder)?;
                         }
-                        let mut query_params = Vec::with_capacity(m.query_params.len());
-                        for q in &m.query_params {
-                            let regex = if q.is_regex {
-                                Some(compile_single_regex(&q.value)?)
-                            } else {
-                                None
-                            };
-                            query_params.push(CompiledQueryPred {
-                                name: q.name.clone(),
-                                value: q.value.clone(),
-                                is_regex: q.is_regex,
-                                regex,
-                            });
-                        }
-                        let prec = RoutePrecedenceKey {
-                            path_rank,
-                            path_len,
-                            header_count: headers.len(),
-                            query_count: query_params.len(),
-                            has_method: method.is_some(),
-                            creation_timestamp_unix: spec.creation_timestamp_unix,
-                            namespace: spec.namespace.clone(),
-                            name: spec.name.clone(),
-                        };
-                        target.0.complex_routes.push(ComplexRouteRule {
-                            route: Arc::clone(&compiled),
-                            precedence: prec,
-                            method,
-                            path_kind,
-                            headers,
-                            query_params,
-                        });
+                    }
+                    if let Some(ref lkey) = listener_key {
+                        let lbuilder = listener_builders.entry(lkey.clone()).or_default();
+                        insert_into(lbuilder)?;
                     }
                 }
             }
@@ -726,6 +703,9 @@ impl GatewayRouter {
         for (port, builder) in port_builders {
             built.port_tables.insert(port, builder.finalize()?);
         }
+        for (lkey, builder) in listener_builders {
+            built.listener_tables.insert(lkey, builder.finalize()?);
+        }
         built.global_tables = global_builder.finalize()?;
         built.all_sites = built.by_site_id.values().map(|s| (**s).clone()).collect();
         built.any_direct_h1 = any_direct;
@@ -733,20 +713,64 @@ impl GatewayRouter {
         Ok(built)
     }
 
+    /// Returns `true` when an HTTPS request's HTTP `Host`/:authority selects a different listener
+    /// (or no listener) than the TLS `SNI` negotiated on the connection, signaling HTTP `421
+    /// Misdirected Request`.
+    #[must_use]
+    pub fn is_misdirected_https(
+        &self,
+        listener_port: Option<u16>,
+        tls_sni: Option<&str>,
+        host: &str,
+    ) -> bool {
+        let (Some(port), Some(raw_sni)) = (listener_port, tls_sni) else {
+            return false;
+        };
+        let Some(pl) = self.port_listeners.get(&port) else {
+            return false;
+        };
+        if !pl.has_https || !pl.requires_isolation() {
+            return false;
+        }
+        let sni_norm = normalize_host_strip_port(raw_sni);
+        let host_norm = normalize_host_strip_port(host);
+        if sni_norm.is_empty() || sni_norm == host_norm {
+            return false;
+        }
+        let sni_lid = pl.select_listener(&sni_norm);
+        let host_lid = pl.select_listener(&host_norm);
+        sni_lid.is_none() || sni_lid != host_lid
+    }
+
     fn select_host_table(
         &self,
         listener_port: Option<u16>,
         normalized_host: &str,
     ) -> Option<&HostRouteTable> {
-        if let Some(port) = listener_port
-            && !self.port_tables.is_empty()
-        {
-            if let Some(set) = self.port_tables.get(&port) {
-                return set.select_host_table(normalized_host);
+        let host_clean = normalize_host_strip_port(normalized_host);
+        if let Some(port) = listener_port {
+            if let Some(pl) = self.port_listeners.get(&port)
+                && pl.requires_isolation()
+            {
+                let lid = pl.select_listener(&host_clean)?;
+                let lkey = (port, lid.to_owned());
+                if let Some(set) = self.listener_tables.get(&lkey) {
+                    return set.select_host_table(&host_clean);
+                }
+                if !self.listener_tables.is_empty() {
+                    return None;
+                }
+                // Static-listener mode (`auto_provision_service = false`) leaves
+                // `spec.listener_port == None`; fall through to `global_tables`.
             }
-            return self.global_tables.select_host_table(normalized_host);
+            if !self.port_tables.is_empty() {
+                if let Some(set) = self.port_tables.get(&port) {
+                    return set.select_host_table(&host_clean);
+                }
+                return self.global_tables.select_host_table(&host_clean);
+            }
         }
-        self.global_tables.select_host_table(normalized_host)
+        self.global_tables.select_host_table(&host_clean)
     }
 
     /// Zero-allocation Tier 1 lookup for `direct_ingress_h1`.
@@ -836,6 +860,182 @@ impl GatewayRouter {
             matched_prefix_len,
         })
     }
+}
+
+#[allow(clippy::too_many_lines)]
+fn insert_route_match(
+    set_builder: &mut HostSetBuilder,
+    norm: &str,
+    host_rank: u32,
+    is_simple: bool,
+    m: &nozdormu_gateway_ir::RouteMatch,
+    spec: &L7RouteSpec,
+    compiled: &Arc<CompiledRoute>,
+) -> Result<(), String> {
+    let target = if norm == "*" {
+        set_builder
+            .default
+            .get_or_insert_with(|| (HostRouteTable::new(), Vec::new()))
+    } else if let Some(base) = norm.strip_prefix("*.") {
+        if base.is_empty() || base.contains('*') {
+            return Ok(());
+        }
+        set_builder
+            .wildcard
+            .entry(base.to_owned())
+            .or_insert_with(|| (HostRouteTable::new(), Vec::new()))
+    } else if !norm.is_empty() {
+        set_builder
+            .exact
+            .entry(norm.to_owned())
+            .or_insert_with(|| (HostRouteTable::new(), Vec::new()))
+    } else {
+        return Ok(());
+    };
+
+    if is_simple {
+        match &m.path {
+            Some(PathMatch::Exact(exact)) => {
+                let prec = RoutePrecedenceKey {
+                    host_rank,
+                    path_rank: PathMatchRank::Exact,
+                    path_len: exact.len(),
+                    header_count: 0,
+                    query_count: 0,
+                    has_method: false,
+                    creation_timestamp_unix: spec.creation_timestamp_unix,
+                    namespace: spec.namespace.clone(),
+                    name: spec.name.clone(),
+                };
+                target.0.insert_exact(exact, Arc::clone(compiled), prec);
+            }
+            Some(PathMatch::PathPrefix(prefix)) => {
+                let norm_p = normalize_prefix(prefix);
+                let prec = RoutePrecedenceKey {
+                    host_rank,
+                    path_rank: PathMatchRank::Prefix,
+                    path_len: norm_p.len(),
+                    header_count: 0,
+                    query_count: 0,
+                    has_method: false,
+                    creation_timestamp_unix: spec.creation_timestamp_unix,
+                    namespace: spec.namespace.clone(),
+                    name: spec.name.clone(),
+                };
+                target
+                    .0
+                    .prefix_radix
+                    .insert(&norm_p, Arc::clone(compiled), prec);
+            }
+            None => {
+                let prec = RoutePrecedenceKey {
+                    host_rank,
+                    path_rank: PathMatchRank::Prefix,
+                    path_len: 1,
+                    header_count: 0,
+                    query_count: 0,
+                    has_method: false,
+                    creation_timestamp_unix: spec.creation_timestamp_unix,
+                    namespace: spec.namespace.clone(),
+                    name: spec.name.clone(),
+                };
+                target
+                    .0
+                    .prefix_radix
+                    .insert("/", Arc::clone(compiled), prec);
+            }
+            Some(PathMatch::RegularExpression(_)) => {}
+        }
+    } else {
+        let (path_kind, path_rank, path_len) = match &m.path {
+            None => (ComplexPathKind::Any, PathMatchRank::Prefix, 1),
+            Some(PathMatch::Exact(e)) => (
+                ComplexPathKind::Exact(e.clone()),
+                PathMatchRank::Exact,
+                e.len(),
+            ),
+            Some(PathMatch::PathPrefix(p)) => {
+                let np = normalize_prefix(p);
+                let len = np.len();
+                (ComplexPathKind::Prefix(np), PathMatchRank::Prefix, len)
+            }
+            Some(PathMatch::RegularExpression(expr)) => {
+                let idx = target.1.len();
+                let idx_u32 = u32::try_from(idx).map_err(|_| "too many regex routes".to_owned())?;
+                target.1.push((idx_u32, expr.clone()));
+                (ComplexPathKind::RegexIdx(idx), PathMatchRank::Regex, 0)
+            }
+        };
+        let method = m
+            .method
+            .as_deref()
+            .map(|s| {
+                Method::from_bytes(s.trim().to_ascii_uppercase().as_bytes())
+                    .map_err(|_| format!("invalid HTTP method `{s}`"))
+            })
+            .transpose()?;
+        let mut headers = Vec::with_capacity(m.headers.len());
+        for h in &m.headers {
+            let regex = if h.is_regex {
+                Some(compile_single_regex(&h.value)?)
+            } else {
+                None
+            };
+            headers.push(CompiledHeaderPred {
+                name: h.name.trim().to_ascii_lowercase(),
+                value: h.value.clone(),
+                is_regex: h.is_regex,
+                regex,
+            });
+        }
+        let mut query_params = Vec::with_capacity(m.query_params.len());
+        for q in &m.query_params {
+            let regex = if q.is_regex {
+                Some(compile_single_regex(&q.value)?)
+            } else {
+                None
+            };
+            query_params.push(CompiledQueryPred {
+                name: q.name.clone(),
+                value: q.value.clone(),
+                is_regex: q.is_regex,
+                regex,
+            });
+        }
+        let prec = RoutePrecedenceKey {
+            host_rank,
+            path_rank,
+            path_len,
+            header_count: headers.len(),
+            query_count: query_params.len(),
+            has_method: method.is_some(),
+            creation_timestamp_unix: spec.creation_timestamp_unix,
+            namespace: spec.namespace.clone(),
+            name: spec.name.clone(),
+        };
+        target.0.complex_routes.push(ComplexRouteRule {
+            route: Arc::clone(compiled),
+            precedence: prec,
+            method,
+            path_kind,
+            headers,
+            query_params,
+        });
+    }
+    Ok(())
+}
+
+fn normalize_host_strip_port(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split_once(']')
+            .map_or(trimmed, |(ip, _)| &trimmed[..=ip.len() + 1])
+    } else if let Some((h, _)) = trimmed.rsplit_once(':') {
+        h
+    } else {
+        trimmed
+    };
+    normalize_host(stripped)
 }
 
 fn compile_single_regex(pattern: &str) -> Result<Database<Block>, String> {
@@ -950,6 +1150,7 @@ fn site_to_l7_route(site: &EdgeSiteConfig) -> L7RouteSpec {
         is_grpc: false,
         matches: vec![nozdormu_gateway_ir::RouteMatch {
             hostnames: site.hosts.clone(),
+            host_precedence_ranks: Vec::new(),
             path: Some(PathMatch::PathPrefix("/".to_owned())),
             method: None,
             headers: Vec::new(),
@@ -1157,6 +1358,7 @@ mod tests {
                     is_regex: false,
                 }],
                 method: Some("POST".to_owned()),
+                host_precedence_ranks: Vec::new(),
             },
             20,
         );
@@ -1277,6 +1479,220 @@ mod tests {
                 .id
                 .as_str(),
             "gw2"
+        );
+    }
+
+    #[test]
+    fn listener_isolation_and_https_421_and_host_precedence() {
+        use nozdormu_gateway_ir::{GatewayId, ListenerId, TlsMode};
+
+        let mk_listener = |id: &str, host: Option<&str>| ListenerSpec {
+            id: ListenerId::new(id),
+            bind_addr: "0.0.0.0".to_owned(),
+            port: 443,
+            protocol: ListenerProtocol::Https,
+            hostnames: host.into_iter().map(str::to_owned).collect(),
+            tls_mode: TlsMode::Terminate,
+            pqc_strict: false,
+            client_mtls: nozdormu_gateway_ir::ClientMtlsSpec::default(),
+            proxy_protocol: false,
+            trusted_proxy_cidrs: Vec::new(),
+            feature_defaults: nozdormu_gateway_ir::GatewayFeatureDefaults::default(),
+        };
+        let listeners = vec![
+            mk_listener("infra/gw/l1", None),
+            mk_listener("infra/gw/l2", Some("second-example.org")),
+            mk_listener("infra/gw/l3", Some("*.wildcard.org")),
+        ];
+
+        let mut r1 = mk_route(
+            "r1",
+            RouteMatch {
+                hostnames: vec!["example.org".to_owned()],
+                path: Some(PathMatch::PathPrefix("/a".to_owned())),
+                ..Default::default()
+            },
+            1,
+        );
+        r1.listener_port = Some(443);
+        r1.gateway_id = Some(GatewayId::new("infra/gw/l1"));
+
+        let mut r2 = mk_route(
+            "r2",
+            RouteMatch {
+                hostnames: vec!["second-example.org".to_owned()],
+                path: Some(PathMatch::PathPrefix("/b".to_owned())),
+                ..Default::default()
+            },
+            1,
+        );
+        r2.listener_port = Some(443);
+        r2.gateway_id = Some(GatewayId::new("infra/gw/l2"));
+
+        // Precedence: newer exact beats older wildcard on same intersected hostname.
+        let mut older_wc = mk_route(
+            "older-wc",
+            RouteMatch {
+                hostnames: vec!["foo.wildcard.org".to_owned()],
+                host_precedence_ranks: vec![hostname_precedence_rank("*.wildcard.org")],
+                path: Some(PathMatch::PathPrefix("/p".to_owned())),
+                ..Default::default()
+            },
+            1,
+        );
+        older_wc.listener_port = Some(443);
+        older_wc.gateway_id = Some(GatewayId::new("infra/gw/l3"));
+
+        let mut newer_exact = mk_route(
+            "newer-exact",
+            RouteMatch {
+                hostnames: vec!["foo.wildcard.org".to_owned()],
+                host_precedence_ranks: vec![hostname_precedence_rank("foo.wildcard.org")],
+                path: Some(PathMatch::PathPrefix("/p".to_owned())),
+                ..Default::default()
+            },
+            100,
+        );
+        newer_exact.listener_port = Some(443);
+        newer_exact.gateway_id = Some(GatewayId::new("infra/gw/l3"));
+
+        let router =
+            GatewayRouter::from_routes_and_listeners(&[r1, r2, older_wc, newer_exact], &listeners)
+                .expect("compile");
+
+        // Listener isolation: /b does not match example.org listener.
+        assert!(
+            router
+                .resolve_fast(Some(443), "example.org", "/b")
+                .is_none()
+        );
+        assert_eq!(
+            router
+                .resolve_fast(Some(443), "example.org", "/a")
+                .expect("r1")
+                .route
+                .spec
+                .id
+                .as_str(),
+            "r1"
+        );
+        // Hostname precedence: newer exact wins over older wildcard.
+        assert_eq!(
+            router
+                .resolve_fast(Some(443), "foo.wildcard.org", "/p")
+                .expect("exact")
+                .route
+                .spec
+                .id
+                .as_str(),
+            "newer-exact"
+        );
+        // Misdirected HTTPS detection (421).
+        assert!(!router.is_misdirected_https(Some(443), Some("example.org"), "example.org"));
+        assert!(router.is_misdirected_https(Some(443), Some("example.org"), "second-example.org"));
+        assert!(!router.is_misdirected_https(Some(443), Some("example.org"), "unknown.org"));
+        assert!(router.is_misdirected_https(Some(443), Some("second-example.org"), "unknown.org"));
+        assert!(!router.is_misdirected_https(Some(443), Some("a.wildcard.org"), "b.wildcard.org"));
+    }
+
+    #[test]
+    fn host_rank_beats_longer_prefix_and_method_beats_headers() {
+        let mut exact_short = mk_route(
+            "exact-short",
+            RouteMatch {
+                hostnames: vec!["abc.example.com".to_owned()],
+                host_precedence_ranks: vec![hostname_precedence_rank("abc.example.com")],
+                path: Some(PathMatch::PathPrefix("/path/prefix".to_owned())),
+                ..Default::default()
+            },
+            100,
+        );
+        exact_short.namespace = "ns".to_owned();
+        let mut wc_longer = mk_route(
+            "wc-longer",
+            RouteMatch {
+                hostnames: vec!["abc.example.com".to_owned()],
+                host_precedence_ranks: vec![hostname_precedence_rank("*.example.com")],
+                path: Some(PathMatch::PathPrefix("/path/prefix/longer".to_owned())),
+                ..Default::default()
+            },
+            1,
+        );
+        wc_longer.namespace = "ns".to_owned();
+
+        let method_one_hdr = mk_route(
+            "method-one-hdr",
+            RouteMatch {
+                hostnames: vec!["method.example.com".to_owned()],
+                path: Some(PathMatch::PathPrefix("/".to_owned())),
+                method: Some("PATCH".to_owned()),
+                headers: vec![nozdormu_gateway_ir::HeaderMatch {
+                    name: "version".to_owned(),
+                    value: "four".to_owned(),
+                    is_regex: false,
+                }],
+                ..Default::default()
+            },
+            100,
+        );
+        let no_method_two_hdr = mk_route(
+            "no-method-two-hdr",
+            RouteMatch {
+                hostnames: vec!["method.example.com".to_owned()],
+                path: Some(PathMatch::PathPrefix("/".to_owned())),
+                headers: vec![
+                    nozdormu_gateway_ir::HeaderMatch {
+                        name: "version".to_owned(),
+                        value: "four".to_owned(),
+                        is_regex: false,
+                    },
+                    nozdormu_gateway_ir::HeaderMatch {
+                        name: "extra".to_owned(),
+                        value: "1".to_owned(),
+                        is_regex: false,
+                    },
+                ],
+                ..Default::default()
+            },
+            1,
+        );
+
+        let router = GatewayRouter::from_routes(&[
+            exact_short,
+            wc_longer,
+            method_one_hdr,
+            no_method_two_hdr,
+        ])
+        .expect("compile");
+
+        assert_eq!(
+            router
+                .resolve_fast(None, "abc.example.com", "/path/prefix/longer")
+                .expect("match")
+                .route
+                .spec
+                .id
+                .as_str(),
+            "exact-short"
+        );
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("version", "four".parse().expect("hv"));
+        hdrs.insert("extra", "1".parse().expect("hv"));
+        assert_eq!(
+            router
+                .resolve_full(
+                    None,
+                    "method.example.com",
+                    &Method::PATCH,
+                    &"/".parse().expect("uri"),
+                    &hdrs
+                )
+                .expect("match")
+                .route
+                .spec
+                .id
+                .as_str(),
+            "method-one-hdr"
         );
     }
 }
