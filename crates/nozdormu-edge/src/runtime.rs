@@ -14,7 +14,7 @@ use nozdormu_edge_agent::{
     EdgeTelemetrySink, HubHttp01FallbackClient, MetricsRegistry, spawn_admin_server,
 };
 use nozdormu_edge_cache::{CacheEngine, CacheSubsystem};
-use nozdormu_edge_h3::{bind_h3_endpoint_with_pqc, serve_h3_endpoint};
+use nozdormu_edge_h3::{bind_h3_endpoint_with_options, serve_h3_endpoint};
 use nozdormu_edge_proxy::{
     Http01FallbackClient, ProxyPipeline, ProxyTelemetry, ServerDrainConfig, serve_http_listener,
     serve_https_listener,
@@ -26,7 +26,10 @@ use nozdormu_edge_waf::{
     ChannelWafAuditSink, WafAuditSink, WafProfilePool, WafSubsystem, noop_audit_sink,
 };
 use nozdormu_gateway_file::{FileWatchHandle, FileWatchOptions, FileWatchProvider};
-use nozdormu_gateway_ir::GlobalFeatureMode;
+use nozdormu_gateway_ir::{
+    ClientMtlsSpec, GatewayFeatureDefaults, GlobalFeatureMode, ListenerId, ListenerProtocol,
+    ListenerSpec, TlsMode,
+};
 use nozdormu_gateway_l4::ListenerManager;
 use nozdormu_proto::WafMode;
 use tokio::sync::{mpsc, watch};
@@ -320,6 +323,7 @@ impl EdgeRuntime {
     ///
     /// Returns [`EdgeError`] if config validation, WAF compilation, TLS setup, or socket binding
     /// fails.
+    #[allow(clippy::too_many_lines)]
     pub fn start_with_waf_sink(
         config: &EdgeConfig,
         waf_audit_sink: Arc<dyn WafAuditSink>,
@@ -369,6 +373,7 @@ impl EdgeRuntime {
         };
 
         let metrics = Arc::new(MetricsRegistry::new());
+        metrics.set_h3_congestion_algo(config.h3_congestion.as_str());
         let (access_log_writer, access_log_handle) =
             match config.access_log.to_access_log_config()? {
                 Some(cfg) => {
@@ -550,6 +555,7 @@ impl EdgeRuntime {
         let waf_subsystem = Arc::new(WafSubsystem::dormant());
         let auto_tls = Arc::new(AutoTlsSubsystem::dormant());
         let metrics = Arc::new(MetricsRegistry::new());
+        metrics.set_h3_congestion_algo(config.h3_congestion.as_str());
         let (access_log_writer, access_log_handle) =
             match config.access_log.to_access_log_config()? {
                 Some(cfg) => {
@@ -572,14 +578,17 @@ impl EdgeRuntime {
                 .with_waf_spool_config(config.waf_spool.clone())
                 .with_telemetry(telemetry),
         );
-        let listener_manager = Arc::new(ListenerManager::new(
-            Arc::clone(&pipeline),
-            Arc::clone(&tls_state),
-            Arc::clone(&upstreams),
-            config.reuse_port,
-            config.listeners_per_addr.max(1),
-            Duration::from_secs(config.drain_timeout_secs.max(1)),
-        ));
+        let listener_manager = Arc::new(
+            ListenerManager::new(
+                Arc::clone(&pipeline),
+                Arc::clone(&tls_state),
+                Arc::clone(&upstreams),
+                config.reuse_port,
+                config.listeners_per_addr.max(1),
+                Duration::from_secs(config.drain_timeout_secs.max(1)),
+            )
+            .with_h3_options(config.h3_transport_options()),
+        );
         // Hold /readyz at 503 until initial K8s List barrier finishes and snapshot applies.
         let admin_status = Arc::new(AgentStatus::default());
         admin_status
@@ -599,18 +608,21 @@ impl EdgeRuntime {
             None => (None, None),
         };
 
-        let applier = Arc::new(GatewayApplier::new(
-            Arc::clone(&pipeline),
-            Arc::clone(&upstreams),
-            Arc::clone(&tls_state),
-            Arc::clone(&cache_subsystem),
-            Arc::clone(&waf_subsystem),
-            Arc::clone(&listener_manager),
-            Arc::clone(&auto_tls),
-            Arc::clone(&admin_status),
-            fallback_certs,
-            cache_l2_dir,
-        ));
+        let applier = Arc::new(
+            GatewayApplier::new(
+                Arc::clone(&pipeline),
+                Arc::clone(&upstreams),
+                Arc::clone(&tls_state),
+                Arc::clone(&cache_subsystem),
+                Arc::clone(&waf_subsystem),
+                Arc::clone(&listener_manager),
+                Arc::clone(&auto_tls),
+                Arc::clone(&admin_status),
+                fallback_certs,
+                cache_l2_dir,
+            )
+            .with_static_h3_listeners(build_static_h3_listeners(config)),
+        );
 
         let holder_identity = kc
             .pod_name
@@ -803,6 +815,7 @@ impl EdgeRuntime {
         let waf_subsystem = Arc::new(WafSubsystem::dormant());
         let auto_tls = Arc::new(AutoTlsSubsystem::dormant());
         let metrics = Arc::new(MetricsRegistry::new());
+        metrics.set_h3_congestion_algo(config.h3_congestion.as_str());
         let (access_log_writer, access_log_handle) =
             match config.access_log.to_access_log_config()? {
                 Some(cfg) => {
@@ -825,27 +838,33 @@ impl EdgeRuntime {
                 .with_waf_spool_config(config.waf_spool.clone())
                 .with_telemetry(telemetry),
         );
-        let listener_manager = Arc::new(ListenerManager::new(
-            Arc::clone(&pipeline),
-            Arc::clone(&tls_state),
-            Arc::clone(&upstreams),
-            config.reuse_port,
-            config.listeners_per_addr.max(1),
-            Duration::from_secs(config.drain_timeout_secs.max(1)),
-        ));
+        let listener_manager = Arc::new(
+            ListenerManager::new(
+                Arc::clone(&pipeline),
+                Arc::clone(&tls_state),
+                Arc::clone(&upstreams),
+                config.reuse_port,
+                config.listeners_per_addr.max(1),
+                Duration::from_secs(config.drain_timeout_secs.max(1)),
+            )
+            .with_h3_options(config.h3_transport_options()),
+        );
         let admin_status = Arc::new(AgentStatus::default());
-        let applier = Arc::new(GatewayApplier::new(
-            Arc::clone(&pipeline),
-            Arc::clone(&upstreams),
-            Arc::clone(&tls_state),
-            Arc::clone(&cache_subsystem),
-            Arc::clone(&waf_subsystem),
-            Arc::clone(&listener_manager),
-            Arc::clone(&auto_tls),
-            Arc::clone(&admin_status),
-            fallback_certs,
-            cache_l2_dir,
-        ));
+        let applier = Arc::new(
+            GatewayApplier::new(
+                Arc::clone(&pipeline),
+                Arc::clone(&upstreams),
+                Arc::clone(&tls_state),
+                Arc::clone(&cache_subsystem),
+                Arc::clone(&waf_subsystem),
+                Arc::clone(&listener_manager),
+                Arc::clone(&auto_tls),
+                Arc::clone(&admin_status),
+                fallback_certs,
+                cache_l2_dir,
+            )
+            .with_static_h3_listeners(build_static_h3_listeners(config)),
+        );
 
         applier.apply_snapshot(initial_snapshot).await?;
 
@@ -962,6 +981,7 @@ impl EdgeRuntime {
         let governance = Arc::new(SiteGovernanceTable::new());
 
         let metrics = Arc::new(MetricsRegistry::new());
+        metrics.set_h3_congestion_algo(config.h3_congestion.as_str());
         let (access_log_writer, access_log_handle) =
             match config.access_log.to_access_log_config()? {
                 Some(cfg) => {
@@ -1307,7 +1327,12 @@ fn spawn_listeners_and_workers(
         }
 
         for socket in sockets {
-            let endpoint = bind_h3_endpoint_with_pqc(socket, tls_state, config.h3_pqc_strict)?;
+            let endpoint = bind_h3_endpoint_with_options(
+                socket,
+                tls_state,
+                config.h3_pqc_strict,
+                config.h3_transport_options(),
+            )?;
             let p = Arc::clone(pipeline);
             let rx = shutdown_rx.clone();
             tasks.push(tokio::spawn(async move {
@@ -1334,4 +1359,24 @@ fn spawn_listeners_and_workers(
         h3_addrs,
         tasks,
     ))
+}
+
+fn build_static_h3_listeners(config: &EdgeConfig) -> Vec<ListenerSpec> {
+    config
+        .h3_listen_addrs
+        .iter()
+        .map(|addr| ListenerSpec {
+            id: ListenerId::new(format!("static-h3-{addr}")),
+            bind_addr: addr.ip().to_string(),
+            port: addr.port(),
+            protocol: ListenerProtocol::H3,
+            hostnames: Vec::new(),
+            tls_mode: TlsMode::Terminate,
+            pqc_strict: config.h3_pqc_strict,
+            client_mtls: ClientMtlsSpec::default(),
+            proxy_protocol: false,
+            trusted_proxy_cidrs: Vec::new(),
+            feature_defaults: GatewayFeatureDefaults::default(),
+        })
+        .collect()
 }

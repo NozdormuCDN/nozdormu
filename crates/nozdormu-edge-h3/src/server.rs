@@ -20,8 +20,9 @@ use nozdormu_edge_upstream::{BoxBody, UpstreamError};
 use parking_lot::Mutex;
 use tokio::sync::{Notify, watch};
 
+use crate::congestion::H3TransportOptions;
 use crate::error::H3Error;
-use crate::tls::build_quic_server_config_with_pqc;
+use crate::tls::build_quic_server_config_with_options;
 
 const KEEP_ALIVE_HEADER: HeaderName = HeaderName::from_static("keep-alive");
 const PROXY_CONNECTION_HEADER: HeaderName = HeaderName::from_static("proxy-connection");
@@ -50,8 +51,24 @@ pub fn bind_h3_endpoint_with_pqc(
     tls_state: &TlsIngressState,
     pqc_strict: bool,
 ) -> Result<quinn::Endpoint, H3Error> {
+    bind_h3_endpoint_with_options(socket, tls_state, pqc_strict, H3TransportOptions::default())
+}
+
+/// Binds a `quinn::Endpoint` over a pre-configured non-blocking UDP socket using `tls_state`,
+/// explicit `pqc_strict` policy, and [`H3TransportOptions`].
+///
+/// # Errors
+///
+/// Returns [`H3Error`] if socket inspection, QUIC TLS configuration, or endpoint creation fails.
+pub fn bind_h3_endpoint_with_options(
+    socket: std::net::UdpSocket,
+    tls_state: &TlsIngressState,
+    pqc_strict: bool,
+    options: H3TransportOptions,
+) -> Result<quinn::Endpoint, H3Error> {
     let local_ip = socket.local_addr().ok().map(|addr| addr.ip());
-    let server_config = build_quic_server_config_with_pqc(tls_state, local_ip, pqc_strict)?;
+    let server_config =
+        build_quic_server_config_with_options(tls_state, local_ip, pqc_strict, options)?;
     let endpoint = quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
         Some(server_config),

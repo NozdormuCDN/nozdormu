@@ -8,7 +8,12 @@ use nozdormu_proto::tls::provider_for_pqc_strict;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 
+use crate::congestion::{H3TransportOptions, MAX_H3_MAX_WINDOW_BYTES, build_controller_factory};
 use crate::error::H3Error;
+
+// Cap server stream_receive_window to 2 MiB because `h3-quinn` uses ordered reads and
+// `quinn-proto`'s Assembler aborts connections above `MAX_CHUNKS = 1024` out-of-order gaps.
+const MAX_SAFE_QUINN_STREAM_RWND: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug)]
 struct H3CertResolver {
@@ -27,8 +32,8 @@ impl ResolvesServerCert for H3CertResolver {
 }
 
 /// Builds a `quinn::ServerConfig` using `aws-lc-rs` (PQC-prioritized with classical fallback,
-/// `pqc_strict = false`), TLS 1.3, ALPN `["h3"]`, and the shared [`TlsIngressState`] certificate
-/// router so hot-reloaded certificates take effect immediately.
+/// `pqc_strict = false`), TLS 1.3, ALPN `["h3"]`, default [`H3TransportOptions`], and the shared
+/// [`TlsIngressState`] certificate router so hot-reloaded certificates take effect immediately.
 ///
 /// # Errors
 ///
@@ -37,11 +42,11 @@ pub fn build_quic_server_config(
     tls_state: &TlsIngressState,
     local_ip: Option<IpAddr>,
 ) -> Result<quinn::ServerConfig, H3Error> {
-    build_quic_server_config_with_pqc(tls_state, local_ip, false)
+    build_quic_server_config_with_options(tls_state, local_ip, false, H3TransportOptions::default())
 }
 
 /// Builds a `quinn::ServerConfig` using `aws-lc-rs` with configurable `pqc_strict` policy,
-/// TLS 1.3, ALPN `["h3"]`, and the shared [`TlsIngressState`] certificate router.
+/// default [`H3TransportOptions`], TLS 1.3, ALPN `["h3"]`, and the shared [`TlsIngressState`].
 ///
 /// # Errors
 ///
@@ -50,6 +55,26 @@ pub fn build_quic_server_config_with_pqc(
     tls_state: &TlsIngressState,
     local_ip: Option<IpAddr>,
     pqc_strict: bool,
+) -> Result<quinn::ServerConfig, H3Error> {
+    build_quic_server_config_with_options(
+        tls_state,
+        local_ip,
+        pqc_strict,
+        H3TransportOptions::default(),
+    )
+}
+
+/// Builds a `quinn::ServerConfig` using `aws-lc-rs` with explicit `pqc_strict` policy and
+/// [`H3TransportOptions`] (congestion control algorithm + high-BDP flow-control windows).
+///
+/// # Errors
+///
+/// Returns [`H3Error`] if constructing the underlying `rustls` or QUIC server configuration fails.
+pub fn build_quic_server_config_with_options(
+    tls_state: &TlsIngressState,
+    local_ip: Option<IpAddr>,
+    pqc_strict: bool,
+    options: H3TransportOptions,
 ) -> Result<quinn::ServerConfig, H3Error> {
     let resolver = Arc::new(H3CertResolver {
         sni_router: Arc::clone(tls_state.sni_router()),
@@ -67,8 +92,20 @@ pub fn build_quic_server_config_with_pqc(
     let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls_config)?;
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
 
+    let max_window = options
+        .max_window_bytes
+        .clamp(65_536, MAX_H3_MAX_WINDOW_BYTES);
+    let stream_rwnd = (max_window / 4).clamp(1_250_000, MAX_SAFE_QUINN_STREAM_RWND);
     let mut transport = quinn::TransportConfig::default();
     transport.max_concurrent_bidi_streams(256u32.into());
+    if let Ok(v) = quinn::VarInt::from_u64(stream_rwnd) {
+        transport.stream_receive_window(v);
+    }
+    if let Ok(v) = quinn::VarInt::from_u64(max_window.saturating_mul(2)) {
+        transport.receive_window(v);
+    }
+    transport.send_window(max_window);
+    transport.congestion_controller_factory(build_controller_factory(options));
     server_config.transport_config(Arc::new(transport));
 
     Ok(server_config)

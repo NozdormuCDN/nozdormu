@@ -13,8 +13,8 @@ use nozdormu_edge_agent::{
     EdgeTelemetrySink, HubHttp01FallbackClient, MetricsRegistry, spawn_admin_server,
 };
 use nozdormu_edge_cache::CacheEngine;
-use nozdormu_edge_h3::build_quic_server_config_with_pqc;
 use nozdormu_edge_h3::generation::{serve_ipc_worker_endpoint, worker_endpoint_ipc};
+use nozdormu_edge_h3::{H3TransportOptions, build_quic_server_config_with_options};
 use nozdormu_edge_proxy::{
     Http01FallbackClient, ProxyPipeline, ProxyTelemetry, ServerDrainConfig, serve_http_stream,
     serve_https_stream,
@@ -118,6 +118,7 @@ struct WorkerRuntimeState {
     retired_tx: watch::Sender<bool>,
     drain_timeout: Duration,
     h3_pqc_strict: bool,
+    h3_options: H3TransportOptions,
     h3_dgram_paths: Vec<PathBuf>,
     h3_seal_senders: StdMutex<Vec<oneshot::Sender<()>>>,
     h3_tasks: tokio::sync::Mutex<Vec<JoinHandle<Result<u64, std::io::Error>>>>,
@@ -168,6 +169,7 @@ impl WorkerRuntime {
                     let waf_pool = Arc::new(WafProfilePool::new());
                     waf_pool.reload_profiles_sync(&compiled.waf_profiles)?;
                     let metrics = Arc::new(MetricsRegistry::new());
+                    metrics.set_h3_congestion_algo(config.h3_congestion.as_str());
                     let (writer, log_h) = match config.access_log.to_access_log_config()? {
                         Some(cfg) => {
                             let (w, h) = AccessLogWriter::spawn(&cfg)?;
@@ -223,6 +225,7 @@ impl WorkerRuntime {
                     let waf_pool = Arc::new(WafProfilePool::new());
                     let governance = Arc::new(SiteGovernanceTable::new());
                     let metrics = Arc::new(MetricsRegistry::new());
+                    metrics.set_h3_congestion_algo(config.h3_congestion.as_str());
                     let (writer, log_h) = match config.access_log.to_access_log_config()? {
                         Some(cfg) => {
                             let (w, h) = AccessLogWriter::spawn(&cfg)?;
@@ -328,6 +331,7 @@ impl WorkerRuntime {
             retired_tx,
             drain_timeout: Duration::from_secs(config.drain_timeout_secs.max(1)),
             h3_pqc_strict: config.h3_pqc_strict,
+            h3_options: config.h3_transport_options(),
             h3_dgram_paths: h3_dgram_paths.clone(),
             h3_seal_senders: StdMutex::new(Vec::new()),
             h3_tasks: tokio::sync::Mutex::new(Vec::new()),
@@ -541,10 +545,11 @@ async fn run_worker_ctrl(
                         for bs in shard_bootstraps {
                             let idx = usize::from(bs.shard_id);
                             if let Some(worker_dgram) = state.h3_dgram_paths.get(idx)
-                                && let Ok(srv_cfg) = build_quic_server_config_with_pqc(
+                                && let Ok(srv_cfg) = build_quic_server_config_with_options(
                                     &state.tls_state,
                                     Some(bs.local_addr.ip()),
                                     state.h3_pqc_strict,
+                                    state.h3_options,
                                 )
                                 && let Ok(ep) = worker_endpoint_ipc(
                                     worker_dgram,

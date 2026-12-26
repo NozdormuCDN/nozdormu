@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use nozdormu_edge_h3::{bind_h3_endpoint_with_pqc, serve_h3_endpoint};
+use nozdormu_edge_h3::{H3TransportOptions, bind_h3_endpoint_with_options, serve_h3_endpoint};
 use nozdormu_edge_proxy::{ProxyPipeline, ServerDrainConfig};
 use nozdormu_edge_tls::TlsIngressState;
 use nozdormu_edge_upstream::UpstreamPoolManager;
@@ -52,6 +52,7 @@ pub struct ListenerManager {
     reuse_port: bool,
     shards: usize,
     drain: ServerDrainConfig,
+    h3_options: H3TransportOptions,
     active: Mutex<HashMap<ListenerId, ActiveListener>>,
 }
 
@@ -87,8 +88,16 @@ impl ListenerManager {
             drain: ServerDrainConfig {
                 drain_timeout: drain_timeout.max(Duration::from_secs(1)),
             },
+            h3_options: H3TransportOptions::default(),
             active: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Overrides the QUIC congestion control and window options for dynamic H3 listeners.
+    #[must_use]
+    pub const fn with_h3_options(mut self, options: H3TransportOptions) -> Self {
+        self.h3_options = options;
+        self
     }
 
     /// Reconciles active listeners and L4 routes against `snapshot`.
@@ -274,8 +283,12 @@ impl ListenerManager {
                     }
                 }
                 for socket in sockets {
-                    let endpoint =
-                        bind_h3_endpoint_with_pqc(socket, &self.deps.tls_state, spec.pqc_strict)?;
+                    let endpoint = bind_h3_endpoint_with_options(
+                        socket,
+                        &self.deps.tls_state,
+                        spec.pqc_strict,
+                        self.h3_options,
+                    )?;
                     let pipeline = Arc::clone(&self.deps.pipeline);
                     let rx = shutdown_rx.clone();
                     let drain = self.drain;

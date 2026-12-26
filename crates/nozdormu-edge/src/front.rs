@@ -301,6 +301,7 @@ impl FrontRuntime {
         "front".clone_into(&mut admin_status.role.lock());
         admin_status.connected.store(true, Ordering::Relaxed);
         let metrics = Arc::new(MetricsRegistry::new());
+        metrics.set_h3_congestion_algo(config.h3_congestion.as_str());
         metrics.attach_obs(Arc::clone(&admin_status.obs));
 
         if incomplete {

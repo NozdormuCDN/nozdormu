@@ -12,6 +12,7 @@ use nozdormu_edge_agent::{
 use nozdormu_edge_cache::{
     CacheConfig, DEFAULT_CHUNK_SIZE, DEFAULT_REGION_SIZE_BYTES, L2AdmissionPolicy,
 };
+use nozdormu_edge_h3::{DEFAULT_H3_MAX_WINDOW_BYTES, H3CongestionAlgo, H3TransportOptions};
 use nozdormu_edge_proxy::{SiteTable, WafSpoolConfig};
 use nozdormu_edge_rules::SiteGovernanceTable;
 use nozdormu_edge_tls::{CertRoutingTable, certified_key_from_pem_strs};
@@ -98,6 +99,12 @@ pub struct EdgeConfig {
     /// When `true`, restrict QUIC HTTP/3 TLS key exchange strictly to post-quantum `ML-KEM` groups.
     #[serde(default)]
     pub h3_pqc_strict: bool,
+    /// HTTP/3 QUIC congestion control algorithm (`prob`, `bbr`, `cubic`, or `new-reno`).
+    #[serde(default)]
+    pub h3_congestion: H3CongestionAlgo,
+    /// Maximum HTTP/3 QUIC congestion/send window in bytes (default: 32 MiB).
+    #[serde(default = "default_h3_max_window_bytes")]
+    pub h3_max_window_bytes: u64,
     /// TLS certificates and fallback certificate configuration.
     #[serde(default)]
     pub tls: TlsConfig,
@@ -237,6 +244,10 @@ fn default_lease_namespace() -> String {
 
 fn default_lease_name() -> String {
     "nozdormu-gateway-leader".to_owned()
+}
+
+const fn default_h3_max_window_bytes() -> u64 {
+    DEFAULT_H3_MAX_WINDOW_BYTES
 }
 
 /// Cluster-mode control-plane connection and identity configuration (`[cluster]`).
@@ -995,12 +1006,29 @@ impl EdgeConfig {
         Ok(out)
     }
 
+    /// Returns compiled [`H3TransportOptions`] for QUIC/HTTP/3 listeners.
+    #[must_use]
+    pub const fn h3_transport_options(&self) -> H3TransportOptions {
+        H3TransportOptions {
+            congestion: self.h3_congestion,
+            max_window_bytes: self.h3_max_window_bytes,
+        }
+    }
+
     /// Validates configuration semantics for `--check` in either `standalone` or `cluster` mode.
     ///
     /// # Errors
     ///
     /// Returns [`EdgeError`] if configuration validation fails.
     pub fn validate_check(&self) -> Result<(), EdgeError> {
+        if self.h3_max_window_bytes < 65_536
+            || self.h3_max_window_bytes > nozdormu_edge_h3::MAX_H3_MAX_WINDOW_BYTES
+        {
+            return Err(EdgeError::Config(format!(
+                "`h3_max_window_bytes` must be within [65536, {}] bytes",
+                nozdormu_edge_h3::MAX_H3_MAX_WINDOW_BYTES
+            )));
+        }
         match self.mode {
             EdgeMode::Standalone => {
                 let _ = self.validate_and_compile()?;

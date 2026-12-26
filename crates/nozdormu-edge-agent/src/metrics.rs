@@ -237,6 +237,7 @@ pub struct MetricsRegistry {
     pub latency_count: AtomicU64,
     obs: OnceLock<Arc<ObservationSessionRegistry>>,
     registry_id: u64,
+    h3_congestion_algo: std::sync::atomic::AtomicU8,
     sites_epoch: AtomicU64,
     sites: ArcSwap<FxHashMap<SiteId, Arc<SiteCounters>>>,
     site_insert_lock: Mutex<()>,
@@ -296,11 +297,23 @@ impl MetricsRegistry {
             latency_count: AtomicU64::new(0),
             obs: OnceLock::new(),
             registry_id: NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed),
+            h3_congestion_algo: std::sync::atomic::AtomicU8::new(0),
             sites_epoch: AtomicU64::new(0),
             sites: ArcSwap::from_pointee(FxHashMap::default()),
             site_insert_lock: Mutex::new(()),
             shards: std::array::from_fn(|_| GlobalMetricShard::default()),
         }
+    }
+
+    /// Records the configured HTTP/3 QUIC congestion control algorithm label.
+    pub fn set_h3_congestion_algo(&self, algo: &str) {
+        let code = match algo {
+            "bbr" => 1,
+            "cubic" => 2,
+            "new-reno" | "newreno" => 3,
+            _ => 0,
+        };
+        self.h3_congestion_algo.store(code, Ordering::Relaxed);
     }
 
     /// Returns total requests handled across all shards.
@@ -726,6 +739,19 @@ impl MetricsRegistry {
             "nozdormu_edge_request_duration_microseconds_count",
             "Total request latency observations.",
             self.total_latency_count(),
+        );
+
+        let cc_label = match self.h3_congestion_algo.load(Ordering::Relaxed) {
+            1 => "bbr",
+            2 => "cubic",
+            3 => "new-reno",
+            _ => "prob",
+        };
+        out.push_str("# HELP nozdormu_edge_h3_congestion_info Configured HTTP/3 QUIC congestion control algorithm.\n");
+        out.push_str("# TYPE nozdormu_edge_h3_congestion_info gauge\n");
+        let _ = writeln!(
+            out,
+            "nozdormu_edge_h3_congestion_info{{algorithm=\"{cc_label}\"}} 1"
         );
 
         let guard = self.sites.load();

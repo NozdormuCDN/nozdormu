@@ -16,7 +16,7 @@ use nozdormu_gateway_ir::{
 };
 use nozdormu_proto::{EdgeSiteConfig, TenantId, UpstreamPoolId};
 use parking_lot::Mutex;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::site_table::SiteTable;
 
@@ -579,11 +579,22 @@ impl GatewayRouter {
         let mut listener_builders: FxHashMap<(u16, String), HostSetBuilder> = FxHashMap::default();
         let mut global_builder = HostSetBuilder::default();
 
-        for l in listeners {
-            if !matches!(
-                l.protocol,
-                ListenerProtocol::Http | ListenerProtocol::Https | ListenerProtocol::H3
-            ) {
+        // Process TCP L7 listeners (`Http`/`Https`) before `H3` so a static UDP `:443` H3 listener
+        // never shadows a Gateway `https` listener ID inside `port_listeners`, while still
+        // preserving multiple `H3` listeners on H3-only ports.
+        let mut tcp_l7_ports: FxHashSet<u16> = FxHashSet::default();
+        for l in listeners
+            .iter()
+            .filter(|l| matches!(l.protocol, ListenerProtocol::Http | ListenerProtocol::Https))
+            .chain(
+                listeners
+                    .iter()
+                    .filter(|l| l.protocol == ListenerProtocol::H3),
+            )
+        {
+            if matches!(l.protocol, ListenerProtocol::Http | ListenerProtocol::Https) {
+                tcp_l7_ports.insert(l.port);
+            } else if l.protocol == ListenerProtocol::H3 && tcp_l7_ports.contains(&l.port) {
                 continue;
             }
             let pl = built.port_listeners.entry(l.port).or_default();
@@ -1694,5 +1705,53 @@ mod tests {
                 .as_str(),
             "method-one-hdr"
         );
+    }
+
+    #[test]
+    fn static_h3_listener_never_shadows_https_listener_on_same_port() {
+        let mut route = mk_route(
+            "https-route",
+            RouteMatch {
+                hostnames: vec!["app.example.com".to_owned()],
+                path: Some(PathMatch::PathPrefix("/".to_owned())),
+                ..Default::default()
+            },
+            10,
+        );
+        route.listener_port = Some(443);
+        route.gateway_id = Some(nozdormu_gateway_ir::GatewayId::new("gw/https"));
+
+        let h3_listener = ListenerSpec {
+            id: nozdormu_gateway_ir::ListenerId::new("static-h3-0.0.0.0:443"),
+            bind_addr: "0.0.0.0".to_owned(),
+            port: 443,
+            protocol: ListenerProtocol::H3,
+            hostnames: Vec::new(),
+            tls_mode: nozdormu_gateway_ir::TlsMode::Terminate,
+            pqc_strict: false,
+            client_mtls: nozdormu_gateway_ir::ClientMtlsSpec::default(),
+            proxy_protocol: false,
+            trusted_proxy_cidrs: Vec::new(),
+            feature_defaults: nozdormu_gateway_ir::GatewayFeatureDefaults::default(),
+        };
+        let https_listener = ListenerSpec {
+            id: nozdormu_gateway_ir::ListenerId::new("gw/https"),
+            protocol: ListenerProtocol::Https,
+            ..h3_listener.clone()
+        };
+
+        let router =
+            GatewayRouter::from_routes_and_listeners(&[route], &[h3_listener, https_listener])
+                .expect("compile");
+        let matched = router
+            .resolve_full(
+                Some(443),
+                "app.example.com",
+                &Method::GET,
+                &"/hello".parse().expect("uri"),
+                &HeaderMap::new(),
+            )
+            .expect("route must match gw/https rather than being shadowed by static H3");
+        assert_eq!(matched.route.spec.id.as_str(), "https-route");
     }
 }

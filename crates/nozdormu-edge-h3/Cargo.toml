@@ -27,7 +27,9 @@ nozdormu-edge-upstream.workspace = true
 nozdormu-proto = { workspace = true, features = ["tls"] }
 parking_lot.workspace = true
 quinn.workspace = true
+quinn-proto.workspace = true
 rustls.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "sync", "time"] }
 tracing.workspace = true
@@ -35,6 +37,7 @@ tracing.workspace = true
 [dev-dependencies]
 rcgen.workspace = true
 rustls-pki-types.workspace = true
+serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [lints]

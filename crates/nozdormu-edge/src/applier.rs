@@ -13,7 +13,9 @@ use nozdormu_edge_proxy::ProxyPipeline;
 use nozdormu_edge_tls::TlsIngressState;
 use nozdormu_edge_upstream::UpstreamPoolManager;
 use nozdormu_edge_waf::WafSubsystem;
-use nozdormu_gateway_ir::{EndpointDelta, GatewaySnapshot, ProviderEvent};
+use nozdormu_gateway_ir::{
+    EndpointDelta, GatewaySnapshot, ListenerProtocol, ListenerSpec, ProviderEvent,
+};
 use nozdormu_gateway_l4::ListenerManager;
 use rustls::sign::CertifiedKey;
 
@@ -32,6 +34,7 @@ pub struct GatewayApplier {
     admin_status: Arc<AgentStatus>,
     fallback_certs: Vec<Arc<CertifiedKey>>,
     cache_l2_dir: Option<std::path::PathBuf>,
+    static_h3_listeners: Vec<ListenerSpec>,
 }
 
 impl std::fmt::Debug for GatewayApplier {
@@ -67,7 +70,16 @@ impl GatewayApplier {
             admin_status,
             fallback_certs,
             cache_l2_dir,
+            static_h3_listeners: Vec::new(),
         }
+    }
+
+    /// Registers static HTTP/3 UDP listeners merged into every reconciled snapshot when the
+    /// snapshot does not already declare an `H3` listener on the same port.
+    #[must_use]
+    pub fn with_static_h3_listeners(mut self, listeners: Vec<ListenerSpec>) -> Self {
+        self.static_h3_listeners = listeners;
+        self
     }
 
     /// Dispatches a single [`ProviderEvent`] into the data plane.
@@ -90,6 +102,21 @@ impl GatewayApplier {
                     let _ = cache.enqueue_prefetch(&req);
                 }
                 Ok(())
+            }
+        }
+    }
+
+    fn merge_static_h3_listeners(&self, listeners: &mut Vec<nozdormu_gateway_ir::ListenerSpec>) {
+        // Check against the pre-merge snapshot slice by `(protocol, port, bind_addr)` so
+        // dual-stack static H3 entries (`0.0.0.0:443` + `[::]:443`) are both preserved.
+        let existing_len = listeners.len();
+        for static_h3 in &self.static_h3_listeners {
+            if !listeners[..existing_len].iter().any(|l| {
+                l.protocol == ListenerProtocol::H3
+                    && l.port == static_h3.port
+                    && l.bind_addr == static_h3.bind_addr
+            }) {
+                listeners.push(static_h3.clone());
             }
         }
     }
@@ -169,7 +196,8 @@ impl GatewayApplier {
                 .await?;
         }
 
-        // 7. Reconcile dynamic L4/L7 listeners.
+        // 7. Reconcile dynamic L4/L7 listeners (merging static H3 listeners from edge.toml).
+        self.merge_static_h3_listeners(&mut snapshot.listeners);
         let _stats = self.listener_manager.reconcile(&snapshot).await?;
 
         // 8. Reconcile embedded `lers-core` Auto-TLS when configured with local `FsStore`.
