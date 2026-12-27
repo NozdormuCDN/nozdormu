@@ -1,0 +1,227 @@
+{
+  "version": 1,
+  "sop": 8,
+  "config_sha256": "aa67a169b0bba217aa0aa88a65346920c84c42447c36ba5f7ea65f422c1fe5d8",
+  "tool_version": "1",
+  "runs": [
+    {
+      "key": "revision",
+      "warmup_ms": 1000,
+      "window_ms": 30000,
+      "requests": 1500000,
+      "responses": 1500000,
+      "errors": 0,
+      "timeouts": 0,
+      "p99_us": 1200,
+      "metrics": {
+        "updates": [
+          {
+            "revision": 20,
+            "commit_ms": 5000,
+            "visible_ms": 5015
+          },
+          {
+            "revision": 21,
+            "commit_ms": 10000,
+            "visible_ms": 10015
+          },
+          {
+            "revision": 22,
+            "commit_ms": 15000,
+            "visible_ms": 15015
+          },
+          {
+            "revision": 23,
+            "commit_ms": 20000,
+            "visible_ms": 20015
+          },
+          {
+            "revision": 24,
+            "commit_ms": 25000,
+            "visible_ms": 25015
+          }
+        ]
+      }
+    },
+    {
+      "key": "rotation",
+      "warmup_ms": 1000,
+      "window_ms": 20000,
+      "requests": 1000,
+      "responses": 1000,
+      "errors": 0,
+      "timeouts": 0,
+      "p99_us": 1200,
+      "metrics": {
+        "old_sha256": "b5f1215a0251e5ad55ef5328ab40efd0d1aed9ae73b7e498c8a44cb7410c58b7",
+        "new_sha256": "ca2830cbc13e1a1c200c4e8f52e4afbb06994b0be631188fe64acfcbd896a194",
+        "old": 500,
+        "old_completed": 500,
+        "new": 500,
+        "new_valid": 500,
+        "residual": 0,
+        "duplicates": 0,
+        "visible_ms": 1000
+      }
+    },
+    {
+      "key": "h1",
+      "warmup_ms": 1000,
+      "window_ms": 10000,
+      "requests": 330,
+      "responses": 330,
+      "errors": 0,
+      "timeouts": 0,
+      "p99_us": 1200,
+      "metrics": {
+        "switches": [
+          {
+            "visible_ms": 1000,
+            "existing": 100,
+            "completed": 100,
+            "new": 10,
+            "accepted": 10,
+            "resets": 0,
+            "retries": 0,
+            "timeouts": 0,
+            "forced": 0,
+            "misrouted": 0,
+            "wrong": 0
+          },
+          {
+            "visible_ms": 2000,
+            "existing": 100,
+            "completed": 100,
+            "new": 10,
+            "accepted": 10,
+            "resets": 0,
+            "retries": 0,
+            "timeouts": 0,
+            "forced": 0,
+            "misrouted": 0,
+            "wrong": 0
+          },
+          {
+            "visible_ms": 3000,
+            "existing": 100,
+            "completed": 100,
+            "new": 10,
+            "accepted": 10,
+            "resets": 0,
+            "retries": 0,
+            "timeouts": 0,
+            "forced": 0,
+            "misrouted": 0,
+            "wrong": 0
+          }
+        ]
+      }
+    },
+    {
+      "key": "h2",
+      "warmup_ms": 1000,
+      "window_ms": 10000,
+      "requests": 330,
+      "responses": 330,
+      "errors": 0,
+      "timeouts": 0,
+      "p99_us": 1200,
+      "metrics": {
+        "switches": [
+          {
+            "visible_ms": 1000,
+            "existing": 100,
+            "completed": 100,
+            "new": 10,
+            "accepted": 10,
+            "resets": 0,
+            "retries": 0,
+            "timeouts": 0,
+            "forced": 0,
+            "misrouted": 0,
+            "wrong": 0
+          },
+          {
+            "visible_ms": 2000,
+            "existing": 100,
+            "completed": 100,
+            "new": 10,
+            "accepted": 10,
+            "resets": 0,
+            "retries": 0,
+            "timeouts": 0,
+            "forced": 0,
+            "misrouted": 0,
+            "wrong": 0
+          },
+          {
+            "visible_ms": 3000,
+            "existing": 100,
+            "completed": 100,
+            "new": 10,
+            "accepted": 10,
+            "resets": 0,
+            "retries": 0,
+            "timeouts": 0,
+            "forced": 0,
+            "misrouted": 0,
+            "wrong": 0
+          }
+        ]
+      }
+    },
+    {
+      "key": "h3",
+      "warmup_ms": 1000,
+      "window_ms": 10000,
+      "requests": 330,
+      "responses": 330,
+      "errors": 0,
+      "timeouts": 0,
+      "p99_us": 1200,
+      "metrics": {
+        "switches": [
+          {
+            "visible_ms": 1000,
+            "existing": 100,
+            "completed": 100,
+            "new": 10,
+            "accepted": 10,
+            "resets": 0,
+            "retries": 0,
+            "timeouts": 0,
+            "forced": 0,
+            "misrouted": 0,
+            "wrong": 0
+          },
+          {
+            "visible_ms": 2000,
+            "existing": 100,
+            "completed": 100,
+            "new": 10,
+            "accepted": 10,
+            "resets": 0,
+            "retries": 0,
+            "timeouts": 0,
+            "forced": 0,
+            "misrouted": 0,
+            "wrong": 0
+          },
+          {
+            "visible_ms": 3000,
+            "existing": 100,
+            "completed": 100,
+            "new": 10,
+            "accepted": 10,
+            "resets": 0,
+            "retries": 0,
+            "timeouts": 0,
+            "forced": 0,
+            "misrouted": 0,
+            "wrong": 0
+          }
+        ]
+      }
+    }
+  ]
+}

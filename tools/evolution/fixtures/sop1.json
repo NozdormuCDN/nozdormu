@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "sop": 1,
+  "config_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "tool_version": "3.18",
+  "roles": [
+    "client",
+    "edge"
+  ],
+  "runs": [
+    {
+      "streams": 1,
+      "warmup_ms": 0,
+      "window_ms": 5000,
+      "bits_per_second": 5000000000,
+      "retransmits": 1,
+      "cpu_pct": 10
+    },
+    {
+      "streams": 8,
+      "warmup_ms": 0,
+      "window_ms": 5000,
+      "bits_per_second": 40000000000,
+      "retransmits": 8,
+      "cpu_pct": 80
+    }
+  ]
+}

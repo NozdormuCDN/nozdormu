@@ -1,0 +1,126 @@
+{
+  "version": 1,
+  "source": "frozen",
+  "seed": 20260401,
+  "warmup_s": 60,
+  "interval_s": 30,
+  "load_pct": 60,
+  "windows": {"2h": 240, "24h": 2880},
+  "heartbeat_s": 5,
+  "lease_s": 10,
+  "max_offset_us": 20000,
+  "drift_pct": 2,
+  "rss_review_pct": 10,
+  "histogram_us": [1000, 10000, 100000, 300000, 1000000, 5000000],
+  "key_distribution": "seeded-uniform-hot-rotating-cold",
+  "event_order": ["revision", "rotation"],
+  "edge303_split": true,
+  "sop7_physical_io_required": true,
+  "weights": {
+    "http": {
+      "h1": 12, "h2": 12, "h3": 12, "hot": 16, "cold": 12, "shield": 16,
+      "crs-default:json44": 2, "crs-default:form80": 2, "crs-default:nested203": 2,
+      "crs-default:equal44": 2, "crs-default:repeat203": 2,
+      "crs-4.25.2:json44": 2, "crs-4.25.2:form80": 2, "crs-4.25.2:nested203": 2,
+      "crs-4.25.2:equal44": 2, "crs-4.25.2:repeat203": 2
+    },
+    "dns": {
+      "udp-static": 20, "udp-gslb": 15, "udp-dnssec-cold": 10, "udp-dnssec-hot": 10,
+      "tcp": 15, "dot": 15, "doh": 15
+    },
+    "large": {"full": 50, "range": 50},
+    "events": {"revision": 50, "rotation": 50}
+  },
+  "concurrency": {"http": 64, "dns": 4, "large": 2, "events": 1},
+  "ceiling_per_hour": {"http": 180000, "dns": 72000, "large": 1800, "events": 12},
+  "budget": {
+    "p99_us": 100000,
+    "rss_bytes": 536870912,
+    "cpu_us_per_interval": 27000000,
+    "fd": 4096,
+    "queue": 128,
+    "disk_free_bytes_min": 1073741824,
+    "io_bytes_per_interval": 2147483648,
+    "alloc_bytes_per_interval": 4294967296
+  },
+    "p99_tiers": {
+      "default_us": 100000,
+      "by_key": {
+        "full": 300000,
+        "revision": 300000,
+        "rotation": 5000000
+      },
+      "by_scope_key": {
+        "3/h1:full:classical": 300000,
+        "3/h1:full:pqc": 300000,
+        "3/h2:full:classical": 300000,
+        "3/h2:full:pqc": 300000,
+        "3/h3:full:classical": 300000,
+        "3/h3:full:pqc": 300000,
+        "8/revision:events": 300000,
+        "8/rotation:events": 5000000,
+        "8/h1:events": 1000000,
+        "8/h2:events": 1000000,
+        "8/h3:events": 1000000
+      }
+    },
+    "role_budgets": {
+    "ctrl": {
+      "p99_us": 100000, "rss_bytes": 536870912, "cpu_us_per_interval": 27000000,
+      "fd": 4096, "queue": 128, "disk_free_bytes_min": 1073741824,
+      "io_bytes_per_interval": 2147483648, "alloc_bytes_per_interval": 4294967296
+    },
+    "dns": {
+      "p99_us": 100000, "rss_bytes": 536870912, "cpu_us_per_interval": 27000000,
+      "fd": 4096, "queue": 128, "disk_free_bytes_min": 1073741824,
+      "io_bytes_per_interval": 2147483648, "alloc_bytes_per_interval": 4294967296
+    },
+    "edge303": {
+      "p99_us": 100000, "rss_bytes": 536870912, "cpu_us_per_interval": 27000000,
+      "fd": 4096, "queue": 128, "disk_free_bytes_min": 1073741824,
+      "io_bytes_per_interval": 2147483648, "alloc_bytes_per_interval": 4294967296
+    },
+    "edge303_front": {
+      "p99_us": 100000, "rss_bytes": 268435456, "cpu_us_per_interval": 15000000,
+      "fd": 4096, "queue": 128, "disk_free_bytes_min": 1073741824,
+      "io_bytes_per_interval": 536870912, "alloc_bytes_per_interval": 2147483648
+    },
+    "edge303_worker": {
+      "p99_us": 100000, "rss_bytes": 536870912, "cpu_us_per_interval": 27000000,
+      "fd": 4096, "queue": 128, "disk_free_bytes_min": 1073741824,
+      "io_bytes_per_interval": 2147483648, "alloc_bytes_per_interval": 4294967296
+    },
+    "edge304": {
+      "p99_us": 100000, "rss_bytes": 536870912, "cpu_us_per_interval": 27000000,
+      "fd": 4096, "queue": 128, "disk_free_bytes_min": 1073741824,
+      "io_bytes_per_interval": 2147483648, "alloc_bytes_per_interval": 4294967296
+    },
+    "shield": {
+      "p99_us": 100000, "rss_bytes": 1073741824, "cpu_us_per_interval": 27000000,
+      "fd": 4096, "queue": 128, "disk_free_bytes_min": 1073741824,
+      "io_bytes_per_interval": 2147483648, "alloc_bytes_per_interval": 4294967296
+    },
+    "origin": {
+      "p99_us": 100000, "rss_bytes": 536870912, "cpu_us_per_interval": 27000000,
+      "fd": 4096, "queue": 128, "disk_free_bytes_min": 1073741824,
+      "io_bytes_per_interval": 2147483648, "alloc_bytes_per_interval": 4294967296
+    },
+    "client": {
+      "p99_us": 100000, "rss_bytes": 536870912, "cpu_us_per_interval": 27000000,
+      "fd": 4096, "queue": 128, "disk_free_bytes_min": 1073741824,
+      "io_bytes_per_interval": 2147483648, "alloc_bytes_per_interval": 4294967296
+    }
+  },
+  "range": {"start": 1047552, "end": 1049599, "object_bytes": 67108864},
+  "sop": {
+    "1": ["single", "parallel"],
+    "2": ["peak", "steady-co"],
+    "3": ["reuse", "handshake", "full", "range"],
+    "4": ["parse", "lowercase", "scan", "allocation", "semantics"],
+    "5": ["meas"],
+    "6": ["direct", "shield"],
+    "7": ["eviction", "cold"],
+    "8": ["revision", "rotation", "h1", "h2", "h3"],
+    "9": ["default-rrl"]
+  }
+}

@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "sop": 7,
+  "config_sha256": "10159baf262b43a92d95db59dae1f72c645127301661e0a3ce4e38b295a97c58",
+  "tool_version": "1",
+  "runs": [
+    {
+      "key": "eviction",
+      "warmup_ms": 1000,
+      "window_ms": 600000,
+      "requests": 1000,
+      "responses": 1000,
+      "errors": 0,
+      "timeouts": 0,
+      "p99_us": 1200,
+      "metrics": {
+        "evicted_per_30s": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20
+        ]
+      }
+    },
+    {
+      "key": "cold",
+      "warmup_ms": 1000,
+      "window_ms": 15000,
+      "requests": 1000,
+      "responses": 1000,
+      "errors": 0,
+      "timeouts": 0,
+      "p99_us": 1200,
+      "metrics": {
+        "objects": 16000,
+        "object_bytes": 262144,
+        "batch": 128,
+        "passes": 2,
+        "calibration_ms": 5000,
+        "calibration_keys": 200,
+        "distinct_keys": 1200,
+        "bytes": 262144000
+      }
+    }
+  ]
+}

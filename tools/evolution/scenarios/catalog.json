@@ -1,0 +1,11 @@
+[
+  {"sop":1,"name":"数据面东-西向 SR-IOV 网络基线 (iperf3)","tasks":["E05"],"status":"fixture"},
+  {"sop":2,"name":"HTTP/1.1 峰值 (wrk) 与 CO 修正稳态尾延迟 (wrk2)","tasks":["E05"],"status":"fixture"},
+  {"sop":3,"name":"HTTP/2、HTTP/3 QUIC 后量子对标、全握手 CPS 与 64 MiB 大对象带宽","tasks":["E05","E08","E09"],"status":"fixture"},
+  {"sop":4,"name":"zephrys WAF 双档整机压测（crs-default vs 全量 50 文件 OWASP CRS v4.25.2）","tasks":["E07"],"status":"fixture","measurement":"blocked"},
+  {"sop":5,"name":"Web Polygraph 4.13.0 标准多对象缓存效率测试","tasks":["E09"],"status":"fixture","measurement":"blocked"},
+  {"sop":6,"name":"模拟公网慢回源 (50ms ± 10ms tc netem) 与 Origin Shield 64:1 收敛","tasks":["E09"],"status":"fixture","measurement":"blocked"},
+  {"sop":7,"name":"NVMe L2 穿透淘汰与绕过 Page Cache 的真·物理盘冷读压测","tasks":["E09"],"status":"fixture","measurement":"blocked"},
+  {"sop":8,"name":"生产运维零断流基准（热更新 / 证书热轮换 / SO_REUSEPORT 热升级）","tasks":["E10","E12","E08"],"status":"fixture","measurement":"blocked"},
+  {"sop":9,"name":"权威 DNS & GSLB nozdormu-dns 全协议极限压测","tasks":["E11"],"status":"fixture","measurement":"blocked"}
+]

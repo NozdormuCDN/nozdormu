@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "sop": 5,
+  "config_sha256": "f0b5c2c2211c8d67ed15e75e656c7862d086e9245420892a7de62cd9ec582a06",
+  "tool_version": "4.13.0",
+  "runs": [
+    {
+      "key": "meas",
+      "warmup_ms": 20000,
+      "window_ms": 30000,
+      "requests": 1000,
+      "responses": 1000,
+      "errors": 0,
+      "timeouts": 0,
+      "p99_us": 1200,
+      "metrics": {
+        "object_hits": 720,
+        "bytes": 2000000,
+        "byte_hits": 1500000
+      }
+    }
+  ]
+}

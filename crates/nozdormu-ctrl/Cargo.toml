@@ -1,0 +1,46 @@
+[package]
+name = "nozdormu-ctrl"
+description = "Control-plane daemon orchestrating CtrlStore, ClusterCa, WatchHub, AcmeManager, and CtrlApiServer for NozdormuCDN."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+postgres = ["nozdormu-ctrl-store/postgres"]
+embedded-dns = ["nozdormu-ctrl-hub/embedded-dns"]
+
+[dependencies]
+clap.workspace = true
+lers-core.workspace = true
+lers-http.workspace = true
+mimalloc.workspace = true
+nozdormu-ctrl-acme.workspace = true
+nozdormu-ctrl-api.workspace = true
+nozdormu-ctrl-hub.workspace = true
+nozdormu-ctrl-pki.workspace = true
+nozdormu-ctrl-store.workspace = true
+nozdormu-proto = { workspace = true, features = ["tls"] }
+rcgen.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "net"] }
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

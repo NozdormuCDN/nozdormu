@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "source": "fixture",
+  "units": {"elapsed": "ms", "latency": "us"},
+  "scenarios": [
+    {
+      "name": "cache_hit_l1_s3fifo_h2",
+      "requests": 100,
+      "concurrency": 4,
+      "warmup": 10,
+      "elapsed_ms": 200,
+      "p50_us": 100,
+      "p95_us": 200,
+      "p99_us": 300,
+      "max_us": 400
+    }
+  ],
+  "simulated": {"errors": 0, "origin_delta": 0}
+}

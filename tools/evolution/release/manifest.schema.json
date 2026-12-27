@@ -1,0 +1,406 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "mode",
+    "A",
+    "B",
+    "changes_sha256",
+    "h3",
+    "compatibility",
+    "gates",
+    "rollback"
+  ],
+  "properties": {
+    "version": {
+      "enum": [
+        1
+      ]
+    },
+    "mode": {
+      "enum": [
+        "offline_review"
+      ]
+    },
+    "A": {
+      "$ref": "#/$defs/build"
+    },
+    "B": {
+      "$ref": "#/$defs/build"
+    },
+    "changes_sha256": {
+      "$ref": "#/$defs/sha256"
+    },
+    "h3": {
+      "enum": [
+        "fallback",
+        "drain"
+      ]
+    },
+    "compatibility": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "old_reads_new",
+        "new_reads_old",
+        "mixed"
+      ],
+      "properties": {
+        "old_reads_new": {
+          "$ref": "#/$defs/compatibility"
+        },
+        "new_reads_old": {
+          "$ref": "#/$defs/compatibility"
+        },
+        "mixed": {
+          "$ref": "#/$defs/compatibility"
+        }
+      }
+    },
+    "gates": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "xtask_ci:nozdormu-ctrl",
+        "xtask_ci:nozdormu-edge",
+        "xtask_ci:nozdormu-dns",
+        "features:nozdormu-ctrl",
+        "features:nozdormu-edge",
+        "features:nozdormu-dns",
+        "workspace:nozdormu-ctrl",
+        "workspace:nozdormu-edge",
+        "workspace:nozdormu-dns",
+        "workspace:zephrys",
+        "workspace:dredge",
+        "workspace:lers",
+        "redb",
+        "pg",
+        "ftw",
+        "soak",
+        "device",
+        "business",
+        "old_reads_new",
+        "new_reads_old",
+        "mixed",
+        "isolated_A_B_A",
+        "edge_recheck",
+        "sop1",
+        "sop2",
+        "sop3",
+        "sop4",
+        "sop5",
+        "sop6",
+        "sop7",
+        "sop8",
+        "sop9"
+      ],
+      "properties": {
+        "xtask_ci:nozdormu-ctrl": {
+          "$ref": "#/$defs/result"
+        },
+        "xtask_ci:nozdormu-edge": {
+          "$ref": "#/$defs/result"
+        },
+        "xtask_ci:nozdormu-dns": {
+          "$ref": "#/$defs/result"
+        },
+        "features:nozdormu-ctrl": {
+          "$ref": "#/$defs/result"
+        },
+        "features:nozdormu-edge": {
+          "$ref": "#/$defs/result"
+        },
+        "features:nozdormu-dns": {
+          "$ref": "#/$defs/result"
+        },
+        "workspace:nozdormu-ctrl": {
+          "$ref": "#/$defs/result"
+        },
+        "workspace:nozdormu-edge": {
+          "$ref": "#/$defs/result"
+        },
+        "workspace:nozdormu-dns": {
+          "$ref": "#/$defs/result"
+        },
+        "workspace:zephrys": {
+          "$ref": "#/$defs/result"
+        },
+        "workspace:dredge": {
+          "$ref": "#/$defs/result"
+        },
+        "workspace:lers": {
+          "$ref": "#/$defs/result"
+        },
+        "redb": {
+          "$ref": "#/$defs/result"
+        },
+        "pg": {
+          "$ref": "#/$defs/result"
+        },
+        "ftw": {
+          "$ref": "#/$defs/result"
+        },
+        "soak": {
+          "$ref": "#/$defs/result"
+        },
+        "device": {
+          "$ref": "#/$defs/result"
+        },
+        "business": {
+          "$ref": "#/$defs/result"
+        },
+        "old_reads_new": {
+          "$ref": "#/$defs/result"
+        },
+        "new_reads_old": {
+          "$ref": "#/$defs/result"
+        },
+        "mixed": {
+          "$ref": "#/$defs/result"
+        },
+        "isolated_A_B_A": {
+          "$ref": "#/$defs/result"
+        },
+        "edge_recheck": {
+          "$ref": "#/$defs/result"
+        },
+        "sop1": {
+          "$ref": "#/$defs/result"
+        },
+        "sop2": {
+          "$ref": "#/$defs/result"
+        },
+        "sop3": {
+          "$ref": "#/$defs/result"
+        },
+        "sop4": {
+          "$ref": "#/$defs/result"
+        },
+        "sop5": {
+          "$ref": "#/$defs/result"
+        },
+        "sop6": {
+          "$ref": "#/$defs/result"
+        },
+        "sop7": {
+          "$ref": "#/$defs/result"
+        },
+        "sop8": {
+          "$ref": "#/$defs/result"
+        },
+        "sop9": {
+          "$ref": "#/$defs/result"
+        }
+      }
+    },
+    "rollback": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reversible",
+        "readable_preimage",
+        "procedure_sha256",
+        "restore_A_sha256"
+      ],
+      "properties": {
+        "reversible": {
+          "type": "boolean"
+        },
+        "readable_preimage": {
+          "type": "boolean"
+        },
+        "procedure_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "restore_A_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "repo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "head",
+        "cargo_toml_sha256",
+        "cargo_lock_sha256",
+        "clean"
+      ],
+      "properties": {
+        "head": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{40}$"
+        },
+        "cargo_toml_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "cargo_lock_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "clean": {
+          "type": "boolean"
+        }
+      }
+    },
+    "build": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repositories",
+        "target",
+        "toolchain",
+        "features_sha256",
+        "defaults_sha256",
+        "artifacts"
+      ],
+      "properties": {
+        "repositories": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "nozdormu-ctrl",
+            "nozdormu-edge",
+            "nozdormu-dns",
+            "zephrys",
+            "dredge",
+            "lers"
+          ],
+          "properties": {
+            "nozdormu-ctrl": {
+              "$ref": "#/$defs/repo"
+            },
+            "nozdormu-edge": {
+              "$ref": "#/$defs/repo"
+            },
+            "nozdormu-dns": {
+              "$ref": "#/$defs/repo"
+            },
+            "zephrys": {
+              "$ref": "#/$defs/repo"
+            },
+            "dredge": {
+              "$ref": "#/$defs/repo"
+            },
+            "lers": {
+              "$ref": "#/$defs/repo"
+            }
+          }
+        },
+        "target": {
+          "enum": [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu"
+          ]
+        },
+        "toolchain": {
+          "enum": [
+            "1.99.0"
+          ]
+        },
+        "features_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "defaults_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "artifacts": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "nozdormu-ctrl",
+            "nozdormu-edge",
+            "nozdormu-dns"
+          ],
+          "properties": {
+            "nozdormu-ctrl": {
+              "$ref": "#/$defs/sha256"
+            },
+            "nozdormu-edge": {
+              "$ref": "#/$defs/sha256"
+            },
+            "nozdormu-dns": {
+              "$ref": "#/$defs/sha256"
+            }
+          }
+        }
+      }
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "skipped",
+        "pair_sha256",
+        "evidence_sha256"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "passed",
+            "failed",
+            "blocked",
+            "not_applicable"
+          ]
+        },
+        "skipped": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "pair_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "evidence_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "compatibility": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol",
+        "storage",
+        "snapshot"
+      ],
+      "properties": {
+        "protocol": {
+          "type": "boolean"
+        },
+        "storage": {
+          "type": "boolean"
+        },
+        "snapshot": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}
