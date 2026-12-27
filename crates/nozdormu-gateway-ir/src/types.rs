@@ -382,6 +382,12 @@ pub enum UpstreamProtocol {
     H2c,
     /// TLS-encrypted HTTP/2.
     H2Tls,
+    /// Forced HTTP/3 (QUIC + `windlord-quinn` `SSCP-PROB`) origin transport.
+    #[serde(alias = "http3")]
+    H3,
+    /// Prefer HTTP/3 over UDP with fast blackhole failback to TCP HTTP/2/HTTP/1.1.
+    #[serde(alias = "auto-h3", alias = "autoh3")]
+    AutoH3,
     /// Raw L4 TCP stream.
     Tcp,
     /// Raw L4 UDP datagrams.

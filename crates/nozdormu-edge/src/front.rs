@@ -24,7 +24,7 @@ use crate::ipc::{
     FrontToWorkerMsg, HandoverLogEntry, HandoverStage, ShardBootstrap, TcpHandoffHeader,
     WorkerToFrontMsg,
 };
-use crate::socket::{bind_tcp_listener, bind_udp_socket};
+use crate::socket::{bind_tcp_listener, bind_udp_socket_with_buf};
 
 /// Running handle for a `--role front` socket owner and single-writer lease arbitrator.
 pub struct FrontHandle {
@@ -285,7 +285,7 @@ impl FrontRuntime {
         let mut h3_routers = Vec::with_capacity(config.h3_listen_addrs.len());
 
         for (idx, &addr) in config.h3_listen_addrs.iter().enumerate() {
-            let udp = bind_udp_socket(addr, false)?;
+            let udp = bind_udp_socket_with_buf(addr, false, Some(config.h3_max_window_bytes))?;
             let shard_dir = ipc_dir.join(format!("h3_l{idx}"));
             let router = FrontH3MultiShardRouter::bind(udp, &shard_dir, shard_count)?;
             h3_addrs.push(router.local_addr());
@@ -372,6 +372,7 @@ impl FrontRuntime {
             shutdown_rx.clone(),
         )));
 
+        let tcp_tuning = config.ingress_transport_tuning().tcp;
         let mut plain_addrs = Vec::new();
         for &addr in &config.listeners.http {
             let listener = bind_tcp_listener(addr, config.reuse_port)?;
@@ -380,6 +381,7 @@ impl FrontRuntime {
             tasks.push(tokio::spawn(serve_front_tcp(
                 listener,
                 false,
+                tcp_tuning.clone(),
                 Arc::clone(&state),
                 shutdown_rx.clone(),
             )));
@@ -393,6 +395,7 @@ impl FrontRuntime {
             tasks.push(tokio::spawn(serve_front_tcp(
                 listener,
                 true,
+                tcp_tuning.clone(),
                 Arc::clone(&state),
                 shutdown_rx.clone(),
             )));
@@ -426,6 +429,7 @@ impl FrontRuntime {
 async fn serve_front_tcp(
     listener: TcpListener,
     is_tls: bool,
+    tcp_tuning: nozdormu_edge_upstream::TcpTransportTuning,
     state: Arc<FrontState>,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -447,7 +451,7 @@ async fn serve_front_tcp(
                 let Ok((mut tcp, client_addr)) = accepted else {
                     continue;
                 };
-                let _ = tcp.set_nodelay(true);
+                nozdormu_edge_upstream::apply_tcp_tuning(&tcp, &tcp_tuning);
                 let local_addr = tcp.local_addr().unwrap_or(local_fallback);
                 let state = Arc::clone(&state);
                 tokio::spawn(async move {

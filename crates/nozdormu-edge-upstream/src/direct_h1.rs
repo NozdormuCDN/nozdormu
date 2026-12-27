@@ -450,7 +450,7 @@ async fn dial_conn_with_permit(
     let stream = tokio::time::timeout_at(deadline, TcpStream::connect(&ep.addr))
         .await
         .map_err(|_| UpstreamError::Timeout)??;
-    let _ = stream.set_nodelay(true);
+    crate::tuning::apply_tcp_tuning(&stream, &ep.tcp_tuning.load());
     Ok(DirectH1Conn {
         stream,
         read_buf: BytesMut::with_capacity(INITIAL_BUF_CAP),

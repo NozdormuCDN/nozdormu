@@ -38,7 +38,12 @@ use crate::direct_h1::{
     is_direct_h1_eligible, send_direct_h1,
 };
 use crate::error::UpstreamError;
+use crate::h3_pool::{
+    DEFAULT_AUTO_H3_COOLDOWN, DEFAULT_AUTO_H3_PROBE_TIMEOUT, H3ClientState, H3ConnHandle,
+    send_on_h3_handle,
+};
 use crate::lb::{FastRand, KetamaRing, select_least_conn, select_p2c_ewma, select_round_robin};
+use crate::tuning::{H2WindowTuning, TcpTransportTuning, apply_tcp_tuning};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_CIRCUIT_OPEN_DURATION: Duration = Duration::from_secs(10);
@@ -120,10 +125,13 @@ pub(crate) struct EndpointState {
     outlier_ejected_until_ms: AtomicU64,
     probe_consecutive_failures: AtomicU32,
     probe_consecutive_successes: AtomicU32,
-    breaker: Mutex<CircuitBreaker>,
+    pub(crate) breaker: Mutex<CircuitBreaker>,
+    pub(crate) tcp_tuning: arc_swap::ArcSwap<TcpTransportTuning>,
+    pub(crate) h3_cooldown_until_ms: AtomicU64,
     pub(crate) direct_pool: DirectH1GlobalPool,
     h1_idle: [H1IdleShard; H1_POOL_SHARDS],
     h2_conns: AsyncMutex<Vec<http2::SendRequest<BoxBody>>>,
+    h3_conn: AsyncMutex<Option<H3ConnHandle>>,
 }
 
 impl EndpointState {
@@ -175,9 +183,12 @@ impl EndpointState {
                 healthy_threshold,
                 open_duration,
             )),
+            tcp_tuning: arc_swap::ArcSwap::from_pointee(TcpTransportTuning::default()),
+            h3_cooldown_until_ms: AtomicU64::new(0),
             direct_pool: DirectH1GlobalPool::new(limits),
             h1_idle: std::array::from_fn(|_| H1IdleShard::default()),
             h2_conns: AsyncMutex::new(Vec::new()),
+            h3_conn: AsyncMutex::new(None),
         })
     }
 
@@ -361,6 +372,17 @@ impl EndpointState {
         (lat.saturating_mul(inflight)) / weight
     }
 
+    pub(crate) fn is_h3_cooldown_active(&self) -> bool {
+        let until = self.h3_cooldown_until_ms.load(Ordering::Acquire);
+        until != 0 && now_unix_ms() < until
+    }
+
+    pub(crate) fn mark_h3_cooldown(&self, cooldown: Duration) {
+        let until =
+            now_unix_ms().saturating_add(u64::try_from(cooldown.as_millis()).unwrap_or(60_000));
+        self.h3_cooldown_until_ms.store(until, Ordering::Release);
+    }
+
     pub(crate) fn pop_h1_idle(&self) -> Option<http1::SendRequest<BoxBody>> {
         let start = current_thread_shard();
         {
@@ -460,6 +482,8 @@ pub struct UpstreamPool {
     limits: DirectH1PoolLimits,
     circuit_open_duration: Duration,
     tls_connector: TlsConnector,
+    h2_tuning: H2WindowTuning,
+    h3_client: Option<Arc<H3ClientState>>,
     ketama: Option<KetamaRing>,
     rand: FastRand,
 }
@@ -566,6 +590,8 @@ impl UpstreamPool {
             limits,
             circuit_open_duration,
             tls_connector,
+            h2_tuning: H2WindowTuning::default(),
+            h3_client: None,
             ketama,
             rand: FastRand::new(),
         })
@@ -629,6 +655,22 @@ impl UpstreamPool {
             expected_statuses,
         };
 
+        let h3_client = if matches!(
+            spec.protocol,
+            UpstreamProtocol::H3 | UpstreamProtocol::AutoH3
+        ) {
+            let is_v6 = endpoints.first().is_some_and(|e| e.host.contains(':'));
+            Some(Arc::new(H3ClientState::new(
+                spec.origin_mtls.as_ref(),
+                spec.pqc_strict,
+                windlord_quinn::DEFAULT_H3_MAX_WINDOW_BYTES,
+                windlord_quinn::H3CongestionAlgo::Prob,
+                is_v6,
+            )?))
+        } else {
+            None
+        };
+
         Ok(Self {
             id: spec.id.clone(),
             endpoints,
@@ -647,6 +689,8 @@ impl UpstreamPool {
             limits,
             circuit_open_duration,
             tls_connector,
+            h2_tuning: H2WindowTuning::default(),
+            h3_client,
             ketama,
             rand: FastRand::new(),
         })
@@ -721,6 +765,8 @@ impl UpstreamPool {
                 limits: self.limits,
                 circuit_open_duration: self.circuit_open_duration,
                 tls_connector: self.tls_connector.clone(),
+                h2_tuning: self.h2_tuning,
+                h3_client: self.h3_client.clone(),
                 ketama,
                 rand: FastRand::new(),
             },
@@ -804,15 +850,33 @@ impl UpstreamPool {
     }
 
     /// Returns `true` when every endpoint in this pool uses plain TCP HTTP/1.1 (non-TLS and
-    /// non-`h2c`), making it eligible for the zero-`HeaderMap` direct HTTP/1.1 ingress splice path.
+    /// non-`h2c`/non-`h3`), making it eligible for the zero-`HeaderMap` direct HTTP/1.1 splice path.
     #[must_use]
     pub fn is_plain_tcp_only(&self) -> bool {
         !self.endpoints.is_empty()
             && !matches!(
                 self.protocol,
-                UpstreamProtocol::H2c | UpstreamProtocol::H2Tls | UpstreamProtocol::Udp
+                UpstreamProtocol::H2c
+                    | UpstreamProtocol::H2Tls
+                    | UpstreamProtocol::H3
+                    | UpstreamProtocol::AutoH3
+                    | UpstreamProtocol::Udp
             )
             && self.endpoints.iter().all(|e| !e.tls)
+    }
+
+    /// Configures HTTP/2 adaptive and initial flow-control window sizes for upstream H2 clients.
+    pub const fn set_h2_tuning(&mut self, tuning: H2WindowTuning) {
+        self.h2_tuning = tuning;
+    }
+
+    /// Configures outbound TCP socket tuning (`TCP_NOTSENT_LOWAT`, optional `TCP_CONGESTION`)
+    /// applied to all H1/H2/L4 connections dialed to endpoints in this pool.
+    pub fn set_tcp_tuning(&self, tuning: &TcpTransportTuning) {
+        let shared = Arc::new(tuning.clone());
+        for ep in &self.endpoints {
+            ep.tcp_tuning.store(Arc::clone(&shared));
+        }
     }
 
     /// Dials a raw L4 TCP stream to a selected endpoint (for `TCPRoute` / `TLSRoute` passthrough).
@@ -832,7 +896,7 @@ impl UpstreamPool {
         let timeout = connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT);
         let tcp = match tokio::time::timeout(timeout, TcpStream::connect(&endpoint.addr)).await {
             Ok(Ok(stream)) => {
-                let _ = stream.set_nodelay(true);
+                apply_tcp_tuning(&stream, &endpoint.tcp_tuning.load());
                 endpoint.record_success_fast(None);
                 attempt_guard.settle();
                 stream
@@ -939,7 +1003,10 @@ impl UpstreamPool {
     ) -> Result<Option<DirectH1Lease>, UpstreamError> {
         if matches!(
             self.protocol,
-            UpstreamProtocol::H2c | UpstreamProtocol::H2Tls
+            UpstreamProtocol::H2c
+                | UpstreamProtocol::H2Tls
+                | UpstreamProtocol::H3
+                | UpstreamProtocol::AutoH3
         ) {
             return Ok(None);
         }
@@ -1045,12 +1112,15 @@ impl UpstreamPool {
 
         match self.dispatch_to_endpoint(endpoint, req, options).await {
             Ok((response, is_h2)) => {
-                endpoint.record_success_fast(started.map(|s| s.elapsed()));
+                let elapsed = started.map(|s| s.elapsed());
+                let status = response.status().as_u16();
+                if matches!(status, 502..=504) {
+                    endpoint.record_failure();
+                } else {
+                    endpoint.record_success_fast(elapsed);
+                }
                 attempt_guard.settle();
-                endpoint.record_outlier_status(
-                    response.status().as_u16(),
-                    self.outlier_detection.as_ref(),
-                );
+                endpoint.record_outlier_status(status, self.outlier_detection.as_ref());
                 Ok((endpoint, response, is_h2))
             }
             Err(err) => {
@@ -1223,7 +1293,7 @@ impl UpstreamPool {
         let tcp = tokio::time::timeout(timeout, TcpStream::connect(&ep.addr))
             .await
             .map_err(|_| UpstreamError::Timeout)??;
-        let _ = tcp.set_nodelay(true);
+        apply_tcp_tuning(&tcp, &ep.tcp_tuning.load());
 
         let (mut sender, conn) = if ep.tls {
             let sni_target = self.origin_sni.as_deref().unwrap_or(&ep.host);
@@ -1232,7 +1302,12 @@ impl UpstreamPool {
                 tokio::time::timeout(timeout, self.tls_connector.connect(server_name, tcp))
                     .await
                     .map_err(|_| UpstreamError::Timeout)??;
-            let (s, c) = http2::handshake(TokioExecutor::new(), TokioIo::new(tls_stream)).await?;
+            let (s, c) = http2::Builder::new(TokioExecutor::new())
+                .adaptive_window(self.h2_tuning.adaptive_window)
+                .initial_stream_window_size(self.h2_tuning.effective_stream_window())
+                .initial_connection_window_size(self.h2_tuning.effective_connection_window())
+                .handshake(TokioIo::new(tls_stream))
+                .await?;
             tokio::spawn(async move {
                 if let Err(err) = c.await {
                     tracing::debug!(error = %err, "upstream TLS H2 connection closed");
@@ -1240,7 +1315,12 @@ impl UpstreamPool {
             });
             (s, true)
         } else {
-            let (s, c) = http2::handshake(TokioExecutor::new(), TokioIo::new(tcp)).await?;
+            let (s, c) = http2::Builder::new(TokioExecutor::new())
+                .adaptive_window(self.h2_tuning.adaptive_window)
+                .initial_stream_window_size(self.h2_tuning.effective_stream_window())
+                .initial_connection_window_size(self.h2_tuning.effective_connection_window())
+                .handshake(TokioIo::new(tcp))
+                .await?;
             tokio::spawn(async move {
                 if let Err(err) = c.await {
                     tracing::debug!(error = %err, "upstream h2c connection closed");
@@ -1262,6 +1342,36 @@ impl UpstreamPool {
         Ok(Response::from_parts(parts, BoxBody::incoming(incoming)))
     }
 
+    async fn get_or_connect_h3(
+        &self,
+        ep: &Arc<EndpointState>,
+        timeout: Duration,
+    ) -> Result<H3ConnHandle, UpstreamError> {
+        {
+            let guard = ep.h3_conn.lock().await;
+            if let Some(handle) = guard.as_ref()
+                && handle.is_usable()
+            {
+                return Ok(handle.clone());
+            }
+        }
+        let h3_client = self
+            .h3_client
+            .as_ref()
+            .ok_or_else(|| UpstreamError::TlsConfig("H3 client not initialized".to_owned()))?;
+        let sni = self.origin_sni.as_deref().unwrap_or(&ep.host);
+        let handle = h3_client.connect(&ep.addr, sni, timeout).await?;
+        let mut guard = ep.h3_conn.lock().await;
+        if let Some(existing) = guard.as_ref()
+            && existing.is_usable()
+        {
+            return Ok(existing.clone());
+        }
+        *guard = Some(handle.clone());
+        Ok(handle)
+    }
+
+    #[allow(clippy::too_many_lines)]
     async fn dispatch_to_endpoint(
         &self,
         ep: &Arc<EndpointState>,
@@ -1269,6 +1379,40 @@ impl UpstreamPool {
         options: SendOptions,
     ) -> Result<(Response<BoxBody>, bool), UpstreamError> {
         let timeout = options.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT);
+
+        // 0. Forced HTTP/3 or AutoH3 (with fast blackhole cooldown failback to TCP H2/H1).
+        if !options.force_h1 && self.protocol == UpstreamProtocol::H3 {
+            let handle = self.get_or_connect_h3(ep, timeout).await?;
+            let authority = self.origin_sni.as_deref().unwrap_or(&ep.addr);
+            let resp = send_on_h3_handle(handle, req, authority).await?;
+            return Ok((resp, true));
+        }
+        if !options.force_h1
+            && self.protocol == UpstreamProtocol::AutoH3
+            && !ep.is_h3_cooldown_active()
+        {
+            let probe_timeout = timeout.min(DEFAULT_AUTO_H3_PROBE_TIMEOUT);
+            match self.get_or_connect_h3(ep, probe_timeout).await {
+                Ok(handle) => {
+                    let authority = self.origin_sni.as_deref().unwrap_or(&ep.addr);
+                    match send_on_h3_handle(handle, req, authority).await {
+                        Ok(resp) => return Ok((resp, true)),
+                        Err(err) => {
+                            ep.mark_h3_cooldown(DEFAULT_AUTO_H3_COOLDOWN);
+                            return Err(err);
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        error = %err,
+                        endpoint = %ep.addr,
+                        "AutoH3 handshake failed; cooling down UDP and falling back to TCP"
+                    );
+                    ep.mark_h3_cooldown(DEFAULT_AUTO_H3_COOLDOWN);
+                }
+            }
+        }
 
         // 1. Explicit cleartext `h2c` prior knowledge (e.g. Kubernetes gRPC Pods).
         if !options.force_h1 && self.protocol == UpstreamProtocol::H2c && !ep.tls {
@@ -1320,7 +1464,7 @@ impl UpstreamPool {
         let tcp = tokio::time::timeout(timeout, TcpStream::connect(&ep.addr))
             .await
             .map_err(|_| UpstreamError::Timeout)??;
-        let _ = tcp.set_nodelay(true);
+        apply_tcp_tuning(&tcp, &ep.tcp_tuning.load());
 
         if ep.tls {
             let sni_target = self.origin_sni.as_deref().unwrap_or(&ep.host);
@@ -1332,8 +1476,12 @@ impl UpstreamPool {
 
             let negotiated_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
             if negotiated_h2 && !options.force_h1 && self.protocol != UpstreamProtocol::Http1 {
-                let (mut h2_sender, conn) =
-                    http2::handshake(TokioExecutor::new(), TokioIo::new(tls_stream)).await?;
+                let (mut h2_sender, conn) = http2::Builder::new(TokioExecutor::new())
+                    .adaptive_window(self.h2_tuning.adaptive_window)
+                    .initial_stream_window_size(self.h2_tuning.effective_stream_window())
+                    .initial_connection_window_size(self.h2_tuning.effective_connection_window())
+                    .handshake(TokioIo::new(tls_stream))
+                    .await?;
                 tokio::spawn(async move {
                     if let Err(err) = conn.await {
                         tracing::debug!(error = %err, "upstream H2 connection closed");

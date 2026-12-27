@@ -16,8 +16,8 @@ use nozdormu_edge_cache::CacheEngine;
 use nozdormu_edge_h3::generation::{serve_ipc_worker_endpoint, worker_endpoint_ipc};
 use nozdormu_edge_h3::{H3TransportOptions, build_quic_server_config_with_options};
 use nozdormu_edge_proxy::{
-    Http01FallbackClient, ProxyPipeline, ProxyTelemetry, ServerDrainConfig, serve_http_stream,
-    serve_https_stream,
+    Http01FallbackClient, ProxyPipeline, ProxyTelemetry, ServerDrainConfig,
+    serve_http_stream_with_tuning, serve_https_stream_with_tuning,
 };
 use nozdormu_edge_rules::SiteGovernanceTable;
 use nozdormu_edge_tls::{CertRoutingTable, SniCertRouter, TlsIngressState};
@@ -119,6 +119,7 @@ struct WorkerRuntimeState {
     drain_timeout: Duration,
     h3_pqc_strict: bool,
     h3_options: H3TransportOptions,
+    ingress_tuning: nozdormu_edge_upstream::IngressTransportTuning,
     h3_dgram_paths: Vec<PathBuf>,
     h3_seal_senders: StdMutex<Vec<oneshot::Sender<()>>>,
     h3_tasks: tokio::sync::Mutex<Vec<JoinHandle<Result<u64, std::io::Error>>>>,
@@ -160,6 +161,7 @@ impl WorkerRuntime {
                     let upstreams = Arc::new(UpstreamPoolManager::from_configs(
                         &compiled.upstream_configs,
                     )?);
+                    upstreams.set_transport_tuning(config.ingress_transport_tuning());
                     let sni_router = Arc::new(SniCertRouter::with_table(compiled.cert_table));
                     let tls_state = Arc::new(TlsIngressState::new_with_pqc(
                         sni_router,
@@ -212,6 +214,7 @@ impl WorkerRuntime {
                         .ok_or_else(|| EdgeError::Config("missing `[cluster]` section".into()))?;
                     cache_cfg.enforce_l2_epoch_proof = true;
                     let upstreams = Arc::new(UpstreamPoolManager::new());
+                    upstreams.set_transport_tuning(config.ingress_transport_tuning());
                     let mut cert_table = CertRoutingTable::new().with_fallback(fallback_cert);
                     for fb in config.load_fallback_certs()? {
                         cert_table.insert_fallback(fb);
@@ -332,6 +335,7 @@ impl WorkerRuntime {
             drain_timeout: Duration::from_secs(config.drain_timeout_secs.max(1)),
             h3_pqc_strict: config.h3_pqc_strict,
             h3_options: config.h3_transport_options(),
+            ingress_tuning: config.ingress_transport_tuning(),
             h3_dgram_paths: h3_dgram_paths.clone(),
             h3_seal_senders: StdMutex::new(Vec::new()),
             h3_tasks: tokio::sync::Mutex::new(Vec::new()),
@@ -438,22 +442,24 @@ async fn accept_handed_tcp(
                     }
                     state.metrics.on_connection_open();
                     if hdr.is_tls {
-                        serve_https_stream(
+                        serve_https_stream_with_tuning(
                             unix,
                             hdr.client_addr,
                             hdr.local_addr,
                             Arc::clone(&state.tls_state),
                             Arc::clone(&state.pipeline),
                             rx,
+                            &state.ingress_tuning,
                         )
                         .await;
                     } else {
-                        serve_http_stream(
+                        serve_http_stream_with_tuning(
                             unix,
                             hdr.client_addr,
                             hdr.local_addr,
                             Arc::clone(&state.pipeline),
                             rx,
+                            &state.ingress_tuning,
                         )
                         .await;
                     }

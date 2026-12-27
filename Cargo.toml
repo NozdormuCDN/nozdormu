@@ -31,6 +31,7 @@ publish = false
 [workspace.dependencies]
 # Shared protocol & ACME foundation crates
 nozdormu-proto = { path = "../nozdormu-ctrl/crates/nozdormu-proto" }
+windlord-quinn = { path = "../windlord/crates/windlord-quinn", default-features = false }
 lers-core = { path = "../lers/crates/lers-core" }
 lers-dns = { path = "../lers/crates/lers-dns", default-features = false }
 lers-http = { path = "../lers/crates/lers-http" }

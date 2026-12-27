@@ -15,6 +15,7 @@ use crate::body::BoxBody;
 use crate::direct_h1::{DirectH1Lease, bump_endpoint_gc_epoch};
 use crate::error::UpstreamError;
 use crate::pool::{SendOptions, UpstreamPool, UpstreamResponse};
+use crate::tuning::IngressTransportTuning;
 
 static NEXT_MANAGER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -24,6 +25,7 @@ pub struct UpstreamPoolManager {
     manager_id: u64,
     epoch: AtomicU64,
     pools: ArcSwap<FxHashMap<UpstreamPoolId, Arc<UpstreamPool>>>,
+    transport_tuning: ArcSwap<IngressTransportTuning>,
 }
 
 impl Default for UpstreamPoolManager {
@@ -32,6 +34,7 @@ impl Default for UpstreamPoolManager {
             manager_id: NEXT_MANAGER_ID.fetch_add(1, Ordering::Relaxed),
             epoch: AtomicU64::new(0),
             pools: ArcSwap::from_pointee(FxHashMap::default()),
+            transport_tuning: ArcSwap::from_pointee(IngressTransportTuning::default()),
         }
     }
 }
@@ -50,6 +53,18 @@ impl UpstreamPoolManager {
             manager_id: NEXT_MANAGER_ID.fetch_add(1, Ordering::Relaxed),
             epoch: AtomicU64::new(0),
             pools: ArcSwap::from(self.pools.load_full()),
+            transport_tuning: ArcSwap::from(self.transport_tuning.load_full()),
+        }
+    }
+
+    /// Sets outbound TCP (`TCP_NOTSENT_LOWAT`, optional `TCP_CONGESTION`) and HTTP/2 flow-control
+    /// window tuning for all current and future upstream pools in this manager.
+    pub fn set_transport_tuning(&self, tuning: IngressTransportTuning) {
+        let shared = Arc::new(tuning);
+        self.transport_tuning.store(Arc::clone(&shared));
+        let current = self.pools.load();
+        for pool in current.values() {
+            pool.set_tcp_tuning(&shared.tcp);
         }
     }
 
@@ -77,10 +92,13 @@ impl UpstreamPoolManager {
     /// Returns [`UpstreamError`] if any pool fails validation; existing pools remain active on
     /// error.
     pub fn reload(&self, configs: &[EdgeUpstreamPoolConfig]) -> Result<(), UpstreamError> {
+        let tuning = self.transport_tuning.load();
         let mut next = FxHashMap::with_capacity_and_hasher(configs.len(), FxBuildHasher);
         for cfg in configs {
-            let pool = Arc::new(UpstreamPool::from_config(cfg)?);
-            next.insert(cfg.id.clone(), pool);
+            let mut pool = UpstreamPool::from_config(cfg)?;
+            pool.set_h2_tuning(tuning.h2);
+            pool.set_tcp_tuning(&tuning.tcp);
+            next.insert(cfg.id.clone(), Arc::new(pool));
         }
         self.pools.store(Arc::new(next));
         self.epoch.fetch_add(1, Ordering::Release);
@@ -97,13 +115,14 @@ impl UpstreamPoolManager {
         configs: &[EdgeUpstreamPoolConfig],
         circuit_open_duration: Duration,
     ) -> Result<(), UpstreamError> {
+        let tuning = self.transport_tuning.load();
         let mut next = FxHashMap::with_capacity_and_hasher(configs.len(), FxBuildHasher);
         for cfg in configs {
-            let pool = Arc::new(UpstreamPool::from_config_with_breaker_cooldown(
-                cfg,
-                circuit_open_duration,
-            )?);
-            next.insert(cfg.id.clone(), pool);
+            let mut pool =
+                UpstreamPool::from_config_with_breaker_cooldown(cfg, circuit_open_duration)?;
+            pool.set_h2_tuning(tuning.h2);
+            pool.set_tcp_tuning(&tuning.tcp);
+            next.insert(cfg.id.clone(), Arc::new(pool));
         }
         self.pools.store(Arc::new(next));
         self.epoch.fetch_add(1, Ordering::Release);
@@ -128,6 +147,7 @@ impl UpstreamPoolManager {
     /// Returns [`UpstreamError`] if any pool fails validation.
     pub fn reload_gateway_specs(&self, specs: &[UpstreamPoolSpec]) -> Result<(), UpstreamError> {
         let current = self.pools.load();
+        let tuning = self.transport_tuning.load();
         let mut next = FxHashMap::with_capacity_and_hasher(specs.len(), FxBuildHasher);
         let mut any_removed = false;
 
@@ -135,7 +155,9 @@ impl UpstreamPoolManager {
             if let Some(existing) = current.get(&spec.id)
                 && existing.matches_transport_spec(spec)
             {
-                let (reconciled, removed) = existing.reconcile_endpoints(&spec.endpoints)?;
+                let (mut reconciled, removed) = existing.reconcile_endpoints(&spec.endpoints)?;
+                reconciled.set_h2_tuning(tuning.h2);
+                reconciled.set_tcp_tuning(&tuning.tcp);
                 if removed > 0 {
                     any_removed = true;
                 }
@@ -144,8 +166,10 @@ impl UpstreamPoolManager {
                 if current.contains_key(&spec.id) {
                     any_removed = true;
                 }
-                let pool = Arc::new(UpstreamPool::from_gateway_spec(spec)?);
-                next.insert(spec.id.clone(), pool);
+                let mut pool = UpstreamPool::from_gateway_spec(spec)?;
+                pool.set_h2_tuning(tuning.h2);
+                pool.set_tcp_tuning(&tuning.tcp);
+                next.insert(spec.id.clone(), Arc::new(pool));
             }
         }
         if current.keys().any(|id| !next.contains_key(id)) {

@@ -56,6 +56,20 @@ pub fn bind_udp_socket(
     addr: SocketAddr,
     reuse_port: bool,
 ) -> Result<std::net::UdpSocket, EdgeError> {
+    bind_udp_socket_with_buf(addr, reuse_port, None)
+}
+
+/// Creates and binds a non-blocking [`std::net::UdpSocket`] with optional high-BDP
+/// `SO_RCVBUF`/`SO_SNDBUF` sizing bounded to `[1, 16] MiB`.
+///
+/// # Errors
+///
+/// Returns [`EdgeError::Io`] if socket creation, option setting, or binding fails.
+pub fn bind_udp_socket_with_buf(
+    addr: SocketAddr,
+    reuse_port: bool,
+    max_window_bytes: Option<u64>,
+) -> Result<std::net::UdpSocket, EdgeError> {
     let domain = Domain::for_address(addr);
     let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_reuse_address(true)?;
@@ -65,6 +79,9 @@ pub fn bind_udp_socket(
     }
     #[cfg(not(unix))]
     let _ = reuse_port;
+    if let Some(max_win) = max_window_bytes {
+        nozdormu_edge_upstream::tune_udp_socket_buffers(&socket, max_win);
+    }
 
     socket.set_nonblocking(true)?;
     socket.bind(&SockAddr::from(addr))?;

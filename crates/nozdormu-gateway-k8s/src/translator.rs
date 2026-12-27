@@ -2630,6 +2630,8 @@ fn derive_upstream_protocol(
     match app_proto.to_ascii_lowercase().as_str() {
         "kubernetes.io/h2c" | "h2c" | "grpc" => UpstreamProtocol::H2c,
         "kubernetes.io/wss" | "https" | "h2" => UpstreamProtocol::H2Tls,
+        "h3" | "http3" => UpstreamProtocol::H3,
+        "auto-h3" | "autoh3" => UpstreamProtocol::AutoH3,
         "http" => UpstreamProtocol::Http1,
         _ => UpstreamProtocol::Auto,
     }

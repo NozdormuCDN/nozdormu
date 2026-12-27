@@ -16,8 +16,8 @@ use nozdormu_edge_agent::{
 use nozdormu_edge_cache::{CacheEngine, CacheSubsystem};
 use nozdormu_edge_h3::{bind_h3_endpoint_with_options, serve_h3_endpoint};
 use nozdormu_edge_proxy::{
-    Http01FallbackClient, ProxyPipeline, ProxyTelemetry, ServerDrainConfig, serve_http_listener,
-    serve_https_listener,
+    Http01FallbackClient, ProxyPipeline, ProxyTelemetry, ServerDrainConfig,
+    serve_http_listener_with_tuning, serve_https_listener_with_tuning,
 };
 use nozdormu_edge_rules::SiteGovernanceTable;
 use nozdormu_edge_tls::{CertRoutingTable, SniCertRouter, TlsIngressState};
@@ -40,7 +40,7 @@ use crate::applier::GatewayApplier;
 use crate::config::{EdgeConfig, EdgeMode, EdgeRole};
 use crate::error::EdgeError;
 use crate::front::{FrontHandle, FrontRuntime};
-use crate::socket::{bind_std_tcp_listener, bind_tcp_listener, bind_udp_socket};
+use crate::socket::{bind_std_tcp_listener, bind_tcp_listener, bind_udp_socket_with_buf};
 use crate::worker::{WorkerHandle, WorkerRuntime};
 
 /// Running edge server handle exposing bound addresses, subsystem accessors, and graceful drain.
@@ -332,6 +332,7 @@ impl EdgeRuntime {
         let upstreams = Arc::new(UpstreamPoolManager::from_configs(
             &compiled.upstream_configs,
         )?);
+        upstreams.set_transport_tuning(config.ingress_transport_tuning());
         let sni_router = Arc::new(SniCertRouter::with_table(compiled.cert_table));
         let tls_state = Arc::new(TlsIngressState::new_with_pqc(
             sni_router,
@@ -543,6 +544,7 @@ impl EdgeRuntime {
         let kube_client = nozdormu_k8s_client::KubeClient::new(kube_cfg)?;
 
         let upstreams = Arc::new(UpstreamPoolManager::new());
+        upstreams.set_transport_tuning(config.ingress_transport_tuning());
         let fallback_certs = config.load_fallback_certs()?;
         let sni_router = Arc::new(SniCertRouter::new());
         let tls_state = Arc::new(TlsIngressState::new_with_pqc(
@@ -587,7 +589,8 @@ impl EdgeRuntime {
                 config.listeners_per_addr.max(1),
                 Duration::from_secs(config.drain_timeout_secs.max(1)),
             )
-            .with_h3_options(config.h3_transport_options()),
+            .with_h3_options(config.h3_transport_options())
+            .with_ingress_tuning(config.ingress_transport_tuning()),
         );
         // Hold /readyz at 503 until initial K8s List barrier finishes and snapshot applies.
         let admin_status = Arc::new(AgentStatus::default());
@@ -803,6 +806,7 @@ impl EdgeRuntime {
         let initial_snapshot = provider.load_initial()?;
 
         let upstreams = Arc::new(UpstreamPoolManager::new());
+        upstreams.set_transport_tuning(config.ingress_transport_tuning());
         let fallback_certs = config.load_fallback_certs()?;
         let sni_router = Arc::new(SniCertRouter::new());
         let tls_state = Arc::new(TlsIngressState::new_with_pqc(
@@ -847,7 +851,8 @@ impl EdgeRuntime {
                 config.listeners_per_addr.max(1),
                 Duration::from_secs(config.drain_timeout_secs.max(1)),
             )
-            .with_h3_options(config.h3_transport_options()),
+            .with_h3_options(config.h3_transport_options())
+            .with_ingress_tuning(config.ingress_transport_tuning()),
         );
         let admin_status = Arc::new(AgentStatus::default());
         let applier = Arc::new(
@@ -965,6 +970,7 @@ impl EdgeRuntime {
             .ok_or_else(|| EdgeError::Config("missing `[cluster]` section".to_owned()))?;
 
         let upstreams = Arc::new(UpstreamPoolManager::new());
+        upstreams.set_transport_tuning(config.ingress_transport_tuning());
         let mut cert_table = CertRoutingTable::new().with_fallback(fallback_cert);
         for extra_fb in config.load_fallback_certs()? {
             cert_table.insert_fallback(extra_fb);
@@ -1172,6 +1178,7 @@ fn spawn_listeners_and_workers(
             let p = Arc::clone(pipeline);
             let t = Arc::clone(tls_state);
             let rx = shutdown_rx.clone();
+            let worker_tuning = config.ingress_transport_tuning();
             let join_handle = std::thread::Builder::new()
                 .name(format!("nozdormu-io-{worker_idx}"))
                 .spawn(move || {
@@ -1221,8 +1228,12 @@ fn spawn_listeners_and_workers(
                                 Ok(listener) => {
                                     let p_l = Arc::clone(&p);
                                     let rx_l = rx.clone();
+                                    let tuning_l = worker_tuning.clone();
                                     local_tasks.push(tokio::spawn(async move {
-                                        serve_http_listener(listener, p_l, rx_l, drain).await;
+                                        serve_http_listener_with_tuning(
+                                            listener, p_l, rx_l, drain, tuning_l,
+                                        )
+                                        .await;
                                     }));
                                 }
                                 Err(err) => {
@@ -1240,8 +1251,12 @@ fn spawn_listeners_and_workers(
                                     let t_l = Arc::clone(&t);
                                     let p_l = Arc::clone(&p);
                                     let rx_l = rx.clone();
+                                    let tuning_l = worker_tuning.clone();
                                     local_tasks.push(tokio::spawn(async move {
-                                        serve_https_listener(listener, t_l, p_l, rx_l, drain).await;
+                                        serve_https_listener_with_tuning(
+                                            listener, t_l, p_l, rx_l, drain, tuning_l,
+                                        )
+                                        .await;
                                     }));
                                 }
                                 Err(err) => {
@@ -1282,8 +1297,9 @@ fn spawn_listeners_and_workers(
             for listener in listeners {
                 let p = Arc::clone(pipeline);
                 let rx = shutdown_rx.clone();
+                let tuning = config.ingress_transport_tuning();
                 tasks.push(tokio::spawn(async move {
-                    serve_http_listener(listener, p, rx, drain).await;
+                    serve_http_listener_with_tuning(listener, p, rx, drain, tuning).await;
                 }));
             }
         }
@@ -1306,15 +1322,17 @@ fn spawn_listeners_and_workers(
                 let t = Arc::clone(tls_state);
                 let p = Arc::clone(pipeline);
                 let rx = shutdown_rx.clone();
+                let tuning = config.ingress_transport_tuning();
                 tasks.push(tokio::spawn(async move {
-                    serve_https_listener(listener, t, p, rx, drain).await;
+                    serve_https_listener_with_tuning(listener, t, p, rx, drain, tuning).await;
                 }));
             }
         }
     }
 
     for &addr in &config.h3_listen_addrs {
-        let primary = bind_udp_socket(addr, config.reuse_port)?;
+        let primary =
+            bind_udp_socket_with_buf(addr, config.reuse_port, Some(config.h3_max_window_bytes))?;
         let bound_addr = primary.local_addr()?;
         h3_addrs.push(bound_addr);
 
@@ -1322,7 +1340,11 @@ fn spawn_listeners_and_workers(
         sockets.push(primary);
         if config.reuse_port && shards > 1 {
             for _ in 1..shards {
-                sockets.push(bind_udp_socket(bound_addr, true)?);
+                sockets.push(bind_udp_socket_with_buf(
+                    bound_addr,
+                    true,
+                    Some(config.h3_max_window_bytes),
+                )?);
             }
         }
 

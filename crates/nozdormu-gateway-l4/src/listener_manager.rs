@@ -10,7 +10,9 @@ use arc_swap::ArcSwap;
 use nozdormu_edge_h3::{H3TransportOptions, bind_h3_endpoint_with_options, serve_h3_endpoint};
 use nozdormu_edge_proxy::{ProxyPipeline, ServerDrainConfig};
 use nozdormu_edge_tls::TlsIngressState;
-use nozdormu_edge_upstream::UpstreamPoolManager;
+use nozdormu_edge_upstream::{
+    IngressTransportTuning, UpstreamPoolManager, tune_udp_socket_buffers,
+};
 use nozdormu_gateway_ir::{GatewaySnapshot, ListenerId, ListenerProtocol, ListenerSpec};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::net::{TcpListener, UdpSocket};
@@ -20,8 +22,8 @@ use tokio::task::JoinHandle;
 use crate::error::L4Error;
 use crate::router::{L4RouteTable, compile_trusted_proxy_acl};
 use crate::tcp_tls::{
-    L4ListenerDeps, ListenerRuntimeConfig, serve_http_gateway_listener, serve_tcp_listener,
-    serve_tls_or_https_listener,
+    L4ListenerDeps, ListenerRuntimeConfig, serve_http_gateway_listener_with_tuning,
+    serve_tcp_listener_with_tuning, serve_tls_or_https_listener_with_tuning,
 };
 use crate::udp::serve_udp_listener;
 
@@ -53,6 +55,7 @@ pub struct ListenerManager {
     shards: usize,
     drain: ServerDrainConfig,
     h3_options: H3TransportOptions,
+    ingress_tuning: IngressTransportTuning,
     active: Mutex<HashMap<ListenerId, ActiveListener>>,
 }
 
@@ -89,6 +92,7 @@ impl ListenerManager {
                 drain_timeout: drain_timeout.max(Duration::from_secs(1)),
             },
             h3_options: H3TransportOptions::default(),
+            ingress_tuning: IngressTransportTuning::default(),
             active: Mutex::new(HashMap::new()),
         }
     }
@@ -97,6 +101,14 @@ impl ListenerManager {
     #[must_use]
     pub const fn with_h3_options(mut self, options: H3TransportOptions) -> Self {
         self.h3_options = options;
+        self
+    }
+
+    /// Overrides TCP (`TCP_NOTSENT_LOWAT`, optional `TCP_CONGESTION`) and HTTP/2 flow-control
+    /// window tuning for dynamic HTTP/HTTPS/TCP listeners.
+    #[must_use]
+    pub fn with_ingress_tuning(mut self, tuning: IngressTransportTuning) -> Self {
+        self.ingress_tuning = tuning;
         self
     }
 
@@ -253,16 +265,26 @@ impl ListenerManager {
                     let deps = self.deps.clone();
                     let rx = shutdown_rx.clone();
                     let drain = self.drain;
+                    let tuning = self.ingress_tuning.clone();
                     tasks.push(tokio::spawn(async move {
                         match proto {
                             ListenerProtocol::Http => {
-                                serve_http_gateway_listener(listener, cfg, deps, rx, drain).await;
+                                serve_http_gateway_listener_with_tuning(
+                                    listener, cfg, deps, rx, drain, tuning,
+                                )
+                                .await;
                             }
                             ListenerProtocol::Https | ListenerProtocol::Tls => {
-                                serve_tls_or_https_listener(listener, cfg, deps, rx, drain).await;
+                                serve_tls_or_https_listener_with_tuning(
+                                    listener, cfg, deps, rx, drain, tuning,
+                                )
+                                .await;
                             }
                             ListenerProtocol::Tcp => {
-                                serve_tcp_listener(listener, cfg, deps, rx, drain).await;
+                                serve_tcp_listener_with_tuning(
+                                    listener, cfg, deps, rx, drain, tuning,
+                                )
+                                .await;
                             }
                             ListenerProtocol::H3 | ListenerProtocol::Udp => {}
                         }
@@ -270,7 +292,11 @@ impl ListenerManager {
                 }
             }
             ListenerProtocol::H3 => {
-                let primary = bind_std_udp(target_addr, self.reuse_port)?;
+                let primary = bind_std_udp_with_buf(
+                    target_addr,
+                    self.reuse_port,
+                    Some(self.h3_options.max_window_bytes),
+                )?;
                 bound_addr = primary.local_addr().map_err(|source| L4Error::Bind {
                     addr: target_addr,
                     source,
@@ -279,7 +305,11 @@ impl ListenerManager {
                 sockets.push(primary);
                 if self.reuse_port && self.shards > 1 {
                     for _ in 1..self.shards {
-                        sockets.push(bind_std_udp(bound_addr, true)?);
+                        sockets.push(bind_std_udp_with_buf(
+                            bound_addr,
+                            true,
+                            Some(self.h3_options.max_window_bytes),
+                        )?);
                     }
                 }
                 for socket in sockets {
@@ -437,6 +467,14 @@ fn bind_tcp(addr: SocketAddr, reuse_port: bool) -> Result<TcpListener, L4Error> 
 }
 
 fn bind_std_udp(addr: SocketAddr, reuse_port: bool) -> Result<std::net::UdpSocket, L4Error> {
+    bind_std_udp_with_buf(addr, reuse_port, None)
+}
+
+fn bind_std_udp_with_buf(
+    addr: SocketAddr,
+    reuse_port: bool,
+    max_window_bytes: Option<u64>,
+) -> Result<std::net::UdpSocket, L4Error> {
     let map_err = |source| L4Error::Bind { addr, source };
     let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))
         .map_err(map_err)?;
@@ -447,6 +485,9 @@ fn bind_std_udp(addr: SocketAddr, reuse_port: bool) -> Result<std::net::UdpSocke
     }
     #[cfg(not(unix))]
     let _ = reuse_port;
+    if let Some(max_win) = max_window_bytes {
+        tune_udp_socket_buffers(&socket, max_win);
+    }
     socket.set_nonblocking(true).map_err(map_err)?;
     socket.bind(&SockAddr::from(addr)).map_err(map_err)?;
     Ok(socket.into())

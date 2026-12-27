@@ -105,6 +105,18 @@ pub struct EdgeConfig {
     /// Maximum HTTP/3 QUIC congestion/send window in bytes (default: 32 MiB).
     #[serde(default = "default_h3_max_window_bytes")]
     pub h3_max_window_bytes: u64,
+    /// `TCP_NOTSENT_LOWAT` threshold in bytes for HTTP/1.1 & HTTP/2 ingress (`0` disables).
+    #[serde(default = "default_tcp_notsent_lowat_bytes")]
+    pub tcp_notsent_lowat_bytes: u32,
+    /// Optional kernel `TCP_CONGESTION` algorithm on Linux (e.g. `"sscp_prob"`, `"bbr"`).
+    #[serde(default)]
+    pub tcp_congestion: Option<String>,
+    /// Initial HTTP/2 per-stream flow-control window in bytes (default: 2 MiB).
+    #[serde(default = "default_h2_initial_stream_window_bytes")]
+    pub h2_initial_stream_window_bytes: u32,
+    /// Initial HTTP/2 connection-level flow-control window in bytes (default: 8 MiB).
+    #[serde(default = "default_h2_initial_connection_window_bytes")]
+    pub h2_initial_connection_window_bytes: u32,
     /// TLS certificates and fallback certificate configuration.
     #[serde(default)]
     pub tls: TlsConfig,
@@ -248,6 +260,18 @@ fn default_lease_name() -> String {
 
 const fn default_h3_max_window_bytes() -> u64 {
     DEFAULT_H3_MAX_WINDOW_BYTES
+}
+
+const fn default_tcp_notsent_lowat_bytes() -> u32 {
+    nozdormu_edge_upstream::DEFAULT_TCP_NOTSENT_LOWAT_BYTES
+}
+
+const fn default_h2_initial_stream_window_bytes() -> u32 {
+    nozdormu_edge_upstream::DEFAULT_H2_INITIAL_STREAM_WINDOW_BYTES
+}
+
+const fn default_h2_initial_connection_window_bytes() -> u32 {
+    nozdormu_edge_upstream::DEFAULT_H2_INITIAL_CONNECTION_WINDOW_BYTES
 }
 
 /// Cluster-mode control-plane connection and identity configuration (`[cluster]`).
@@ -1009,9 +1033,39 @@ impl EdgeConfig {
     /// Returns compiled [`H3TransportOptions`] for QUIC/HTTP/3 listeners.
     #[must_use]
     pub const fn h3_transport_options(&self) -> H3TransportOptions {
+        let max_window_bytes = if self.h3_max_window_bytes == 0 {
+            DEFAULT_H3_MAX_WINDOW_BYTES
+        } else {
+            self.h3_max_window_bytes
+        };
         H3TransportOptions {
             congestion: self.h3_congestion,
-            max_window_bytes: self.h3_max_window_bytes,
+            max_window_bytes,
+        }
+    }
+
+    /// Returns compiled [`nozdormu_edge_upstream::IngressTransportTuning`] for TCP/HTTP2 ingress listeners.
+    #[must_use]
+    pub fn ingress_transport_tuning(&self) -> nozdormu_edge_upstream::IngressTransportTuning {
+        let raw_h2 = nozdormu_edge_upstream::H2WindowTuning {
+            adaptive_window: true,
+            initial_stream_window_bytes: self.h2_initial_stream_window_bytes,
+            initial_connection_window_bytes: self.h2_initial_connection_window_bytes,
+        };
+        nozdormu_edge_upstream::IngressTransportTuning {
+            tcp: nozdormu_edge_upstream::TcpTransportTuning {
+                notsent_lowat_bytes: self.tcp_notsent_lowat_bytes,
+                congestion: self
+                    .tcp_congestion
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(Arc::from),
+            },
+            h2: nozdormu_edge_upstream::H2WindowTuning {
+                adaptive_window: true,
+                initial_stream_window_bytes: raw_h2.effective_stream_window(),
+                initial_connection_window_bytes: raw_h2.effective_connection_window(),
+            },
         }
     }
 

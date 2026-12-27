@@ -1961,6 +1961,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "windlord-quinn",
 ]
 
 [[package]]
@@ -2044,6 +2045,8 @@ dependencies = [
  "arc-swap",
  "aws-lc-rs",
  "bytes",
+ "h3",
+ "h3-quinn",
  "http",
  "http-body-util",
  "httparse",
@@ -2052,15 +2055,19 @@ dependencies = [
  "nozdormu-gateway-ir",
  "nozdormu-proto",
  "parking_lot",
+ "quinn",
+ "quinn-proto",
  "rcgen",
  "rustc-hash",
  "rustls",
  "rustls-pki-types",
+ "socket2",
  "thiserror",
  "tokio",
  "tokio-rustls",
  "tracing",
  "webpki-roots",
+ "windlord-quinn",
  "zeroize",
 ]
 
@@ -3567,6 +3574,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "windlord-prob"
+version = "0.1.0"
+
+[[package]]
+name = "windlord-quinn"
+version = "0.1.0"
+dependencies = [
+ "quinn-proto",
+ "serde",
+ "windlord-prob",
 ]
 
 [[package]]

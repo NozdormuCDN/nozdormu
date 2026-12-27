@@ -8,12 +8,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use nozdormu_edge_proxy::{
-    ProxyPipeline, ServerDrainConfig, select_weighted_backend, serve_accepted_tls_stream,
-    serve_http_listener, serve_http_stream,
+    ProxyPipeline, ServerDrainConfig, select_weighted_backend,
+    serve_accepted_tls_stream_with_tuning, serve_http_listener_with_tuning,
+    serve_http_stream_with_tuning,
 };
 use nozdormu_edge_rules::IpCidrAcl;
 use nozdormu_edge_tls::TlsIngressState;
-use nozdormu_edge_upstream::UpstreamPoolManager;
+use nozdormu_edge_upstream::{IngressTransportTuning, UpstreamPoolManager, apply_tcp_tuning};
 use nozdormu_gateway_ir::{ClientMtlsSpec, TlsMode};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
@@ -236,17 +237,37 @@ async fn forward_to_l4_route<C>(
     relay_bidirectional_half_close(client, upstream, route.idle_timeout).await;
 }
 
-/// Serves a plain HTTP listener, delegating straight to [`serve_http_listener`] when PROXY
-/// Protocol is disabled (preserving zero-`HeaderMap` `direct_ingress_h1`).
+/// Serves a plain HTTP listener, delegating straight to [`serve_http_listener_with_tuning`] when
+/// PROXY Protocol is disabled (preserving zero-`HeaderMap` `direct_ingress_h1`).
 pub async fn serve_http_gateway_listener(
+    listener: TcpListener,
+    cfg: Arc<ArcSwap<ListenerRuntimeConfig>>,
+    deps: L4ListenerDeps,
+    shutdown: watch::Receiver<bool>,
+    drain: ServerDrainConfig,
+) {
+    serve_http_gateway_listener_with_tuning(
+        listener,
+        cfg,
+        deps,
+        shutdown,
+        drain,
+        IngressTransportTuning::default(),
+    )
+    .await;
+}
+
+/// Serves a plain HTTP listener with explicit TCP/H2 [`IngressTransportTuning`].
+pub(crate) async fn serve_http_gateway_listener_with_tuning(
     listener: TcpListener,
     cfg: Arc<ArcSwap<ListenerRuntimeConfig>>,
     deps: L4ListenerDeps,
     mut shutdown: watch::Receiver<bool>,
     drain: ServerDrainConfig,
+    tuning: IngressTransportTuning,
 ) {
     if !cfg.load().proxy_protocol {
-        serve_http_listener(listener, deps.pipeline, shutdown, drain).await;
+        serve_http_listener_with_tuning(listener, deps.pipeline, shutdown, drain, tuning).await;
         return;
     }
     let local_fallback = listener
@@ -261,11 +282,12 @@ pub async fn serve_http_gateway_listener(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((mut stream, peer_addr)) => {
-                        let _ = stream.set_nodelay(true);
+                        apply_tcp_tuning(&stream, &tuning.tcp);
                         let local_addr = stream.local_addr().unwrap_or(local_fallback);
                         let snap_cfg = cfg.load_full();
                         let pipeline = Arc::clone(&deps.pipeline);
                         let conn_drain = drain_tx.subscribe();
+                        let conn_tuning = tuning.clone();
                         tokio::spawn(async move {
                             let (real_client, real_local) = match accept_with_proxy_protocol(
                                 &mut stream,
@@ -281,7 +303,15 @@ pub async fn serve_http_gateway_listener(
                                     return;
                                 }
                             };
-                            serve_http_stream(stream, real_client, real_local, pipeline, conn_drain).await;
+                            serve_http_stream_with_tuning(
+                                stream,
+                                real_client,
+                                real_local,
+                                pipeline,
+                                conn_drain,
+                                &conn_tuning,
+                            )
+                            .await;
                         });
                     }
                     Err(err) => {
@@ -308,8 +338,28 @@ pub async fn serve_tls_or_https_listener(
     listener: TcpListener,
     cfg: Arc<ArcSwap<ListenerRuntimeConfig>>,
     deps: L4ListenerDeps,
+    shutdown: watch::Receiver<bool>,
+    drain: ServerDrainConfig,
+) {
+    serve_tls_or_https_listener_with_tuning(
+        listener,
+        cfg,
+        deps,
+        shutdown,
+        drain,
+        IngressTransportTuning::default(),
+    )
+    .await;
+}
+
+/// Serves a shared-port TLS/HTTPS listener with explicit TCP/H2 [`IngressTransportTuning`].
+pub(crate) async fn serve_tls_or_https_listener_with_tuning(
+    listener: TcpListener,
+    cfg: Arc<ArcSwap<ListenerRuntimeConfig>>,
+    deps: L4ListenerDeps,
     mut shutdown: watch::Receiver<bool>,
     drain: ServerDrainConfig,
+    tuning: IngressTransportTuning,
 ) {
     let local_fallback = listener
         .local_addr()
@@ -324,11 +374,12 @@ pub async fn serve_tls_or_https_listener(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, peer_addr)) => {
-                        let _ = stream.set_nodelay(true);
+                        apply_tcp_tuning(&stream, &tuning.tcp);
                         let local_addr = stream.local_addr().unwrap_or(local_fallback);
                         let snap_cfg = cfg.load_full();
                         let deps_conn = deps.clone();
                         let conn_drain = drain_tx.subscribe();
+                        let conn_tuning = tuning.clone();
                         tokio::spawn(async move {
                             handle_tls_or_https_conn(
                                 stream,
@@ -337,6 +388,7 @@ pub async fn serve_tls_or_https_listener(
                                 &snap_cfg,
                                 deps_conn,
                                 conn_drain,
+                                &conn_tuning,
                             )
                             .await;
                         });
@@ -366,6 +418,7 @@ async fn handle_tls_or_https_conn(
     cfg: &ListenerRuntimeConfig,
     deps: L4ListenerDeps,
     conn_drain: watch::Receiver<bool>,
+    tuning: &IngressTransportTuning,
 ) {
     let (real_client, real_local) =
         match accept_with_proxy_protocol(&mut stream, peer_addr, local_addr, cfg).await {
@@ -441,12 +494,13 @@ async fn handle_tls_or_https_conn(
             return;
         }
     };
-    serve_accepted_tls_stream(
+    serve_accepted_tls_stream_with_tuning(
         tls_stream,
         real_client,
         real_local,
         deps.pipeline,
         conn_drain,
+        tuning,
     )
     .await;
 }
@@ -457,8 +511,28 @@ pub async fn serve_tcp_listener(
     listener: TcpListener,
     cfg: Arc<ArcSwap<ListenerRuntimeConfig>>,
     deps: L4ListenerDeps,
+    shutdown: watch::Receiver<bool>,
+    drain: ServerDrainConfig,
+) {
+    serve_tcp_listener_with_tuning(
+        listener,
+        cfg,
+        deps,
+        shutdown,
+        drain,
+        IngressTransportTuning::default(),
+    )
+    .await;
+}
+
+/// Serves a raw L4 `TCPRoute` listener with explicit TCP socket tuning.
+pub(crate) async fn serve_tcp_listener_with_tuning(
+    listener: TcpListener,
+    cfg: Arc<ArcSwap<ListenerRuntimeConfig>>,
+    deps: L4ListenerDeps,
     mut shutdown: watch::Receiver<bool>,
     drain: ServerDrainConfig,
+    tuning: IngressTransportTuning,
 ) {
     let local_fallback = listener
         .local_addr()
@@ -473,7 +547,7 @@ pub async fn serve_tcp_listener(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((mut stream, peer_addr)) => {
-                        let _ = stream.set_nodelay(true);
+                        apply_tcp_tuning(&stream, &tuning.tcp);
                         let local_addr = stream.local_addr().unwrap_or(local_fallback);
                         let snap_cfg = cfg.load_full();
                         let l4_routes = Arc::clone(&deps.l4_routes);

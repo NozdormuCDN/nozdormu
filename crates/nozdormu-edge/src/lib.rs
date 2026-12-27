@@ -27,5 +27,5 @@ pub use nozdormu_gateway_ir::{
     RouteFeatureFlags,
 };
 pub use runtime::{EdgeRuntime, EdgeServerHandle};
-pub use socket::{bind_tcp_listener, bind_udp_socket};
+pub use socket::{bind_tcp_listener, bind_udp_socket, bind_udp_socket_with_buf};
 pub use worker::{WorkerHandle, WorkerRuntime};
