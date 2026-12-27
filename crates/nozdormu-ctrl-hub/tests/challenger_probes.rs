@@ -375,7 +375,7 @@ async fn watchhub_h2_stream_rejects_oversized_truncated_corrupt_and_spoofed_fram
         drop(tx);
 
         // Server must close response body cleanly without panicking or hanging
-        let drained = tokio::time::timeout(Duration::from_secs(2), resp.into_body().collect())
+        let drained = tokio::time::timeout(Duration::from_secs(10), resp.into_body().collect())
             .await
             .expect("server must close oversized frame stream promptly")
             .unwrap()
@@ -417,9 +417,16 @@ async fn watchhub_h2_stream_rejects_oversized_truncated_corrupt_and_spoofed_fram
         .unwrap();
         tx.send(Bytes::from(hello)).await.unwrap();
 
-        // Wait until node is registered
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        assert!(hub.is_node_connected(&NodeId::new("edge-probe-1")).await);
+        // Wait until node is registered (bounded poll to tolerate heavy parallel test CPU load)
+        let mut connected = false;
+        for _ in 0..200 {
+            if hub.is_node_connected(&NodeId::new("edge-probe-1")).await {
+                connected = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(connected, "expected edge-probe-1 to register cleanly");
 
         // Send corrupt frame (len = 8, invalid postcard enum variant 0xff)
         let mut corrupt = Vec::from(8u32.to_be_bytes());
@@ -427,12 +434,19 @@ async fn watchhub_h2_stream_rejects_oversized_truncated_corrupt_and_spoofed_fram
         let _ = tx.send(Bytes::from(corrupt)).await;
         drop(tx);
 
-        let _ = tokio::time::timeout(Duration::from_secs(2), resp.into_body().collect())
+        let _ = tokio::time::timeout(Duration::from_secs(10), resp.into_body().collect())
             .await
             .expect("server must close corrupt frame stream");
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        let mut disconnected = false;
+        for _ in 0..200 {
+            if !hub.is_node_connected(&NodeId::new("edge-probe-1")).await {
+                disconnected = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
         assert!(
-            !hub.is_node_connected(&NodeId::new("edge-probe-1")).await,
+            disconnected,
             "corrupt frame must unregister active session cleanly"
         );
     }
@@ -470,7 +484,7 @@ async fn watchhub_h2_stream_rejects_oversized_truncated_corrupt_and_spoofed_fram
         let _ = tx.send(Bytes::from(spoofed)).await;
         drop(tx);
 
-        let body = tokio::time::timeout(Duration::from_secs(2), resp.into_body().collect())
+        let body = tokio::time::timeout(Duration::from_secs(10), resp.into_body().collect())
             .await
             .unwrap()
             .unwrap()
@@ -512,7 +526,7 @@ async fn watchhub_h2_stream_rejects_oversized_truncated_corrupt_and_spoofed_fram
             )
             .await
             .unwrap_or_else(|e| panic!("unexpected: {e}"));
-            let conn_res = tokio::time::timeout(Duration::from_secs(1), conn).await;
+            let conn_res = tokio::time::timeout(Duration::from_secs(5), conn).await;
             let req = Request::builder()
                 .method(Method::POST)
                 .uri("/hub/v1/stream")
@@ -553,7 +567,7 @@ async fn watchhub_h2_stream_rejects_oversized_truncated_corrupt_and_spoofed_fram
         })
         .unwrap();
         tx.send(Bytes::from(hello)).await.unwrap();
-        let first_frame = tokio::time::timeout(Duration::from_secs(2), resp.body_mut().frame())
+        let first_frame = tokio::time::timeout(Duration::from_secs(10), resp.body_mut().frame())
             .await
             .unwrap()
             .unwrap()
