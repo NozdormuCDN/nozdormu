@@ -30,9 +30,9 @@ use hyper::client::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
-use lers_core::TrustAnchors;
-use lers_crypto::{ACME_IDENTIFIER_OID, KeyAlgorithm, tls_alpn01_digest};
-use lers_proto::{
+use lers::core::TrustAnchors;
+use lers::crypto::{ACME_IDENTIFIER_OID, KeyAlgorithm, tls_alpn01_digest};
+use lers::proto::{
     ACME_TLS_ALPN_PROTOCOL, ChallengeType, JwkThumbprint, KeyAuthorization, SubjectId, base64url,
 };
 use nozdormu_ctrl_acme::{AcmeManager, AcmeManagerConfig, detect_cert_key_algorithm_from_pem};

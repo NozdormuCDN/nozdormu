@@ -3,7 +3,24 @@ resolver = "3"
 exclude = ["fuzz"]
 members = [
     "crates/xtask",
+    "crates/nozdormu-proto",
+    "crates/nozdormu-k8s-client",
     "crates/nozdormu-gateway-ir",
+    "crates/nozdormu-dns-wire",
+    "crates/nozdormu-dns-geo",
+    "crates/nozdormu-dns-dnssec",
+    "crates/nozdormu-dns-gslb",
+    "crates/nozdormu-dns-server",
+    "crates/nozdormu-dns-agent",
+    "crates/nozdormu-dns-k8s",
+    "crates/nozdormu-dns",
+    "crates/nozdormu-ctrl-store",
+    "crates/nozdormu-ctrl-pki",
+    "crates/nozdormu-ctrl-hub",
+    "crates/nozdormu-ctrl-acme",
+    "crates/nozdormu-ctrl-api",
+    "crates/nozdormu-ctrl",
+    "crates/nozdormu-cli",
     "crates/nozdormu-edge-tls",
     "crates/nozdormu-edge-rules",
     "crates/nozdormu-edge-waf",
@@ -15,36 +32,38 @@ members = [
     "crates/nozdormu-edge-acme",
     "crates/nozdormu-gateway-l4",
     "crates/nozdormu-gateway-file",
-    "crates/nozdormu-k8s-client",
     "crates/nozdormu-gateway-k8s",
     "crates/nozdormu-k8s-ctrl",
     "crates/nozdormu-edge",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.99.0"
-license = "MIT"
+license-file = "LICENSE"
 publish = false
 
 [workspace.dependencies]
-# Shared protocol & ACME foundation crates
-nozdormu-proto = { path = "../nozdormu-ctrl/crates/nozdormu-proto" }
-windlord-quinn = { path = "../windlord/crates/windlord-quinn", default-features = false }
-lers-core = { path = "../lers/crates/lers-core" }
-lers-dns = { path = "../lers/crates/lers-dns", default-features = false }
-lers-http = { path = "../lers/crates/lers-http" }
-lers-proto = { path = "../lers/crates/lers-proto" }
-lers-crypto = { path = "../lers/crates/lers-crypto", features = ["ml-dsa"] }
-lers-solver = { path = "../lers/crates/lers-solver" }
-lers-storage = { path = "../lers/crates/lers-storage" }
-dredge = { package = "dredge-ng", version = "0.9.0" }
-dredge-chimera = "0.9.0"
-zephrys = "0.3.0"
-
-# Workspace crates
+# Internal workspace crates
+nozdormu-proto = { path = "crates/nozdormu-proto" }
+nozdormu-k8s-client = { path = "crates/nozdormu-k8s-client" }
 nozdormu-gateway-ir = { path = "crates/nozdormu-gateway-ir" }
+nozdormu-dns-wire = { path = "crates/nozdormu-dns-wire" }
+nozdormu-dns-geo = { path = "crates/nozdormu-dns-geo" }
+nozdormu-dns-dnssec = { path = "crates/nozdormu-dns-dnssec" }
+nozdormu-dns-gslb = { path = "crates/nozdormu-dns-gslb" }
+nozdormu-dns-server = { path = "crates/nozdormu-dns-server" }
+nozdormu-dns-agent = { path = "crates/nozdormu-dns-agent" }
+nozdormu-dns-k8s = { path = "crates/nozdormu-dns-k8s" }
+nozdormu-dns = { path = "crates/nozdormu-dns" }
+nozdormu-ctrl-store = { path = "crates/nozdormu-ctrl-store" }
+nozdormu-ctrl-pki = { path = "crates/nozdormu-ctrl-pki" }
+nozdormu-ctrl-hub = { path = "crates/nozdormu-ctrl-hub" }
+nozdormu-ctrl-acme = { path = "crates/nozdormu-ctrl-acme" }
+nozdormu-ctrl-api = { path = "crates/nozdormu-ctrl-api" }
+nozdormu-ctrl = { path = "crates/nozdormu-ctrl" }
+nozdormu-cli = { path = "crates/nozdormu-cli" }
 nozdormu-edge-tls = { path = "crates/nozdormu-edge-tls" }
 nozdormu-edge-rules = { path = "crates/nozdormu-edge-rules" }
 nozdormu-edge-waf = { path = "crates/nozdormu-edge-waf" }
@@ -56,9 +75,17 @@ nozdormu-edge-h3 = { path = "crates/nozdormu-edge-h3" }
 nozdormu-edge-acme = { path = "crates/nozdormu-edge-acme" }
 nozdormu-gateway-l4 = { path = "crates/nozdormu-gateway-l4" }
 nozdormu-gateway-file = { path = "crates/nozdormu-gateway-file" }
-nozdormu-k8s-client = { path = "crates/nozdormu-k8s-client" }
 nozdormu-gateway-k8s = { path = "crates/nozdormu-gateway-k8s" }
 nozdormu-k8s-ctrl = { path = "crates/nozdormu-k8s-ctrl" }
+nozdormu-edge = { path = "crates/nozdormu-edge" }
+
+# External proprietary WAF repository (private SSH Git; zero `../` path coupling)
+zephrys = { git = "ssh://git@github.com/NozdormuCDN/zephrys.git", branch = "main" }
+
+# Open-source ecosystem single-crate packages managed via crates.io
+windlord = { version = "0.1.1", default-features = false, features = ["quinn"] }
+dredge = { package = "dredge-ng", version = "0.10.0", features = ["chimera"] }
+lers = { package = "lers-acme", version = "0.1.1", default-features = false }
 
 # Pure-Rust compression & pattern helpers
 base64 = "0.22"
@@ -69,18 +96,26 @@ rustc-hash = "2.1"
 
 # Cryptography & TLS (aws-lc-rs exclusive)
 aws-lc-rs = "1.19"
-rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem", "zeroize"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem", "zeroize", "x509-parser"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pki-types = { version = "1.16", features = ["std"] }
+rustls-platform-verifier = "0.7"
 secrecy = { version = "0.10.3", features = ["serde"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls12"] }
 webpki-roots = "1.0"
+x509-parser = "0.18.1"
 zeroize = { version = "1.9", features = ["derive"] }
 
-# Networking, HTTP & Async runtime
+# Storage
+redb = "4.4"
+tokio-postgres = "0.7"
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["aws-lc-rs"] }
+
+# Networking, HTTP, concurrency & async runtime
 arc-swap = "1.9"
+axum = { version = "0.8", default-features = false, features = ["json", "http1", "http2", "query", "tokio"] }
 bytes = "1.12"
-futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc", "std"] }
 h3 = "0.0.9"
 h3-quinn = "0.0.12"
 http = "1.4"
@@ -90,10 +125,15 @@ hyper = { version = "1.13", default-features = false, features = ["client", "htt
 hyper-util = { version = "0.1.21", default-features = false, features = ["http1", "http2", "server", "server-auto", "server-graceful", "tokio"] }
 quinn = { version = "0.11", default-features = false, features = ["rustls-aws-lc-rs", "runtime-tokio", "bloom"] }
 quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-aws-lc-rs", "bloom"] }
+quinn-udp = { version = "0.5.16", default-features = false, features = ["tracing"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2", "json"] }
+rustix = { version = "1.1.6", features = ["net"] }
+smallvec = "1.16"
 socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1.54", default-features = false, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tower-service = "0.3"
 
-# Serialization, CLI, Errors & Logging
+# Serialization, CLI, errors & logging
 clap = { version = "4.6", features = ["derive"] }
 crc32fast = "1.5"
 mimalloc = "0.1.52"

@@ -32,8 +32,8 @@ use hyper::client::conn::{http1 as client_h1, http2 as client_h2};
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use lers_proto::SubjectId;
-use lers_storage::{
+use lers::proto::SubjectId;
+use lers::storage::{
     AccountId, AccountStore as _, CertName, CertStore as _, CertificateBundle, RenewalState,
     RenewalStateStore as _, StoredAccount,
 };

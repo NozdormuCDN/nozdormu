@@ -663,8 +663,8 @@ impl UpstreamPool {
             Some(Arc::new(H3ClientState::new(
                 spec.origin_mtls.as_ref(),
                 spec.pqc_strict,
-                windlord_quinn::DEFAULT_H3_MAX_WINDOW_BYTES,
-                windlord_quinn::H3CongestionAlgo::Prob,
+                windlord::quinn::DEFAULT_H3_MAX_WINDOW_BYTES,
+                windlord::quinn::H3CongestionAlgo::Prob,
                 is_v6,
             )?))
         } else {

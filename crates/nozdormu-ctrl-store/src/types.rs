@@ -59,7 +59,7 @@ pub struct ClusterCaState {
 /// Persisted ACME account record stored with AEAD-sealed private keys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredAcmeAccountRecord {
-    /// ACME account identifier (`lers_storage::AccountId`).
+    /// ACME account identifier (`lers::storage::AccountId`).
     pub account_id: String,
     /// ACME directory URL.
     pub directory_url: String,
@@ -78,13 +78,13 @@ pub struct StoredAcmeAccountRecord {
 /// Persisted ACME certificate bundle record stored with an AEAD-sealed private key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredAcmeCertRecord {
-    /// Logical certificate name (`lers_storage::CertName`).
+    /// Logical certificate name (`lers::storage::CertName`).
     pub cert_name: String,
     /// Full certificate chain in PEM format (leaf first).
     pub chain_pem: String,
     /// Leaf private key (PKCS#8 PEM) sealed with [`SecretAad::acme_cert`](crate::SecretAad::acme_cert).
     pub encrypted_private_key: SealedBlob,
-    /// Serialized `lers_storage::CertMetadata` JSON.
+    /// Serialized `lers::storage::CertMetadata` JSON.
     pub metadata_json: String,
 }
 

@@ -7,14 +7,19 @@ rustc-ice-*.txt
 *.profraw
 *.profdata
 
-# Runtime data, cache volumes, keys & encrypted snapshots
+# Runtime data, cache volumes, keys, MMDB data & encrypted snapshots
 *.key
 *.enc
 *.redb
 *.db
 *.vol
 *.ckpt
+*.mmdb
 /.tmp/
+
+# Python artifacts
+__pycache__/
+*.pyc
 
 # Editor & tooling directories
 .idea/

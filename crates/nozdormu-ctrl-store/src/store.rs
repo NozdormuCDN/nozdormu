@@ -211,10 +211,10 @@ pub trait CtrlStore: Send + Sync {
     /// Lists saved ACME certificate names sorted lexicographically.
     fn list_acme_certs(&self) -> StoreFuture<'_, Vec<String>>;
 
-    /// Loads serialized `lers_storage::RenewalState` JSON by certificate name.
+    /// Loads serialized `lers::storage::RenewalState` JSON by certificate name.
     fn load_acme_renewal_state(&self, cert_name: &str) -> StoreFuture<'_, Option<String>>;
 
-    /// Saves serialized `lers_storage::RenewalState` JSON by certificate name.
+    /// Saves serialized `lers::storage::RenewalState` JSON by certificate name.
     fn save_acme_renewal_state(&self, cert_name: &str, state_json: &str) -> StoreFuture<'_, ()>;
 
     // ── Cluster CA Secret State ──────────────────────────────────────────────

@@ -4,7 +4,7 @@ description = "Protocol-agnostic HTTP/WebSocket proxy pipeline and TCP H1/H2 ing
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
@@ -30,7 +30,7 @@ parking_lot.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
 tempfile.workspace = true
-lers-solver.workspace = true
+lers = { workspace = true, features = ["solver"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
 tracing.workspace = true

@@ -1,9 +1,9 @@
 //! Error types returned by `nozdormu-ctrl-acme`.
 
-use lers_core::{CoreError, HttpError, IssueError, RenewError};
-use lers_crypto::CryptoError;
-use lers_proto::ProtoError;
-use lers_storage::StorageError;
+use lers::core::{CoreError, HttpError, IssueError, RenewError};
+use lers::crypto::CryptoError;
+use lers::proto::ProtoError;
+use lers::storage::StorageError;
 use nozdormu_ctrl_hub::HubError;
 use nozdormu_ctrl_store::StoreError;
 use thiserror::Error;

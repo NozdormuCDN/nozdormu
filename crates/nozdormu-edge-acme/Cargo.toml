@@ -4,17 +4,12 @@ description = "Lazy embedded lers-core Auto-TLS subsystem with pluggable FsStore
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
 arc-swap.workspace = true
-lers-core.workspace = true
-lers-crypto.workspace = true
-lers-http.workspace = true
-lers-proto.workspace = true
-lers-solver.workspace = true
-lers-storage.workspace = true
+lers = { workspace = true, features = ["core", "crypto", "http", "solver", "storage", "ml-dsa"] }
 nozdormu-edge-tls.workspace = true
 nozdormu-gateway-ir.workspace = true
 parking_lot.workspace = true

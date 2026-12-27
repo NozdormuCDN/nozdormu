@@ -1,8 +1,10 @@
 # cargo-deny configuration; run `cargo deny check` or `cargo xtask deny`.
 # Security baseline: aws-lc-rs is the only cryptography backend; OpenSSL, ring, rsa, protoc/prost
-# build crates, and any C/C++ `-sys` crates beyond aws-lc-sys / linux-raw-sys are forbidden
-# except crates.io mimalloc 0.1.52 -> libmimalloc-sys 0.1.49 (MIT; bundled v3).
-# xtask checks both sources, versions and the sole sys parent; re-review before updates.
+# build crates, third-party/C GeoIP libraries, and any C/C++ `-sys` crates beyond aws-lc-sys /
+# linux-raw-sys are forbidden except crates.io mimalloc 0.1.52 -> libmimalloc-sys 0.1.49 (MIT;
+# bundled v3). `hickory-resolver` / `hickory-proto` / `hickory-client` / `hickory-net` are checked
+# specifically on `nozdormu-dns*` production edges inside `crates/xtask/src/policy.rs` because
+# `nozdormu-ctrl-acme` depends on `lers-acme` with `dns` feature (`hickory-resolver`).
 
 [graph]
 all-features = true
@@ -51,10 +53,21 @@ deny = [
     { crate = "zstd-sys", reason = "C/C++ -sys crate outside the xtask allowlist" },
     { crate = "bzip2-sys", reason = "C/C++ -sys crate outside the xtask allowlist" },
     { crate = "curl-sys", reason = "C/C++ -sys crate outside the xtask allowlist" },
+    { crate = "libmaxminddb", reason = "C GeoIP libraries are forbidden; use pure-Rust nozdormu-dns-geo" },
+    { crate = "libmaxminddb-sys", reason = "C GeoIP libraries are forbidden; use pure-Rust nozdormu-dns-geo" },
+    { crate = "maxminddb", reason = "Third-party GeoIP crates are forbidden; use pure-Rust nozdormu-dns-geo" },
+    { crate = "maxminddb-sys", reason = "C GeoIP libraries are forbidden; use pure-Rust nozdormu-dns-geo" },
+    { crate = "hickory-server", reason = "Third-party DNS server crates are forbidden; use pure-Rust nozdormu-dns-server" },
+    { crate = "trust-dns-proto", reason = "Third-party DNS crates are forbidden; use pure-Rust nozdormu-dns-wire" },
+    { crate = "trust-dns-server", reason = "Third-party DNS crates are forbidden; use pure-Rust nozdormu-dns-server" },
+    { crate = "trust-dns-resolver", reason = "Third-party DNS crates are forbidden" },
+    { crate = "trust-dns-client", reason = "Third-party DNS crates are forbidden" },
 ]
 
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+allow-git = [
+    "ssh://git@github.com/NozdormuCDN/zephrys.git",
+]

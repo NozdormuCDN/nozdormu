@@ -4,7 +4,7 @@ description = "Upstream connection pools (H1 LIFO / H2 mux), P2C-EWMA & Ketama L
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
@@ -32,7 +32,7 @@ tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] 
 tokio-rustls.workspace = true
 tracing.workspace = true
 webpki-roots.workspace = true
-windlord-quinn.workspace = true
+windlord.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

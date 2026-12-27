@@ -14,7 +14,7 @@ use http::header::{
 use http::{Method, Request, Response, StatusCode};
 use hyper::body::Body as _;
 use hyper_util::rt::TokioIo;
-use lers_solver::Http01Responder;
+use lers::solver::Http01Responder;
 use nozdormu_edge_cache::{
     CacheConfig, CacheEngine, CacheStatus, CacheSubsystem, PrefetchFetcher, X_CACHE_HEADER,
 };

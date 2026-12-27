@@ -4,7 +4,7 @@ description = "RESTful JSON control-plane API with Bearer RBAC authentication, T
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
@@ -15,9 +15,7 @@ http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
-lers-core.workspace = true
-lers-crypto.workspace = true
-lers-proto.workspace = true
+lers = { workspace = true, features = ["core", "crypto"] }
 nozdormu-ctrl-acme.workspace = true
 nozdormu-ctrl-hub.workspace = true
 nozdormu-ctrl-pki.workspace = true

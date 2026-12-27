@@ -27,7 +27,7 @@ use hyper::body::{Body, Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
-use lers_solver::Http01Responder;
+use lers::solver::Http01Responder;
 use nozdormu_edge_cache::{CacheConfig, CacheEngine, X_CACHE_HEADER};
 use nozdormu_edge_proxy::{ConnContext, IngressProtocol, ProxyPipeline, SiteTable};
 use nozdormu_edge_upstream::{UpstreamPoolManager, empty_body};

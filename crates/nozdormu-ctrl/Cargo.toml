@@ -4,7 +4,7 @@ description = "Control-plane daemon orchestrating CtrlStore, ClusterCa, WatchHub
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 [features]
@@ -14,8 +14,7 @@ embedded-dns = ["nozdormu-ctrl-hub/embedded-dns"]
 
 [dependencies]
 clap.workspace = true
-lers-core.workspace = true
-lers-http.workspace = true
+lers = { workspace = true, features = ["core", "http"] }
 mimalloc.workspace = true
 nozdormu-ctrl-acme.workspace = true
 nozdormu-ctrl-api.workspace = true

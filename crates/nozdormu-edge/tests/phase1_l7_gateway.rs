@@ -474,7 +474,7 @@ async fn mixed_routes_filters_weighted_retry_timeout_and_h2c_trailers() {
     r_grpc.is_grpc = true;
     r_grpc.flags = RouteFeatureFlags::from_bits(RouteFeatureFlags::IS_GRPC);
 
-    let pipeline = ProxyPipeline::new(Arc::clone(&upstreams), lers_solver::Http01Responder::new())
+    let pipeline = ProxyPipeline::new(Arc::clone(&upstreams), lers::solver::Http01Responder::new())
         .with_global_features(GlobalFeatureGates::on_demand())
         .with_cache(cache)
         .with_waf_pool(waf_pool);

@@ -1,4 +1,4 @@
-//! Development and CI checks for the `nozdormu-edge` workspace, run as `cargo xtask <task>`.
+//! Development and CI checks for the `nozdormu` monorepo, run as `cargo xtask <task>`.
 
 mod checks;
 mod policy;
@@ -12,7 +12,7 @@ use clap::{Parser, Subcommand};
 use crate::step::report;
 use crate::task_error::TaskError;
 
-/// Workspace automation tasks for `nozdormu-edge`.
+/// Workspace automation tasks for `nozdormu`.
 #[derive(Debug, Parser)]
 #[command(name = "cargo xtask", bin_name = "cargo xtask")]
 struct Cli {
@@ -38,7 +38,7 @@ enum Task {
     },
     /// Build workspace documentation with `-D warnings`.
     Doc,
-    /// Verify workspace policies, banned crates, licenses, and run `cargo deny check` if present.
+    /// Verify workspace policies, banned crates, licenses, git sources, and run `cargo deny check` if present.
     Deny,
     /// Run `fmt --check`, `lint`, `test`, `doc`, and `deny` in sequence.
     Ci,

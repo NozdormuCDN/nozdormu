@@ -1,9 +1,9 @@
-//! Post-quantum `reqwest` + `rustls` implementation of [`lers_core::HttpTransport`].
+//! Post-quantum `reqwest` + `rustls` implementation of [`lers::core::HttpTransport`].
 
 use std::sync::Arc;
 
 use http::{Request, Response};
-use lers_core::{HttpError, HttpTransport, TransportOptions, TrustAnchors};
+use lers::core::{HttpError, HttpTransport, TransportOptions, TrustAnchors};
 use nozdormu_proto::tls::provider_for_pqc_strict;
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::ServerCertVerifier;

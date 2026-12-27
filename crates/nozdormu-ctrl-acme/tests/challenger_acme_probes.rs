@@ -19,7 +19,7 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
-use lers_core::{HttpTransport as _, TransportOptions, TrustAnchors};
+use lers::core::{HttpTransport as _, TransportOptions, TrustAnchors};
 use nozdormu_ctrl_acme::{
     AcmeError, AcmeManager, AcmeManagerConfig, PqcReqwestTransport,
     detect_cert_key_algorithm_from_pem, parse_key_algorithm,

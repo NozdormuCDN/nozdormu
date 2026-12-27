@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use lers_storage::{
+use lers::storage::{
     AccountId, AccountStore, CertName, CertStore, CertificateBundle, RenewalFailure, RenewalState,
     RenewalStateStore, StoredAccount,
 };

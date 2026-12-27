@@ -6,7 +6,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lers_storage::{AccountId, AccountStore, StoredAccount};
+use lers::storage::{AccountId, AccountStore, StoredAccount};
 use nozdormu_ctrl_store::{
     ALG_ML_KEM_1024_HKDF_SHA384_AES_256_GCM, CreateJoinToken, CtrlLersStore, CtrlStore,
     DeltaResult, DnsDeltaResult, EnvelopeCipher, MIGRATION_STATEMENTS, PgCtrlStore, PgStoreConfig,

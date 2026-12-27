@@ -15,7 +15,7 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{delete, get, post};
 use axum::{Router, response::IntoResponse};
-use lers_proto::{ChallengeType, SubjectId};
+use lers::proto::{ChallengeType, SubjectId};
 use nozdormu_ctrl_acme::parse_key_algorithm;
 use nozdormu_ctrl_hub::StoredWafAuditEvent;
 use nozdormu_ctrl_store::{SecretAad, bytes_to_hex, now_unix_ms, random_bytes, sha256_bytes};

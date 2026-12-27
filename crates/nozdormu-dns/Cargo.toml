@@ -4,7 +4,7 @@ description = "NozdormuCDN authoritative DNS and GSLB intelligent routing daemon
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
@@ -49,18 +49,14 @@ x509-parser.workspace = true
 zeroize.workspace = true
 
 # Control-plane & LERS crates in dev-dependencies ONLY for M9 cluster/ACME E2E tests and bench_dns
-lers-core = { path = "../../../lers/crates/lers-core" }
-lers-crypto = { path = "../../../lers/crates/lers-crypto", features = ["ml-dsa"] }
-lers-dns = { path = "../../../lers/crates/lers-dns", default-features = false }
-lers-proto = { path = "../../../lers/crates/lers-proto" }
-lers-solver = { path = "../../../lers/crates/lers-solver" }
-nozdormu-cli = { path = "../../../nozdormu-ctrl/crates/nozdormu-cli" }
-nozdormu-ctrl-acme = { path = "../../../nozdormu-ctrl/crates/nozdormu-ctrl-acme" }
-nozdormu-ctrl-api = { path = "../../../nozdormu-ctrl/crates/nozdormu-ctrl-api" }
-nozdormu-ctrl-hub = { path = "../../../nozdormu-ctrl/crates/nozdormu-ctrl-hub" }
-nozdormu-ctrl-pki = { path = "../../../nozdormu-ctrl/crates/nozdormu-ctrl-pki" }
-nozdormu-ctrl-store = { path = "../../../nozdormu-ctrl/crates/nozdormu-ctrl-store" }
-url = { version = "2.5.9", features = ["serde"] }
+lers = { workspace = true, features = ["core", "crypto", "dns", "solver", "ml-dsa"] }
+nozdormu-cli.workspace = true
+nozdormu-ctrl-acme.workspace = true
+nozdormu-ctrl-api.workspace = true
+nozdormu-ctrl-hub.workspace = true
+nozdormu-ctrl-pki.workspace = true
+nozdormu-ctrl-store.workspace = true
+url.workspace = true
 
 [lints]
 workspace = true

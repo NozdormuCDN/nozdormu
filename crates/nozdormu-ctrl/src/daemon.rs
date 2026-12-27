@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lers_http::TrustAnchors;
+use lers::http::TrustAnchors;
 use nozdormu_ctrl_acme::{AcmeManager, AcmeManagerConfig, RenewalLoopHandle, parse_key_algorithm};
 use nozdormu_ctrl_api::{ApiTlsIdentity, CtrlApiConfig, CtrlApiServer, CtrlApiServerHandle};
 use nozdormu_ctrl_hub::{HubServer, HubServerConfig, HubTlsIdentity, WatchHub, WatchHubConfig};

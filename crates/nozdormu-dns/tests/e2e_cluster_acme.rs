@@ -42,9 +42,9 @@ use hyper::client::conn::http2;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
-use lers_core::TrustAnchors;
-use lers_crypto::{KeyAlgorithm, dns01_txt_value};
-use lers_proto::{
+use lers::core::TrustAnchors;
+use lers::crypto::{KeyAlgorithm, dns01_txt_value};
+use lers::proto::{
     ChallengeToken, ChallengeType, JwkThumbprint, KeyAuthorization, SubjectId, base64url,
 };
 use nozdormu_cli::{ApplyManifest, CtrlClient, DnsRecordApplySpec};

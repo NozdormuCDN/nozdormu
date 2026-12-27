@@ -1,12 +1,12 @@
 //! `lers-storage` trait adapters backed by any [`CtrlStore`] and [`EnvelopeCipher`].
 //!
-//! Enables `nozdormu-ctrl-acme` to run `lers_core::AcmeClient`, `Issuer`, and `Renewer`
+//! Enables `nozdormu-ctrl-acme` to run `lers::core::AcmeClient`, `Issuer`, and `Renewer`
 //! directly against `RedbCtrlStore` or `PgCtrlStore` with AEAD-sealed private keys.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use lers_storage::{
+use lers::storage::{
     AccountId, AccountStore, CertName, CertStore, CertificateBundle, RenewalState,
     RenewalStateStore, StorageError, StoredAccount,
 };
@@ -21,7 +21,7 @@ use crate::error::StoreError;
 use crate::store::CtrlStore;
 use crate::types::{StoredAcmeAccountRecord, StoredAcmeCertRecord};
 
-/// Adapter exposing `lers_storage::{AccountStore, CertStore, RenewalStateStore}` over a
+/// Adapter exposing `lers::storage::{AccountStore, CertStore, RenewalStateStore}` over a
 /// control-plane [`CtrlStore`] and [`EnvelopeCipher`].
 #[derive(Clone)]
 pub struct CtrlLersStore {

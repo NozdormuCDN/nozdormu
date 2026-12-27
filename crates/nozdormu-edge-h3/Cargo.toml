@@ -4,7 +4,7 @@ description = "Native UDP HTTP/3 (QUIC + h3) ingress adapter for nozdormu-edge u
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 [features]
@@ -33,7 +33,7 @@ serde.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "sync", "time"] }
 tracing.workspace = true
-windlord-quinn.workspace = true
+windlord.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true

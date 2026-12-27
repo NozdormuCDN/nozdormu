@@ -1,10 +1,10 @@
 [package]
 name = "xtask"
-description = "Development and CI checks for the nozdormu-edge workspace, run as `cargo xtask <task>`."
+description = "Development and CI checks for the nozdormu monorepo, run as `cargo xtask <task>`."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish = false
 
 [dependencies]

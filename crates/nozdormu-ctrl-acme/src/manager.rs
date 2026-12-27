@@ -6,16 +6,16 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lers_core::{
+use lers::core::{
     AccountBound, AcmeClient, CertificateSpec, CheckOutcome, HttpTransport, IssueOptions,
     IssueRequest, Issuer, ManagedCertificate, NewAccountOptions, RenewalPolicy, Renewer,
     RetryPolicy, SolverSet, TermsOfService, TransportOptions,
 };
-use lers_crypto::{AcmeSigner, CryptoError, KeyAlgorithm, PrivateKeyMaterial};
-use lers_dns::ZoneLocator;
-use lers_proto::{ChallengeType, SubjectId};
-use lers_solver::{CleanupReaper, Dns01Solver, ReaperOptions};
-use lers_storage::{
+use lers::crypto::{AcmeSigner, CryptoError, KeyAlgorithm, PrivateKeyMaterial};
+use lers::dns::ZoneLocator;
+use lers::proto::{ChallengeType, SubjectId};
+use lers::solver::{CleanupReaper, Dns01Solver, ReaperOptions};
+use lers::storage::{
     AccountId, AccountStore as _, CertName, CertStore as _, CertificateBundle, RenewalFailure,
     StoredAccount,
 };
@@ -101,7 +101,7 @@ pub struct IssuedCertRecord {
     pub certificate: CertificateBundleDto,
     /// Store revision committed by upserting the certificate.
     pub revision: Revision,
-    /// Logical `lers_storage::CertName` when managed via ACME (`None` for custom uploads).
+    /// Logical `lers::storage::CertName` when managed via ACME (`None` for custom uploads).
     pub cert_name: Option<CertName>,
 }
 
@@ -112,7 +112,7 @@ pub struct RenewalCheckReport {
     pub cert_id: CertId,
     /// Owning tenant identifier.
     pub tenant_id: TenantId,
-    /// Outcome produced by `lers_core::Renewer::check`.
+    /// Outcome produced by `lers::core::Renewer::check`.
     pub outcome: CheckOutcome,
     /// Recommended next check timestamp.
     pub next_check: OffsetDateTime,
@@ -152,7 +152,7 @@ type ManagedEntryList<T> = Arc<Mutex<Vec<Arc<Mutex<ManagedCertEntry<T>>>>>>;
 type ClientCache<T> = Arc<RwLock<HashMap<(String, KeyAlgorithm), AcmeClient<AccountBound, T>>>>;
 
 /// Control-plane ACME manager coordinating [`CtrlLersStore`], distributed [`WatchHub`] solvers,
-/// `lers_core::{AcmeClient, Issuer, Renewer}`, custom PEM uploads, and background renewals.
+/// `lers::core::{AcmeClient, Issuer, Renewer}`, custom PEM uploads, and background renewals.
 #[derive(Clone)]
 pub struct AcmeManager<T: HttpTransport = PqcReqwestTransport> {
     hub: WatchHub,
@@ -224,7 +224,7 @@ impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
         }
     }
 
-    /// Attaches an optional external `lers_solver::Dns01Solver` overriding the built-in
+    /// Attaches an optional external `lers::solver::Dns01Solver` overriding the built-in
     /// [`SelfHostedDns01Solver`].
     #[must_use]
     pub fn with_dns01_solver(mut self, solver: Dns01Solver) -> Self {
@@ -252,7 +252,7 @@ impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
         &self.hub
     }
 
-    /// Creates a `lers_core::Renewer` backed by this manager's [`CtrlLersStore`] and
+    /// Creates a `lers::core::Renewer` backed by this manager's [`CtrlLersStore`] and
     /// configured [`RenewalPolicy`].
     #[must_use]
     pub fn renewer(&self) -> Renewer<CtrlLersStore> {
@@ -688,8 +688,8 @@ async fn check_and_renew_entry<T: HttpTransport + Clone + 'static>(
     renewal_policy: RenewalPolicy,
     entry: &ManagedCertEntry<T>,
 ) -> RenewalCheckReport {
-    use lers_core::{RenewalDecision, RenewalReason};
-    use lers_storage::RenewalStateStore as _;
+    use lers::core::{RenewalDecision, RenewalReason};
+    use lers::storage::RenewalStateStore as _;
 
     let cert_name = entry.managed.name().clone();
     let current = match lers_store.load_certificate(&cert_name).await {
@@ -699,7 +699,7 @@ async fn check_and_renew_entry<T: HttpTransport + Clone + 'static>(
                 cert_id: entry.cert_id.clone(),
                 tenant_id: entry.tenant_id.clone(),
                 outcome: CheckOutcome::Failed {
-                    error: lers_core::RenewError::Storage(err),
+                    error: lers::core::RenewError::Storage(err),
                 },
                 next_check: OffsetDateTime::now_utc() + time::Duration::minutes(5),
             };
@@ -791,18 +791,18 @@ async fn refresh_ari_if_due<T: HttpTransport>(
     renewal_policy: RenewalPolicy,
     entry: &ManagedCertEntry<T>,
     bundle: &CertificateBundle,
-    state: &mut lers_storage::RenewalState,
+    state: &mut lers::storage::RenewalState,
     cert_name: &CertName,
     now: OffsetDateTime,
 ) {
-    use lers_core::AriUsage;
-    use lers_storage::{RenewalState, RenewalStateStore as _};
+    use lers::core::AriUsage;
+    use lers::storage::{RenewalState, RenewalStateStore as _};
 
     let meta = bundle.metadata();
     if state.serial_hex.as_deref() != Some(meta.serial_hex.as_str()) {
         *state = RenewalState::default();
         state.serial_hex = Some(meta.serial_hex.clone());
-        state.entropy = lers_crypto::secure_random_u64().unwrap_or(0);
+        state.entropy = lers::crypto::secure_random_u64().unwrap_or(0);
     }
     if renewal_policy.ari == AriUsage::Prefer
         && entry
@@ -843,12 +843,12 @@ async fn execute_entry_renewal<T: HttpTransport + Clone + 'static>(
     renewal_policy: RenewalPolicy,
     entry: &ManagedCertEntry<T>,
     current: Option<&CertificateBundle>,
-    mut state: lers_storage::RenewalState,
+    mut state: lers::storage::RenewalState,
     cert_name: &CertName,
     now: OffsetDateTime,
 ) -> RenewalCheckReport {
-    use lers_core::AriUsage;
-    use lers_storage::{RenewalState, RenewalStateStore as _};
+    use lers::core::AriUsage;
+    use lers::storage::{RenewalState, RenewalStateStore as _};
 
     let mut req = entry.managed.spec().issue_request();
     if let Some(bundle) = current
@@ -867,14 +867,14 @@ async fn execute_entry_renewal<T: HttpTransport + Clone + 'static>(
                         cert_id: entry.cert_id.clone(),
                         tenant_id: entry.tenant_id.clone(),
                         outcome: CheckOutcome::Failed {
-                            error: lers_core::RenewError::Storage(err),
+                            error: lers::core::RenewError::Storage(err),
                         },
                         next_check: now + time::Duration::minutes(5),
                     };
                 }
                 let mut new_state = RenewalState::default();
                 new_state.serial_hex = Some(bundle.metadata().serial_hex.clone());
-                new_state.entropy = lers_crypto::secure_random_u64().unwrap_or(0);
+                new_state.entropy = lers::crypto::secure_random_u64().unwrap_or(0);
                 let _ = lers_store.save_renewal_state(cert_name, &new_state).await;
                 let _ = persist_bundle_to_ctrl_store(
                     hub,
@@ -897,7 +897,7 @@ async fn execute_entry_renewal<T: HttpTransport + Clone + 'static>(
                 cert_id: entry.cert_id.clone(),
                 tenant_id: entry.tenant_id.clone(),
                 outcome: CheckOutcome::Failed {
-                    error: lers_core::RenewError::Storage(err),
+                    error: lers::core::RenewError::Storage(err),
                 },
                 next_check: now + time::Duration::minutes(5),
             },
@@ -912,7 +912,7 @@ async fn execute_entry_renewal<T: HttpTransport + Clone + 'static>(
                 cert_id: entry.cert_id.clone(),
                 tenant_id: entry.tenant_id.clone(),
                 outcome: CheckOutcome::Failed {
-                    error: lers_core::RenewError::Issue(err),
+                    error: lers::core::RenewError::Issue(err),
                 },
                 next_check: retry_at,
             }

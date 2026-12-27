@@ -19,7 +19,7 @@ use hyper::body::{Body, Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
-use lers_solver::Http01Responder;
+use lers::solver::Http01Responder;
 use nozdormu_edge_cache::{
     CacheConfig, CacheEngine, RangeParseResult, X_CACHE_HEADER, parse_byte_range,
 };

@@ -1,4 +1,4 @@
-//! `KubeSecretLersStore`: Kubernetes `Secret`-backed implementation of `lers_storage` traits
+//! `KubeSecretLersStore`: Kubernetes `Secret`-backed implementation of `lers::storage` traits
 //! guarded by the `gateway.nozdormu.io/managed-by: lers` annotation so it NEVER overwrites
 //! `cert-manager` or operator-managed TLS Secrets.
 
@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use lers_storage::{
+use lers::storage::{
     AccountId, AccountStore, CertName, CertStore, CertificateBundle, RenewalState,
     RenewalStateStore, StorageError, StoredAccount,
 };
@@ -28,7 +28,7 @@ const ACCOUNT_PREFIX: &str = "nozdormu-lers-account-";
 const CERT_PREFIX: &str = "nozdormu-lers-cert-";
 const STATE_PREFIX: &str = "nozdormu-lers-state-";
 
-/// Cloneable Kubernetes `Secret` store implementing `lers_storage` contracts.
+/// Cloneable Kubernetes `Secret` store implementing `lers::storage` contracts.
 #[derive(Clone, Debug)]
 pub struct KubeSecretLersStore {
     client: KubeClient,

@@ -18,13 +18,13 @@ use hyper::body::{Body, Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
-use lers_core::{TransportOptions, TrustAnchors};
-use lers_crypto::{ACME_IDENTIFIER_OID, KeyAlgorithm, tls_alpn01_digest};
-use lers_proto::{
+use lers::core::{TransportOptions, TrustAnchors};
+use lers::crypto::{ACME_IDENTIFIER_OID, KeyAlgorithm, tls_alpn01_digest};
+use lers::proto::{
     ACME_TLS_ALPN_PROTOCOL, ChallengeToken, ChallengeType, JwkThumbprint, KeyAuthorization,
     SubjectId, base64url,
 };
-use lers_solver::{
+use lers::solver::{
     AcmeResolvesServerCert, ChallengeContext, ChallengeLease, ChallengeSolver as _, CleanupReaper,
     ReaperOptions, SolverError, TlsAlpn01Solver, alpn_server_config,
 };
@@ -329,7 +329,7 @@ async fn distributed_solver_lease_release_and_drop_cleanup() {
     let http_solver = ClusterHttp01Solver::new(hub.clone(), reaper.clone());
     let alpn_solver = ClusterTlsAlpn01Solver::new(hub.clone(), reaper.clone());
 
-    let signer = lers_crypto::AcmeSigner::generate(KeyAlgorithm::EcP256).unwrap();
+    let signer = lers::crypto::AcmeSigner::generate(KeyAlgorithm::EcP256).unwrap();
     let subject = SubjectId::try_new("lease.example.com").unwrap();
     let token = ChallengeToken::try_new("evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA").unwrap();
     let ctx = ChallengeContext::new(subject, token, signer.thumbprint());
@@ -1160,7 +1160,7 @@ async fn e2e_acme_issuance_http01_and_tls_alpn01_with_watchhub_edge() {
                             let (_, thumb_str) = key_authorization.split_once('.').unwrap();
                             let subj = SubjectId::try_new(&subject).unwrap();
                             let tok = ChallengeToken::try_new(&token).unwrap();
-                            let thumb = lers_proto::JwkThumbprint::try_new(thumb_str).unwrap();
+                            let thumb = lers::proto::JwkThumbprint::try_new(thumb_str).unwrap();
                             let ctx = ChallengeContext::new(subj, tok, &thumb);
                             let lease = edge_alpn_solver.present(&ctx).await.unwrap();
                             leases.insert(challenge_id.clone(), lease);
@@ -1207,10 +1207,10 @@ async fn e2e_acme_issuance_http01_and_tls_alpn01_with_watchhub_edge() {
             trust_anchors: TrustAnchors::Only(vec![mock_ca.ca_cert_der.clone()]),
             ..TransportOptions::default()
         },
-        issue_options: lers_core::IssueOptions {
+        issue_options: lers::core::IssueOptions {
             poll_interval: Duration::from_millis(10),
             max_poll_interval: Duration::from_millis(50),
-            ..lers_core::IssueOptions::default()
+            ..lers::core::IssueOptions::default()
         },
         ..AcmeManagerConfig::default()
     };
@@ -1276,7 +1276,7 @@ async fn e2e_acme_issuance_http01_and_tls_alpn01_with_watchhub_edge() {
     assert_eq!(reports.len(), 2);
     assert!(matches!(
         reports[0].outcome,
-        lers_core::CheckOutcome::Scheduled { .. }
+        lers::core::CheckOutcome::Scheduled { .. }
     ));
 
     let renew_cfg = AcmeManagerConfig {
@@ -1284,14 +1284,14 @@ async fn e2e_acme_issuance_http01_and_tls_alpn01_with_watchhub_edge() {
             trust_anchors: TrustAnchors::Only(vec![mock_ca.ca_cert_der.clone()]),
             ..TransportOptions::default()
         },
-        issue_options: lers_core::IssueOptions {
+        issue_options: lers::core::IssueOptions {
             poll_interval: Duration::from_millis(10),
             max_poll_interval: Duration::from_millis(50),
-            ..lers_core::IssueOptions::default()
+            ..lers::core::IssueOptions::default()
         },
-        renewal_policy: lers_core::RenewalPolicy {
+        renewal_policy: lers::core::RenewalPolicy {
             remaining_percent: 100,
-            ..lers_core::RenewalPolicy::default()
+            ..lers::core::RenewalPolicy::default()
         },
         renewal_check_interval: Duration::from_millis(50),
         ..AcmeManagerConfig::default()
@@ -1539,10 +1539,10 @@ async fn e2e_acme_ml_dsa_44_65_87_akp_accounts_and_account_isolation() {
             trust_anchors: TrustAnchors::Only(vec![mock_ca.ca_cert_der.clone()]),
             ..TransportOptions::default()
         },
-        issue_options: lers_core::IssueOptions {
+        issue_options: lers::core::IssueOptions {
             poll_interval: Duration::from_millis(10),
             max_poll_interval: Duration::from_millis(50),
-            ..lers_core::IssueOptions::default()
+            ..lers::core::IssueOptions::default()
         },
         ..AcmeManagerConfig::default()
     };
@@ -1593,7 +1593,7 @@ async fn e2e_acme_ml_dsa_44_65_87_akp_accounts_and_account_isolation() {
     // Verify account isolation: EcP256 uses legacy `acct_<sha256(dir)>` while ML-DSA uses
     // `acct_<sha256(dir#alg)>`, and MockAcmeServer observed both non-AKP and AKP accounts.
     {
-        use lers_storage::{AccountId, AccountStore as _};
+        use lers::storage::{AccountId, AccountStore as _};
         use nozdormu_ctrl_store::sha256_hex;
 
         let dir_str = mock_ca.directory_url.as_str();
@@ -1652,10 +1652,10 @@ async fn pqc_strict_acme_transport_rejects_classical_only_and_accepts_pqc_server
             trust_anchors: TrustAnchors::Only(vec![classical_ca.ca_cert_der.clone()]),
             ..TransportOptions::default()
         },
-        issue_options: lers_core::IssueOptions {
+        issue_options: lers::core::IssueOptions {
             poll_interval: Duration::from_millis(10),
             max_poll_interval: Duration::from_millis(50),
-            ..lers_core::IssueOptions::default()
+            ..lers::core::IssueOptions::default()
         },
         pqc_strict: false,
         ..AcmeManagerConfig::default()
@@ -1716,10 +1716,10 @@ async fn pqc_strict_acme_transport_rejects_classical_only_and_accepts_pqc_server
             trust_anchors: TrustAnchors::Only(vec![pqc_ca.ca_cert_der.clone()]),
             ..TransportOptions::default()
         },
-        issue_options: lers_core::IssueOptions {
+        issue_options: lers::core::IssueOptions {
             poll_interval: Duration::from_millis(10),
             max_poll_interval: Duration::from_millis(50),
-            ..lers_core::IssueOptions::default()
+            ..lers::core::IssueOptions::default()
         },
         default_cert_key_algorithm: Some(KeyAlgorithm::MlDsa65),
         default_account_key_algorithm: KeyAlgorithm::MlDsa65,

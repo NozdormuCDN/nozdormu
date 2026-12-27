@@ -17,7 +17,7 @@ use quinn::{ClientConfig, Endpoint, EndpointConfig, TokioRuntime, TransportConfi
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
 use tokio::sync::Mutex as AsyncMutex;
-use windlord_quinn::{
+use windlord::quinn::{
     H3CongestionAlgo, H3TransportOptions, MAX_H3_MAX_WINDOW_BYTES, build_controller_factory,
 };
 use zeroize::Zeroizing;

@@ -4,7 +4,7 @@ description = "NozdormuCDN high-performance edge data-plane daemon and standalon
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 [features]
@@ -64,21 +64,16 @@ tokio-rustls.workspace = true
 
 # Control-plane crates in dev-dependencies ONLY for Stage 4/5 cluster E2E tests
 aws-lc-rs.workspace = true
-lers-core.workspace = true
-lers-crypto = { path = "../../../lers/crates/lers-crypto" }
-lers-http.workspace = true
-lers-proto = { path = "../../../lers/crates/lers-proto" }
-lers-solver = { path = "../../../lers/crates/lers-solver" }
-lers-storage.workspace = true
+lers = { workspace = true, features = ["core", "crypto", "http", "solver", "storage", "ml-dsa"] }
 secrecy.workspace = true
-nozdormu-ctrl-acme = { path = "../../../nozdormu-ctrl/crates/nozdormu-ctrl-acme" }
-nozdormu-ctrl-api = { path = "../../../nozdormu-ctrl/crates/nozdormu-ctrl-api" }
-nozdormu-ctrl-hub = { path = "../../../nozdormu-ctrl/crates/nozdormu-ctrl-hub" }
-nozdormu-ctrl-pki = { path = "../../../nozdormu-ctrl/crates/nozdormu-ctrl-pki" }
-nozdormu-ctrl-store = { path = "../../../nozdormu-ctrl/crates/nozdormu-ctrl-store" }
+nozdormu-ctrl-acme.workspace = true
+nozdormu-ctrl-api.workspace = true
+nozdormu-ctrl-hub.workspace = true
+nozdormu-ctrl-pki.workspace = true
+nozdormu-ctrl-store.workspace = true
 nozdormu-k8s-ctrl.workspace = true
 url.workspace = true
-x509-parser = "0.18.1"
+x509-parser.workspace = true
 zeroize.workspace = true
 
 [lints]

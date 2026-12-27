@@ -37,7 +37,7 @@ impl PeekedClientHello {
     /// Returns `true` when the client offered exclusively `acme-tls/1` ALPN.
     #[must_use]
     pub fn is_only_acme_tls_alpn(&self) -> bool {
-        self.alpn.len() == 1 && self.alpn[0].as_slice() == lers_proto::ACME_TLS_ALPN_PROTOCOL
+        self.alpn.len() == 1 && self.alpn[0].as_slice() == lers::proto::ACME_TLS_ALPN_PROTOCOL
     }
 }
 

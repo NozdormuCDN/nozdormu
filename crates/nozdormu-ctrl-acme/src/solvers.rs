@@ -1,13 +1,13 @@
-//! Distributed `lers_solver::ChallengeSolver` implementations backed by [`WatchHub`].
+//! Distributed `lers::solver::ChallengeSolver` implementations backed by [`WatchHub`].
 
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use lers_dns::{DnsError, ZoneLocator};
-use lers_proto::{ChallengeType, Fqdn};
-use lers_solver::{
+use lers::dns::{DnsError, ZoneLocator};
+use lers::proto::{ChallengeType, Fqdn};
+use lers::solver::{
     ChallengeContext, ChallengeLease, ChallengeSolver, Cleanup, CleanupAction, CleanupReaper,
     SolverError,
 };
@@ -273,7 +273,7 @@ fn map_hub_err(challenge: &ChallengeContext, err: &HubError) -> SolverError {
 /// `TXT` leases across connected DNS nodes and/or embedded DNS via [`WatchHub`].
 ///
 /// Supports both directly hosted authoritative zones in `CtrlStore` and external `_acme-challenge`
-/// `CNAME` delegations resolved through `lers_dns::ZoneLocator`.
+/// `CNAME` delegations resolved through `lers::dns::ZoneLocator`.
 #[derive(Clone, Debug)]
 pub struct SelfHostedDns01Solver {
     hub: WatchHub,

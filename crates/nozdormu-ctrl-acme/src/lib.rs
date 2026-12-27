@@ -8,9 +8,9 @@ pub mod solvers;
 pub mod transport;
 
 pub use error::AcmeError;
-pub use lers_crypto::KeyAlgorithm;
-pub use lers_dns::ZoneLocator;
-pub use lers_proto::{ChallengeType, SubjectId};
+pub use lers::crypto::KeyAlgorithm;
+pub use lers::dns::ZoneLocator;
+pub use lers::proto::{ChallengeType, SubjectId};
 pub use manager::{
     AcmeManager, AcmeManagerConfig, IssuedCertRecord, RenewalCheckReport, RenewalLoopHandle,
     detect_cert_key_algorithm_from_pem, parse_key_algorithm,

@@ -6,14 +6,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
-use lers_core::{
+use lers::core::{
     AcmeClient, CertificateSpec, CheckOutcome, Issuer, ManagedCertificate, NewAccountOptions,
     RenewalPolicy, Renewer, RetryPolicy, SolverSet, TermsOfService,
 };
-use lers_crypto::{AcmeSigner, KeyAlgorithm, PrivateKeyMaterial};
-use lers_http::{HttpTransport, ReqwestTransport, TransportOptions};
-use lers_proto::SubjectId;
-use lers_storage::{
+use lers::crypto::{AcmeSigner, KeyAlgorithm, PrivateKeyMaterial};
+use lers::http::{HttpTransport, ReqwestTransport, TransportOptions};
+use lers::proto::SubjectId;
+use lers::storage::{
     AccountId, AccountStore, CertName, CertStore, CertificateBundle, FsStore, RenewalStateStore,
     StoredAccount,
 };
@@ -409,7 +409,7 @@ async fn run_auto_tls_loop<S, T>(
                     );
                     Ok(())
                 },
-                async |event: &lers_core::RenewalEvent<'_>| {
+                async |event: &lers::core::RenewalEvent<'_>| {
                     tracing::debug!(?event, "Auto-TLS renewal event");
                 },
             )
@@ -438,7 +438,7 @@ async fn connect_and_bind_account<S, T>(
     account_id: &AccountId,
     directory_url: Url,
     contacts: &[Url],
-) -> Result<AcmeClient<lers_core::AccountBound, T>, String>
+) -> Result<AcmeClient<lers::core::AccountBound, T>, String>
 where
     S: AutoTlsStore,
     T: HttpTransport,

@@ -19,7 +19,7 @@ pub fn certified_key_from_pem(
     key_pem: &SecretText,
 ) -> Result<Arc<CertifiedKey>, TlsError> {
     let secret = SecretString::from(key_pem.expose_secret().to_owned());
-    let key = lers_crypto::certified_key_from_pem(chain_pem, &secret)?;
+    let key = lers::crypto::certified_key_from_pem(chain_pem, &secret)?;
     Ok(Arc::new(key))
 }
 

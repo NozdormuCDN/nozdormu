@@ -4,7 +4,7 @@ description = "WatchHub bidirectional mTLS HTTP/2 control-to-edge stream, enroll
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 [features]

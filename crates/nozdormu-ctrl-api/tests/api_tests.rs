@@ -1296,7 +1296,7 @@ async fn api_mutations_push_watchhub_deltas_and_scope_telemetry_by_tenant() {
 
 #[tokio::test]
 async fn api_pqc_cert_algorithms_upstream_pqc_strict_and_tls_pqc_strict() {
-    use lers_proto::{ChallengeType, SubjectId};
+    use lers::proto::{ChallengeType, SubjectId};
     use nozdormu_ctrl_acme::{AcmeError, IssuedCertRecord, KeyAlgorithm};
     use nozdormu_ctrl_api::dto::{CertMutationResponse, IssueCertRequest};
     use nozdormu_ctrl_api::{AcmeOps, ApiFuture};

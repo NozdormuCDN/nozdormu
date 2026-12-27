@@ -15,7 +15,7 @@ use hyper::body::{Body, Frame, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use lers_solver::Http01Responder;
+use lers::solver::Http01Responder;
 use nozdormu_edge_proxy::{
     ConnContext, IngressProtocol, ProxyPipeline, SiteTable, WafOverflowMode, WafSpoolConfig,
 };

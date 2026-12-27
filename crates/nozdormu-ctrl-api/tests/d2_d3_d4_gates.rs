@@ -174,7 +174,7 @@ async fn setup_ctrl() -> Harness {
     let dummy_ca = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
     let mut acme_cfg = AcmeManagerConfig::default();
     acme_cfg.transport_options.trust_anchors =
-        lers_core::TrustAnchors::Only(vec![rustls_pki_types::CertificateDer::from(
+        lers::core::TrustAnchors::Only(vec![rustls_pki_types::CertificateDer::from(
             dummy_ca.cert.der().to_vec(),
         )]);
     let acme = Arc::new(AcmeManager::with_reqwest_transport(hub.clone(), acme_cfg).unwrap());

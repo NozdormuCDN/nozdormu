@@ -18,8 +18,8 @@ use bytes::{Bytes, BytesMut};
 use http::{Method, Request};
 use hyper::body::{Body, Frame};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use lers_proto::{ChallengeToken, JwkThumbprint, SubjectId};
-use lers_solver::{
+use lers::proto::{ChallengeToken, JwkThumbprint, SubjectId};
+use lers::solver::{
     ChallengeContext, ChallengeSolver as _, CleanupReaper, ReaperOptions, SolverError,
 };
 use nozdormu_ctrl_acme::{SelfHostedDns01Solver, ZoneLocator};

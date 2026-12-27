@@ -2,11 +2,11 @@
 
 use std::collections::BTreeSet;
 
-use dredge::{Block, Compiler, Database, Pattern, PatternFlags, ScanControl, Scratch};
-use dredge_chimera::{
+use dredge::chimera::{
     CaptureEvent, CaptureMode, CaptureSpan, ChimeraCompiler, ChimeraDatabase, ChimeraPattern,
     ChimeraScratch,
 };
+use dredge::{Block, Compiler, Database, Pattern, PatternFlags, ScanControl, Scratch};
 use http::header::{HeaderName, HeaderValue};
 use http::{StatusCode, Uri};
 use nozdormu_proto::{EdgeRuleAction, EdgeRuleConfig};
@@ -66,7 +66,7 @@ pub struct RuleEvalOutcome {
 }
 
 /// Compiled per-site multi-pattern edge rule engine using `dredge::Database<Block>` for
-/// high-speed multi-pattern matching and `dredge_chimera::ChimeraDatabase` for `$0`..`$9`
+/// high-speed multi-pattern matching and `dredge::chimera::ChimeraDatabase` for `$0`..`$9`
 /// capture-group rewrites and redirects.
 pub struct EdgeRuleEngine {
     rules: Vec<CompiledRuleMeta>,

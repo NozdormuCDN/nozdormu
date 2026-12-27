@@ -4,13 +4,13 @@ description = "L4 TCP/TLS SNI passthrough/UDP proxying, PROXY Protocol v1/v2, Cl
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
 arc-swap.workspace = true
 bytes.workspace = true
-lers-proto.workspace = true
+lers.workspace = true
 nozdormu-edge-h3.workspace = true
 nozdormu-edge-proxy.workspace = true
 nozdormu-edge-rules.workspace = true

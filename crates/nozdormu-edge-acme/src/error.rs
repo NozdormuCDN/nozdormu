@@ -30,11 +30,11 @@ pub enum AcmeSubsystemError {
 
     /// Failed to initialize HTTP transport for `lers-core`.
     #[error("ACME HTTP transport error: {0}")]
-    Http(#[from] lers_http::HttpError),
+    Http(#[from] lers::http::HttpError),
 
     /// Storage error while reading cached certs or accounts.
     #[error("ACME storage error: {0}")]
-    Storage(#[from] lers_storage::StorageError),
+    Storage(#[from] lers::storage::StorageError),
 
     /// TLS certificate parsing error.
     #[error("TLS certificate error: {0}")]

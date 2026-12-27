@@ -4,14 +4,12 @@ description = "SNI/wildcard/IP TLS certificate router and ACME HTTP-01/TLS-ALPN-
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
 arc-swap.workspace = true
-lers-crypto.workspace = true
-lers-proto.workspace = true
-lers-solver.workspace = true
+lers = { workspace = true, features = ["crypto", "solver"] }
 nozdormu-gateway-ir.workspace = true
 nozdormu-proto = { workspace = true, features = ["tls"] }
 rustls.workspace = true

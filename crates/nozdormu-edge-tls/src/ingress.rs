@@ -1,4 +1,4 @@
-//! TLS ingress state wrapping [`SniCertRouter`] inside `lers_solver::AcmeResolvesServerCert`,
+//! TLS ingress state wrapping [`SniCertRouter`] inside `lers::solver::AcmeResolvesServerCert`,
 //! bound exclusively to `aws-lc-rs` via [`nozdormu_proto::tls`].
 
 use std::collections::HashMap;
@@ -6,8 +6,8 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lers_proto::{ACME_TLS_ALPN_PROTOCOL, ChallengeToken, JwkThumbprint, SubjectId};
-use lers_solver::{
+use lers::proto::{ACME_TLS_ALPN_PROTOCOL, ChallengeToken, JwkThumbprint, SubjectId};
+use lers::solver::{
     AcmeResolvesServerCert, ChallengeContext, ChallengeLease, ChallengeSolver as _, CleanupReaper,
     Http01Responder, Http01Solver, ReaperOptions, TlsAlpn01Solver,
 };
@@ -316,7 +316,7 @@ impl TlsIngressState {
     }
 
     /// Applies an ACME [`ChallengeOp`] (`UpsertHttp01`, `UpsertTlsAlpn01`, or `Remove`) via
-    /// `lers_solver` and tracks the resulting [`ChallengeLease`] with TTL expiry.
+    /// `lers::solver` and tracks the resulting [`ChallengeLease`] with TTL expiry.
     ///
     /// # Errors
     ///
@@ -554,8 +554,8 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Arc;
 
-    use lers_crypto::{AcmeSigner, KeyAlgorithm};
-    use lers_proto::{ACME_TLS_ALPN_PROTOCOL, ChallengeToken, JwkThumbprint};
+    use lers::crypto::{AcmeSigner, KeyAlgorithm};
+    use lers::proto::{ACME_TLS_ALPN_PROTOCOL, ChallengeToken, JwkThumbprint};
     use rcgen::{CertifiedKey as RcgenCertifiedKey, generate_simple_self_signed};
     use rustls::ClientConfig;
     use rustls::crypto::aws_lc_rs;
