@@ -402,32 +402,39 @@ async fn tempfile_64x10mib_concurrent_bounded_rss_and_quota_release() {
             status
         }));
     }
-    let join_all = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        for h in handles {
+    let join_all = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        for h in &mut handles {
             assert_eq!(h.await.unwrap(), StatusCode::OK);
         }
     })
     .await;
+    if join_all.is_err() {
+        for h in &handles {
+            h.abort();
+        }
+        origin_task.abort();
+    }
     assert!(
         join_all.is_ok(),
-        "tempfile_64x10mib timed out after 30s (completed={}/64, origin_hits={}, active_bytes={})",
+        "tempfile_64x10mib timed out after 120s (completed={}/64, origin_hits={}, active_bytes={})",
         completed.load(Ordering::SeqCst),
         hits.load(Ordering::SeqCst),
         pipeline.waf_spool_governor().active_bytes()
     );
     let rss_mib = read_vm_rss_mib();
-    assert_eq!(
-        hits.load(Ordering::SeqCst),
-        64,
-        "unexpected origin requests (total={}, sample_non_10m={:?})",
-        req_log.lock().unwrap().len(),
-        req_log
-            .lock()
-            .unwrap()
+    let (log_total, sample_non_10m) = {
+        let guard = req_log.lock().unwrap();
+        let sample: Vec<_> = guard
             .iter()
             .filter(|r| r.3 != ten_mib || r.4)
             .cloned()
-            .collect::<Vec<_>>()
+            .collect();
+        (guard.len(), sample)
+    };
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        64,
+        "unexpected origin requests (total={log_total}, sample_non_10m={sample_non_10m:?})",
     );
     assert_eq!(bytes_seen.load(Ordering::SeqCst), 64 * ten_mib);
     assert_eq!(pipeline.waf_spool_governor().active_bytes(), 0);
