@@ -1,0 +1,57 @@
+{{- if .Values.service.manageKubeDns }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: kube-dns
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    prometheus.io/port: "{{ .Values.service.metricsPort }}"
+    prometheus.io/scrape: "true"
+  labels:
+    k8s-app: kube-dns
+    kubernetes.io/cluster-service: "true"
+    kubernetes.io/name: NozdormuDNS
+spec:
+  type: ClusterIP
+  clusterIP: {{ .Values.service.kubeDnsClusterIP }}
+  selector:
+    app.kubernetes.io/name: {{ include "nozdormu-dns.fullname" . }}
+  ports:
+    - name: dns
+      port: 53
+      protocol: UDP
+      targetPort: 53
+    - name: dns-tcp
+      port: 53
+      protocol: TCP
+      targetPort: 53
+    - name: metrics
+      port: {{ .Values.service.metricsPort }}
+      protocol: TCP
+      targetPort: {{ .Values.service.metricsPort }}
+{{- end }}
+{{- if .Values.service.shadowName }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Values.service.shadowName }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: {{ include "nozdormu-dns.fullname" . }}
+  ports:
+    - name: dns
+      port: 53
+      protocol: UDP
+      targetPort: 53
+    - name: dns-tcp
+      port: 53
+      protocol: TCP
+      targetPort: 53
+    - name: metrics
+      port: {{ .Values.service.metricsPort }}
+      protocol: TCP
+      targetPort: {{ .Values.service.metricsPort }}
+{{- end }}

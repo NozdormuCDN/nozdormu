@@ -1,0 +1,42 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: nozdormugslbpools.dns.nozdormu.io
+spec:
+  group: dns.nozdormu.io
+  names:
+    kind: NozdormuGslbPool
+    listKind: NozdormuGslbPoolList
+    plural: nozdormugslbpools
+    singular: nozdormugslbpool
+    shortNames: [ngslb]
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required: [fqdn, endpoints]
+              properties:
+                fqdn: { type: string }
+                zoneOrigin: { type: string }
+                ttlSecs: { type: integer, minimum: 1 }
+                maxAnswers: { type: integer, minimum: 1 }
+                synthesizeHttps: { type: boolean }
+                endpoints:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      id: { type: string }
+                      ipv4: { type: string }
+                      ipv6: { type: string }
+                      region: { type: string }
+                      country: { type: string }
+                      weight: { type: integer, minimum: 1 }
+                      probePort: { type: integer, minimum: 1, maximum: 65535 }

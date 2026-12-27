@@ -1,0 +1,19 @@
+[package]
+name = "nozdormu-dns-geo"
+description = "Pure-Rust MaxMind MMDB v2 reader/builder, CIDR/ASN radix override trie with lock-free ArcSwap reload, and Haversine distance."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

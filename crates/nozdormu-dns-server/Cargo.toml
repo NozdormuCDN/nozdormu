@@ -1,0 +1,46 @@
+[package]
+name = "nozdormu-dns-server"
+description = "Multi-protocol authoritative DNS server (UDP SO_REUSEPORT + sharded RRL, TCP, PQC DoT, PQC DoH RFC 8484, and Prometheus metrics)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+aws-lc-rs.workspace = true
+base64.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+nozdormu-dns-dnssec.workspace = true
+nozdormu-dns-gslb.workspace = true
+nozdormu-dns-wire.workspace = true
+nozdormu-proto = { workspace = true, features = ["tls"] }
+parking_lot.workspace = true
+quinn-udp.workspace = true
+rustc-hash.workspace = true
+rustix.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-rustls.workspace = true
+tracing.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+nozdormu-dns-geo.workspace = true
+rcgen.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

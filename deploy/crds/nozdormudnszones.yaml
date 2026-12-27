@@ -1,0 +1,51 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: nozdormudnszones.dns.nozdormu.io
+spec:
+  group: dns.nozdormu.io
+  names:
+    kind: NozdormuDnsZone
+    listKind: NozdormuDnsZoneList
+    plural: nozdormudnszones
+    singular: nozdormudnszone
+    shortNames: [ndnszone]
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required: [origin]
+              properties:
+                origin: { type: string }
+                defaultTtl: { type: integer, minimum: 1 }
+                primaryNs: { type: string }
+                adminMbox: { type: string }
+                enableHttpsSvcb: { type: boolean }
+                nsRecords:
+                  type: array
+                  items: { type: string }
+                staticRecords:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      name: { type: string }
+                      recordType: { type: string }
+                      value: { type: string }
+                      ttl: { type: integer }
+                acmeTxtChallenges:
+                  type: array
+                  items:
+                    type: object
+                    required: [name, value]
+                    properties:
+                      name: { type: string }
+                      value: { type: string }
+                      ttl: { type: integer }
