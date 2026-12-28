@@ -21,8 +21,11 @@ pub enum AcmeError {
     #[error(transparent)]
     Store(#[from] StoreError),
 
-    /// `WatchHub` challenge dispatch or notification error.
+    #[doc = "The private signing service could not load the tenant authority."]
+    #[error("private authority unavailable: {0}")]
+    Authority(String),
     #[error(transparent)]
+    #[doc = "Challenge dispatch or publication failed."]
     Hub(#[from] HubError),
 
     /// `lers` HTTP transport setup or request error.

@@ -100,7 +100,16 @@ impl IntoResponse for ApiError {
             },
             Self::Acme(err) => match err {
                 AcmeError::Unauthorized(_) => (StatusCode::FORBIDDEN, "unauthorized_identity"),
-                AcmeError::Store(StoreError::Conflict) => {
+                AcmeError::Lifecycle(zilliax::Error::Policy(_) | zilliax::Error::Invalid(_)) => {
+                    (StatusCode::BAD_REQUEST, "invalid_certificate_operation")
+                }
+                AcmeError::Lifecycle(zilliax::Error::Missing(_)) => {
+                    (StatusCode::NOT_FOUND, "missing_certificate")
+                }
+                AcmeError::Lifecycle(
+                    zilliax::Error::Busy | zilliax::Error::Conflict | zilliax::Error::Uncertain(_),
+                )
+                | AcmeError::Store(StoreError::Conflict) => {
                     (StatusCode::CONFLICT, "revision_conflict")
                 }
                 AcmeError::InvalidInput(_)

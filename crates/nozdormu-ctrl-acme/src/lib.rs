@@ -13,8 +13,9 @@ mod delegation;
 pub use delegation::ZoneLocator;
 pub use lers::proto::{ChallengeType, SubjectId};
 pub use manager::{
-    AcmeManager, AcmeManagerConfig, IssuedCertRecord, RenewalCheckReport, RenewalLoopHandle,
-    detect_cert_key_algorithm_from_pem, parse_key_algorithm,
+    AcmeManager, AcmeManagerConfig, CertificateAction, CertificateOrder, IssuedCertRecord,
+    RenewalCheckReport, RenewalLoopHandle, SiteHttps, detect_cert_key_algorithm_from_pem,
+    parse_key_algorithm,
 };
 pub use solvers::{ClusterHttp01Solver, ClusterTlsAlpn01Solver, SelfHostedDns01Solver};
 pub use transport::PqcReqwestTransport;

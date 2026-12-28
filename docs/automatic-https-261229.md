@@ -35,6 +35,17 @@ Give each tenant an administrator-approved `certificates` policy. A domain grant
 
 For a private ACME service, set `acme.ca_cert_path` for transport authentication and `acme.leaf_ca_cert_path` for the issued chain. Keep account and certificate keys under the same Ctrl envelope configuration on every replica. Supply DNS or IP SANs when uploading an external server certificate. [ACME settings](../crates/nozdormu-ctrl/src/config.rs) · [Account registration](../crates/nozdormu-ctrl-acme/src/manager/account.rs) · [Order recovery](../crates/nozdormu-ctrl-acme/src/manager/lifecycle.rs)
 
+Apply a site through `POST /api/v1/sites` or the CLI manifest. The response maps accepted hostnames to certificate IDs. Use `automatic_https = "private"` for public names under tenant trust and `automatic_https = false` to opt out. [Site input](../crates/nozdormu-ctrl-api/src/dto.rs) · [Binding policy](../crates/nozdormu-ctrl-acme/src/manager/operations.rs)
+
+```sh
+nozdormu-cli certs status "$id"
+nozdormu-cli certs renew "$id" --request-id "$request_id"
+nozdormu-cli certs trust --tenant shop > sites.pem
+nozdormu-cli certs trust --tenant shop --crl > revoked.pem
+```
+
+For handoff, freeze the old writer and verify the original directory, account, contact and observed SHA-256 fingerprint. Use `certs adopt` with that fingerprint. Recover an uncertain order with `certs resolve` and the original operation and order URL. [Lifecycle commands](../crates/nozdormu-cli/src/lib.rs) · [HTTP endpoints](../crates/nozdormu-ctrl-api/src/routes/certificates.rs)
+
 ## Private trust
 
 Keep the enrollment CA separate from tenant site roots. For a cluster using a direct-signing root, take an offline backup with the envelope keys and stop writers. Prepare the verification bundle, distribute it to agents and verify the SHA-256 digest of the installed PEM on each node. Activate the delegated signer with that digest. [Trust operations](../crates/nozdormu-ctrl-pki/src/authority.rs) · [CLI](../crates/nozdormu-ctrl/src/main.rs)

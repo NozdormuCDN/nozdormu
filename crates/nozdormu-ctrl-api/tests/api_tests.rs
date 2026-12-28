@@ -41,6 +41,9 @@ use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject as _;
 use tempfile::TempDir;
 
+#[path = "api/certificates.rs"]
+mod certificates;
+
 struct TestHarness {
     _dir: TempDir,
     store: Arc<RedbCtrlStore>,
@@ -295,6 +298,7 @@ async fn rbac_multi_tenant_isolation_and_read_only_enforcement() {
     );
 
     let site_t1 = SiteUpsertRequest {
+        automatic_https: None,
         id: SiteId::new("site-t1"),
         tenant_id: Some(TenantId::new("t1")),
         hosts: vec!["t1.example.com".to_owned()],
@@ -323,6 +327,7 @@ async fn rbac_multi_tenant_isolation_and_read_only_enforcement() {
 
     // TenantOperator(t2) creates site-t2
     let site_t2 = SiteUpsertRequest {
+        automatic_https: None,
         id: SiteId::new("site-t2"),
         tenant_id: Some(TenantId::new("t2")),
         hosts: vec!["t2.example.com".to_owned()],
@@ -586,6 +591,7 @@ async fn full_crud_purge_prefetch_nodes_telemetry_and_tls() {
         .post(format!("{}/api/v1/sites", h.base_url))
         .bearer_auth(&h.admin_token)
         .json(&SiteUpsertRequest {
+            automatic_https: None,
             id: SiteId::new("site-acme"),
             tenant_id: Some(TenantId::new("acme")),
             hosts: vec!["cdn.acme.test".to_owned()],
@@ -891,6 +897,7 @@ async fn api_mutations_push_watchhub_deltas_and_scope_telemetry_by_tenant() {
                 .post(format!("{}/api/v1/sites", h.base_url))
                 .bearer_auth(&h.admin_token)
                 .json(&SiteUpsertRequest {
+                    automatic_https: None,
                     id: SiteId::new(format!("site-{id}")),
                     tenant_id: Some(TenantId::new(id)),
                     hosts: vec![format!("{id}.example.com")],
@@ -1203,6 +1210,7 @@ async fn api_mutations_push_watchhub_deltas_and_scope_telemetry_by_tenant() {
             .post(format!("{}/api/v1/sites", h.base_url))
             .bearer_auth(&h.admin_token)
             .json(&SiteUpsertRequest {
+                automatic_https: None,
                 id: SiteId::new("site-t1-b"),
                 tenant_id: Some(TenantId::new("t1")),
                 hosts: vec!["t1b.example.com".to_owned()],
@@ -1299,7 +1307,6 @@ async fn api_mutations_push_watchhub_deltas_and_scope_telemetry_by_tenant() {
 
 #[tokio::test]
 async fn api_pqc_cert_algorithms_upstream_pqc_strict_and_tls_pqc_strict() {
-    use lers::proto::{ChallengeType, SubjectId};
     use nozdormu_ctrl_acme::{AcmeError, IssuedCertRecord, KeyAlgorithm};
     use nozdormu_ctrl_api::dto::{CertMutationResponse, IssueCertRequest};
     use nozdormu_ctrl_api::{AcmeOps, ApiFuture};
@@ -1316,42 +1323,24 @@ async fn api_pqc_cert_algorithms_upstream_pqc_strict_and_tls_pqc_strict() {
     }
 
     impl AcmeOps for RecordingAcmeOps {
-        fn issue_acme_certificate<'a>(
-            &'a self,
-            tenant_id: TenantId,
-            cert_id: Option<CertId>,
-            subjects: Vec<SubjectId>,
-            directory_url: &'a Url,
-            challenge_type: ChallengeType,
-        ) -> ApiFuture<'a, IssuedCertRecord> {
-            self.issue_acme_certificate_with_options(
+        fn issue(
+            &self,
+            order: nozdormu_ctrl_acme::CertificateOrder,
+        ) -> ApiFuture<'_, IssuedCertRecord> {
+            let nozdormu_ctrl_acme::CertificateOrder {
                 tenant_id,
                 cert_id,
-                subjects,
-                directory_url,
-                challenge_type,
-                None,
-                None,
-            )
-        }
-
-        fn issue_acme_certificate_with_options<'a>(
-            &'a self,
-            tenant_id: TenantId,
-            cert_id: Option<CertId>,
-            subjects: Vec<SubjectId>,
-            _directory_url: &'a Url,
-            _challenge_type: ChallengeType,
-            key_algorithm: Option<KeyAlgorithm>,
-            account_key_algorithm: Option<KeyAlgorithm>,
-        ) -> ApiFuture<'a, IssuedCertRecord> {
+                subjects: subject_strs,
+                key_algorithm,
+                account_key_algorithm,
+                ..
+            } = order;
             Box::pin(async move {
                 self.calls
                     .lock()
                     .await
                     .push((key_algorithm, account_key_algorithm));
                 let kp = KeyPair::generate_for(&PKCS_ML_DSA_65).unwrap();
-                let subject_strs: Vec<String> = subjects.iter().map(ToString::to_string).collect();
                 let cert = CertificateParams::new(subject_strs.clone())
                     .unwrap()
                     .self_signed(&kp)
@@ -1548,6 +1537,7 @@ async fn api_pqc_cert_algorithms_upstream_pqc_strict_and_tls_pqc_strict() {
         .post(format!("{base_url}/api/v1/certs/issue"))
         .bearer_auth(admin_token)
         .json(&IssueCertRequest {
+            private: false,
             tenant_id: Some(TenantId::new("t-pqc")),
             cert_id: Some(CertId::new("cert-pqc-1")),
             subjects: vec!["pqc.example.com".to_owned()],
@@ -1576,6 +1566,7 @@ async fn api_pqc_cert_algorithms_upstream_pqc_strict_and_tls_pqc_strict() {
         .post(format!("{base_url}/api/v1/certs/issue"))
         .bearer_auth(admin_token)
         .json(&IssueCertRequest {
+            private: false,
             tenant_id: Some(TenantId::new("t-pqc")),
             cert_id: None,
             subjects: vec!["bad.example.com".to_owned()],

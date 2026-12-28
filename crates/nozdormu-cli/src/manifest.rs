@@ -206,6 +206,9 @@ pub struct CustomCertApplySpec {
 /// Summary of resources applied by [`ApplyManifest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyReport {
+    #[doc = "Accepted automatic HTTPS bindings by hostname."]
+    #[serde(default)]
+    pub automatic_https: std::collections::BTreeMap<String, nozdormu_proto::CertId>,
     /// Number of tenants applied.
     pub tenants_applied: usize,
     /// Number of upstream pools applied.

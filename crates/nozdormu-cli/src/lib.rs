@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use nozdormu_ctrl_api::dto::{
-    DnsRecordUpsertRequest, DnsZoneUpsertRequest, GeoOverrideUpsertRequest, GslbPoolUpsertRequest,
-    IssueCertRequest, UploadCertRequest,
+    CertificateAction, DnsRecordUpsertRequest, DnsZoneUpsertRequest, GeoOverrideUpsertRequest,
+    GslbPoolUpsertRequest, IssueCertRequest, UploadCertRequest,
 };
 use nozdormu_proto::{
     CertId, DnsRecordData, DnsRecordId, DnsZoneId, GslbEndpoint, GslbPoolId, HealthCheckConfig,
@@ -171,8 +171,71 @@ pub struct CertsArgs {
 /// Subcommands under `nozdormu-cli certs`.
 #[derive(Debug, Subcommand)]
 pub enum CertsCommand {
-    /// Issue a certificate via distributed ACME (`lers`).
+    #[doc = "Get issuance, deployment and pending targets."]
+    Status {
+        #[doc = "Certificate identifier."]
+        id: String,
+    },
+    #[doc = "Request one renewal per request ID."]
+    Renew {
+        #[doc = "Certificate identifier."]
+        id: String,
+        #[doc = "Stable retry identifier."]
+        #[arg(long)]
+        request_id: String,
+    },
+    #[doc = "Revoke a certificate by its leaf fingerprint."]
+    Revoke {
+        #[doc = "Certificate identifier."]
+        id: String,
+        #[doc = "SHA-256 leaf fingerprint."]
+        #[arg(long)]
+        fingerprint: String,
+    },
+    #[doc = "Republish the last valid version."]
+    Rollback {
+        #[doc = "Certificate identifier."]
+        id: String,
+    },
+    #[doc = "Recover the original ACME order."]
+    Resolve {
+        #[doc = "Certificate identifier."]
+        id: String,
+        #[doc = "Pending operation identifier."]
+        #[arg(long)]
+        operation: String,
+        #[doc = "Original order URL returned by the issuer."]
+        #[arg(long)]
+        order_url: String,
+    },
+    #[doc = "Adopt a verified existing ACME identity."]
+    Adopt {
+        #[doc = "Certificate identifier."]
+        id: String,
+        #[doc = "Expected SHA-256 leaf fingerprint."]
+        #[arg(long)]
+        fingerprint: String,
+        #[doc = "Proof method for renewal."]
+        #[arg(long,default_value="auto", value_parser=["auto","http-01","dns-01","tls-alpn-01"])]
+        challenge: String,
+        #[doc = "Previously registered account key algorithm."]
+        #[arg(long)]
+        account_key_algorithm: Option<String>,
+    },
+    #[doc = "Export the private root or CRL in PEM format."]
+    Trust {
+        #[doc = "Owning tenant."]
+        #[arg(long)]
+        tenant: String,
+        #[doc = "Export the signed revocation list."]
+        #[arg(long)]
+        crl: bool,
+    },
+    #[doc = "Ensure a managed public or private certificate."]
     Issue {
+        #[doc = "Use private trust for all subjects."]
+        #[arg(long,conflicts_with_all=["challenge","directory_url","account_key_algorithm"])]
+        private: bool,
         /// Owning tenant identifier.
         #[arg(long, value_name = "TENANT_ID")]
         tenant: String,
@@ -183,8 +246,8 @@ pub enum CertsCommand {
         #[arg(long, value_name = "CERT_ID")]
         cert_id: Option<String>,
         /// Challenge type (`http-01`, `tls-alpn-01`, or `dns-01`).
-        #[arg(long, default_value = "http-01")]
-        challenge: String,
+        #[arg(long)]
+        challenge: Option<String>,
         /// Optional ACME directory URL override.
         #[arg(long, value_name = "URL")]
         directory_url: Option<String>,
@@ -584,6 +647,9 @@ pub async fn execute_cli<W: Write>(cli: Cli, out: &mut W) -> Result<(), CliError
                         .latest_revision
                         .map_or_else(|| "-".to_owned(), |r| r.to_string())
                 )?;
+                for (name, id) in &report.automatic_https {
+                    writeln!(out, "{name}\t{id}")?;
+                }
             }
         }
         Command::Nodes(nodes) => match nodes.command {
@@ -675,7 +741,71 @@ pub async fn execute_cli<W: Write>(cli: Cli, out: &mut W) -> Result<(), CliError
             }
         }
         Command::Certs(certs) => match certs.command {
+            CertsCommand::Status { id } => write_json(out, &client.certificate(&id, None).await?)?,
+            CertsCommand::Renew { id, request_id } => write_json(
+                out,
+                &client
+                    .certificate(&id, Some(CertificateAction::Renew { request_id }))
+                    .await?,
+            )?,
+            CertsCommand::Revoke { id, fingerprint } => write_json(
+                out,
+                &client
+                    .certificate(&id, Some(CertificateAction::Revoke { fingerprint }))
+                    .await?,
+            )?,
+            CertsCommand::Rollback { id } => write_json(
+                out,
+                &client
+                    .certificate(&id, Some(CertificateAction::Rollback))
+                    .await?,
+            )?,
+            CertsCommand::Resolve {
+                id,
+                operation,
+                order_url,
+            } => write_json(
+                out,
+                &client
+                    .certificate(
+                        &id,
+                        Some(CertificateAction::Resolve {
+                            operation,
+                            order_url,
+                        }),
+                    )
+                    .await?,
+            )?,
+            CertsCommand::Adopt {
+                id,
+                fingerprint,
+                challenge,
+                account_key_algorithm,
+            } => write_json(
+                out,
+                &client
+                    .certificate(
+                        &id,
+                        Some(CertificateAction::Adopt {
+                            fingerprint,
+                            challenge: serde_json::from_value(serde_json::Value::String(challenge))
+                                .map_err(|e| CliError::InvalidInput(e.to_string()))?,
+                            account_key_algorithm,
+                        }),
+                    )
+                    .await?,
+            )?,
+            CertsCommand::Trust { tenant, crl } => {
+                let trust = client.site_trust(&tenant).await?;
+                if cli.json {
+                    write_json(out, &trust)?;
+                } else {
+                    let pem = if crl { trust.crl_pem } else { trust.root_pem };
+                    out.write_all(pem.as_bytes())?;
+                }
+            }
             CertsCommand::Issue {
+                private,
                 tenant,
                 subjects,
                 cert_id,
@@ -685,11 +815,12 @@ pub async fn execute_cli<W: Write>(cli: Cli, out: &mut W) -> Result<(), CliError
                 account_key_algorithm,
             } => {
                 let req = IssueCertRequest {
+                    private,
                     tenant_id: Some(TenantId::new(tenant)),
                     cert_id: cert_id.map(CertId::new),
                     subjects,
                     directory_url,
-                    challenge_type: Some(challenge),
+                    challenge_type: challenge,
                     key_algorithm,
                     account_key_algorithm,
                 };

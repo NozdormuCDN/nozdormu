@@ -7,7 +7,53 @@ use url::Url;
 
 use super::{AcmeError, AcmeManager};
 
+pub(super) fn account_id(directory: &Url, algorithm: KeyAlgorithm) -> String {
+    let digest = if algorithm == KeyAlgorithm::EcP256 {
+        sha256_hex(directory.as_str().as_bytes())
+    } else {
+        sha256_hex(format!("{directory}#{}", algorithm.name()).as_bytes())
+    };
+    format!("acct_{}", &digest[..24])
+}
+
 impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
+    pub(super) fn signer(
+        &self,
+        account: &StoredAcmeAccountRecord,
+        directory: &Url,
+        algorithm: KeyAlgorithm,
+    ) -> Result<AcmeSigner, AcmeError> {
+        let id = account_id(directory, algorithm);
+        if account.account_id != id
+            || account.account_url.as_ref().is_some_and(|url| {
+                Url::parse(url).ok().is_none_or(|url| {
+                    url.origin() != directory.origin()
+                        || !url.username().is_empty()
+                        || url.password().is_some()
+                        || url.fragment().is_some()
+                })
+            })
+        {
+            return Err(StoreError::Conflict.into());
+        }
+        if account.directory_url != directory.as_str()
+            || account.encrypted_pending_private_key.is_some()
+        {
+            return Err(StoreError::Conflict.into());
+        }
+        let key = self
+            .hub
+            .cipher()
+            .open_text(SecretAad::acme_account(&id), &account.encrypted_private_key)?;
+        let signer = AcmeSigner::new(PrivateKeyMaterial::from_pkcs8_pem(&SecretString::from(
+            key.expose_secret().to_owned(),
+        ))?)?;
+        if signer.algorithm() != algorithm {
+            return Err(StoreError::Conflict.into());
+        }
+        Ok(signer)
+    }
+
     pub(super) async fn client(
         &self,
         directory: &Url,
@@ -17,12 +63,7 @@ impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
         if let Some(stored) = self.clients.read().await.get(&cache_key) {
             return Ok(stored.clone());
         }
-        let digest = if algorithm == KeyAlgorithm::EcP256 {
-            sha256_hex(directory.as_str().as_bytes())
-        } else {
-            sha256_hex(format!("{directory}#{}", algorithm.name()).as_bytes())
-        };
-        let id = format!("acct_{}", &digest[..24]);
+        let id = account_id(directory, algorithm);
         let store = self.hub.store();
         let mut account = if let Some(account) = store.load_acme_account(&id).await? {
             account
@@ -57,21 +98,7 @@ impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
                 Err(e) => return Err(e.into()),
             }
         };
-        if account.directory_url != directory.as_str()
-            || account.encrypted_pending_private_key.is_some()
-        {
-            return Err(StoreError::Conflict.into());
-        }
-        let key = self
-            .hub
-            .cipher()
-            .open_text(SecretAad::acme_account(&id), &account.encrypted_private_key)?;
-        let signer = AcmeSigner::new(PrivateKeyMaterial::from_pkcs8_pem(&SecretString::from(
-            key.expose_secret().to_owned(),
-        ))?)?;
-        if signer.algorithm() != algorithm {
-            return Err(StoreError::Conflict.into());
-        }
+        let signer = self.signer(&account, directory, algorithm)?;
         let unbound =
             AcmeClient::connect(self.transport.clone(), directory, self.config.retry_policy)
                 .await?;

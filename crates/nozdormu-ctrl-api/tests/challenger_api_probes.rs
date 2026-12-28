@@ -297,6 +297,7 @@ async fn api_rejects_malformed_json_invalid_tokens_and_cross_tenant_site_id_acce
             .post(format!("{base}/api/v1/sites"))
             .bearer_auth(&admin_tok)
             .json(&SiteUpsertRequest {
+                automatic_https: None,
                 id: SiteId::new("site-t2"),
                 tenant_id: Some(TenantId::new("t2")),
                 hosts: vec!["t2.example.com".to_owned()],
@@ -328,6 +329,7 @@ async fn api_rejects_malformed_json_invalid_tokens_and_cross_tenant_site_id_acce
             .post(format!("{base}/api/v1/sites"))
             .bearer_auth(&t1_secret)
             .json(&SiteUpsertRequest {
+                automatic_https: None,
                 id: SiteId::new("site-t1"),
                 tenant_id: None,
                 hosts: vec!["t1.example.com".to_owned()],
@@ -443,6 +445,7 @@ async fn api_rejects_malformed_json_invalid_tokens_and_cross_tenant_site_id_acce
             .post(format!("{base}/api/v1/sites"))
             .bearer_auth(&ro_t1_secret)
             .json(&SiteUpsertRequest {
+                automatic_https: None,
                 id: SiteId::new("site-ro"),
                 tenant_id: None,
                 hosts: vec!["ro.example.com".to_owned()],
@@ -791,6 +794,7 @@ async fn api_pqc_strict_and_acme_mldsa_error_contract_probes() {
             .post(format!("{base}/api/v1/certs/issue"))
             .bearer_auth(admin_secret)
             .json(&IssueCertRequest {
+                private: false,
                 tenant_id: Some(TenantId::new("t-pqc")),
                 cert_id: None,
                 subjects: vec!["bad-alg.example.com".to_owned()],

@@ -28,6 +28,7 @@ use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
 use tempfile::TempDir;
 
 struct LiveApi {
+    owner: Arc<AcmeManager>,
     dir: TempDir,
     store: Arc<RedbCtrlStore>,
     handle: CtrlApiServerHandle,
@@ -93,10 +94,14 @@ async fn start_live_tls_api() -> LiveApi {
         listen,
         ApiTlsIdentity::from_pem(cert_pem, SecretText::new(server_key.serialize_pem())),
     );
-    let handle = CtrlApiServer::new(hub, acme, cfg).serve().await.unwrap();
+    let handle = CtrlApiServer::new(hub, acme.clone(), cfg)
+        .serve()
+        .await
+        .unwrap();
     let endpoint = format!("https://127.0.0.1:{}", handle.listen_addr().port());
 
     LiveApi {
+        owner: acme,
         dir,
         store,
         handle,
@@ -451,42 +456,24 @@ async fn cli_pqc_strict_certs_issue_ml_dsa_upload_and_upstream_manifest() {
     }
 
     impl AcmeOps for MockPqcAcmeOps {
-        fn issue_acme_certificate<'a>(
-            &'a self,
-            tenant_id: TenantId,
-            cert_id: Option<CertId>,
-            subjects: Vec<nozdormu_ctrl_acme::SubjectId>,
-            directory_url: &'a url::Url,
-            challenge_type: nozdormu_ctrl_acme::ChallengeType,
-        ) -> ApiFuture<'a, IssuedCertRecord> {
-            self.issue_acme_certificate_with_options(
+        fn issue(
+            &self,
+            order: nozdormu_ctrl_acme::CertificateOrder,
+        ) -> ApiFuture<'_, IssuedCertRecord> {
+            let nozdormu_ctrl_acme::CertificateOrder {
                 tenant_id,
                 cert_id,
-                subjects,
-                directory_url,
-                challenge_type,
-                None,
-                None,
-            )
-        }
-
-        fn issue_acme_certificate_with_options<'a>(
-            &'a self,
-            tenant_id: TenantId,
-            cert_id: Option<CertId>,
-            subjects: Vec<nozdormu_ctrl_acme::SubjectId>,
-            _directory_url: &'a url::Url,
-            _challenge_type: nozdormu_ctrl_acme::ChallengeType,
-            key_algorithm: Option<KeyAlgorithm>,
-            account_key_algorithm: Option<KeyAlgorithm>,
-        ) -> ApiFuture<'a, IssuedCertRecord> {
+                subjects: subject_strs,
+                key_algorithm,
+                account_key_algorithm,
+                ..
+            } = order;
             Box::pin(async move {
                 self.recorded
                     .lock()
                     .await
                     .push((key_algorithm, account_key_algorithm));
                 let kp = KeyPair::generate_for(&PKCS_ML_DSA_65).unwrap();
-                let subject_strs: Vec<String> = subjects.iter().map(ToString::to_string).collect();
                 let cert = CertificateParams::new(subject_strs.clone())
                     .unwrap()
                     .self_signed(&kp)
@@ -1015,5 +1002,71 @@ A = "192.0.2.50"
     .await;
     assert_eq!(api.store.list_dns_zones(None).await.unwrap(), Vec::new());
 
+    api.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn cli_certificate_commands_share_the_site_owner() {
+    let api = start_live_tls_api().await;
+    let manifest = api.dir.path().join("private.toml");
+    fs::write(
+        &manifest,
+        r#"
+[[tenants]]
+id="acme"
+name="Acme"
+certificates={domains=["app.internal"],targets=["edge"]}
+[[sites]]
+id="app"
+tenant_id="acme"
+hosts=["app.internal"]
+upstream_pool="pool"
+"#,
+    )
+    .unwrap();
+    let call = async |args: &[&str]| {
+        let mut command = vec![
+            "nozdormu-cli",
+            "--endpoint",
+            &api.endpoint,
+            "--token-file",
+            api.token_file.to_str().unwrap(),
+            "--ca-cert",
+            api.ca_cert_file.to_str().unwrap(),
+            "--json",
+        ];
+        command.extend_from_slice(args);
+        serde_json::from_str::<serde_json::Value>(&run_cli_args(&command).await).unwrap()
+    };
+    let report = call(&["apply", "-f", manifest.to_str().unwrap()]).await;
+    let id = report["automatic_https"]["app.internal"].as_str().unwrap();
+    let manual = call(&[
+        "certs",
+        "issue",
+        "--tenant",
+        "acme",
+        "--subject",
+        "app.internal",
+    ])
+    .await;
+    assert_eq!(manual["certificate"]["id"], id);
+    let first = call(&["certs", "status", id]).await;
+    assert_eq!(first["generation"], 1);
+    for _ in 0..2 {
+        call(&["certs", "renew", id, "--request-id", "same"]).await;
+        api.owner.check_renewals().await;
+    }
+    let second = call(&["certs", "status", id]).await;
+    assert_eq!(second["generation"], 2);
+    let hash = second["staged"]["info"]["fingerprint"].as_str().unwrap();
+    let revoked = call(&["certs", "revoke", id, "--fingerprint", hash]).await;
+    assert!(revoked["revocations"][hash].is_number());
+    let trust = call(&["certs", "trust", "--tenant", "acme"]).await;
+    assert!(
+        trust["root_pem"]
+            .as_str()
+            .unwrap()
+            .starts_with("-----BEGIN CERTIFICATE-----")
+    );
     api.handle.shutdown().await;
 }

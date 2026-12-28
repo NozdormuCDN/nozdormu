@@ -8,11 +8,12 @@ use std::time::Duration;
 
 use nozdormu_ctrl_api::ApiErrorBody;
 use nozdormu_ctrl_api::dto::{
-    CertMutationResponse, CertSummaryDto, CreateJoinTokenRequest, CreateJoinTokenResponse,
-    DeleteRevisionResponse, DnsRecordUpsertRequest, DnsZoneUpsertRequest, EnableDnssecRequest,
-    EnableDnssecResponse, GeoOverrideUpsertRequest, GslbPoolUpsertRequest, HealthResponse,
-    IssueCertRequest, MetricsSummaryResponse, PrefetchApiRequest, PrefetchApiResponse,
-    PurgeApiRequest, PurgeApiResponse, RenewNodeCertResponse, SiteResponse, UploadCertRequest,
+    CertMutationResponse, CertSummaryDto, CertificateAction, CertificateStatus,
+    CreateJoinTokenRequest, CreateJoinTokenResponse, DeleteRevisionResponse,
+    DnsRecordUpsertRequest, DnsZoneUpsertRequest, EnableDnssecRequest, EnableDnssecResponse,
+    GeoOverrideUpsertRequest, GslbPoolUpsertRequest, HealthResponse, IssueCertRequest,
+    MetricsSummaryResponse, PrefetchApiRequest, PrefetchApiResponse, PurgeApiRequest,
+    PurgeApiResponse, RenewNodeCertResponse, SiteResponse, SiteTrustBundle, UploadCertRequest,
     UpsertRevisionResponse, UpstreamPoolResponse, WafAuditEventDto, ZoneDnssecDsResponse,
 };
 use nozdormu_proto::tls::provider_for_pqc_strict;
@@ -203,12 +204,14 @@ impl CtrlClient {
             certs_applied += 1;
         }
 
+        let mut automatic_https = std::collections::BTreeMap::new();
         let mut sites_applied = 0usize;
         for site in manifest.sites {
             let resp: UpsertRevisionResponse<SiteResponse> = self
                 .send_json(Method::POST, "/api/v1/sites", Some(&site))
                 .await?;
             latest_revision = Some(resp.revision);
+            automatic_https.extend(resp.item.automatic_https);
             sites_applied += 1;
         }
 
@@ -242,6 +245,7 @@ impl CtrlClient {
         }
 
         Ok(ApplyReport {
+            automatic_https,
             tenants_applied,
             upstreams_applied,
             waf_profiles_applied,
@@ -337,7 +341,38 @@ impl CtrlClient {
         .await
     }
 
-    /// Issues an ACME certificate (`POST /api/v1/certs/issue`).
+    #[doc = "Get a binding or apply a single lifecycle operation."]
+    #[doc = "# Errors"]
+    #[doc = "Returns an error if the controller rejects the request."]
+    pub async fn certificate(
+        &self,
+        id: &str,
+        action: Option<CertificateAction>,
+    ) -> Result<CertificateStatus, CliError> {
+        let mut url = self.endpoint_url("/api/v1/certs")?;
+        url.path_segments_mut()
+            .map_err(|()| CliError::InvalidInput("invalid base URL".into()))?
+            .push(id);
+        let method = if action.is_some() {
+            Method::POST
+        } else {
+            Method::GET
+        };
+        self.send_url(method, url, action.as_ref()).await
+    }
+
+    #[doc = "Export private trust and revocation data for one tenant."]
+    #[doc = "# Errors"]
+    #[doc = "Returns an error if the authority does not exist or access is denied."]
+    pub async fn site_trust(&self, tenant: &str) -> Result<SiteTrustBundle, CliError> {
+        let mut url = self.endpoint_url("/api/v1/tenants")?;
+        url.path_segments_mut()
+            .map_err(|()| CliError::InvalidInput("invalid base URL".into()))?
+            .extend([tenant, "site-trust"]);
+        self.send_url::<(), _>(Method::GET, url, None).await
+    }
+
+    #[doc = "Ensure a private or public certificate."]
     ///
     /// # Errors
     ///

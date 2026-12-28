@@ -3,6 +3,8 @@
 
 mod account;
 mod lifecycle;
+mod operations;
+pub use operations::{CertificateAction, SiteHttps};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -88,6 +90,25 @@ impl Default for AcmeManagerConfig {
             renewal_check_interval: Duration::from_secs(300),
         }
     }
+}
+
+#[doc = "One approved issuer selection and its named certificate binding."]
+#[derive(Debug, Clone)]
+pub struct CertificateOrder {
+    #[doc = "Owner of the certificate."]
+    pub tenant_id: TenantId,
+    #[doc = "Omit for a stable identity-derived binding."]
+    pub cert_id: Option<CertId>,
+    #[doc = "Requested certificate SANs."]
+    pub subjects: Vec<String>,
+    #[doc = "Private authority or configured public issuer."]
+    pub source: Source,
+    #[doc = "Selected proof method."]
+    pub challenge: Challenge,
+    #[doc = "Override for the default leaf key."]
+    pub key_algorithm: Option<KeyAlgorithm>,
+    #[doc = "Override for the default ACME signing key."]
+    pub account_key_algorithm: Option<KeyAlgorithm>,
 }
 
 /// Outcome returned after issuing an ACME certificate or uploading a custom PEM bundle.
@@ -302,21 +323,38 @@ impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
         key_algorithm: Option<KeyAlgorithm>,
         account_key_algorithm: Option<KeyAlgorithm>,
     ) -> Result<IssuedCertRecord, AcmeError> {
-        let mut identity = Identity::server(subjects.iter().map(ToString::to_string))?;
-        identity.algorithm = key_algorithm
+        self.issue(CertificateOrder {
+            tenant_id,
+            cert_id,
+            subjects: subjects.iter().map(ToString::to_string).collect(),
+            source: Source::Acme {
+                directory: directory_url.to_string(),
+            },
+            challenge: Challenge::try_from(&challenge_type)?,
+            key_algorithm,
+            account_key_algorithm,
+        })
+        .await
+    }
+
+    #[doc = "Ensure the same managed identity used by automatic site configuration."]
+    #[doc = "# Errors"]
+    #[doc = "Fails when the tenant lacks access or the selected issuer is unavailable."]
+    pub async fn issue(&self, order: CertificateOrder) -> Result<IssuedCertRecord, AcmeError> {
+        let mut identity = Identity::server(&order.subjects)?;
+        identity.algorithm = order
+            .key_algorithm
             .or(self.config.default_cert_key_algorithm)
             .unwrap_or(self.config.key_algorithm)
             .try_into()?;
         let intent = self
             .intent(
-                &tenant_id,
-                cert_id,
+                &order.tenant_id,
+                order.cert_id,
                 identity,
-                Source::Acme {
-                    directory: directory_url.to_string(),
-                },
-                Challenge::try_from(&challenge_type)?,
-                account_key_algorithm,
+                order.source,
+                order.challenge,
+                order.account_key_algorithm,
             )
             .await?;
         let record = self.ensure(intent).await?;
@@ -394,6 +432,14 @@ impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
             }
             selected.names.into_iter().collect()
         };
+        if let Some(tenant) = self.hub.store().get_tenant(&tenant_id).await?
+            && (!tenant.enabled
+                || tenant.certificates.as_ref().is_some_and(|policy| {
+                    resolved_subjects.iter().any(|name| !policy.allows(name))
+                }))
+        {
+            return Err(AcmeError::Unauthorized(tenant_id.to_string()));
+        }
         let cert_id = match cert_id {
             Some(id) if !id.is_empty() => id,
             _ => {

@@ -1782,6 +1782,7 @@ version = "0.9.0"
 dependencies = [
  "aws-lc-rs",
  "bytes",
+ "futures-util",
  "hickory-resolver",
  "http",
  "http-body-util",
@@ -1838,11 +1839,13 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "time",
  "tokio",
  "tokio-rustls",
  "tower-service",
  "tracing",
  "url",
+ "zilliax",
 ]
 
 [[package]]

@@ -15,12 +15,13 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use lers::core::HttpTransport;
-use lers::proto::{ChallengeType, SubjectId};
-use nozdormu_ctrl_acme::{AcmeError, AcmeManager, IssuedCertRecord, KeyAlgorithm};
+use nozdormu_ctrl_acme::{
+    AcmeError, AcmeManager, CertificateAction, CertificateOrder, IssuedCertRecord, SiteHttps,
+};
 use nozdormu_ctrl_hub::WatchHub;
 use nozdormu_ctrl_store::now_unix_ms;
 use nozdormu_proto::tls::{pqc_priority_provider, provider_for_pqc_strict};
-use nozdormu_proto::{CertId, ObservationSessionRegistry, SecretText, TenantId};
+use nozdormu_proto::{CertId, ObservationSessionRegistry, SecretText, SiteConfig, TenantId};
 use rustls::ServerConfig;
 use rustls_pki_types::pem::PemObject as _;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
@@ -40,32 +41,42 @@ pub type ApiFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, AcmeError>> + 
 /// Object-safe abstraction over [`AcmeManager`] so [`CtrlApiServer`] can serve any
 /// `HttpTransport` without viral generic parameters.
 pub trait AcmeOps: Send + Sync {
-    /// Issues an ACME certificate via `lers`.
-    fn issue_acme_certificate<'a>(
+    #[doc = "Compile authorized certificate bindings before committing a site."]
+    fn plan_site<'a>(
         &'a self,
-        tenant_id: TenantId,
-        cert_id: Option<CertId>,
-        subjects: Vec<SubjectId>,
-        directory_url: &'a Url,
-        challenge_type: ChallengeType,
-    ) -> ApiFuture<'a, IssuedCertRecord>;
-
-    /// Issues an ACME certificate via `lers` with explicit certificate and account key algorithm
-    /// overrides.
-    #[allow(clippy::too_many_arguments)]
-    fn issue_acme_certificate_with_options<'a>(
-        &'a self,
-        tenant_id: TenantId,
-        cert_id: Option<CertId>,
-        subjects: Vec<SubjectId>,
-        directory_url: &'a Url,
-        challenge_type: ChallengeType,
-        key_algorithm: Option<KeyAlgorithm>,
-        account_key_algorithm: Option<KeyAlgorithm>,
-    ) -> ApiFuture<'a, IssuedCertRecord> {
-        let _ = (key_algorithm, account_key_algorithm);
-        self.issue_acme_certificate(tenant_id, cert_id, subjects, directory_url, challenge_type)
+        site: &'a mut SiteConfig,
+        mode: Option<SiteHttps>,
+        directory: &'a Url,
+    ) -> ApiFuture<'a, Vec<zilliax::hosted::Intent>> {
+        let _ = (site, mode, directory);
+        Box::pin(async {
+            Err(AcmeError::InvalidInput(
+                "automatic HTTPS unavailable".into(),
+            ))
+        })
     }
+
+    #[doc = "Perform an authenticated certificate operation."]
+    fn operate<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        id: &'a CertId,
+        action: CertificateAction,
+        directory: &'a Url,
+    ) -> ApiFuture<'a, nozdormu_ctrl_store::CertificateLifecycle> {
+        let _ = (tenant, id, action, directory);
+        Box::pin(async {
+            Err(AcmeError::InvalidInput(
+                "certificate operations unavailable".into(),
+            ))
+        })
+    }
+
+    #[doc = "Reconcile committed site or policy changes."]
+    fn wake(&self) {}
+
+    #[doc = "Ensure a private or ACME binding."]
+    fn issue(&self, order: CertificateOrder) -> ApiFuture<'_, IssuedCertRecord>;
 
     /// Validates and persists a custom PEM certificate bundle.
     fn upload_custom_certificate(
@@ -79,52 +90,35 @@ pub trait AcmeOps: Send + Sync {
 }
 
 impl<T: HttpTransport + Clone + 'static> AcmeOps for AcmeManager<T> {
-    fn issue_acme_certificate<'a>(
+    #[doc = "Compile authorized certificate bindings before committing a site."]
+    fn plan_site<'a>(
         &'a self,
-        tenant_id: TenantId,
-        cert_id: Option<CertId>,
-        subjects: Vec<SubjectId>,
-        directory_url: &'a Url,
-        challenge_type: ChallengeType,
-    ) -> ApiFuture<'a, IssuedCertRecord> {
-        Box::pin(async move {
-            Self::issue_acme_certificate(
-                self,
-                tenant_id,
-                cert_id,
-                subjects,
-                directory_url,
-                challenge_type,
-            )
-            .await
-        })
+        site: &'a mut SiteConfig,
+        mode: Option<SiteHttps>,
+        directory: &'a Url,
+    ) -> ApiFuture<'a, Vec<zilliax::hosted::Intent>> {
+        Box::pin(Self::plan_site(self, site, mode, directory))
     }
 
-    fn issue_acme_certificate_with_options<'a>(
+    #[doc = "Perform an authenticated certificate operation."]
+    fn operate<'a>(
         &'a self,
-        tenant_id: TenantId,
-        cert_id: Option<CertId>,
-        subjects: Vec<SubjectId>,
-        directory_url: &'a Url,
-        challenge_type: ChallengeType,
-        key_algorithm: Option<KeyAlgorithm>,
-        account_key_algorithm: Option<KeyAlgorithm>,
-    ) -> ApiFuture<'a, IssuedCertRecord> {
-        Box::pin(async move {
-            Self::issue_acme_certificate_with_options(
-                self,
-                tenant_id,
-                cert_id,
-                subjects,
-                directory_url,
-                challenge_type,
-                key_algorithm,
-                account_key_algorithm,
-            )
-            .await
-        })
+        tenant: &'a TenantId,
+        id: &'a CertId,
+        action: CertificateAction,
+        directory: &'a Url,
+    ) -> ApiFuture<'a, nozdormu_ctrl_store::CertificateLifecycle> {
+        Box::pin(Self::operate(self, tenant, id, action, directory))
     }
 
+    #[doc = "Reconcile committed site or policy changes."]
+    fn wake(&self) {
+        Self::wake(self);
+    }
+
+    fn issue(&self, order: CertificateOrder) -> ApiFuture<'_, IssuedCertRecord> {
+        Box::pin(Self::issue(self, order))
+    }
     fn upload_custom_certificate(
         &self,
         tenant_id: TenantId,
@@ -248,6 +242,16 @@ impl CtrlApiConfig {
     pub fn with_pqc_strict(mut self, pqc_strict: bool) -> Self {
         self.provider = Some(provider_for_pqc_strict(pqc_strict));
         self
+    }
+}
+
+impl CtrlApiState {
+    pub(crate) fn directory(&self) -> Result<Url, ApiError> {
+        if let Some(url) = &self.default_acme_directory_url {
+            return Ok(url.clone());
+        }
+        Url::parse("https://acme-v02.api.letsencrypt.org/directory")
+            .map_err(|e| ApiError::BadRequest(e.to_string()))
     }
 }
 
