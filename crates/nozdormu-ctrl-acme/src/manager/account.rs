@@ -99,28 +99,31 @@ impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
             }
         };
         let signer = self.signer(&account, directory, algorithm)?;
-        let unbound =
-            AcmeClient::connect(self.transport.clone(), directory, self.config.retry_policy)
-                .await?;
-        let client = if let Some(url) = account.account_url {
-            let receipt = Url::parse(&url).map_err(|e| AcmeError::InvalidInput(e.to_string()))?;
-            unbound.restore_account(signer, receipt).await?
-        } else {
-            let options = NewAccountOptions {
-                contact: account
-                    .contact_urls
-                    .iter()
-                    .map(|u| Url::parse(u))
-                    .collect::<Result<_, _>>()
-                    .map_err(|e| AcmeError::InvalidInput(e.to_string()))?,
-                terms_of_service: self.config.terms_of_service,
-                external_account: None,
-            };
-            let client = unbound.register_account(signer, &options).await?;
+        let parse_url =
+            |value: &String| Url::parse(value).map_err(|e| AcmeError::InvalidInput(e.to_string()));
+        let receipt = account.account_url.as_ref().map(parse_url).transpose()?;
+        let options = NewAccountOptions {
+            contact: account
+                .contact_urls
+                .iter()
+                .map(parse_url)
+                .collect::<Result<_, _>>()?,
+            terms_of_service: self.config.terms_of_service,
+            external_account: None,
+        };
+        let client = zilliax::hosted::acme::bind_account(
+            self.transport.clone(),
+            directory,
+            self.config.retry_policy,
+            signer,
+            receipt,
+            &options,
+        )
+        .await?;
+        if account.account_url.is_none() {
             account.account_url = Some(client.account_url().to_string());
             store.save_acme_account(account).await?;
-            client
-        };
+        }
         self.clients.write().await.insert(cache_key, client.clone());
         Ok(client)
     }
