@@ -444,6 +444,7 @@ impl EdgeRuntime {
                     spec,
                     &tls_state,
                     nozdormu_edge_tls::ServingListeners {
+                        dot: Vec::new(),
                         https: tls_addrs.clone(),
                         h3: h3_addrs.clone(),
                     },
@@ -1093,6 +1094,7 @@ impl EdgeRuntime {
         agent_handle.applier().set_serving_listeners(
             &plain_addrs,
             nozdormu_edge_tls::ServingListeners {
+                dot: Vec::new(),
                 https: tls_addrs.clone(),
                 h3: h3_addrs.clone(),
             },

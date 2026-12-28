@@ -70,6 +70,21 @@ nozdormu-ctrl --config ctrl.toml trust activate --digest "$verified_digest"
 
 PostgreSQL replicas pick up trust edits on new connections. Stop the embedded redb writer for offline trust commands, then restart it. Use `trust rollback --digest` during overlap. A direct-signing root requires the matching original server for rollback. Use `trust retire --digest` after all clients have rotated and the rollback window has closed. Export the final bundle with `trust show`.
 
+## Encrypted DNS
+
+For standalone DNS, add the encrypted listeners and one resolver identity to your zone configuration. Run `nozdormu-dns --config dns.toml --check-config` before startup. Keep the state directory across restarts and give private clients `.zilliax-dns/trust/resolver/root.pem`.
+
+```toml
+[listeners]
+dot = ["127.0.0.1:853"]
+doh = ["127.0.0.1:443"]
+
+[tls.automatic]
+names = ["dns.internal"]
+```
+
+For public DNS names, configure `[tls.automatic.acme]` with a DNS-01 hook. Use `[[tls.identities]]` for externally managed PEM pairs. Both transports share the same [resolver](../crates/nozdormu-dns-server/src/tls.rs). [Resolver policy](../crates/nozdormu-dns/src/config.rs) · [Activation](../crates/nozdormu-dns/src/runtime.rs)
+
 ## Kubernetes Gateway
 
 Install the [Gateway API CRDs](https://gateway-api.sigs.k8s.io/guides/) and the [chart](../deploy/helm/nozdormu-gateway/values.yaml). Attach an HTTPRoute with an explicit hostname and a valid backend to the chart Gateway in the release namespace. Point the name at the Service. Set `automaticHttps.domains` to the delegated zones, `automaticHttps.privateDomains` for private trust and `automaticHttps.acme` for a custom directory or DNS hook. [Gateway scope](../deploy/helm/nozdormu-gateway/templates/default-gateway.yaml) · [Policy](../crates/nozdormu-gateway-k8s/src/https/policy.rs)

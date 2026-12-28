@@ -441,6 +441,7 @@ async fn start_standalone_bench_dns(
             admin: None,
         },
         tls: DnsTlsConfig {
+            automatic: None,
             pqc_strict: true,
             identities: vec![DnsTlsIdentityEntry {
                 cert_pem: Some(cert_pem.clone()),

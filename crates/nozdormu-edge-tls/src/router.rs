@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::{ServingListeners, ServingProbe};
 use arc_swap::{ArcSwap, ArcSwapOption};
+use nozdormu_proto::tls::CertSlot;
 use nozdormu_proto::{
     CertId, CertificateDelivery, CertificateReceiptV1, EdgeCertificateBundle, Revision,
 };
@@ -17,111 +18,6 @@ use zilliax::gateway::AutomaticHttps;
 
 use crate::error::TlsError;
 use crate::pem::certified_key_from_pem;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SigFamily {
-    MlDsa87,
-    MlDsa65,
-    MlDsa44,
-    Classical,
-}
-
-impl SigFamily {
-    fn classify(cert: &CertifiedKey) -> Self {
-        if cert
-            .key
-            .choose_scheme(&[SignatureScheme::ML_DSA_87])
-            .is_some()
-        {
-            Self::MlDsa87
-        } else if cert
-            .key
-            .choose_scheme(&[SignatureScheme::ML_DSA_65])
-            .is_some()
-        {
-            Self::MlDsa65
-        } else if cert
-            .key
-            .choose_scheme(&[SignatureScheme::ML_DSA_44])
-            .is_some()
-        {
-            Self::MlDsa44
-        } else {
-            Self::Classical
-        }
-    }
-}
-
-/// Multi-certificate slot holding up to one certificate per signature family so post-quantum
-/// (`ML-DSA-87`/`65`/`44`) and classical (`ECDSA`/`Ed25519`/`RSA`) certificates coexist for the
-/// same subject.
-#[derive(Debug, Default, Clone)]
-struct CertSlot {
-    ml_dsa_87: Option<Arc<CertifiedKey>>,
-    ml_dsa_65: Option<Arc<CertifiedKey>>,
-    ml_dsa_44: Option<Arc<CertifiedKey>>,
-    classical: Option<Arc<CertifiedKey>>,
-}
-
-impl CertSlot {
-    fn is_empty(&self) -> bool {
-        self.ml_dsa_87.is_none()
-            && self.ml_dsa_65.is_none()
-            && self.ml_dsa_44.is_none()
-            && self.classical.is_none()
-    }
-
-    fn insert(&mut self, cert: Arc<CertifiedKey>) {
-        match SigFamily::classify(&cert) {
-            SigFamily::MlDsa87 => self.ml_dsa_87 = Some(cert),
-            SigFamily::MlDsa65 => self.ml_dsa_65 = Some(cert),
-            SigFamily::MlDsa44 => self.ml_dsa_44 = Some(cert),
-            SigFamily::Classical => self.classical = Some(cert),
-        }
-    }
-
-    fn merge_from(&mut self, other: &Self) {
-        if let Some(c) = &other.ml_dsa_87 {
-            self.ml_dsa_87 = Some(Arc::clone(c));
-        }
-        if let Some(c) = &other.ml_dsa_65 {
-            self.ml_dsa_65 = Some(Arc::clone(c));
-        }
-        if let Some(c) = &other.ml_dsa_44 {
-            self.ml_dsa_44 = Some(Arc::clone(c));
-        }
-        if let Some(c) = &other.classical {
-            self.classical = Some(Arc::clone(c));
-        }
-    }
-
-    fn select(&self, offered: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
-        if offered.is_empty() {
-            return self
-                .classical
-                .as_ref()
-                .or(self.ml_dsa_87.as_ref())
-                .or(self.ml_dsa_65.as_ref())
-                .or(self.ml_dsa_44.as_ref())
-                .map(Arc::clone);
-        }
-
-        for candidate in [
-            self.ml_dsa_87.as_ref(),
-            self.ml_dsa_65.as_ref(),
-            self.ml_dsa_44.as_ref(),
-            self.classical.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if candidate.key.choose_scheme(offered).is_some() {
-                return Some(Arc::clone(candidate));
-            }
-        }
-        None
-    }
-}
 
 /// Immutable routing snapshot held inside [`SniCertRouter`].
 #[derive(Debug, Default, Clone)]
@@ -463,9 +359,8 @@ impl SniCertRouter {
         self.automatic.load_full()
     }
 
-    fn managed(&self, host: &str, offered: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
-        let key = self.automatic.load().as_ref()?.certificate(host)?;
-        (offered.is_empty() || key.key.choose_scheme(offered).is_some()).then_some(key)
+    fn managed(&self, host: &str) -> Option<Arc<CertifiedKey>> {
+        self.automatic.load().as_ref()?.certificate(host)
     }
 
     /// Creates an empty [`SniCertRouter`].
@@ -533,8 +428,10 @@ impl SniCertRouter {
         host: &str,
         offered: &[SignatureScheme],
     ) -> Option<Arc<CertifiedKey>> {
-        self.managed(host, offered)
-            .or_else(|| self.table.load().resolve_host_for_schemes(host, offered))
+        if let Some(key) = self.managed(host) {
+            return (offered.is_empty() || key.key.choose_scheme(offered).is_some()).then_some(key);
+        }
+        self.table.load().resolve_host_for_schemes(host, offered)
     }
 
     /// Resolves a certificate for an IP address (falling back to the fallback cert if configured).
@@ -550,8 +447,7 @@ impl SniCertRouter {
         ip: IpAddr,
         offered: &[SignatureScheme],
     ) -> Option<Arc<CertifiedKey>> {
-        self.lookup_exact_ip_for_schemes(ip, offered)
-            .or_else(|| self.table.load().fallback_for_schemes(offered))
+        self.select_ip(ip, offered, true)
     }
 
     /// Looks up an explicit IP certificate without returning the fallback cert.
@@ -568,10 +464,27 @@ impl SniCertRouter {
         ip: IpAddr,
         offered: &[SignatureScheme],
     ) -> Option<Arc<CertifiedKey>> {
-        self.table
-            .load()
-            .get_ip_for_schemes(ip, offered)
-            .or_else(|| self.managed(&ip.to_string(), offered))
+        self.select_ip(ip, offered, false)
+    }
+
+    fn select_ip(
+        &self,
+        ip: IpAddr,
+        offered: &[SignatureScheme],
+        fallback: bool,
+    ) -> Option<Arc<CertifiedKey>> {
+        let table = self.table.load();
+        if let Some(slot) = table.ip_certs.get(&ip) {
+            return slot.select(offered);
+        }
+        if let Some(key) = self.managed(&ip.to_string()) {
+            return (offered.is_empty() || key.key.choose_scheme(offered).is_some()).then_some(key);
+        }
+        if fallback {
+            table.fallback_for_schemes(offered)
+        } else {
+            None
+        }
     }
 
     /// Resolves a certificate using SNI if present, or `local_ip` if SNI is absent, then fallback.

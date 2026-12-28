@@ -7,6 +7,9 @@ use thiserror::Error;
 /// Error returned by `nozdormu-dns` configuration, runtime startup, and shutdown operations.
 #[derive(Debug, Error)]
 pub enum DnsError {
+    #[doc = "Resolver certificate lifecycle error."]
+    #[error("resolver identity: {0}")]
+    Identity(#[from] zilliax::Error),
     /// Invalid or incomplete configuration.
     #[error("configuration error: {0}")]
     Config(String),

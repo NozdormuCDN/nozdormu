@@ -258,7 +258,7 @@ impl Job<'_> {
             .map(|(target, addr)| {
                 let listeners = ServingListeners {
                     https: vec![SocketAddr::new(addr, binding.https_port)],
-                    h3: Vec::new(),
+                    ..ServingListeners::default()
                 };
                 let probe = &probe;
                 async move { (target, probe.verify(&listeners, names).await) }

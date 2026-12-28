@@ -2093,10 +2093,12 @@ dependencies = [
  "socket2",
  "tempfile",
  "thiserror",
+ "time",
  "tokio",
  "tokio-rustls",
  "tracing",
  "webpki-roots",
+ "zilliax",
 ]
 
 [[package]]
@@ -4477,7 +4479,7 @@ dependencies = [
 [[package]]
 name = "zilliax"
 version = "0.1.0"
-source = "git+ssh://git@github.com/NozdormuCDN/zilliax.git?rev=96ec2a01728a4287b5575fd2de4291337483955e#96ec2a01728a4287b5575fd2de4291337483955e"
+source = "git+ssh://git@github.com/NozdormuCDN/zilliax.git?rev=a008f262ee4c82bfd3a4587462d4ad68ba3a0218#a008f262ee4c82bfd3a4587462d4ad68ba3a0218"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",

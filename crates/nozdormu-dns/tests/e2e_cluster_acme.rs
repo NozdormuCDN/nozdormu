@@ -350,6 +350,7 @@ fn cluster_dns_config(
         (Some(c), Some(k)) => (
             vec![SocketAddr::from(([127, 0, 0, 1], 0))],
             DnsTlsConfig {
+                automatic: None,
                 pqc_strict: true,
                 identities: vec![DnsTlsIdentityEntry {
                     cert_pem: Some(c),

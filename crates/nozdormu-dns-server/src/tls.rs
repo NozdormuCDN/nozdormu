@@ -9,13 +9,13 @@ use std::sync::atomic::Ordering;
 
 use arc_swap::ArcSwap;
 use nozdormu_proto::SecretText;
-use nozdormu_proto::tls::provider_for_pqc_strict;
+use nozdormu_proto::tls::{CertSlot, provider_for_pqc_strict};
 use rustls::crypto::CryptoProvider;
-use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::{ServerConfig, SignatureScheme};
+use time::OffsetDateTime;
+use zilliax::{Chain, normalize_name};
 
 use crate::error::ServerError;
 use crate::metrics::ServerMetrics;
@@ -126,95 +126,11 @@ impl TlsIdentityConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SigFamily {
-    MlDsa87,
-    MlDsa65,
-    MlDsa44,
-    Classical,
-}
-
-impl SigFamily {
-    fn classify(cert: &CertifiedKey) -> Self {
-        if cert
-            .key
-            .choose_scheme(&[SignatureScheme::ML_DSA_87])
-            .is_some()
-        {
-            Self::MlDsa87
-        } else if cert
-            .key
-            .choose_scheme(&[SignatureScheme::ML_DSA_65])
-            .is_some()
-        {
-            Self::MlDsa65
-        } else if cert
-            .key
-            .choose_scheme(&[SignatureScheme::ML_DSA_44])
-            .is_some()
-        {
-            Self::MlDsa44
-        } else {
-            Self::Classical
-        }
-    }
-}
-
-#[derive(Debug, Default, Clone)]
-struct CertSlot {
-    ml_dsa_87: Option<Arc<CertifiedKey>>,
-    ml_dsa_65: Option<Arc<CertifiedKey>>,
-    ml_dsa_44: Option<Arc<CertifiedKey>>,
-    classical: Option<Arc<CertifiedKey>>,
-}
-
-impl CertSlot {
-    fn is_empty(&self) -> bool {
-        self.ml_dsa_87.is_none()
-            && self.ml_dsa_65.is_none()
-            && self.ml_dsa_44.is_none()
-            && self.classical.is_none()
-    }
-
-    fn insert(&mut self, cert: Arc<CertifiedKey>) {
-        match SigFamily::classify(&cert) {
-            SigFamily::MlDsa87 => self.ml_dsa_87 = Some(cert),
-            SigFamily::MlDsa65 => self.ml_dsa_65 = Some(cert),
-            SigFamily::MlDsa44 => self.ml_dsa_44 = Some(cert),
-            SigFamily::Classical => self.classical = Some(cert),
-        }
-    }
-
-    fn select(&self, offered: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
-        if offered.is_empty() {
-            return self
-                .classical
-                .as_ref()
-                .or(self.ml_dsa_87.as_ref())
-                .or(self.ml_dsa_65.as_ref())
-                .or(self.ml_dsa_44.as_ref())
-                .map(Arc::clone);
-        }
-
-        for candidate in [
-            self.ml_dsa_87.as_ref(),
-            self.ml_dsa_65.as_ref(),
-            self.ml_dsa_44.as_ref(),
-            self.classical.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if candidate.key.choose_scheme(offered).is_some() {
-                return Some(Arc::clone(candidate));
-            }
-        }
-        None
-    }
-}
-
 #[derive(Debug, Default, Clone)]
 struct CertRoutingTable {
+    managed: Option<Arc<dyn ResolvesServerCert>>,
+    files: Vec<(PathBuf, String)>,
+    sources: Vec<TlsIdentityConfig>,
     exact: HashMap<String, CertSlot>,
     wildcard: HashMap<String, CertSlot>,
     ip_certs: HashMap<IpAddr, CertSlot>,
@@ -233,51 +149,57 @@ impl CertRoutingTable {
         }
 
         let mut table = Self::default();
+        let mut first = None;
         for identity in identities {
-            let cert = load_certified_key(&identity.source, provider)?;
-            if identity.subjects.is_empty() {
-                table.fallback.insert(cert);
-                continue;
+            let (chain, key) = identity.source.load()?;
+            if let TlsKeySource::Files { cert_path, .. } = &identity.source {
+                table.files.push((
+                    cert_path.clone(),
+                    zilliax::fingerprint(chain.pem().as_bytes()),
+                ));
             }
+            let names = chain.server_names(OffsetDateTime::now_utc())?;
+            let cert = Arc::new(chain.certified_key(key.expose_secret(), provider)?);
+            first.get_or_insert_with(|| cert.clone());
             for subject in &identity.subjects {
-                table.insert_subject(subject, Arc::clone(&cert));
+                let name = normalize_name(subject)?;
+                if !names.contains(&name)
+                    && !name
+                        .split_once('.')
+                        .is_some_and(|(_, suffix)| names.contains(&format!("*.{suffix}")))
+                {
+                    return Err(ServerError::Tls(format!(
+                        "certificate does not cover {name}"
+                    )));
+                }
+                let slot = if let Ok(ip) = name.parse::<IpAddr>() {
+                    table.ip_certs.entry(ip).or_default()
+                } else if let Some(suffix) = name.strip_prefix("*.") {
+                    table.wildcard.entry(suffix.to_owned()).or_default()
+                } else {
+                    table.exact.entry(name).or_default()
+                };
+                if slot.insert(cert.clone()).is_some() {
+                    return Err(ServerError::Tls(format!(
+                        "ambiguous certificate for {subject}"
+                    )));
+                }
             }
-            if identity.is_fallback {
-                table.fallback.insert(cert);
+            if (identity.is_fallback || identity.subjects.is_empty())
+                && table.fallback.insert(cert).is_some()
+            {
+                return Err(ServerError::Tls("ambiguous fallback certificate".into()));
             }
         }
-
-        // Ensure fallback is populated if all identities specified explicit subjects without
-        // setting `is_fallback`.
         if table.fallback.is_empty()
-            && let Some(first) = identities.first()
+            && let Some(first) = first
         {
-            let cert = load_certified_key(&first.source, provider)?;
-            table.fallback.insert(cert);
+            table.fallback.insert(first);
+        }
+        if !table.files.is_empty() {
+            table.sources = identities.to_vec();
         }
         Ok(table)
-    }
-
-    fn insert_subject(&mut self, subject: &str, cert: Arc<CertifiedKey>) {
-        let trimmed = subject.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        if let Ok(ip) = trimmed.parse::<IpAddr>() {
-            self.ip_certs.entry(ip).or_default().insert(cert);
-            return;
-        }
-        let normalized = normalize_host(trimmed);
-        if let Some(base) = normalized.strip_prefix("*.") {
-            if !base.is_empty() && !base.contains('*') {
-                self.wildcard
-                    .entry(base.to_owned())
-                    .or_default()
-                    .insert(cert);
-            }
-        } else if !normalized.is_empty() {
-            self.exact.entry(normalized).or_default().insert(cert);
-        }
     }
 
     fn resolve(
@@ -287,23 +209,19 @@ impl CertRoutingTable {
     ) -> Option<Arc<CertifiedKey>> {
         if let Some(host) = server_name {
             let normalized = normalize_host(host);
-            if let Some(slot) = self.exact.get(&normalized)
-                && let Some(cert) = slot.select(offered)
-            {
-                return Some(cert);
+            if let Some(slot) = self.exact.get(&normalized) {
+                return slot.select(offered);
             }
             if let Some((label, parent)) = normalized.split_once('.')
                 && !label.is_empty()
                 && let Some(slot) = self.wildcard.get(parent)
-                && let Some(cert) = slot.select(offered)
             {
-                return Some(cert);
+                return slot.select(offered);
             }
             if let Ok(ip) = normalized.parse::<IpAddr>()
                 && let Some(slot) = self.ip_certs.get(&ip)
-                && let Some(cert) = slot.select(offered)
             {
-                return Some(cert);
+                return slot.select(offered);
             }
         }
         self.fallback.select(offered)
@@ -320,6 +238,24 @@ pub struct HotReloadableCertResolver {
 }
 
 impl HotReloadableCertResolver {
+    #[doc = "Reserve a listener for the first authorized publication."]
+    #[must_use]
+    pub fn pending(pqc_strict: bool) -> Self {
+        Self {
+            table: ArcSwap::from_pointee(CertRoutingTable::default()),
+            provider: provider_for_pqc_strict(pqc_strict),
+            metrics: None,
+        }
+    }
+
+    #[doc = "Delegate both encrypted transports to a shared lifecycle owner."]
+    pub fn install(&self, resolver: Arc<dyn ResolvesServerCert>) {
+        self.table.store(Arc::new(CertRoutingTable {
+            managed: Some(resolver),
+            ..CertRoutingTable::default()
+        }));
+    }
+
     /// Constructs a [`HotReloadableCertResolver`] from initial [`TlsIdentityConfig`] entries.
     ///
     /// # Errors
@@ -340,6 +276,63 @@ impl HotReloadableCertResolver {
         self
     }
 
+    pub(crate) fn watch_files(
+        self: &Arc<Self>,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        if self.table.load().files.is_empty() {
+            return None;
+        }
+        let resolver = self.clone();
+        Some(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    () = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                }
+                let current = resolver.table.load_full();
+                if current.files.is_empty() {
+                    break;
+                }
+                let resolver = resolver.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    for (path, last) in &current.files {
+                        let bytes = fs::read(path).map_err(|source| ServerError::Io {
+                            context: "watch TLS certificate",
+                            source,
+                        })?;
+                        if zilliax::fingerprint(&bytes) != *last {
+                            let next = CertRoutingTable::from_identities(
+                                &current.sources,
+                                &resolver.provider,
+                            )?;
+                            let prior = resolver.table.compare_and_swap(&current, Arc::new(next));
+                            if Arc::ptr_eq(&prior, &current) {
+                                resolver.record_reload();
+                            }
+                            break;
+                        }
+                    }
+                    Ok::<(), ServerError>(())
+                })
+                .await;
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => tracing::warn!(error = %err,"DNS certificate update rejected"),
+                    Err(err) => tracing::warn!(error = %err,"DNS certificate file worker failed"),
+                }
+            }
+        }))
+    }
+
+    fn record_reload(&self) {
+        if let Some(metrics) = &self.metrics {
+            metrics
+                .tls_cert_reloads_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Atomically replaces all active certificates with `identities`.
     ///
     /// # Errors
@@ -349,11 +342,7 @@ impl HotReloadableCertResolver {
     pub fn reload_identities(&self, identities: &[TlsIdentityConfig]) -> Result<(), ServerError> {
         let next = CertRoutingTable::from_identities(identities, &self.provider)?;
         self.table.store(Arc::new(next));
-        if let Some(metrics) = &self.metrics {
-            metrics
-                .tls_cert_reloads_total
-                .fetch_add(1, Ordering::Relaxed);
-        }
+        self.record_reload();
         Ok(())
     }
 
@@ -370,6 +359,9 @@ impl HotReloadableCertResolver {
 impl ResolvesServerCert for HotReloadableCertResolver {
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let table = self.table.load();
+        if let Some(resolver) = &table.managed {
+            return resolver.resolve(client_hello);
+        }
         table.resolve(client_hello.server_name(), client_hello.signature_schemes())
     }
 }
@@ -401,53 +393,29 @@ pub fn build_server_tls_config(
     Ok(Arc::new(cfg))
 }
 
-fn load_certified_key(
-    source: &TlsKeySource,
-    provider: &CryptoProvider,
-) -> Result<Arc<CertifiedKey>, ServerError> {
-    let (cert_bytes, key_bytes): (Vec<u8>, SecretText) = match source {
-        TlsKeySource::Pem {
-            cert_chain_pem,
-            key_pem,
-        } => (cert_chain_pem.as_bytes().to_vec(), key_pem.clone()),
-        TlsKeySource::Files {
-            cert_path,
-            key_path,
-        } => {
-            let cert_raw = fs::read(cert_path).map_err(|source| ServerError::Io {
-                context: "read TLS certificate file",
-                source,
-            })?;
-            let key_raw = fs::read_to_string(key_path).map_err(|source| ServerError::Io {
-                context: "read TLS private key file",
-                source,
-            })?;
-            (cert_raw, SecretText::new(key_raw))
+impl TlsKeySource {
+    fn load(&self) -> Result<(Chain, SecretText), ServerError> {
+        match self {
+            Self::Pem {
+                cert_chain_pem,
+                key_pem,
+            } => Ok((Chain::from_pem(cert_chain_pem)?, key_pem.clone())),
+            Self::Files {
+                cert_path,
+                key_path,
+            } => {
+                let cert = fs::read_to_string(cert_path).map_err(|source| ServerError::Io {
+                    context: "read TLS certificate file",
+                    source,
+                })?;
+                let key = fs::read_to_string(key_path).map_err(|source| ServerError::Io {
+                    context: "read TLS private key file",
+                    source,
+                })?;
+                Ok((Chain::from_pem(cert)?, SecretText::new(key)))
+            }
         }
-    };
-
-    let certs = CertificateDer::pem_slice_iter(&cert_bytes)
-        .collect::<Result<Vec<CertificateDer<'static>>, _>>()
-        .map_err(|e| ServerError::Tls(format!("invalid PEM certificate chain: {e}")))?;
-    if certs.is_empty() {
-        return Err(ServerError::Tls(
-            "PEM certificate chain contains zero certificates".to_owned(),
-        ));
     }
-
-    let key_der = PrivateKeyDer::from_pem_slice(key_bytes.as_bytes())
-        .map_err(|e| ServerError::Tls(format!("invalid PEM private key: {e}")))?;
-    let signing_key = provider
-        .key_provider
-        .load_private_key(key_der)
-        .map_err(|e| ServerError::Tls(format!("failed to load private key via aws-lc-rs: {e}")))?;
-    let certified = CertifiedKey::new(certs, signing_key);
-    certified.keys_match().map_err(|e| {
-        ServerError::Tls(format!(
-            "TLS certificate public key does not match private key: {e}"
-        ))
-    })?;
-    Ok(Arc::new(certified))
 }
 
 fn normalize_host(host: &str) -> String {

@@ -506,12 +506,24 @@ async fn pqc_dot_strict_enforcement_and_live_cert_hot_reload() {
         "classical X25519 client must be rejected when pqc_strict=true"
     );
 
-    // 3. Hot-reload certificate via `ArcSwap` without restarting listener.
-    handle
-        .tls_resolver()
-        .expect("tls resolver")
-        .reload_pem(&cert_b.cert_pem, &cert_b.key_pem)
-        .expect("hot reload cert b");
+    std::fs::write(&cert_a_path, &cert_b.cert_pem).unwrap();
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    assert_eq!(handle.metrics().snapshot().tls_cert_reloads_total, 0);
+    let tcp = TcpStream::connect(dot_addr).await.unwrap();
+    let old = connector.connect(sni.clone(), tcp).await.unwrap();
+    assert_eq!(
+        old.get_ref().1.peer_certificates().unwrap()[0].as_ref(),
+        cert_a.cert_der.as_slice()
+    );
+    drop(old);
+    std::fs::write(&key_a_path, &cert_b.key_pem).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while handle.metrics().snapshot().tls_cert_reloads_total == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(handle.metrics().snapshot().tls_cert_reloads_total, 1);
 
     let pqc_cfg_b = build_client_tls_config(
@@ -988,4 +1000,30 @@ async fn udp_pipelined_batch_0x20_case_water_torture_rrl_and_rfc9018_cookies() {
 
     let report = handle.shutdown_and_drain(Duration::from_secs(2)).await;
     assert!(report.clean);
+}
+
+#[test]
+fn dns_tls_admits_only_covered_names_and_unambiguous_keys() {
+    use nozdormu_dns_server::HotReloadableCertResolver;
+    let material = || {
+        let pair = generate_self_signed(&PKCS_ECDSA_P256_SHA256, &["*.example.net", "127.0.0.1"]);
+        TlsIdentityConfig::from_pem(pair.cert_pem, pair.key_pem)
+    };
+    let valid = material().with_subjects(vec!["a.example.net".into(), "127.0.0.1".into()]);
+    let resolver = HotReloadableCertResolver::new(std::slice::from_ref(&valid), false).unwrap();
+    for host in ["a.b.example.net", "wrong.com", "127.0.0.2", ""] {
+        assert!(
+            resolver
+                .reload_identities(&[material().with_subjects(vec![host.into()])])
+                .is_err()
+        );
+    }
+    assert!(
+        resolver
+            .reload_identities(&[
+                valid,
+                material().with_subjects(vec!["A.EXAMPLE.NET.".into()])
+            ])
+            .is_err()
+    );
 }

@@ -25,8 +25,8 @@ use crate::error::DnsError;
 
 /// Running `nozdormu-dns` daemon handle exposing bound addresses, [`AuthoritativeEngine`],
 /// [`DnsServerHandle`], optional [`DnsAgentHandle`], and graceful drain shutdown.
-#[derive(Debug)]
 pub struct DnsDaemonHandle {
+    automation: Option<zilliax::gateway::Automation>,
     engine: Arc<AuthoritativeEngine>,
     server: DnsServerHandle,
     agent: Option<DnsAgentHandle>,
@@ -34,6 +34,14 @@ pub struct DnsDaemonHandle {
     kube_apply_task: Option<JoinHandle<()>>,
     prober_shutdown_tx: watch::Sender<bool>,
     prober_task: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for DnsDaemonHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DnsDaemonHandle")
+            .field("server", &self.server)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DnsDaemonHandle {
@@ -116,6 +124,9 @@ impl DnsDaemonHandle {
     /// shuts down the [`DnsServer`].
     pub async fn shutdown(mut self) -> DrainReport {
         let _ = self.prober_shutdown_tx.send(true);
+        if let Some(owner) = self.automation.take() {
+            owner.shutdown().await;
+        }
         if let Some(prober_task) = self.prober_task.take() {
             let _ = prober_task.await;
         }
@@ -147,7 +158,7 @@ impl DnsRuntime {
     /// socket binding fails.
     #[allow(clippy::too_many_lines)]
     pub async fn start(config: &DnsConfig) -> Result<DnsDaemonHandle, DnsError> {
-        let mut server_cfg = config.to_server_config()?;
+        let (mut server_cfg, service) = config.server_plan()?;
         let readiness_gate = Arc::new(AtomicBool::new(config.mode != DnsMode::Kubernetes));
         server_cfg.readiness_gate = Some(Arc::clone(&readiness_gate));
         let geo = Arc::new(if let Some(mmdb_path) = &config.geo.mmdb_path {
@@ -315,7 +326,8 @@ impl DnsRuntime {
             }
         };
 
-        Ok(DnsDaemonHandle {
+        let mut handle = DnsDaemonHandle {
+            automation: None,
             engine,
             server,
             agent,
@@ -323,6 +335,29 @@ impl DnsRuntime {
             kube_apply_task,
             prober_shutdown_tx,
             prober_task,
-        })
+        };
+        if let Some(owner) = service {
+            let listeners = zilliax::probe::ServingListeners {
+                dot: handle.dot_addrs().to_vec(),
+                https: handle.doh_addrs().to_vec(),
+                ..Default::default()
+            };
+            let started = zilliax::Store::open(owner.state_dir).and_then(|store| {
+                owner.service.start(
+                    store,
+                    listeners,
+                    nozdormu_proto::tls::provider_for_pqc_strict(config.tls.pqc_strict),
+                    |view| owner.resolver.install(view),
+                )
+            });
+            match started {
+                Ok(owner) => handle.automation = Some(owner),
+                Err(error) => {
+                    handle.shutdown().await;
+                    return Err(error.into());
+                }
+            }
+        }
+        Ok(handle)
     }
 }

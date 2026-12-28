@@ -303,6 +303,7 @@ fn map_server_error(err: ServerError) -> HubError {
     match err {
         ServerError::Io { source, .. } => HubError::Io(source),
         ServerError::Tls(msg) => HubError::Tls(msg),
+        ServerError::Certificate(err) => HubError::Tls(err.to_string()),
         other @ ServerError::Config(_) => HubError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             other.to_string(),

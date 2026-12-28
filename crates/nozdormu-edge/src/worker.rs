@@ -334,6 +334,7 @@ impl WorkerRuntime {
             l2_writer_lock: StdMutex::new(None),
             http_listeners: config.listeners.http.clone(),
             listeners: nozdormu_edge_tls::ServingListeners {
+                dot: Vec::new(),
                 https: config.listeners.https.clone(),
                 h3: config.h3_listen_addrs.clone(),
             },

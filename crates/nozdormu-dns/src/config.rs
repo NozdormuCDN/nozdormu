@@ -4,6 +4,7 @@
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use nozdormu_dns_agent::DnsAgentConfig;
@@ -17,7 +18,8 @@ use nozdormu_dns_gslb::{
 };
 use nozdormu_dns_server::{
     DEFAULT_FORWARD_CACHE_MAX_ENTRIES, DEFAULT_FORWARD_MAX_INFLIGHT, DnsServerConfig,
-    ForwardConfig, ObservabilityConfig, RrlConfig, TlsIdentityConfig, TlsKeySource,
+    ForwardConfig, HotReloadableCertResolver, ObservabilityConfig, RrlConfig, TlsIdentityConfig,
+    TlsKeySource,
 };
 use nozdormu_proto::{
     DnsClusterSnapshot, DnsRecordConfig, DnsRecordData, DnsRecordId, DnsZoneConfig, DnsZoneId,
@@ -623,12 +625,83 @@ impl Default for DnsListenersConfig {
 /// Server `TLS` configuration for `DoT` and `DoH`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DnsTlsConfig {
+    #[doc = "Local Zilliax owner for a single resolver SAN group."]
+    #[serde(default)]
+    pub automatic: Option<DnsAutomaticTls>,
     /// When `true`, restrict `DoT` and `DoH` `TLS 1.3` key exchange strictly to `ML-KEM` groups.
     #[serde(default)]
     pub pqc_strict: bool,
     /// Configured `TLS` server identities (certificate chains + private keys).
     #[serde(default)]
     pub identities: Vec<DnsTlsIdentityEntry>,
+}
+
+#[doc = "One resolver identity shared by all local DoT and DoH listeners."]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsAutomaticTls {
+    #[doc = "The explicit SAN set authorized by the operator."]
+    pub names: Vec<String>,
+    #[doc = "Persistent local credential directory."]
+    #[serde(default = "default_tls_state_dir")]
+    pub state_dir: PathBuf,
+    #[doc = "Use DNS-01 when configured. Otherwise use the private resolver root."]
+    #[serde(default)]
+    pub acme: Option<zilliax::AcmeConfig>,
+}
+
+fn default_tls_state_dir() -> PathBuf {
+    PathBuf::from(".zilliax-dns")
+}
+
+pub(crate) struct ResolverOwner<'a> {
+    pub state_dir: &'a Path,
+    pub service: zilliax::gateway::Service,
+    pub resolver: Arc<HotReloadableCertResolver>,
+}
+
+impl DnsAutomaticTls {
+    #[doc = "Compile and validate the resolver's issuance policy offline."]
+    #[doc = "# Errors"]
+    #[doc = "Rejects invalid identities, unavailable proof handlers and invalid trust settings."]
+    pub fn service(&self) -> Result<zilliax::gateway::Service, DnsError> {
+        if self.state_dir.as_os_str().is_empty() {
+            return Err(DnsError::Config(
+                "tls.automatic.state_dir must not be empty".into(),
+            ));
+        }
+        let identity = zilliax::Identity::server(&self.names)?;
+        let domain = if let Some(config) = &self.acme {
+            if identity
+                .names
+                .iter()
+                .any(|name| name.parse::<std::net::IpAddr>().is_ok())
+                || !config.dns_hook.as_ref().is_some_and(|p| p.is_file())
+            {
+                return Err(DnsError::Config(
+                    "automatic public DNS requires DNS names and an available DNS-01 hook".into(),
+                ));
+            }
+            for root in [
+                config.directory_root.as_deref(),
+                config.certificate_root.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                zilliax::Trust::from_path(Some(root))?;
+            }
+            "resolver-acme"
+        } else {
+            "resolver"
+        };
+        Ok(zilliax::gateway::Service::new(
+            "dns",
+            domain,
+            identity,
+            self.acme.clone(),
+        )?)
+    }
 }
 
 /// Single `TLS` identity entry for `DoT` / `DoH` listeners.
@@ -1410,6 +1483,26 @@ impl DnsConfig {
     ///
     /// Returns [`DnsError`] if any `TLS` identity or server parameter is invalid.
     pub fn to_server_config(&self) -> Result<DnsServerConfig, DnsError> {
+        self.server_plan().map(|(server, _)| server)
+    }
+
+    pub(crate) fn server_plan(
+        &self,
+    ) -> Result<(DnsServerConfig, Option<ResolverOwner<'_>>), DnsError> {
+        let service = if let Some(automatic) = &self.tls.automatic {
+            if !self.tls.identities.is_empty()
+                || (self.listeners.dot.is_empty() && self.listeners.doh.is_empty())
+            {
+                return Err(DnsError::Config("tls.automatic requires an encrypted listener and exclusive certificate ownership".into()));
+            }
+            Some(ResolverOwner {
+                state_dir: &automatic.state_dir,
+                service: automatic.service()?,
+                resolver: Arc::new(HotReloadableCertResolver::pending(self.tls.pqc_strict)),
+            })
+        } else {
+            None
+        };
         let mut tls_identities = Vec::with_capacity(self.tls.identities.len());
         for entry in &self.tls.identities {
             tls_identities.push(entry.to_tls_identity()?);
@@ -1423,7 +1516,7 @@ impl DnsConfig {
             doh_addrs: self.listeners.doh.clone(),
             admin_addr: self.listeners.admin,
             tls_identities,
-            tls_resolver: None,
+            tls_resolver: service.as_ref().map(|owner| owner.resolver.clone()),
             pqc_strict: self.tls.pqc_strict,
             rrl: self.rrl.into(),
             forward: self.forward.to_forward_config()?,
@@ -1440,7 +1533,7 @@ impl DnsConfig {
             ..DnsServerConfig::default()
         };
         cfg.validate()?;
-        Ok(cfg)
+        Ok((cfg, service))
     }
 
     /// Compiles standalone zones, records, `GSLB` pools, `DNSSEC` `PKCS#8` keys, and geo
@@ -1497,7 +1590,10 @@ impl DnsConfig {
                 self.log_format
             )));
         }
-        let _ = self.to_server_config()?;
+        let server = self.to_server_config()?;
+        if !server.tls_identities.is_empty() {
+            HotReloadableCertResolver::new(&server.tls_identities, server.pqc_strict)?;
+        }
         let geo = std::sync::Arc::new(if let Some(mmdb_path) = &self.geo.mmdb_path {
             nozdormu_dns_geo::GeoEngine::open_mmdb(mmdb_path)?
         } else {
