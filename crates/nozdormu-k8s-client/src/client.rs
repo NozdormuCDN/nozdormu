@@ -252,9 +252,34 @@ impl KubeClient {
     ///
     /// Returns [`KubeError`] on transport, auth, or non-2xx status.
     pub async fn delete(&self, path: &str) -> Result<(), KubeError> {
-        let _ = self
-            .send_unary(Method::DELETE, path, None, "application/json")
+        self.send_unary(Method::DELETE, path, None, "application/json")
             .await?;
+        Ok(())
+    }
+
+    #[doc = "Delete exactly the version previously read by this controller."]
+    #[doc = "# Errors"]
+    #[doc = "Missing preconditions and changes to either the UID or resource version reject deletion."]
+    pub async fn delete_version(
+        &self,
+        path: &str,
+        uid: &str,
+        resource_version: &str,
+    ) -> Result<(), KubeError> {
+        if uid.is_empty() || resource_version.is_empty() {
+            return Err(KubeError::Config("missing deletion preconditions".into()));
+        }
+        let body = serde_json::to_vec(&serde_json::json!({
+            "apiVersion":"v1", "kind":"DeleteOptions",
+            "preconditions": {"uid":uid,"resourceVersion":resource_version}
+        }))?;
+        self.send_unary(
+            Method::DELETE,
+            path,
+            Some(Bytes::from(body)),
+            "application/json",
+        )
+        .await?;
         Ok(())
     }
 

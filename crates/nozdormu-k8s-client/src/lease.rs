@@ -26,7 +26,45 @@ pub struct LeaseConfig {
     pub renew_interval: Duration,
 }
 
+#[doc = "The lifetime of one elected writer, including Lease recreation."]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaseTerm {
+    uid: String,
+    transitions: i32,
+}
+
 impl LeaseConfig {
+    #[doc = "Read the current term from the API server if this replica still holds it."]
+    #[doc = "# Errors"]
+    #[doc = "Returns the API error if ownership cannot be established."]
+    pub async fn current_term(
+        &self,
+        client: &KubeClient,
+    ) -> Result<Option<LeaseTerm>, crate::KubeError> {
+        let path = format!("{}/{}", self.collection(), self.name);
+        let lease: Lease = client.get_json(&path).await?;
+        if lease.spec.holder_identity.as_deref() != Some(self.holder_identity.as_str())
+            || is_lease_expired(&lease.spec, OffsetDateTime::now_utc())
+        {
+            return Ok(None);
+        }
+        Ok(lease
+            .metadata
+            .uid
+            .filter(|uid| !uid.is_empty())
+            .map(|uid| LeaseTerm {
+                uid,
+                transitions: lease.spec.lease_transitions.unwrap_or_default(),
+            }))
+    }
+
+    fn collection(&self) -> String {
+        format!(
+            "/apis/coordination.k8s.io/v1/namespaces/{}/leases",
+            self.namespace
+        )
+    }
+
     /// Creates default lease settings (`15s` duration, `5s` renew interval).
     #[must_use]
     pub fn new(
@@ -84,10 +122,7 @@ impl LeaseElector {
     ) -> LeaseHandle {
         let (leader_tx, leader_rx) = watch::channel(false);
         let task = tokio::spawn(async move {
-            let collection = format!(
-                "/apis/coordination.k8s.io/v1/namespaces/{}/leases",
-                cfg.namespace
-            );
+            let collection = cfg.collection();
             let item_path = format!("{collection}/{}", cfg.name);
             let duration_secs = i32::try_from(cfg.lease_duration.as_secs().max(1)).unwrap_or(15);
             let mut is_leader = false;

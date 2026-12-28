@@ -19,6 +19,26 @@ pub trait KubeResource: DeserializeOwned + Clone + Send + Sync + 'static {
     fn meta(&self) -> &ObjectMeta;
 }
 
+#[doc = "A Kubernetes owner reference, scoped to the lifetime of its UID."]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnerReference {
+    #[doc = "Owner API group and version."]
+    pub api_version: String,
+    #[doc = "Owner resource kind."]
+    pub kind: String,
+    #[doc = "Owner name in the dependent resource's namespace."]
+    pub name: String,
+    #[doc = "Immutable owner UID."]
+    pub uid: String,
+    #[doc = "Whether this owner manages the dependent's lifecycle."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub controller: Option<bool>,
+    #[doc = "Whether garbage collection waits for the dependent."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_owner_deletion: Option<bool>,
+}
+
 /// Standard Kubernetes `ObjectMeta`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,6 +75,13 @@ pub struct ObjectMeta {
         deserialize_with = "null_as_default"
     )]
     pub annotations: BTreeMap<String, String>,
+    #[doc = "Garbage collection and controller ownership."]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
+    pub owner_references: Vec<OwnerReference>,
 }
 
 impl ObjectMeta {

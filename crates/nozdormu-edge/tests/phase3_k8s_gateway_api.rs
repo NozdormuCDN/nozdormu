@@ -315,6 +315,7 @@ async fn handle_mock_req(
         st.rv += 1;
         let mut stored = payload;
         stored["metadata"]["resourceVersion"] = json!(st.rv.to_string());
+        stored["metadata"]["uid"] = json!(format!("generated-{}", st.rv));
         st.objects.insert(item_path.clone(), stored.clone());
         drop(st);
         let _ = watch_tx.send((
@@ -361,6 +362,16 @@ async fn handle_mock_req(
 
     if method == Method::DELETE {
         let mut st = state.lock();
+        if let Some(preconditions) = payload.get("preconditions")
+            && let Some(existing) = st.objects.get(&path)
+            && (preconditions["uid"] != existing["metadata"]["uid"]
+                || preconditions["resourceVersion"] != existing["metadata"]["resourceVersion"])
+        {
+            return json_resp(
+                StatusCode::CONFLICT,
+                &json!({"code":409, "reason":"Conflict", "message":"precondition mismatch"}),
+            );
+        }
         st.objects.remove(&path);
         return json_resp(StatusCode::OK, &json!({ "status": "Success" }));
     }
@@ -489,6 +500,30 @@ async fn k8s_client_reflector_bookmark_410_relist_and_token_reload() {
 }
 
 #[tokio::test]
+async fn conditional_delete_leaves_replaced_and_modified_objects_intact() {
+    let api = MockApiServer::start().await;
+    let client = KubeClient::new(KubeClientConfig::plain(api.base_url())).unwrap();
+    let collection = "/api/v1/namespaces/app/secrets";
+    let path = format!("{collection}/managed");
+    let secret = json!({"metadata":{"name":"managed", "ownerReferences":[{"apiVersion":"gateway.networking.k8s.io/v1", "kind":"Gateway", "name":"web", "uid":"gw-1", "controller":true}]}});
+    let live: nozdormu_gateway_k8s::Secret = client.create_json(collection, &secret).await.unwrap();
+    assert_eq!(live.metadata.owner_references[0].uid, "gw-1");
+    let uid = live.metadata.uid.unwrap();
+    let rv = live.metadata.resource_version.unwrap();
+    assert!(client.delete_version(&path, "old-uid", &rv).await.is_err());
+    assert!(client.delete_version(&path, &uid, "old-rv").await.is_err());
+    client.get_json::<Value>(&path).await.unwrap();
+    client.delete_version(&path, &uid, &rv).await.unwrap();
+    assert!(
+        client
+            .get_json::<Value>(&path)
+            .await
+            .unwrap_err()
+            .is_not_found()
+    );
+}
+
+#[tokio::test]
 async fn lease_elector_failover_and_status_deduplication() {
     let api = MockApiServer::start().await;
     let client = KubeClient::new(KubeClientConfig::plain(api.base_url())).unwrap();
@@ -500,8 +535,8 @@ async fn lease_elector_failover_and_status_deduplication() {
     let mut cfg2 = LeaseConfig::new("gateway-system", "leader", "pod-2");
     cfg2.renew_interval = Duration::from_millis(80);
 
-    let l1 = LeaseElector::spawn(client.clone(), cfg1, rx1);
-    let l2 = LeaseElector::spawn(client.clone(), cfg2, rx2);
+    let l1 = LeaseElector::spawn(client.clone(), cfg1.clone(), rx1);
+    let l2 = LeaseElector::spawn(client.clone(), cfg2.clone(), rx2);
 
     for _ in 0..40 {
         if l1.is_leader() || l2.is_leader() {
@@ -512,6 +547,13 @@ async fn lease_elector_failover_and_status_deduplication() {
     assert_ne!(l1.is_leader(), l2.is_leader(), "exactly one replica leads");
 
     // Shut down active leader -> standby must take over after step-down!
+    let (active, standby) = if l1.is_leader() {
+        (cfg1, cfg2)
+    } else {
+        (cfg2, cfg1)
+    };
+    let initial = active.current_term(&client).await.unwrap().unwrap();
+    assert!(standby.current_term(&client).await.unwrap().is_none());
     let (active_tx, active_h, standby_tx, standby_h) = if l1.is_leader() {
         (tx1, l1, tx2, l2)
     } else {
@@ -527,6 +569,11 @@ async fn lease_elector_failover_and_status_deduplication() {
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
     assert!(standby_h.is_leader());
+    assert!(active.current_term(&client).await.unwrap().is_none());
+    assert_ne!(
+        standby.current_term(&client).await.unwrap().unwrap(),
+        initial
+    );
     let _ = standby_tx.send(true);
     standby_h.join().await;
 
