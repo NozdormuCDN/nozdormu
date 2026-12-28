@@ -208,10 +208,13 @@ pub struct EmbeddedDnsConfig {
     /// Optional plaintext `HTTP` admin listener (`/metrics` and `/healthz`).
     #[serde(default)]
     pub admin_addr: Option<SocketAddr>,
-    /// Optional server `TLS` certificate chain `PEM` path for `DoT`/`DoH` (defaults to Hub cert when omitted).
+    #[doc = "Additional names for a dedicated encrypted DNS service identity."]
+    #[serde(default)]
+    pub tls_sans: Vec<String>,
+    #[doc = "External PEM chain for DoT and DoH."]
     #[serde(default)]
     pub tls_cert_path: Option<PathBuf>,
-    /// Optional server `TLS` private key `PEM` path for `DoT`/`DoH` (defaults to Hub key when omitted).
+    #[doc = "Private key for the external resolver chain."]
     #[serde(default)]
     pub tls_key_path: Option<PathBuf>,
     /// When `true`, restrict `DoT` and `DoH` `TLS 1.3` key exchange strictly to post-quantum `ML-KEM` groups.
@@ -245,6 +248,14 @@ impl EmbeddedDnsConfig {
                     .to_owned(),
             ));
         }
+        if !self.tls_sans.is_empty()
+            && (self.tls_cert_path.is_some()
+                || (self.dot_addrs.is_empty() && self.doh_addrs.is_empty()))
+        {
+            return Err(CtrlError::Config(
+                "embedded_dns.tls_sans requires a managed DoT or DoH listener".into(),
+            ));
+        }
         if !self.udp_addrs.is_empty() && self.udp_workers == 0 {
             return Err(CtrlError::Config(
                 "embedded_dns.udp_workers must be >= 1 when udp_addrs is non-empty".to_owned(),
@@ -270,6 +281,7 @@ impl Default for EmbeddedDnsConfig {
             dot_addrs: Vec::new(),
             doh_addrs: Vec::new(),
             admin_addr: None,
+            tls_sans: Vec::new(),
             tls_cert_path: None,
             tls_key_path: None,
             pqc_strict: false,

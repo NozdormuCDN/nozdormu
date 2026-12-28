@@ -555,7 +555,7 @@ impl CtrlDaemon {
 
         #[cfg(feature = "embedded-dns")]
         let embedded_dns_handle = match cfg.embedded_dns.as_ref().filter(|c| c.enabled) {
-            Some(dns_cfg) => Some(start_embedded_dns(&hub, &services.enrollment(), dns_cfg).await?),
+            Some(dns_cfg) => Some(start_embedded_dns(&hub, &services, dns_cfg).await?),
             None => None,
         };
 
@@ -599,7 +599,7 @@ impl CtrlDaemon {
 #[cfg(feature = "embedded-dns")]
 async fn start_embedded_dns(
     hub: &WatchHub,
-    hub_tls_identity: &nozdormu_ctrl_hub::HubTlsIdentity,
+    services: &Services,
     dns_cfg: &crate::config::EmbeddedDnsConfig,
 ) -> Result<nozdormu_ctrl_hub::EmbeddedDnsHandle, CtrlError> {
     let mut svc_cfg = nozdormu_ctrl_hub::EmbeddedDnsServiceConfig {
@@ -610,6 +610,7 @@ async fn start_embedded_dns(
         doh_addrs: dns_cfg.doh_addrs.clone(),
         admin_addr: dns_cfg.admin_addr,
         pqc_strict: dns_cfg.pqc_strict,
+        tls_resolver: services.resolver(),
         mmdb_path: dns_cfg.mmdb_path.clone(),
         drain_timeout: Duration::from_secs(dns_cfg.drain_timeout_secs.max(1)),
         prober_enabled: true,
@@ -624,17 +625,8 @@ async fn start_embedded_dns(
         dns_cfg.rrl.ipv6_prefix_len,
         dns_cfg.rrl.max_entries_per_shard,
     );
-    match (&dns_cfg.tls_cert_path, &dns_cfg.tls_key_path) {
-        (Some(cert_path), Some(key_path)) => {
-            svc_cfg.push_tls_files(cert_path.clone(), key_path.clone());
-        }
-        (None, None) if !dns_cfg.dot_addrs.is_empty() || !dns_cfg.doh_addrs.is_empty() => {
-            svc_cfg.push_tls_pem(
-                hub_tls_identity.cert_chain_pem.clone(),
-                hub_tls_identity.key_pem.clone(),
-            );
-        }
-        _ => {}
+    if let (Some(cert), Some(key)) = (&dns_cfg.tls_cert_path, &dns_cfg.tls_key_path) {
+        svc_cfg.push_tls_files(cert.clone(), key.clone());
     }
     Ok(nozdormu_ctrl_hub::EmbeddedDnsService::start(hub, svc_cfg).await?)
 }

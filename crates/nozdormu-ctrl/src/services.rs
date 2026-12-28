@@ -1,5 +1,7 @@
 use crate::{CtrlConfig, CtrlError};
 use nozdormu_ctrl_api::ApiTls;
+#[cfg(feature = "embedded-dns")]
+use nozdormu_ctrl_hub::embedded_dns::HotReloadableCertResolver;
 use nozdormu_ctrl_hub::{HubTls, WatchHub};
 use nozdormu_ctrl_pki::{ClusterCa, ServerIdentity, Service, ServiceVersion};
 use nozdormu_proto::SecretText;
@@ -71,6 +73,8 @@ pub(crate) struct Sources {
     enrollment: Source,
     stream: Source,
     api: Option<Source>,
+    #[cfg(feature = "embedded-dns")]
+    resolver: Option<(Source, bool)>,
 }
 
 impl Sources {
@@ -114,10 +118,32 @@ impl Sources {
                         .to_owned(),
                 )),
             };
+        #[cfg(feature = "embedded-dns")]
+        let resolver = match cfg.embedded_dns.as_ref() {
+            Some(dns)
+                if dns.enabled
+                    && dns.tls_cert_path.is_none()
+                    && (!dns.dot_addrs.is_empty() || !dns.doh_addrs.is_empty()) =>
+            {
+                Some((
+                    Source::new(
+                        Service::Resolver,
+                        None,
+                        None,
+                        &dns.tls_sans,
+                        dns.dot_addrs.iter().chain(&dns.doh_addrs).copied(),
+                    )?,
+                    dns.pqc_strict,
+                ))
+            }
+            _ => None,
+        };
         Ok(Self {
             enrollment,
             stream,
             api,
+            #[cfg(feature = "embedded-dns")]
+            resolver,
         })
     }
 }
@@ -153,6 +179,8 @@ pub(crate) struct Services {
     enrollment: Binding,
     stream: Binding,
     api: Option<Binding>,
+    #[cfg(feature = "embedded-dns")]
+    resolver: Option<(Binding, Arc<HotReloadableCertResolver>)>,
 }
 
 impl Services {
@@ -165,12 +193,29 @@ impl Services {
             Some(source) => Some(Binding::load(source, ca).await?),
             None => None,
         };
+        #[cfg(feature = "embedded-dns")]
+        let resolver = match sources.resolver {
+            Some((source, strict)) => {
+                let binding = Binding::load(source, ca).await?;
+                let tls = Arc::new(HotReloadableCertResolver::pending(strict));
+                install_dns(&tls, &binding.identity)?;
+                Some((binding, tls))
+            }
+            None => None,
+        };
         Ok(Self {
             version,
             enrollment,
             stream,
             api,
+            #[cfg(feature = "embedded-dns")]
+            resolver,
         })
+    }
+
+    #[cfg(feature = "embedded-dns")]
+    pub(crate) fn resolver(&self) -> Option<Arc<HotReloadableCertResolver>> {
+        self.resolver.as_ref().map(|(_, tls)| tls.clone())
     }
 
     pub(crate) fn enrollment(&self) -> ServerIdentity {
@@ -242,6 +287,14 @@ impl Services {
                 Ok(None) => {}
             }
         }
+        #[cfg(feature = "embedded-dns")]
+        if let Some((binding, tls)) = &mut self.resolver
+            && let Some(next) = binding.candidate(&ca, changed).await?
+        {
+            install_dns(tls, &next)?;
+            binding.identity = next;
+            info!("encrypted DNS identity reloaded");
+        }
         let enrollment = self.enrollment.candidate(&ca, changed).await?;
         let stream = self.stream.candidate(&ca, changed).await?;
         if changed || enrollment.is_some() || stream.is_some() {
@@ -263,4 +316,13 @@ impl Services {
         }
         Ok(())
     }
+}
+
+#[cfg(feature = "embedded-dns")]
+fn install_dns(
+    tls: &HotReloadableCertResolver,
+    identity: &ServerIdentity,
+) -> Result<(), CtrlError> {
+    tls.reload_pem(&identity.cert_chain_pem, identity.key_pem.expose_secret())
+        .map_err(|err| CtrlError::Config(format!("embedded DNS TLS: {err}")))
 }

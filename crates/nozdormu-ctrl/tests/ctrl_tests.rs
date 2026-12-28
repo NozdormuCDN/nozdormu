@@ -467,7 +467,18 @@ async fn live_control_plane_reloads_trust_and_retains_authenticated_connections(
     use nozdormu_proto::{EnrollResponse, NodeId, NodeRole};
     use std::time::Duration;
     let dir = TempDir::new().unwrap();
-    let mut cfg = CtrlConfig::from_file(&write_test_config(&dir, "")).unwrap();
+    let extra = if cfg!(feature = "embedded-dns") {
+        r#"
+[embedded_dns]
+enabled = true
+dot_addrs = ["127.0.0.1:0"]
+doh_addrs = ["127.0.0.1:0"]
+tls_sans = ["resolver.internal"]
+"#
+    } else {
+        ""
+    };
+    let mut cfg = CtrlConfig::from_file(&write_test_config(&dir, extra)).unwrap();
     cfg.api.tls_sans = Some(vec!["admin.internal".into()]);
     let policy = cfg.cluster_policy();
     let handle = CtrlDaemon::start(cfg).await.unwrap();
@@ -482,6 +493,17 @@ async fn live_control_plane_reloads_trust_and_retains_authenticated_connections(
     let old_leaf = served_leaf(&client, &api).await.unwrap();
     let enroll_leaf = served_leaf(&client, &enrollment).await.unwrap();
     assert_ne!(old_leaf, enroll_leaf);
+    #[cfg(feature = "embedded-dns")]
+    let (doh, resolver_leaf) = {
+        let endpoint = format!(
+            "https://{}/dns-query?dns=D-IBAAABAAAAAAAAA3d3dwdleGFtcGxlBHRlc3QAAAEAAQ",
+            handle.embedded_dns_doh_addrs()[0]
+        );
+        let leaf = served_leaf(&client, &endpoint).await.unwrap();
+        assert_ne!(leaf, old_leaf);
+        assert_ne!(leaf, enroll_leaf);
+        (endpoint, leaf)
+    };
     let node = NodeId::new("edge-reload");
     let role = NodeRole::Edge;
     let token = old
@@ -542,6 +564,11 @@ async fn live_control_plane_reloads_trust_and_retains_authenticated_connections(
         );
         assert_eq!(
             served_leaf(&fresh, &enrollment).await.unwrap() == enroll_leaf,
+            uses_old
+        );
+        #[cfg(feature = "embedded-dns")]
+        assert_eq!(
+            served_leaf(&fresh, &doh).await.unwrap() == resolver_leaf,
             uses_old
         );
         let renewed = verified_client(&active, identity);
@@ -706,6 +733,11 @@ udp_addrs = ["127.0.0.1:0"]
         // Mismatched TLS cert/key paths must fail validation.
         cfg.embedded_dns.as_mut().unwrap().tls_cert_path =
             Some(std::path::PathBuf::from("/tmp/cert.pem"));
+        assert!(cfg.validate().is_err());
+        let dns = cfg.embedded_dns.as_mut().unwrap();
+        dns.tls_key_path = Some("key.pem".into());
+        dns.doh_addrs.push("127.0.0.1:0".parse().unwrap());
+        dns.tls_sans.push("dns.internal".into());
         assert!(cfg.validate().is_err());
     }
 }
