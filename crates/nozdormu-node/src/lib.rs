@@ -9,4 +9,6 @@ pub use client::{
     bytes_to_hex, send_frame, write_atomic,
 };
 mod registration;
-pub use registration::{NodeCertificate, NodeRequest, Registration, authenticated_node};
+pub use registration::{
+    CredentialKind, MESH_SERVER_NAME, NodeCertificate, NodeRequest, Registration,
+};

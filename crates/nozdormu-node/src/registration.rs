@@ -4,15 +4,51 @@ use std::sync::Arc;
 use time::OffsetDateTime;
 use zilliax::{Algorithm, Error, Identity, Issuer, Profile, Result};
 
-#[doc = "Resolve a node identity after a successful client certificate handshake."]
-#[doc = "# Errors"]
-#[doc = "Rejects mixed SANs, ambiguous principals, incorrect EKUs and invalid node identifiers."]
-pub fn authenticated_node(der: &[u8]) -> Result<NodeId> {
-    zilliax::principal_uri(der, Profile::Client)?
-        .strip_prefix(NodeId::URI_PREFIX)
-        .map(NodeId::from)
-        .filter(NodeId::is_valid)
-        .ok_or(Error::Invalid("invalid node URI"))
+#[doc = "Replica-independent DNS identity used together with a unique mesh principal URI."]
+pub const MESH_SERVER_NAME: &str = "nozdormu-mesh.internal";
+
+#[doc = "The authenticated role of a node-owned key pair."]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CredentialKind {
+    #[doc = "WatchHub client with a single node URI."]
+    Agent,
+    #[doc = "Mesh relay with client and server usage."]
+    MeshPeer,
+}
+
+impl CredentialKind {
+    fn profile(self) -> Profile {
+        match self {
+            Self::Agent => Profile::Client,
+            Self::MeshPeer => Profile::Peer,
+        }
+    }
+
+    #[doc = "Build the exact subject authorized for this principal and role."]
+    #[doc = "# Errors"]
+    #[doc = "Rejects invalid node identifiers or SANs."]
+    pub fn identity(self, node: &NodeId, algorithm: Algorithm) -> Result<Identity> {
+        if !node.is_valid() {
+            return Err(Error::Invalid("invalid node identifier"));
+        }
+        let mut identity = Identity::new(self.profile());
+        if self == Self::MeshPeer {
+            identity.names.insert(MESH_SERVER_NAME.into());
+        }
+        identity.algorithm = algorithm;
+        identity.with_uri(node.identity_uri())
+    }
+
+    #[doc = "Resolve a principal after the transport authenticates its certificate chain."]
+    #[doc = "# Errors"]
+    #[doc = "Rejects ambiguous principals, incorrect EKUs and invalid node identifiers."]
+    pub fn authenticated_node(self, der: &[u8]) -> Result<NodeId> {
+        zilliax::principal_uri(der, self.profile())?
+            .strip_prefix(NodeId::URI_PREFIX)
+            .map(NodeId::from)
+            .filter(NodeId::is_valid)
+            .ok_or(Error::Invalid("invalid node URI"))
+    }
 }
 
 #[doc = "A public certificate receipt bound to an exact enrollment operation."]
@@ -33,6 +69,7 @@ type NodeSigner = dyn FnOnce(&Issuer) -> zilliax::Result<zilliax::Chain> + Send;
 
 #[doc = "A local signing operation invoked only after the store authorizes the node and CSR."]
 pub struct NodeRequest {
+    kind: CredentialKind,
     role: NodeRole,
     operation: String,
     csr_sha256: [u8; 32],
@@ -54,6 +91,7 @@ impl NodeRequest {
             aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, csr.as_bytes()).as_ref(),
         );
         Self {
+            kind: CredentialKind::Agent,
             role,
             operation,
             csr_sha256,
@@ -62,7 +100,7 @@ impl NodeRequest {
         }
     }
 
-    #[doc = "Select the client profile and bind the URI to the authenticated node ID."]
+    #[doc = "Select the credential profile and bind the URI to the authenticated node ID."]
     #[doc = "# Errors"]
     #[doc = "Rejects an invalid node ID or subject policy."]
     pub fn from_csr(
@@ -70,21 +108,23 @@ impl NodeRequest {
         issuer: Arc<Issuer>,
         algorithm: Algorithm,
         lifetime_seconds: u32,
+        kind: CredentialKind,
     ) -> Result<Self> {
-        if !csr.node_id.is_valid() {
-            return Err(Error::Invalid("invalid node identifier"));
+        if kind == CredentialKind::MeshPeer && csr.role != NodeRole::Edge {
+            return Err(Error::Policy("mesh peers must be Edge nodes"));
         }
-        let mut identity = Identity::new(Profile::Client).with_uri(csr.node_id.identity_uri())?;
-        identity.algorithm = algorithm;
+        let mut identity = kind.identity(&csr.node_id, algorithm)?;
         identity.lifetime_seconds = lifetime_seconds;
         identity.validate()?;
-        Ok(Self::new(
+        let mut request = Self::new(
             csr.role,
             csr.operation,
             csr.csr_pem,
             issuer,
             move |issuer, pem| issuer.sign(&identity, pem, OffsetDateTime::now_utc()),
-        ))
+        );
+        request.kind = kind;
+        Ok(request)
     }
 
     #[doc = "Issuer that must still hold the signing epoch on commit."]
@@ -97,6 +137,24 @@ impl NodeRequest {
     #[must_use]
     pub const fn role(&self) -> NodeRole {
         self.role
+    }
+
+    #[doc = "Sign or replay a distinct mesh credential authorized by the active agent."]
+    #[doc = "# Errors"]
+    #[doc = "Rejects cross-profile use, operation reuse with a new key and repeated CSRs."]
+    pub fn issue_peer(self, prior: Option<&NodeCertificate>) -> Result<NodeCertificate> {
+        if self.kind != CredentialKind::MeshPeer {
+            return Err(Error::Policy("expected a mesh credential"));
+        }
+        if let Some(issued) = prior {
+            if self.matches(issued) {
+                return Ok(issued.clone());
+            }
+            if self.operation == issued.operation || self.csr_sha256 == issued.csr_sha256 {
+                return Err(Error::Conflict);
+            }
+        }
+        self.issue()
     }
 
     fn matches(&self, issued: &NodeCertificate) -> bool {
@@ -151,6 +209,9 @@ impl Registration {
     #[doc = "# Errors"]
     #[doc = "Rejects invalid operations or CSRs."]
     pub fn enroll(token_id: String, request: NodeRequest) -> Result<Self> {
+        if request.kind != CredentialKind::Agent {
+            return Err(Error::Policy("expected a WatchHub credential"));
+        }
         Ok(Self {
             token_id,
             active: request.issue()?,
@@ -167,14 +228,18 @@ impl Registration {
     #[doc = "Return a prior receipt only for the same bootstrap identity, operation and CSR."]
     #[must_use]
     pub fn replay(&self, token_id: &str, request: &NodeRequest) -> Option<&NodeCertificate> {
-        (self.token_id == token_id && request.matches(&self.active)).then_some(&self.active)
+        (request.kind == CredentialKind::Agent
+            && self.token_id == token_id
+            && request.matches(&self.active))
+        .then_some(&self.active)
     }
 
     #[doc = "Prepare or replay the single pending replacement authorized by the current peer."]
     #[doc = "# Errors"]
     #[doc = "Conflicting keys, operations and stale caller fingerprints fail before signing."]
     pub fn stage(&mut self, current: &str, request: NodeRequest) -> Result<NodeCertificate> {
-        if self.active.fingerprint != current
+        if request.kind != CredentialKind::Agent
+            || self.active.fingerprint != current
             || self.active.operation == request.operation
             || self.active.csr_sha256 == request.csr_sha256
         {

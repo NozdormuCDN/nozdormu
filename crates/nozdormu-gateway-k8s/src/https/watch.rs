@@ -259,6 +259,7 @@ impl WatchAuthority {
             Arc::new(self.issuer().await?),
             self.algorithm(),
             self.identity.lifetime_seconds,
+            nozdormu_node::CredentialKind::Agent,
         )
     }
 

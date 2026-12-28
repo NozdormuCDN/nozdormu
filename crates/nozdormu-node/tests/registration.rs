@@ -1,5 +1,5 @@
 #![doc = "Restart and rotation contract for host-backed node registrations."]
-use nozdormu_node::{NodeRequest, Registration, authenticated_node};
+use nozdormu_node::{CredentialKind, NodeRequest, Registration};
 use nozdormu_proto::{NodeCsr, NodeId, NodeRole};
 use std::sync::Arc;
 use time::OffsetDateTime;
@@ -25,12 +25,13 @@ fn restart_keeps_one_signed_request_and_fences_the_replaced_connection()
             signer.clone(),
             identity.algorithm,
             86400,
+            CredentialKind::Agent,
         )
     };
     let first = Registration::enroll("pod-uid".into(), request("init", &csr.csr)?)?;
     let mut state: Registration = serde_json::from_slice(&serde_json::to_vec(&first)?)?;
     let leaf = Chain::from_pem(&state.active().chain_pem)?.der()?;
-    assert_eq!(authenticated_node(&leaf[0])?, id);
+    assert_eq!(CredentialKind::Agent.authenticated_node(&leaf[0])?, id);
     assert!(
         state
             .replay("different", &request("init", &csr.csr)?)

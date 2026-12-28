@@ -176,6 +176,45 @@ async fn exercise(
     );
     assert!(store.update_node(&id, original()).await.is_err());
     assert!(store.update_node(&id, rotate()).await.is_err());
+    let peer_identity = nozdormu_node::CredentialKind::MeshPeer.identity(&id, Algorithm::P256)?;
+    let peer_csr = SigningRequest::new(&peer_identity)?;
+    let mesh = |fp: &str, csr: &str| -> Result<NodeUpdate, zilliax::Error> {
+        Ok(NodeUpdate::Mesh {
+            current: fp.into(),
+            request: NodeRequest::from_csr(
+                nozdormu_proto::NodeCsr {
+                    node_id: id.clone(),
+                    role: NodeRole::Edge,
+                    operation: "peer-1".into(),
+                    csr_pem: csr.to_owned(),
+                },
+                issuer.clone(),
+                Algorithm::P256,
+                3600,
+                nozdormu_node::CredentialKind::MeshPeer,
+            )?,
+        })
+    };
+    assert!(
+        store
+            .update_node(&id, mesh(&issued.fingerprint, &peer_csr.csr)?)
+            .await
+            .is_err()
+    );
+    let (one, two) = tokio::join!(
+        store.update_node(&id, mesh(&next.fingerprint, &peer_csr.csr)?),
+        second.update_node(&id, mesh(&next.fingerprint, &peer_csr.csr)?)
+    );
+    let peer = one?.ok_or("missing mesh certificate")?;
+    assert_eq!(Some(&peer), two?.as_ref());
+    assert_ne!(peer.fingerprint, next.fingerprint);
+    assert!(
+        store
+            .update_node(&id, mesh(&next.fingerprint, &replacement.csr)?)
+            .await
+            .is_err()
+    );
+    assert_eq!(store.get_node(&id).await?.as_ref(), Some(&stored));
     let revoke = |fingerprint: &str| NodeUpdate::Revoke {
         fingerprint: fingerprint.to_owned(),
     };
@@ -203,6 +242,12 @@ async fn exercise(
             .is_err()
     );
     assert!(store.upsert_node_status(stored).await.is_err());
+    assert!(
+        store
+            .update_node(&id, mesh(&next.fingerprint, &peer_csr.csr)?)
+            .await
+            .is_err()
+    );
     let revoked = second.get_node(&id).await?.ok_or("missing revocation")?;
     assert!(revoked.certificate_revoked && !revoked.connected && !revoked.renewal_requested);
     Ok(())

@@ -124,6 +124,36 @@ async fn enrollment_single_use_expiry_mismatch_and_renewal() {
     let next = prepare(&id, raw_tok).request;
     assert!(ca.rotate_node(&id, "stale", next.clone()).await.is_err());
     let current = zilliax::fingerprint(&leaf_der);
+    let peer = nozdormu_node::CredentialKind::MeshPeer
+        .identity(&id, ca.node_algorithm())
+        .unwrap();
+    let mut csr = next.clone();
+    csr.csr_pem = zilliax::SigningRequest::new(&peer).unwrap().csr;
+    assert!(ca.rotate_node(&id, &current, csr.clone()).await.is_err());
+    assert!(
+        ca.issue_mesh_peer(&id, &current, next.clone())
+            .await
+            .is_err()
+    );
+    assert!(
+        ca.issue_mesh_peer(&long, &current, csr.clone())
+            .await
+            .is_err()
+    );
+    let signed = ca
+        .issue_mesh_peer(&id, &current, csr.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        ca.issue_mesh_peer(&id, &current, csr).await.unwrap(),
+        signed
+    );
+    let leaf = CertificateDer::from_pem_slice(signed.node_cert_pem.as_bytes()).unwrap();
+    assert!(verify_edge_peer_san(&leaf).is_err());
+    assert_eq!(
+        zilliax::principal_uri(&leaf, zilliax::Profile::Peer).unwrap(),
+        id.identity_uri()
+    );
     let renewed = ca.rotate_node(&id, &current, next.clone()).await.unwrap();
     assert_eq!(ca.rotate_node(&id, &current, next).await.unwrap(), renewed);
     assert_ne!(renewed.node_cert_pem, identity.node_cert_pem);

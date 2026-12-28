@@ -14,6 +14,7 @@ use nozdormu_ctrl_store::{
     AuthorityScope, CreateJoinToken, CtrlStore, EnvelopeCipher, NodeRequest, NodeUpdate,
     StoreError, bytes_to_hex, now_unix_ms, random_bytes, sha256_bytes,
 };
+use nozdormu_node::CredentialKind;
 use nozdormu_proto::{EnrollRequest, EnrollResponse, JoinTokenInfo, NodeCsr, NodeId, SecretText};
 use rustls::RootCertStore;
 use rustls::server::WebPkiClientVerifier;
@@ -324,10 +325,12 @@ impl ClusterCa {
     #[doc = "Returns an error if authorization or proof of possession fails."]
     pub async fn enroll_node(&self, enrollment: EnrollRequest) -> Result<EnrollResponse, PkiError> {
         let token_sha256 = sha256_bytes(enrollment.join_token.as_bytes());
-        self.sign_request(enrollment.request, |request| NodeUpdate::Enroll {
-            token_sha256,
-            now_ms: now_unix_ms(),
-            request,
+        self.sign_request(enrollment.request, CredentialKind::Agent, |request| {
+            NodeUpdate::Enroll {
+                token_sha256,
+                now_ms: now_unix_ms(),
+                request,
+            }
         })
         .await
     }
@@ -344,7 +347,26 @@ impl ClusterCa {
         if authenticated != &csr.node_id {
             return Err(StoreError::Conflict.into());
         }
-        self.sign_request(csr, |request| NodeUpdate::Rotate {
+        self.sign_request(csr, CredentialKind::Agent, |request| NodeUpdate::Rotate {
+            current: fingerprint.to_owned(),
+            request,
+        })
+        .await
+    }
+
+    #[doc = "Authorize a mesh peer CSR over an enrolled Edge connection."]
+    #[doc = "# Errors"]
+    #[doc = "Rejects other principals, DNS roles, stale agents and conflicting CSRs."]
+    pub async fn issue_mesh_peer(
+        &self,
+        authenticated: &NodeId,
+        fingerprint: &str,
+        csr: NodeCsr,
+    ) -> Result<EnrollResponse, PkiError> {
+        if authenticated != &csr.node_id {
+            return Err(StoreError::Conflict.into());
+        }
+        self.sign_request(csr, CredentialKind::MeshPeer, |request| NodeUpdate::Mesh {
             current: fingerprint.to_owned(),
             request,
         })
@@ -354,6 +376,7 @@ impl ClusterCa {
     async fn sign_request(
         &self,
         csr: NodeCsr,
+        kind: CredentialKind,
         authorize: impl FnOnce(NodeRequest) -> NodeUpdate,
     ) -> Result<EnrollResponse, PkiError> {
         validate_node_id(&csr.node_id)?;
@@ -363,6 +386,7 @@ impl ClusterCa {
             Arc::clone(&self.issuer),
             self.node_algorithm(),
             self.config.leaf_validity_days.max(1).saturating_mul(86400),
+            kind,
         )?;
         let receipt = self
             .store
@@ -425,7 +449,8 @@ pub fn detect_cert_algorithm(der_cert: &[u8]) -> Result<ClusterCertAlgorithm, Pk
 /// Returns [`PkiError::InvalidCertificate`] if the certificate cannot be parsed, lacks
 /// `clientAuth` EKU, or has missing/ambiguous node SAN entries.
 pub fn verify_edge_peer_san(der_cert: &[u8]) -> Result<NodeId, PkiError> {
-    nozdormu_node::authenticated_node(der_cert)
+    CredentialKind::Agent
+        .authenticated_node(der_cert)
         .map_err(|e| PkiError::InvalidCertificate(e.to_string()))
 }
 

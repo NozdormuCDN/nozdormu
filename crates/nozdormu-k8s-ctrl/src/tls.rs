@@ -288,7 +288,7 @@ pub(super) async fn serve(
         .ok_or_else(|| K8sCtrlError::Tls("missing Edge certificate".into()))?;
     let info = CertificateInfo::from_der(leaf)?;
     let peer = Peer {
-        node: nozdormu_node::authenticated_node(leaf)?,
+        node: nozdormu_node::CredentialKind::Agent.authenticated_node(leaf)?,
         leaf: info.fingerprint,
         authority,
     };

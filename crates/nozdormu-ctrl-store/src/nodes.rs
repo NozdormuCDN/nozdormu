@@ -37,6 +37,13 @@ pub enum NodeUpdate {
         #[doc = "New node-owned CSR."]
         request: NodeRequest,
     },
+    #[doc = "Issue a separate mesh credential under the authenticated Edge registration."]
+    Mesh {
+        #[doc = "WatchHub certificate authorizing the peer CSR."]
+        current: String,
+        #[doc = "Mesh-specific signing request."]
+        request: NodeRequest,
+    },
     #[doc = "Verify stream access and optionally confirm a successful replacement session."]
     Authorize {
         #[doc = "Requested stream."]
@@ -53,7 +60,9 @@ pub enum NodeUpdate {
 impl NodeUpdate {
     pub(crate) fn issuer(&self) -> Option<&Issuer> {
         match self {
-            Self::Enroll { request, .. } | Self::Rotate { request, .. } => Some(request.issuer()),
+            Self::Enroll { request, .. }
+            | Self::Rotate { request, .. }
+            | Self::Mesh { request, .. } => Some(request.issuer()),
             _ => None,
         }
     }
@@ -65,6 +74,8 @@ pub(crate) struct NodeRecord {
     status: NodeStatusDto,
     #[serde(default)]
     registration: Option<Registration>,
+    #[serde(default)]
+    mesh: Option<NodeCertificate>,
 }
 
 impl NodeRecord {
@@ -85,6 +96,7 @@ impl NodeRecord {
                 capabilities: Vec::new(),
             },
             registration: None,
+            mesh: None,
         }
     }
 
@@ -130,6 +142,7 @@ impl NodeRecord {
         self.status.role = token.role;
         self.status.connected = false;
         self.status.renewal_requested = false;
+        self.mesh = None;
         self.registration = Some(registration);
         Ok(active)
     }
@@ -146,7 +159,10 @@ impl NodeRecord {
         {
             return Err(StoreError::Conflict);
         }
-        let notify = !matches!(update, NodeUpdate::Status(_) | NodeUpdate::Rotate { .. });
+        let notify = !matches!(
+            update,
+            NodeUpdate::Status(_) | NodeUpdate::Rotate { .. } | NodeUpdate::Mesh { .. }
+        );
         let receipt = match update {
             NodeUpdate::Revoke { fingerprint } => {
                 let registration = self.registration.as_mut().ok_or(StoreError::Conflict)?;
@@ -154,6 +170,7 @@ impl NodeRecord {
                     return Err(StoreError::Conflict);
                 }
                 registration.discard_staged();
+                self.mesh = None;
                 self.status.certificate_revoked = true;
                 self.status.connected = false;
                 self.status.renewal_requested = false;
@@ -182,6 +199,19 @@ impl NodeRecord {
                         .stage(&current, request)
                         .map_err(registration_error)?,
                 )
+            }
+            NodeUpdate::Mesh { current, request } => {
+                let registration = self.registration.as_ref().ok_or(StoreError::Conflict)?;
+                if self.status.role != NodeRole::Edge
+                    || registration.active().fingerprint != current
+                {
+                    return Err(StoreError::Conflict);
+                }
+                let certificate = request
+                    .issue_peer(self.mesh.as_ref())
+                    .map_err(registration_error)?;
+                self.mesh = Some(certificate.clone());
+                Some(certificate)
             }
             NodeUpdate::Authorize {
                 role,
