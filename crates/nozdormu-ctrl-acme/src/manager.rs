@@ -4,7 +4,9 @@
 mod account;
 mod lifecycle;
 mod operations;
+mod resolver;
 pub use operations::{CertificateAction, SiteHttps};
+pub use resolver::ResolverBinding;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -39,6 +41,8 @@ use crate::transport::PqcReqwestTransport;
 /// Explicit configuration for [`AcmeManager`] (zero environment variable reads).
 #[derive(Clone, Debug)]
 pub struct AcmeManagerConfig {
+    #[doc = "Controller-owned DoT and DoH identity, shared by Ctrl replicas."]
+    pub resolver: Option<ResolverBinding>,
     #[doc = "Trust roots for issued leaves. An empty set selects public roots."]
     pub leaf_roots: Vec<CertificateDer<'static>>,
     /// Contact URLs registered with ACME accounts (e.g. `mailto:ops@example.com`).
@@ -74,6 +78,7 @@ pub struct AcmeManagerConfig {
 impl Default for AcmeManagerConfig {
     fn default() -> Self {
         Self {
+            resolver: None,
             leaf_roots: Vec::new(),
             contact_urls: Vec::new(),
             terms_of_service: TermsOfService::Agreed,

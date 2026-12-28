@@ -15,7 +15,10 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::{ServerConfig, SignatureScheme};
 use time::OffsetDateTime;
-use zilliax::{Chain, normalize_name};
+use zilliax::{
+    CertificateInfo, Chain, normalize_name,
+    probe::{ServingListeners, ServingProbe, VerifiedEndpoint},
+};
 
 use crate::error::ServerError;
 use crate::metrics::ServerMetrics;
@@ -246,6 +249,45 @@ impl HotReloadableCertResolver {
             provider: provider_for_pqc_strict(pqc_strict),
             metrics: None,
         }
+    }
+
+    #[doc = "Publish a resolver leaf and confirm the same fingerprint on every encrypted listener."]
+    #[doc = "# Errors"]
+    #[doc = "On handshake failure, restore the last table if the candidate still owns the slot."]
+    pub async fn deploy(
+        &self,
+        chain: &Chain,
+        key: &str,
+        expected: CertificateInfo,
+        listeners: &ServingListeners,
+    ) -> Result<VerifiedEndpoint, ServerError> {
+        let names = chain
+            .server_names(OffsetDateTime::now_utc())?
+            .into_iter()
+            .collect::<Vec<_>>();
+        let certified = Arc::new(chain.certified_key(key, &self.provider)?);
+        let probe = ServingProbe::new(self.provider.clone(), &certified, expected)?;
+        let mut table = CertRoutingTable::default();
+        table.fallback.insert(certified);
+        let candidate = Arc::new(table);
+        let prior = self.table.swap(candidate.clone());
+        match probe.verify(listeners, &names).await {
+            Ok(endpoint) if Arc::ptr_eq(&candidate, &self.table.load()) => {
+                self.record_reload();
+                Ok(endpoint)
+            }
+            Ok(_) => Err(ServerError::Tls("superseded DNS deployment".into())),
+            Err(err) => {
+                self.table.compare_and_swap(&candidate, prior);
+                Err(err.into())
+            }
+        }
+    }
+
+    #[doc = "Withdraw a managed identity from both encrypted transports."]
+    pub fn clear(&self) {
+        self.table.store(Arc::new(CertRoutingTable::default()));
+        self.record_reload();
     }
 
     #[doc = "Delegate both encrypted transports to a shared lifecycle owner."]

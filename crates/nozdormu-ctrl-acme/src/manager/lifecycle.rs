@@ -432,28 +432,57 @@ impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
         Ok(host.record)
     }
 
+    pub(super) async fn desired(
+        &self,
+        record: &CertificateLifecycle,
+    ) -> Result<Option<Intent>, AcmeError> {
+        let mut intent = if record.is_resolver() {
+            let Some(binding) = self
+                .config
+                .resolver
+                .as_ref()
+                .filter(|r| r.intent.plan.slot == record.state.intent.plan.slot)
+            else {
+                return Ok(None);
+            };
+            binding.intent.clone()
+        } else if record.state.withdrawn {
+            return Ok(None);
+        } else {
+            record.state.intent.clone()
+        };
+        match self
+            .authorize(&record.tenant(), &intent.plan.identity)
+            .await
+        {
+            Ok(policy) => {
+                if !record.is_resolver() {
+                    intent.plan.targets = self.recipients(policy).await?;
+                }
+                Ok(Some(intent))
+            }
+            Err(AcmeError::Unauthorized(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     async fn reconcile(
         &self,
         mut record: CertificateLifecycle,
     ) -> Result<Option<RenewalCheckReport>, AcmeError> {
         let tenant = record.tenant();
         let store = self.hub.store();
-        if !record.state.withdrawn {
-            let mut intent = record.state.intent.clone();
-            match self.authorize(&tenant, &intent.plan.identity).await {
-                Ok(policy) => {
-                    intent.plan.targets = self.recipients(policy).await?;
-                    if record.state.intent != intent {
-                        record.state.reconcile(intent)?;
-                        record = store.commit_certificate_lifecycle(record).await?;
-                    }
-                }
-                Err(AcmeError::Unauthorized(_)) => {
-                    record.state.withdraw();
-                    record = store.commit_certificate_lifecycle(record).await?;
-                }
-                Err(err) => return Err(err),
+        if let Some(intent) = self.desired(&record).await? {
+            if record.state.withdrawn || record.state.intent != intent {
+                record.state.reconcile(intent)?;
+                record = store.commit_certificate_lifecycle(record).await?;
             }
+        } else if !record.state.withdrawn {
+            if record.version == 0 {
+                return Ok(None);
+            }
+            record.state.withdraw();
+            record = store.commit_certificate_lifecycle(record).await?;
         }
         if !record.state.proofs.is_empty()
             && (record.state.pending.is_none()
@@ -538,13 +567,20 @@ impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
     #[doc = "Reconcile stored work including operations recovered after leadership changes."]
     pub async fn check_renewals(&self) -> Vec<RenewalCheckReport> {
         let mut reports = Vec::new();
-        let records = match self.hub.store().list_certificate_lifecycles(None).await {
+        let mut records = match self.hub.store().list_certificate_lifecycles(None).await {
             Ok(records) => records,
             Err(err) => {
                 warn!(error=%err,"cannot read certificate lifecycles");
                 return reports;
             }
         };
+        if let Some(binding) = &self.config.resolver
+            && !records
+                .iter()
+                .any(|r| r.state.intent.plan.slot == binding.intent.plan.slot)
+        {
+            records.push(CertificateLifecycle::new(binding.intent.clone()));
+        }
         let mut work = stream::iter(records)
             .map(|record| async move { (record.id(), self.reconcile(record).await) })
             .buffer_unordered(8);

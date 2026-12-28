@@ -739,6 +739,16 @@ udp_addrs = ["127.0.0.1:0"]
         dns.doh_addrs.push("127.0.0.1:0".parse().unwrap());
         dns.tls_sans.push("dns.internal".into());
         assert!(cfg.validate().is_err());
+        let dns = cfg.embedded_dns.as_mut().unwrap();
+        dns.tls_sans.clear();
+        dns.tls_cert_path = None;
+        dns.tls_key_path = None;
+        dns.tls_acme_tenant = Some("resolver".into());
+        assert!(cfg.validate().is_err());
+        cfg.embedded_dns.as_mut().unwrap().tls_sans = vec!["127.0.0.1".into()];
+        assert!(cfg.validate().is_err());
+        cfg.embedded_dns.as_mut().unwrap().tls_sans = vec!["resolver.example.com".into()];
+        cfg.validate().unwrap();
     }
 }
 

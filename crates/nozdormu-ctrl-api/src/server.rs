@@ -205,7 +205,7 @@ impl CtrlApiState {
         if let Some(url) = &self.default_acme_directory_url {
             return Ok(url.clone());
         }
-        Url::parse("https://acme-v02.api.letsencrypt.org/directory")
+        Url::parse(&zilliax::AcmeConfig::default().directory)
             .map_err(|e| ApiError::BadRequest(e.to_string()))
     }
 }

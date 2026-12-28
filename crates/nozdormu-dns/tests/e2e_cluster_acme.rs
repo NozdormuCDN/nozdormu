@@ -1772,6 +1772,13 @@ async fn cname_delegated_acme_dns01_wildcard_issuance_and_lease_cleanup() {
     acme_cfg.issue_options.poll_interval = Duration::from_millis(10);
     acme_cfg.issue_options.max_poll_interval = Duration::from_millis(50);
 
+    acme_cfg
+        .set_resolver(
+            "t-acme",
+            &["*.customer.test".into()],
+            Some(&mock_acme.directory_url),
+        )
+        .unwrap();
     let acme = AcmeManager::with_reqwest_transport(ctrl.hub.clone(), acme_cfg)
         .unwrap()
         .with_self_hosted_dns01_locator(Arc::new(
@@ -1835,6 +1842,41 @@ async fn cname_delegated_acme_dns01_wildcard_issuance_and_lease_cleanup() {
     )
     .await;
 
+    let rev = ctrl.store.current_revision().await.unwrap();
+    acme.check_renewals().await;
+    let resolver = ctrl
+        .store
+        .list_certificate_lifecycles(None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.is_resolver())
+        .unwrap();
+    assert!(
+        resolver.state.serving().is_some(),
+        "{:?}",
+        resolver.state.failure
+    );
+    assert!(resolver.state.proofs.is_empty());
+    assert_eq!(ctrl.store.current_revision().await.unwrap(), rev);
+    assert!(
+        ctrl.store
+            .get_certificate(&resolver.id())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let idle = AcmeManager::with_reqwest_transport(ctrl.hub.clone(), AcmeManagerConfig::default())
+        .unwrap();
+    idle.check_renewals().await;
+    let removed = ctrl
+        .store
+        .get_certificate_lifecycle(&resolver.id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(removed.state.withdrawn);
+    assert!(removed.state.serving().is_none());
     mock_acme.shutdown().await;
     let _ = cust_stop_tx.send(true);
     let _ = cust_task.await;

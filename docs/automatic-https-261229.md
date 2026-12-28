@@ -87,6 +87,8 @@ For public DNS names, configure `[tls.automatic.acme]` with a DNS-01 hook. Use `
 
 In Ctrl, enable `[embedded_dns]` with `dot_addrs` or `doh_addrs`. Add client-facing names to `tls_sans` and distribute the cluster trust bundle. Ctrl seals a separate resolver key and rotates both transports with the cluster authority. For external PEM, supply `tls_cert_path` and `tls_key_path` together. [Embedded service configuration](../crates/nozdormu-ctrl/src/config.rs) · [Reload](../crates/nozdormu-ctrl/src/services.rs)
 
+To use public trust on the embedded listeners, set `tls_acme_tenant` and give `tls_sans` an explicit list of DNS names. Configure the same identity on all replicas sharing a Ctrl store. Grant the tenant those names and serve the DNS-01 zones, including any CNAME targets. Use the certificate ID in the Ctrl startup log with `certs status`. The `embedded-dns` target acknowledges a deployment after verifying all encrypted listeners. [Public DNS ownership](../crates/nozdormu-ctrl-acme/src/manager/resolver.rs)
+
 ## Kubernetes Gateway
 
 Install the [Gateway API CRDs](https://gateway-api.sigs.k8s.io/guides/) and the [chart](../deploy/helm/nozdormu-gateway/values.yaml). Attach an HTTPRoute with an explicit hostname and a valid backend to the chart Gateway in the release namespace. Point the name at the Service. Set `automaticHttps.domains` to the delegated zones, `automaticHttps.privateDomains` for private trust and `automaticHttps.acme` for a custom directory or DNS hook. [Gateway scope](../deploy/helm/nozdormu-gateway/templates/default-gateway.yaml) · [Policy](../crates/nozdormu-gateway-k8s/src/https/policy.rs)

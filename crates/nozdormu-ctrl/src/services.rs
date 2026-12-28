@@ -122,6 +122,7 @@ impl Sources {
         let resolver = match cfg.embedded_dns.as_ref() {
             Some(dns)
                 if dns.enabled
+                    && dns.tls_acme_tenant.is_none()
                     && dns.tls_cert_path.is_none()
                     && (!dns.dot_addrs.is_empty() || !dns.doh_addrs.is_empty()) =>
             {
@@ -235,8 +236,8 @@ impl Services {
         hub: WatchHub,
         listeners: HubTls,
         api: Option<ApiTls>,
-    ) -> JoinSet<()> {
-        let mut tasks = JoinSet::new();
+        tasks: &mut JoinSet<()>,
+    ) {
         tasks.spawn(async move {
             let mut tick = time::interval(Duration::from_secs(2));
             tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -247,7 +248,6 @@ impl Services {
                 }
             }
         });
-        tasks
     }
 
     async fn refresh(

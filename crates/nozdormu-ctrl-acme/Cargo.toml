@@ -7,6 +7,9 @@ rust-version.workspace = true
 license-file.workspace = true
 publish.workspace = true
 
+[features]
+embedded-dns = ["nozdormu-ctrl-hub/embedded-dns", "zilliax/probe"]
+
 [dependencies]
 aws-lc-rs.workspace = true
 futures-util.workspace = true

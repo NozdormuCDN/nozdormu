@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lers::http::TrustAnchors;
-use nozdormu_ctrl_acme::{AcmeManager, AcmeManagerConfig, RenewalLoopHandle, parse_key_algorithm};
+use nozdormu_ctrl_acme::{AcmeManager, AcmeManagerConfig, RenewalLoopHandle};
 use nozdormu_ctrl_api::{CtrlApiConfig, CtrlApiServer, CtrlApiServerHandle};
 use nozdormu_ctrl_hub::{HubServer, HubServerConfig, WatchHub, WatchHubConfig};
 use nozdormu_ctrl_pki::ClusterCa;
@@ -21,7 +21,6 @@ use nozdormu_proto::{ApiTokenDto, ApiTokenRole, SecretText};
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject as _;
 use tracing::info;
-use url::Url;
 use zeroize::Zeroizing;
 
 use crate::config::{CtrlConfig, CtrlError, StoreConfig, decode_hex_32, decode_sha256_hex};
@@ -511,6 +510,8 @@ impl CtrlDaemon {
     /// TLS setup, or socket binding fails.
     pub async fn start(cfg: CtrlConfig) -> Result<CtrlDaemonHandle, CtrlError> {
         cfg.validate()?;
+        let (mut acme_cfg, default_acme_directory_url) = cfg.acme_policy()?;
+        load_acme_roots(&cfg, &mut acme_cfg)?;
         let store = open_store(&cfg).await?;
         let kek_kem_path = cfg.resolved_kek_kem_path();
         let cipher = Arc::new(load_or_generate_kek_with_kem(
@@ -559,17 +560,13 @@ impl CtrlDaemon {
             None => None,
         };
 
-        let acme_cfg = build_acme_config(&cfg)?;
         let acme = Arc::new(AcmeManager::with_reqwest_transport(hub.clone(), acme_cfg)?);
+        let mut watchers = tokio::task::JoinSet::new();
+        #[cfg(feature = "embedded-dns")]
+        if let Some(server) = &embedded_dns_handle {
+            acme.watch_resolver(server, &mut watchers)?;
+        }
         let renewal_handle = acme.spawn_renewal_loop();
-
-        let default_acme_directory_url = cfg
-            .acme
-            .default_directory_url
-            .as_deref()
-            .map(Url::parse)
-            .transpose()
-            .map_err(|e| CtrlError::Config(format!("invalid acme.default_directory_url: {e}")))?;
 
         let api_cfg = CtrlApiConfig {
             listen_addr: cfg.api.listen_addr,
@@ -583,9 +580,15 @@ impl CtrlDaemon {
             .serve()
             .await?;
 
+        services.watch(
+            hub.clone(),
+            hub_handle.tls(),
+            api_handle.tls(),
+            &mut watchers,
+        );
         Ok(CtrlDaemonHandle {
             store,
-            services: services.watch(hub.clone(), hub_handle.tls(), api_handle.tls()),
+            services: watchers,
             hub,
             hub_handle: Some(hub_handle),
             #[cfg(feature = "embedded-dns")]
@@ -610,7 +613,15 @@ async fn start_embedded_dns(
         doh_addrs: dns_cfg.doh_addrs.clone(),
         admin_addr: dns_cfg.admin_addr,
         pqc_strict: dns_cfg.pqc_strict,
-        tls_resolver: services.resolver(),
+        tls_resolver: if dns_cfg.tls_acme_tenant.is_some() {
+            Some(Arc::new(
+                nozdormu_ctrl_hub::embedded_dns::HotReloadableCertResolver::pending(
+                    dns_cfg.pqc_strict,
+                ),
+            ))
+        } else {
+            services.resolver()
+        },
         mmdb_path: dns_cfg.mmdb_path.clone(),
         drain_timeout: Duration::from_secs(dns_cfg.drain_timeout_secs.max(1)),
         prober_enabled: true,
@@ -658,29 +669,7 @@ async fn apply_bootstrap_config(cfg: &CtrlConfig, store: &dyn CtrlStore) -> Resu
     Ok(())
 }
 
-fn build_acme_config(cfg: &CtrlConfig) -> Result<AcmeManagerConfig, CtrlError> {
-    let contact_urls = cfg
-        .acme
-        .contact_urls
-        .iter()
-        .map(|s| {
-            Url::parse(s).map_err(|e| CtrlError::Config(format!("invalid acme contact URL: {e}")))
-        })
-        .collect::<Result<Vec<Url>, _>>()?;
-
-    let mut out = AcmeManagerConfig {
-        renewal_check_interval: Duration::from_secs(cfg.acme.renewal_interval_secs.max(1)),
-        contact_urls,
-        pqc_strict: cfg.acme.pqc_strict,
-        ..AcmeManagerConfig::default()
-    };
-    if let Some(ref alg) = cfg.acme.default_account_key_algorithm {
-        out.default_account_key_algorithm = parse_key_algorithm(alg)?;
-    }
-    if let Some(ref alg) = cfg.acme.default_cert_key_algorithm {
-        out.default_cert_key_algorithm = Some(parse_key_algorithm(alg)?);
-    }
-
+fn load_acme_roots(cfg: &CtrlConfig, out: &mut AcmeManagerConfig) -> Result<(), CtrlError> {
     if let Some(path) = &cfg.acme.leaf_ca_cert_path {
         let roots = fs::read(path)?;
         out.leaf_roots = CertificateDer::pem_slice_iter(&roots)
@@ -700,7 +689,7 @@ fn build_acme_config(cfg: &CtrlConfig) -> Result<AcmeManagerConfig, CtrlError> {
         out.transport_options.trust_anchors = TrustAnchors::PlatformWith(certs);
     }
 
-    Ok(out)
+    Ok(())
 }
 
 /// Waits until `SIGINT` (Ctrl-C) or `SIGTERM` is received.

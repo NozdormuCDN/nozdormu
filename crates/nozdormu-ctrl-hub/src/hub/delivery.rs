@@ -184,7 +184,8 @@ impl WatchHub {
             let Some(mut record) = self.store.get_certificate_lifecycle(&receipt.id).await? else {
                 return Ok(());
             };
-            if receipt.revision < record.revision
+            if record.is_resolver()
+                || receipt.revision < record.revision
                 || record.state.observations.get(node.as_str()) == Some(&observation)
                 || record
                     .state

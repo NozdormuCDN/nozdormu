@@ -162,6 +162,11 @@ pub(super) async fn delete_cert(
     let cid = CertId::new(&id);
     if let Some(mut record) = state.hub.store().get_certificate_lifecycle(&cid).await? {
         auth.require_existing_write_tenant(Some(&record.tenant()))?;
+        if record.is_resolver() {
+            return Err(ApiError::Conflict(
+                "manage the resolver in embedded_dns".into(),
+            ));
+        }
         if !record.owners.is_empty() {
             return Err(ApiError::Conflict(
                 "remove the referencing sites or disable automatic HTTPS first".into(),
@@ -258,10 +263,14 @@ pub(super) async fn operate(
         auth.require_admin()?;
         store.get_certificate(&id).await?.map(|cert| cert.tenant_id)
     } else {
-        store
-            .get_certificate_lifecycle(&id)
-            .await?
-            .map(|r| r.tenant())
+        let record = store.get_certificate_lifecycle(&id).await?;
+        if record
+            .as_ref()
+            .is_some_and(nozdormu_ctrl_store::CertificateLifecycle::is_resolver)
+        {
+            auth.require_admin()?;
+        }
+        record.map(|r| r.tenant())
     }
     .ok_or_else(|| ApiError::NotFound(format!("certificate {id} not found")))?;
     auth.require_existing_write_tenant(Some(&tenant))?;

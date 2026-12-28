@@ -121,6 +121,42 @@ async fn exercise(
         SecretAad::certificate_key("tenant", "app"),
         bundle.key_pem().as_bytes(),
     )?;
+    let mut local = intent.clone();
+    local.challenge = Challenge::Dns01;
+    local.plan.slot = Slot::new("tenant", "embedded-dns", "dns-local")?;
+    local.plan.targets = ["embedded-dns".to_owned()].into();
+    assert!(
+        store
+            .upsert_site_with_intents(site("resolver"), vec![local.clone()])
+            .await
+            .is_err()
+    );
+    let mut resolver = nozdormu_ctrl_store::CertificateLifecycle::new(local);
+    let resolver_bundle = authority.issuer.issue(&intent.plan.identity, clock)?;
+    let epoch = resolver.state.claim("resolver", now, 30)?;
+    resolver.state.prepare(
+        epoch,
+        cipher.seal(
+            SecretAad::certificate_key("tenant", "dns-local"),
+            resolver_bundle.key_pem().as_bytes(),
+        )?,
+        now,
+    )?;
+    resolver.state.stage(
+        epoch,
+        &resolver_bundle,
+        &Trust::from_pem(authority.root_pem())?,
+        now + 300,
+        None,
+        now,
+    )?;
+    let resolver = second.commit_certificate_lifecycle(resolver).await?;
+    assert!(resolver.projection().is_none());
+    assert!(store.get_certificate(&resolver.id()).await?.is_none());
+    assert_eq!(store.current_revision().await?, site_rev);
+    let mut escaped = resolver.clone();
+    escaped.state.intent.plan.targets.insert("pop-a".into());
+    assert!(store.commit_certificate_lifecycle(escaped).await.is_err());
     let mut competing = record.clone();
     let epoch = record.state.claim("first", now - 10, 5)?;
     record.state.prepare(epoch, key, now - 10)?;

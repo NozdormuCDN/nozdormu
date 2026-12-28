@@ -4,7 +4,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use nozdormu_ctrl_acme::parse_key_algorithm;
+use nozdormu_ctrl_acme::{AcmeManagerConfig, parse_key_algorithm};
 use nozdormu_ctrl_pki::ClusterCertAlgorithm;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -208,6 +208,9 @@ pub struct EmbeddedDnsConfig {
     /// Optional plaintext `HTTP` admin listener (`/metrics` and `/healthz`).
     #[serde(default)]
     pub admin_addr: Option<SocketAddr>,
+    #[doc = "Tenant authorizing public DNS-01 issuance for the resolver."]
+    #[serde(default)]
+    pub tls_acme_tenant: Option<String>,
     #[doc = "Additional names for a dedicated encrypted DNS service identity."]
     #[serde(default)]
     pub tls_sans: Vec<String>,
@@ -281,6 +284,7 @@ impl Default for EmbeddedDnsConfig {
             dot_addrs: Vec::new(),
             doh_addrs: Vec::new(),
             admin_addr: None,
+            tls_acme_tenant: None,
             tls_sans: Vec::new(),
             tls_cert_path: None,
             tls_key_path: None,
@@ -430,6 +434,46 @@ impl Default for AcmeConfig {
 }
 
 impl CtrlConfig {
+    pub(crate) fn acme_policy(&self) -> Result<(AcmeManagerConfig, Option<Url>), CtrlError> {
+        let acme = &self.acme;
+        let directory = acme
+            .default_directory_url
+            .as_deref()
+            .map(Url::parse)
+            .transpose()
+            .map_err(|e| CtrlError::Config(format!("invalid acme.default_directory_url: {e}")))?;
+        let contact_urls = acme
+            .contact_urls
+            .iter()
+            .map(|s| {
+                Url::parse(s)
+                    .map_err(|e| CtrlError::Config(format!("invalid acme contact URL: {e}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut options = AcmeManagerConfig {
+            contact_urls,
+            pqc_strict: acme.pqc_strict,
+            renewal_check_interval: std::time::Duration::from_secs(
+                acme.renewal_interval_secs.max(1),
+            ),
+            default_cert_key_algorithm: acme
+                .default_cert_key_algorithm
+                .as_deref()
+                .map(parse_key_algorithm)
+                .transpose()?,
+            ..AcmeManagerConfig::default()
+        };
+        if let Some(alg) = &acme.default_account_key_algorithm {
+            options.default_account_key_algorithm = parse_key_algorithm(alg)?;
+        }
+        if let Some(dns) = self.embedded_dns.as_ref().filter(|dns| dns.enabled)
+            && let Some(tenant) = &dns.tls_acme_tenant
+        {
+            options.set_resolver(tenant, &dns.tls_sans, directory.as_ref())?;
+        }
+        Ok((options, directory))
+    }
+
     #[doc = "Resolve infrastructure signing policy for daemon and offline operations."]
     #[must_use]
     pub fn cluster_policy(&self) -> nozdormu_ctrl_pki::ClusterCaConfig {
@@ -492,22 +536,7 @@ impl CtrlConfig {
                 "api.max_body_bytes must be greater than zero".to_owned(),
             ));
         }
-        if let Some(ref url_str) = self.acme.default_directory_url {
-            Url::parse(url_str).map_err(|e| {
-                CtrlError::Config(format!("invalid acme.default_directory_url: {e}"))
-            })?;
-        }
-        for contact in &self.acme.contact_urls {
-            Url::parse(contact).map_err(|e| {
-                CtrlError::Config(format!("invalid acme contact URL `{contact}`: {e}"))
-            })?;
-        }
-        if let Some(ref alg) = self.acme.default_account_key_algorithm {
-            let _ = parse_key_algorithm(alg)?;
-        }
-        if let Some(ref alg) = self.acme.default_cert_key_algorithm {
-            let _ = parse_key_algorithm(alg)?;
-        }
+        self.acme_policy()?;
         match &self.store {
             StoreConfig::Redb { path } => {
                 if let Some(p) = path

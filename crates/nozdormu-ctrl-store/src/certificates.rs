@@ -26,6 +26,15 @@ pub struct CertificateLifecycle {
 }
 
 impl CertificateLifecycle {
+    #[doc = "Controller-only trust domain and delivery target for DoT and DoH."]
+    pub const RESOLVER: &'static str = "embedded-dns";
+
+    #[doc = "Whether this identity belongs exclusively to the control plane."]
+    #[must_use]
+    pub fn is_resolver(&self) -> bool {
+        self.state.intent.plan.slot.domain == Self::RESOLVER
+    }
+
     #[doc = "Create an uncommitted certificate binding."]
     #[must_use]
     pub fn new(intent: Intent) -> Self {
@@ -66,11 +75,22 @@ impl CertificateLifecycle {
             .and_then(|t| t.certificates.as_ref())
             .ok_or(StoreError::Conflict)?;
         let plan = &self.state.intent.plan;
-        if plan.identity.names.iter().any(|host| !policy.allows(host))
-            || policy
-                .targets
-                .as_ref()
-                .is_some_and(|targets| !plan.targets.is_subset(targets))
+        if plan.identity.names.iter().any(|host| !policy.allows(host)) {
+            return Err(StoreError::Conflict);
+        }
+        if self.is_resolver() {
+            if !self.owners.is_empty()
+                || self.source() != CertSource::Acme
+                || self.state.intent.challenge != zilliax::Challenge::Dns01
+                || plan.targets.len() != 1
+                || !plan.targets.contains(Self::RESOLVER)
+            {
+                return Err(StoreError::Conflict);
+            }
+        } else if policy
+            .targets
+            .as_ref()
+            .is_some_and(|targets| !plan.targets.is_subset(targets))
         {
             return Err(StoreError::Conflict);
         }
@@ -88,7 +108,7 @@ impl CertificateLifecycle {
         for intent in intents {
             let plan = &intent.plan;
             let count = bindings.len();
-            if plan.slot.tenant != site.tenant_id.as_str() {
+            if plan.slot.tenant != site.tenant_id.as_str() || plan.slot.domain == Self::RESOLVER {
                 return Err(StoreError::Conflict);
             }
             for name in plan
@@ -114,6 +134,9 @@ impl CertificateLifecycle {
     #[doc = "Derive the encrypted WatchHub projection from the serving generation."]
     #[must_use]
     pub fn projection(&self) -> Option<CertificateBundleDto> {
+        if self.is_resolver() {
+            return None;
+        }
         let serving = self.state.serving()?;
         let plan = &self.state.intent.plan;
         Some(CertificateBundleDto {
@@ -361,7 +384,7 @@ impl Reservation {
 
     pub(crate) fn check_managed(&self, payload: &[u8]) -> Result<(), StoreError> {
         let record: CertificateLifecycle = serde_json::from_slice(payload)?;
-        if !record.state.withdrawn {
+        if !record.state.withdrawn && !record.is_resolver() {
             self.check(&Self::managed(&record))?;
         }
         Ok(())
@@ -420,7 +443,8 @@ impl Publication {
 
     pub(crate) fn reservation(&self, prior: Option<&CertificateLifecycle>) -> Option<Reservation> {
         if let Some(entry) = &self.record {
-            if entry.state.withdrawn
+            if entry.is_resolver()
+                || entry.state.withdrawn
                 || prior.is_some_and(|old| {
                     !old.state.withdrawn && old.state.intent.same_issuance(&entry.state.intent)
                 })

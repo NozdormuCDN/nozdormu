@@ -506,6 +506,23 @@ async fn pqc_dot_strict_enforcement_and_live_cert_hot_reload() {
         "classical X25519 client must be rejected when pqc_strict=true"
     );
 
+    let resolver = handle.tls_resolver().unwrap();
+    let chain = zilliax::Chain::from_pem(cert_b.cert_pem.clone()).unwrap();
+    let wrong_protocol = zilliax::probe::ServingListeners {
+        https: vec![dot_addr],
+        ..Default::default()
+    };
+    assert!(
+        resolver
+            .deploy(
+                &chain,
+                &cert_b.key_pem,
+                chain.info().unwrap(),
+                &wrong_protocol
+            )
+            .await
+            .is_err()
+    );
     std::fs::write(&cert_a_path, &cert_b.cert_pem).unwrap();
     tokio::time::sleep(Duration::from_millis(2300)).await;
     assert_eq!(handle.metrics().snapshot().tls_cert_reloads_total, 0);

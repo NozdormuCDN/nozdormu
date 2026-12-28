@@ -126,12 +126,16 @@ impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
                     directory: directory.to_string(),
                 }
             };
-            let intent = if let Some(bound) = existing.iter().map(|r| &r.state).find(|r| {
-                !r.withdrawn
-                    && r.intent.plan.identity.names.contains(host)
-                    && r.intent.plan.identity.algorithm == algorithm
-                    && (mode.is_none() || r.intent.plan.source == source)
-            }) {
+            let intent = if let Some(bound) = existing
+                .iter()
+                .filter(|r| !r.is_resolver())
+                .map(|r| &r.state)
+                .find(|r| {
+                    !r.withdrawn
+                        && r.intent.plan.identity.names.contains(host)
+                        && r.intent.plan.identity.algorithm == algorithm
+                        && (mode.is_none() || r.intent.plan.source == source)
+                }) {
                 self.authorize(tenant, &bound.intent.plan.identity).await?;
                 let mut intent = bound.intent.clone();
                 intent.plan.targets = self.recipients(policy.clone()).await?;
