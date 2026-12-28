@@ -143,6 +143,35 @@ async fn exercise(
     );
     assert!(store.update_node(&id, original()).await.is_err());
     assert!(store.update_node(&id, rotate()).await.is_err());
+    let revoke = |fingerprint: &str| NodeUpdate::Revoke {
+        fingerprint: fingerprint.to_owned(),
+    };
+    assert!(matches!(
+        store.update_node(&id, revoke(&issued.fingerprint)).await,
+        Err(StoreError::Conflict)
+    ));
+    let mut changes = second.subscribe_node_changes();
+    store.update_node(&id, revoke(&next.fingerprint)).await?;
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(3), changes.recv()).await??,
+        id
+    );
+    second.update_node(&id, revoke(&next.fingerprint)).await?;
+    assert!(
+        second
+            .update_node(&id, auth(NodeRole::Edge, &next.fingerprint, true))
+            .await
+            .is_err()
+    );
+    assert!(
+        second
+            .update_node(&id, NodeUpdate::RequestRotation)
+            .await
+            .is_err()
+    );
+    assert!(store.upsert_node_status(stored).await.is_err());
+    let revoked = second.get_node(&id).await?.ok_or("missing revocation")?;
+    assert!(revoked.certificate_revoked && !revoked.connected && !revoked.renewal_requested);
     Ok(())
 }
 

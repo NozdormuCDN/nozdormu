@@ -129,9 +129,17 @@ pub struct NodesArgs {
 pub enum NodesCommand {
     /// Manage node enrollment join tokens.
     Token(NodesTokenArgs),
-    /// List all enrolled edge nodes and live connection status.
+    #[doc = "List enrolled nodes and live connection status."]
     List,
-    /// Rotate the mTLS client certificate for an enrolled edge node.
+    #[doc = "Withdraw the current certificate and require fresh enrollment."]
+    RevokeCert {
+        #[doc = "Registered Edge or DNS node."]
+        node_id: String,
+        #[doc = "SHA-256 fingerprint from nodes list."]
+        #[arg(long)]
+        fingerprint: String,
+    },
+    #[doc = "Request a new agent-owned CSR."]
     RenewCert {
         /// Target node identifier.
         node_id: String,
@@ -690,17 +698,28 @@ pub async fn execute_cli<W: Write>(cli: Cli, out: &mut W) -> Result<(), CliError
                     for n in list {
                         writeln!(
                             out,
-                            "{}\trole={}\tconnected={}\trev={}\tuptime_s={}\tactive_conns={}",
+                            "{}\trole={}\tconnected={}\trev={}\tuptime_s={}\tactive_conns={}\tfingerprint={}\trevoked={}",
                             n.node_id,
                             n.role,
                             n.connected,
                             n.applied_rev,
                             n.uptime_secs,
-                            n.active_conns
+                            n.active_conns,
+                            n.certificate_fingerprint.as_deref().unwrap_or("-"),
+                            n.certificate_revoked
                         )?;
                     }
                 }
             }
+            NodesCommand::RevokeCert {
+                node_id,
+                fingerprint,
+            } => write_json(
+                out,
+                &client
+                    .revoke_node_cert(&NodeId::new(node_id), &fingerprint)
+                    .await?,
+            )?,
             NodesCommand::RenewCert { node_id } => {
                 let resp = client.renew_node_cert(&NodeId::new(node_id)).await?;
                 if cli.json {

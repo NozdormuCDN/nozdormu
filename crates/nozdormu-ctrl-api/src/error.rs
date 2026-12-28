@@ -90,6 +90,9 @@ impl IntoResponse for ApiError {
                 _ => (StatusCode::INTERNAL_SERVER_ERROR, "pki_error"),
             },
             Self::Hub(err) => match err {
+                HubError::Store(StoreError::Conflict) => {
+                    (StatusCode::CONFLICT, "stale_node_certificate")
+                }
                 HubError::Pki(PkiError::NodeNotEnrolled(_)) => {
                     (StatusCode::NOT_FOUND, "node_not_enrolled")
                 }

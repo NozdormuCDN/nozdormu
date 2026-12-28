@@ -207,6 +207,9 @@ pub trait CtrlStore: Send + Sync {
     /// Lists all join tokens (metadata only; never exposes raw secrets or hashes).
     fn list_join_tokens(&self) -> StoreFuture<'_, Vec<JoinTokenInfo>>;
 
+    #[doc = "Notify active streams to re-read committed node authorization and rotation requests."]
+    fn subscribe_node_changes(&self) -> broadcast::Receiver<NodeId>;
+
     #[doc = "Serialize enrollment, rotation, stream authorization and telemetry for a node."]
     fn update_node(
         &self,

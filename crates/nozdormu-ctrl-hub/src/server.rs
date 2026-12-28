@@ -576,6 +576,62 @@ enum Stream {
 }
 
 impl Stream {
+    async fn watch_authorization(
+        &self,
+        peer: &Peer,
+        hub: &WatchHub,
+        session_id: u64,
+    ) -> Result<(), HubError> {
+        use std::time::Duration;
+        let mut updates = hub.store().subscribe_node_changes();
+        let mut requested = false;
+        loop {
+            let status = hub
+                .store()
+                .get_node(&peer.node)
+                .await?
+                .ok_or_else(|| HubError::InvalidNode(peer.node.clone()))?;
+            let expiry = u64::try_from(status.cert_not_after_unix.unwrap_or_default())
+                .unwrap_or_default()
+                .saturating_mul(1000);
+            let remaining = expiry.saturating_sub(nozdormu_ctrl_store::now_unix_ms());
+            if status.certificate_revoked
+                || remaining == 0
+                || status.certificate_fingerprint.as_deref() != Some(peer.fingerprint.as_str())
+                || !hub
+                    .current_session(&peer.node, status.role, session_id)
+                    .await
+            {
+                return Err(HubError::InvalidNode(peer.node.clone()));
+            }
+            if status.renewal_requested && !requested {
+                match self {
+                    Self::Edge(tx) => tx
+                        .send(CtrlToEdgeFrame::RenewNodeCert)
+                        .await
+                        .map_err(|_| HubError::ChannelClosed)?,
+                    Self::Dns(tx) => tx
+                        .send(CtrlToDnsFrame::RenewNodeCert)
+                        .await
+                        .map_err(|_| HubError::ChannelClosed)?,
+                }
+                requested = true;
+            }
+            let poll = tokio::time::sleep(Duration::from_millis(remaining.min(30_000)));
+            tokio::pin!(poll);
+            loop {
+                tokio::select! {
+                    () = &mut poll => break,
+                    event = updates.recv() => match event {
+                        Ok(node) if node != peer.node => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return Err(HubError::ChannelClosed),
+                        _ => break,
+                    }
+                }
+            }
+        }
+    }
+
     async fn consume(
         &self,
         peer: &Peer,
@@ -585,7 +641,15 @@ impl Stream {
     ) -> Result<(), HubError> {
         let mut buf = BytesMut::with_capacity(4096);
         let mut registered = false;
-        while let Some(frame) = body.frame().await {
+        let authorization = self.watch_authorization(peer, hub, session_id);
+        tokio::pin!(authorization);
+        loop {
+            let frame = tokio::select! {
+                biased;
+                result = &mut authorization, if registered => return result,
+                frame = body.frame() => frame,
+            };
+            let Some(frame) = frame else { break };
             let Ok(data) = frame.map_err(|_| HubError::ChannelClosed)?.into_data() else {
                 continue;
             };

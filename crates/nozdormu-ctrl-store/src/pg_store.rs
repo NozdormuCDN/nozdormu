@@ -446,14 +446,20 @@ impl Drop for ListenerHandle {
     }
 }
 
+#[derive(Clone)]
+struct PgEvents {
+    edge: broadcast::Sender<Revision>,
+    remote_edge: broadcast::Sender<Revision>,
+    dns: broadcast::Sender<Revision>,
+    remote_dns: broadcast::Sender<Revision>,
+    nodes: broadcast::Sender<NodeId>,
+}
+
 /// PostgreSQL-backed [`CtrlStore`] using pure-Rust `tokio-postgres` + `tokio-postgres-rustls`.
 #[derive(Clone)]
 pub struct PgCtrlStore {
     pool: Arc<PgPool>,
-    rev_tx: broadcast::Sender<Revision>,
-    pg_notify_tx: broadcast::Sender<Revision>,
-    dns_rev_tx: broadcast::Sender<Revision>,
-    pg_dns_notify_tx: broadcast::Sender<Revision>,
+    events: PgEvents,
     listener: Option<Arc<ListenerHandle>>,
     edge_commit_lock: Arc<Mutex<()>>,
 }
@@ -497,23 +503,17 @@ impl PgCtrlStore {
                 .await?;
         }
 
-        let (rev_tx, _) = broadcast::channel(256);
-        let (pg_notify_tx, _) = broadcast::channel(256);
-        let (dns_rev_tx, _) = broadcast::channel(256);
-        let (pg_dns_notify_tx, _) = broadcast::channel(256);
-
+        let events = PgEvents {
+            edge: broadcast::channel(256).0,
+            remote_edge: broadcast::channel(256).0,
+            dns: broadcast::channel(256).0,
+            remote_dns: broadcast::channel(256).0,
+            nodes: broadcast::channel(256).0,
+        };
         let listener = if config.enable_listen_notify {
             Some(Arc::new(
-                Self::spawn_listener(
-                    config.dsn,
-                    config.tls,
-                    config.pqc_strict,
-                    rev_tx.clone(),
-                    pg_notify_tx.clone(),
-                    dns_rev_tx.clone(),
-                    pg_dns_notify_tx.clone(),
-                )
-                .await?,
+                Self::spawn_listener(config.dsn, config.tls, config.pqc_strict, events.clone())
+                    .await?,
             ))
         } else {
             None
@@ -521,10 +521,7 @@ impl PgCtrlStore {
 
         Ok(Self {
             pool,
-            rev_tx,
-            pg_notify_tx,
-            dns_rev_tx,
-            pg_dns_notify_tx,
+            events,
             listener,
             edge_commit_lock: Arc::new(Mutex::new(())),
         })
@@ -533,24 +530,20 @@ impl PgCtrlStore {
     /// Subscribes exclusively to revisions delivered via PostgreSQL `LISTEN/NOTIFY`.
     #[must_use]
     pub fn subscribe_pg_notifications(&self) -> broadcast::Receiver<Revision> {
-        self.pg_notify_tx.subscribe()
+        self.events.remote_edge.subscribe()
     }
 
     /// Subscribes exclusively to DNS revisions (`"dns:<rev>"`) delivered via PostgreSQL `LISTEN/NOTIFY`.
     #[must_use]
     pub fn subscribe_pg_dns_notifications(&self) -> broadcast::Receiver<Revision> {
-        self.pg_dns_notify_tx.subscribe()
+        self.events.remote_dns.subscribe()
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn spawn_listener(
         dsn: String,
         tls: PgTlsMode,
         pqc_strict: bool,
-        rev_tx: broadcast::Sender<Revision>,
-        pg_notify_tx: broadcast::Sender<Revision>,
-        dns_rev_tx: broadcast::Sender<Revision>,
-        pg_dns_notify_tx: broadcast::Sender<Revision>,
+        events: PgEvents,
     ) -> Result<ListenerHandle, StoreError> {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), StoreError>>();
@@ -565,10 +558,7 @@ impl PgCtrlStore {
                     &dsn,
                     &tls,
                     pqc_strict,
-                    &rev_tx,
-                    &pg_notify_tx,
-                    &dns_rev_tx,
-                    &pg_dns_notify_tx,
+                    &events,
                     &mut shutdown_rx,
                     &mut ready_tx,
                 )
@@ -599,11 +589,11 @@ impl PgCtrlStore {
     }
 
     fn notify_local(&self, rev: Revision) {
-        let _ = self.rev_tx.send(rev);
+        let _ = self.events.edge.send(rev);
     }
 
     fn notify_dns_local(&self, rev: Revision) {
-        let _ = self.dns_rev_tx.send(rev);
+        let _ = self.events.dns.send(rev);
     }
 }
 
@@ -627,75 +617,37 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_listen_loop(
     dsn: &str,
     tls: &PgTlsMode,
     pqc_strict: bool,
-    rev_tx: &broadcast::Sender<Revision>,
-    pg_notify_tx: &broadcast::Sender<Revision>,
-    dns_rev_tx: &broadcast::Sender<Revision>,
-    pg_dns_notify_tx: &broadcast::Sender<Revision>,
+    events: &PgEvents,
     shutdown_rx: &mut watch::Receiver<bool>,
     ready_tx: &mut Option<tokio::sync::oneshot::Sender<Result<(), StoreError>>>,
 ) -> Result<(), StoreError> {
     match tls {
         PgTlsMode::Disable => {
             let (client, mut connection) = tokio_postgres::connect(dsn, NoTls).await?;
-            drive_listener(
-                client,
-                &mut connection,
-                rev_tx,
-                pg_notify_tx,
-                dns_rev_tx,
-                pg_dns_notify_tx,
-                shutdown_rx,
-                ready_tx,
-            )
-            .await
+            drive_listener(client, &mut connection, events, shutdown_rx, ready_tx).await
         }
         PgTlsMode::RustlsCaPem(pem) => {
             let cfg = build_rustls_client_config_with_pqc(pem, pqc_strict)?;
             let tls_conn = MakeRustlsConnect::new((*cfg).clone());
             let (client, mut connection) = tokio_postgres::connect(dsn, tls_conn).await?;
-            drive_listener(
-                client,
-                &mut connection,
-                rev_tx,
-                pg_notify_tx,
-                dns_rev_tx,
-                pg_dns_notify_tx,
-                shutdown_rx,
-                ready_tx,
-            )
-            .await
+            drive_listener(client, &mut connection, events, shutdown_rx, ready_tx).await
         }
         PgTlsMode::RustlsConfig(cfg) => {
             let tls_conn = MakeRustlsConnect::new((**cfg).clone());
             let (client, mut connection) = tokio_postgres::connect(dsn, tls_conn).await?;
-            drive_listener(
-                client,
-                &mut connection,
-                rev_tx,
-                pg_notify_tx,
-                dns_rev_tx,
-                pg_dns_notify_tx,
-                shutdown_rx,
-                ready_tx,
-            )
-            .await
+            drive_listener(client, &mut connection, events, shutdown_rx, ready_tx).await
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn drive_listener<C: PgConnectionPoll>(
     client: Client,
     connection: &mut C,
-    rev_tx: &broadcast::Sender<Revision>,
-    pg_notify_tx: &broadcast::Sender<Revision>,
-    dns_rev_tx: &broadcast::Sender<Revision>,
-    pg_dns_notify_tx: &broadcast::Sender<Revision>,
+    events: &PgEvents,
     shutdown_rx: &mut watch::Receiver<bool>,
     ready_tx: &mut Option<tokio::sync::oneshot::Sender<Result<(), StoreError>>>,
 ) -> Result<(), StoreError> {
@@ -718,16 +670,18 @@ async fn drive_listener<C: PgConnectionPoll>(
                     Some(Ok(AsyncMessage::Notification(notif))) => {
                         if notif.channel() == PG_NOTIFY_CHANNEL {
                             let payload = notif.payload();
-                            if let Some(dns_rev_str) = payload.strip_prefix("dns:") {
+                            if let Some(id) = payload.strip_prefix("node:") {
+                                let _ = events.nodes.send(NodeId::new(id));
+                            } else if let Some(dns_rev_str) = payload.strip_prefix("dns:") {
                                 if let Ok(rev) = dns_rev_str.parse::<u64>() {
                                     let revision = Revision::new(rev);
-                                    let _ = pg_dns_notify_tx.send(revision);
-                                    let _ = dns_rev_tx.send(revision);
+                                    let _ = events.remote_dns.send(revision);
+                                    let _ = events.dns.send(revision);
                                 }
                             } else if let Ok(rev) = payload.parse::<u64>() {
                                 let revision = Revision::new(rev);
-                                let _ = pg_notify_tx.send(revision);
-                                let _ = rev_tx.send(revision);
+                                let _ = events.remote_edge.send(revision);
+                                let _ = events.edge.send(revision);
                             }
                         }
                     }
@@ -1736,6 +1690,10 @@ impl CtrlStore for PgCtrlStore {
         })
     }
 
+    fn subscribe_node_changes(&self) -> broadcast::Receiver<NodeId> {
+        self.events.nodes.subscribe()
+    }
+
     fn update_node(
         &self,
         node_id: &NodeId,
@@ -1766,7 +1724,7 @@ impl CtrlStore for PgCtrlStore {
             } else {
                 None
             };
-            let receipt = record.apply(update, token.as_ref())?;
+            let (receipt, notify) = record.apply(update, token.as_ref())?;
             if let Some(token) = token
                 && !token.consumed
             {
@@ -1777,10 +1735,21 @@ impl CtrlStore for PgCtrlStore {
                 .await?;
             }
             let payload = serde_json::to_string(&record)?;
-            if Some(payload.as_str()) != previous {
+            let changed = Some(payload.as_str()) != previous;
+            if changed {
                 txn.execute("INSERT INTO ctrl_nodes (node_id, payload_json) VALUES ($1,$2) ON CONFLICT (node_id) DO UPDATE SET payload_json=EXCLUDED.payload_json", &[&node_id.as_str(),&payload]).await?;
             }
+            if changed && notify {
+                txn.execute(
+                    "SELECT pg_notify($1,$2)",
+                    &[&PG_NOTIFY_CHANNEL, &format!("node:{node_id}")],
+                )
+                .await?;
+            }
             txn.commit().await?;
+            if changed && notify {
+                let _ = self.events.nodes.send(node_id);
+            }
             Ok(receipt)
         })
     }
@@ -2165,7 +2134,7 @@ impl CtrlStore for PgCtrlStore {
     }
 
     fn subscribe_revisions(&self) -> Option<broadcast::Receiver<Revision>> {
-        Some(self.rev_tx.subscribe())
+        Some(self.events.edge.subscribe())
     }
 
     fn upsert_dns_zone(&self, zone: DnsZoneConfig) -> StoreFuture<'_, Revision> {
@@ -2902,7 +2871,7 @@ impl CtrlStore for PgCtrlStore {
     }
 
     fn subscribe_dns_revisions(&self) -> Option<broadcast::Receiver<Revision>> {
-        Some(self.dns_rev_tx.subscribe())
+        Some(self.events.dns.subscribe())
     }
 
     fn try_acquire_named_lease(

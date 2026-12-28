@@ -1587,6 +1587,7 @@ impl WatchHub {
             None => NodeStatusDto {
                 certificate_fingerprint: None,
                 renewal_requested: false,
+                certificate_revoked: false,
                 role: nozdormu_proto::NodeRole::Dns,
                 node_id: node_id.clone(),
                 applied_rev: Revision::ZERO,
@@ -1673,7 +1674,6 @@ impl WatchHub {
                 current: sync_rev,
             });
         }
-        let renew = status.renewal_requested;
         self.store.upsert_node_status(status).await?;
         if rev_guard.is_none() {
             *rev_guard = Some(sync_rev);
@@ -1682,11 +1682,6 @@ impl WatchHub {
         tx.send(initial_frame)
             .await
             .map_err(|_| HubError::ChannelClosed)?;
-        if renew {
-            tx.send(CtrlToDnsFrame::RenewNodeCert)
-                .await
-                .map_err(|_| HubError::ChannelClosed)?;
-        }
         if send_separate_health && let Some(h) = health_snap {
             tx.send(CtrlToDnsFrame::HealthSnapshot(h))
                 .await
@@ -1881,39 +1876,32 @@ impl WatchHub {
     #[doc = "# Errors"]
     #[doc = "Fails if the node is unknown or the rotation request could not be committed."]
     pub async fn renew_node_cert(&self, node_id: &NodeId) -> Result<(), HubError> {
-        let node = self
-            .store
+        self.store
             .get_node(node_id)
             .await?
             .ok_or_else(|| nozdormu_ctrl_pki::PkiError::NodeNotEnrolled(node_id.clone()))?;
         self.store
             .update_node(node_id, NodeUpdate::RequestRotation)
             .await?;
-        match node.role {
-            NodeRole::Edge => {
-                let sender = self
-                    .sessions
-                    .read()
-                    .await
-                    .get(node_id)
-                    .map(|s| s.tx.clone());
-                if let Some(tx) = sender {
-                    let _ = tx.send(CtrlToEdgeFrame::RenewNodeCert).await;
-                }
-            }
-            NodeRole::Dns => {
-                let sender = self
-                    .dns_sessions
-                    .read()
-                    .await
-                    .get(node_id)
-                    .map(|s| s.tx.clone());
-                if let Some(tx) = sender {
-                    let _ = tx.send(CtrlToDnsFrame::RenewNodeCert).await;
-                }
-            }
-        }
         Ok(())
+    }
+
+    #[doc = "Withdraw the named credential and close matching Edge and DNS streams."]
+    #[doc = "# Errors"]
+    #[doc = "Rejects a stale fingerprint or a missing node registration."]
+    pub async fn revoke_node_cert(
+        &self,
+        node_id: &NodeId,
+        fingerprint: String,
+    ) -> Result<NodeStatusDto, HubError> {
+        self.store
+            .update_node(node_id, NodeUpdate::Revoke { fingerprint })
+            .await?;
+        self.certificate_notify.notify_one();
+        self.store
+            .get_node(node_id)
+            .await?
+            .ok_or_else(|| HubError::InvalidNode(node_id.clone()))
     }
 
     pub(crate) async fn current_session(&self, node: &NodeId, role: NodeRole, id: u64) -> bool {
@@ -2186,6 +2174,7 @@ impl WatchHub {
             None => NodeStatusDto {
                 certificate_fingerprint: None,
                 renewal_requested: false,
+                certificate_revoked: false,
                 role: nozdormu_proto::NodeRole::Edge,
                 node_id: node_id.clone(),
                 applied_rev: last_seen_rev,
@@ -2212,7 +2201,6 @@ impl WatchHub {
                 current: sync_rev,
             });
         }
-        let renew = status.renewal_requested;
         self.store.upsert_node_status(status).await?;
         if rev_guard.is_none() {
             *rev_guard = Some(sync_rev);
@@ -2221,11 +2209,6 @@ impl WatchHub {
         tx.send(initial_frame)
             .await
             .map_err(|_| HubError::ChannelClosed)?;
-        if renew {
-            tx.send(CtrlToEdgeFrame::RenewNodeCert)
-                .await
-                .map_err(|_| HubError::ChannelClosed)?;
-        }
 
         if capabilities.iter().any(|c| c == CAP_GATEWAY_V3)
             && let Some((generation, revision, payload_json)) =

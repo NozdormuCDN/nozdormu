@@ -169,28 +169,21 @@ impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
         &self,
         policy: CertificatePolicy,
     ) -> Result<BTreeSet<String>, AcmeError> {
-        let enrolled = self.hub.store().list_nodes().await?;
-        if let Some(mut targets) = policy.targets {
-            for node in enrolled {
-                if node.role != nozdormu_proto::NodeRole::Edge {
-                    targets.remove(node.node_id.as_str());
+        let mut targets = policy.targets;
+        let mut defaults = BTreeSet::new();
+        for node in self.hub.store().list_nodes().await? {
+            let eligible = node.role == nozdormu_proto::NodeRole::Edge && !node.certificate_revoked;
+            match &mut targets {
+                Some(explicit) if !eligible => {
+                    explicit.remove(node.node_id.as_str());
                 }
+                None if eligible => {
+                    defaults.insert(node.node_id.into_inner());
+                }
+                _ => {}
             }
-            return Ok(targets);
         }
-        let mut nodes: BTreeSet<_> = enrolled
-            .into_iter()
-            .filter(|node| node.role == nozdormu_proto::NodeRole::Edge)
-            .map(|node| node.node_id.into_inner())
-            .collect();
-        nodes.extend(
-            self.hub
-                .connected_nodes()
-                .await
-                .into_iter()
-                .map(nozdormu_proto::NodeId::into_inner),
-        );
-        Ok(nodes)
+        Ok(targets.unwrap_or(defaults))
     }
 
     async fn preflight(&self, tenant: &TenantId, intent: &Intent) -> Result<(), AcmeError> {

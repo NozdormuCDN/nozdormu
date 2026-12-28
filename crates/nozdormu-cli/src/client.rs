@@ -292,6 +292,21 @@ impl CtrlClient {
             .await
     }
 
+    #[doc = "Withdraw an exact node certificate and its unconfirmed successor."]
+    #[doc = "# Errors"]
+    #[doc = "Returns a controller or network error if revocation fails."]
+    pub async fn revoke_node_cert(
+        &self,
+        node_id: &NodeId,
+        fingerprint: &str,
+    ) -> Result<NodeStatusDto, CliError> {
+        let mut url = self.endpoint_url("/api/v1/nodes")?;
+        url.path_segments_mut()
+            .map_err(|()| CliError::InvalidInput("invalid base URL".into()))?
+            .extend([node_id.as_str(), "certs", fingerprint]);
+        self.send_url::<(), _>(Method::DELETE, url, None).await
+    }
+
     /// Rotates the mTLS certificate for an enrolled edge node (`POST /api/v1/nodes/{id}/renew-cert`).
     ///
     /// # Errors

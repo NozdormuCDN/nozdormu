@@ -629,6 +629,9 @@ pub struct NodeStatusDto {
     #[doc = "Whether a manual rotation still needs a verified replacement stream."]
     #[serde(default)]
     pub renewal_requested: bool,
+    #[doc = "The registered credential has been withdrawn and requires a new bound enrollment."]
+    #[serde(default)]
+    pub certificate_revoked: bool,
     /// Capabilities advertised by the edge node in `Hello`.
     pub capabilities: Vec<String>,
 }

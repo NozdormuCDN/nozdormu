@@ -16,26 +16,26 @@ use axum::response::Response;
 use axum::routing::{delete, get, post};
 use axum::{Router, response::IntoResponse};
 mod certificates;
+mod nodes;
 use nozdormu_ctrl_hub::StoredWafAuditEvent;
 use nozdormu_ctrl_store::{SecretAad, bytes_to_hex, now_unix_ms, random_bytes, sha256_bytes};
 use nozdormu_proto::{
     ApiTokenDto, ApiTokenRole, DnsRecordConfig, DnsRecordData, DnsRecordId, DnsZoneConfig,
     DnsZoneId, DnssecKeyMaterial, EncryptedOriginMtls, GeoOverrideRule, GslbHealthSnapshot,
-    GslbPoolConfig, GslbPoolId, NodeId, PrefetchRequest, PurgeRequest, SecretText, SiteConfig,
-    SiteId, TenantConfig, TenantId, UpstreamPoolConfig, UpstreamPoolId, UrlAuthConfig,
-    WafProfileConfig, WafProfileId, canonicalize_origin,
+    GslbPoolConfig, GslbPoolId, PrefetchRequest, PurgeRequest, SecretText, SiteConfig, SiteId,
+    TenantConfig, TenantId, UpstreamPoolConfig, UpstreamPoolId, UrlAuthConfig, WafProfileConfig,
+    WafProfileId, canonicalize_origin,
 };
 
 use crate::auth::AuthContext;
 use crate::dto::{
-    CreateJoinTokenRequest, CreateJoinTokenResponse, CreateTokenRequest, CreateTokenResponse,
-    DeleteResponse, DeleteRevisionResponse, DnsRecordUpsertRequest, DnsZoneUpsertRequest,
-    DnssecDsRecordDto, EnableDnssecRequest, EnableDnssecResponse, GeoOverrideUpsertRequest,
-    GslbPoolUpsertRequest, HealthResponse, MetricsQuery, MetricsSummaryResponse,
-    PrefetchApiRequest, PrefetchApiResponse, PurgeApiRequest, PurgeApiResponse,
-    RenewNodeCertResponse, SiteResponse, SiteUpsertRequest, TenantFilterQuery,
-    UpsertRevisionResponse, UpsertTenantRequest, UpstreamPoolResponse, UpstreamPoolUpsertRequest,
-    WafAuditEventDto, WafAuditQuery, WafProfileUpsertRequest, ZoneDnssecDsResponse,
+    CreateTokenRequest, CreateTokenResponse, DeleteResponse, DeleteRevisionResponse,
+    DnsRecordUpsertRequest, DnsZoneUpsertRequest, DnssecDsRecordDto, EnableDnssecRequest,
+    EnableDnssecResponse, GeoOverrideUpsertRequest, GslbPoolUpsertRequest, HealthResponse,
+    MetricsQuery, MetricsSummaryResponse, PrefetchApiRequest, PrefetchApiResponse, PurgeApiRequest,
+    PurgeApiResponse, SiteResponse, SiteUpsertRequest, TenantFilterQuery, UpsertRevisionResponse,
+    UpsertTenantRequest, UpstreamPoolResponse, UpstreamPoolUpsertRequest, WafAuditEventDto,
+    WafAuditQuery, WafProfileUpsertRequest, ZoneDnssecDsResponse,
 };
 use crate::error::ApiError;
 use crate::server::CtrlApiState;
@@ -83,9 +83,7 @@ pub(crate) fn build_router(state: Arc<CtrlApiState>) -> Router {
         )
         .route("/api/v1/purge", post(purge))
         .route("/api/v1/prefetch", post(prefetch))
-        .route("/api/v1/nodes/join-tokens", post(create_join_token))
-        .route("/api/v1/nodes", get(list_nodes))
-        .route("/api/v1/nodes/{id}/renew-cert", post(renew_node_cert))
+        .merge(nodes::router())
         .route("/api/v1/audit/waf", get(query_waf_audit))
         .route("/api/v1/metrics/summary", get(query_metrics_summary))
         .route(
@@ -881,56 +879,6 @@ async fn prefetch(
 }
 
 // ── Nodes & Join Tokens (Admin only) ─────────────────────────────────────────
-
-async fn create_join_token(
-    State(state): State<Arc<CtrlApiState>>,
-    headers: HeaderMap,
-    Json(req): Json<CreateJoinTokenRequest>,
-) -> Result<Json<CreateJoinTokenResponse>, ApiError> {
-    let auth = AuthContext::authenticate(&headers, state.hub.store().as_ref()).await?;
-    auth.require_admin()?;
-    let ttl_secs = req.ttl_secs.unwrap_or(3600).max(1);
-    let issued = state
-        .hub
-        .cluster_ca()
-        .issue_join_token(req.node_id, req.role, ttl_secs)
-        .await?;
-    Ok(Json(CreateJoinTokenResponse {
-        info: issued.info,
-        join_token: issued.raw_token,
-    }))
-}
-
-async fn list_nodes(
-    State(state): State<Arc<CtrlApiState>>,
-    headers: HeaderMap,
-) -> Result<Json<Vec<nozdormu_proto::NodeStatusDto>>, ApiError> {
-    let auth = AuthContext::authenticate(&headers, state.hub.store().as_ref()).await?;
-    auth.require_admin()?;
-    let mut nodes = state.hub.store().list_nodes().await?;
-    for node in &mut nodes {
-        node.connected = state.hub.is_node_connected(&node.node_id).await
-            || state.hub.is_dns_node_connected(&node.node_id).await;
-    }
-    Ok(Json(nodes))
-}
-
-async fn renew_node_cert(
-    State(state): State<Arc<CtrlApiState>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Json<RenewNodeCertResponse>, ApiError> {
-    let auth = AuthContext::authenticate(&headers, state.hub.store().as_ref()).await?;
-    auth.require_admin()?;
-    let node_id = NodeId::new(id);
-    state.hub.renew_node_cert(&node_id).await?;
-    Ok(Json(RenewNodeCertResponse {
-        node_id,
-        renewal_requested: true,
-    }))
-}
-
-// ── Telemetry & WAF Audit ────────────────────────────────────────────────────
 
 async fn query_metrics_summary(
     State(state): State<Arc<CtrlApiState>>,

@@ -661,7 +661,23 @@ async fn enroll_h2_stream_snapshot_delta_telemetry_renew_and_http01_fallback() {
         .unwrap();
     let resp = http_sender.send_request(get_missing).await.unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-
+    let fingerprint = node_status.certificate_fingerprint.unwrap();
+    hub.revoke_node_cert(&node_id, fingerprint).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while hub.is_node_connected(&node_id).await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        store
+            .get_node(&node_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .certificate_revoked
+    );
     drop(tx);
     drop(rx);
     handle.shutdown().await;

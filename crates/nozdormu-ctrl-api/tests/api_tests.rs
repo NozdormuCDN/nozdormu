@@ -745,6 +745,26 @@ async fn full_crud_purge_prefetch_nodes_telemetry_and_tls() {
         .unwrap();
     assert_eq!(renewed.node_id.as_str(), "edge-nyc-1");
     assert!(renewed.renewal_requested);
+    let fingerprint = nodes[0].certificate_fingerprint.as_deref().unwrap();
+    let revoke = |fp: &str| {
+        h.client
+            .delete(format!("{}/api/v1/nodes/edge-nyc-1/certs/{fp}", h.base_url))
+            .bearer_auth(&h.admin_token)
+    };
+    assert_eq!(
+        revoke("obsolete").send().await.unwrap().status(),
+        http::StatusCode::CONFLICT
+    );
+    let revoked: NodeStatusDto = revoke(fingerprint)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(revoked.certificate_revoked && !revoked.renewal_requested);
 
     // Verify metrics/summary & audit/waf tenant filtering via WatchHub state
     // (Smoke-check empty query returns 200 JSON)

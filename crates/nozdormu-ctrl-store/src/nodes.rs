@@ -72,6 +72,11 @@ impl NodeRequest {
 pub enum NodeUpdate {
     #[doc = "Keep a rotation request pending through disconnection and restart."]
     RequestRotation,
+    #[doc = "Withdraw the active leaf and any unconfirmed successor in one transaction."]
+    Revoke {
+        #[doc = "Expected active fingerprint, fencing stale commands after replacement."]
+        fingerprint: String,
+    },
     #[doc = "Consume a matching token and sign once, or return the original receipt."]
     Enroll {
         #[doc = "Digest of the presented secret."]
@@ -130,6 +135,7 @@ impl NodeRecord {
                 cert_not_after_unix: None,
                 certificate_fingerprint: None,
                 renewal_requested: false,
+                certificate_revoked: false,
                 capabilities: Vec::new(),
             },
             registration: None,
@@ -147,7 +153,8 @@ impl NodeRecord {
                 .registration
                 .as_ref()
                 .filter(|r| {
-                    r.token_id == token.token_id
+                    !self.status.certificate_revoked
+                        && r.token_id == token.token_id
                         && request.role == self.status.role
                         && request.matches(&r.active)
                 })
@@ -174,6 +181,7 @@ impl NodeRecord {
             return Err(StoreError::Conflict);
         }
         let active = request.issue()?;
+        self.status.certificate_revoked = false;
         self.status.last_seen_ms = now_ms;
         self.status.role = token.role;
         self.status.connected = false;
@@ -189,8 +197,28 @@ impl NodeRecord {
         &mut self,
         update: NodeUpdate,
         token: Option<&JoinTokenInfo>,
-    ) -> Result<Option<NodeCertificate>, StoreError> {
+    ) -> Result<(Option<NodeCertificate>, bool), StoreError> {
+        if self.status.certificate_revoked
+            && !matches!(
+                update,
+                NodeUpdate::Enroll { .. } | NodeUpdate::Revoke { .. }
+            )
+        {
+            return Err(StoreError::Conflict);
+        }
+        let notify = !matches!(update, NodeUpdate::Status(_) | NodeUpdate::Rotate { .. });
         let receipt = match update {
+            NodeUpdate::Revoke { fingerprint } => {
+                let registration = self.registration.as_mut().ok_or(StoreError::Conflict)?;
+                if registration.active.fingerprint != fingerprint {
+                    return Err(StoreError::Conflict);
+                }
+                registration.staged = None;
+                self.status.certificate_revoked = true;
+                self.status.connected = false;
+                self.status.renewal_requested = false;
+                None
+            }
             NodeUpdate::RequestRotation => {
                 if self.registration.is_none() {
                     return Err(StoreError::Conflict);
@@ -217,7 +245,7 @@ impl NodeRecord {
                     if !request.matches(next) {
                         return Err(StoreError::Conflict);
                     }
-                    return Ok(Some(next.clone()));
+                    return Ok((Some(next.clone()), false));
                 }
                 let staged = request.issue()?;
                 registration.staged = Some(staged.clone());
@@ -254,6 +282,7 @@ impl NodeRecord {
                 {
                     return Err(StoreError::Conflict);
                 }
+                status.certificate_revoked = self.status.certificate_revoked;
                 status.renewal_requested = self.status.renewal_requested;
                 self.status = status;
                 None
@@ -263,6 +292,6 @@ impl NodeRecord {
             self.status.cert_not_after_unix = Some(registration.active.not_after_unix);
             self.status.certificate_fingerprint = Some(registration.active.fingerprint.clone());
         }
-        Ok(receipt)
+        Ok((receipt, notify))
     }
 }

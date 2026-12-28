@@ -56,6 +56,8 @@ Create a token for each node with `nozdormu-cli nodes token create --node-id pop
 
 On the first CSR-based deployment, give each existing node a fresh bound token and install the verified server trust bundle. Persist the agent state directory across restarts. The [agent](../crates/nozdormu-node/src/lib.rs) generates the private key locally. Preserve `identity/pending` after an interrupted registration. To trigger renewal use `nozdormu-cli nodes renew-cert pop-1` and inspect `nozdormu-cli --json nodes list` for the [confirmed fingerprint](../crates/nozdormu-node/src/watch.rs).
 
+To disconnect a node use `nozdormu-cli nodes revoke-cert pop-1 --fingerprint "$fingerprint"`. Check the revoked flag and stream state on each controller. Restore access with a new node-bound token and a fresh identity directory. [Registry](../crates/nozdormu-ctrl-store/src/nodes.rs) · [Active sessions](../crates/nozdormu-ctrl-hub/src/server.rs)
+
 Keep the enrollment CA separate from tenant site roots. For a cluster using a direct-signing root, take an offline backup with the envelope keys and stop writers. Prepare the verification bundle, distribute it to agents and verify the SHA-256 digest of the installed PEM on each node. Activate the delegated signer with that digest. [Trust operations](../crates/nozdormu-ctrl-pki/src/authority.rs) · [CLI](../crates/nozdormu-ctrl/src/main.rs)
 
 ```sh

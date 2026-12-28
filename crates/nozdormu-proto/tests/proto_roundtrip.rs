@@ -309,6 +309,7 @@ fn tenant_and_rbac_models_json_roundtrip() {
     let status = NodeStatusDto {
         certificate_fingerprint: None,
         renewal_requested: false,
+        certificate_revoked: false,
         role: nozdormu_proto::NodeRole::Dns,
         node_id: NodeId::new("edge-fra-01"),
         applied_rev: Revision::new(7),
