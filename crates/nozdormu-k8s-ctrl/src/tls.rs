@@ -11,7 +11,7 @@ use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use nozdormu_gateway_k8s::WatchAuthority;
-use nozdormu_proto::{NodeId, tls::cluster_mtls_provider};
+use nozdormu_proto::{EnrollRequest, NodeCsr, NodeId, tls::cluster_mtls_provider};
 use rustls::{RootCertStore, ServerConfig, server::WebPkiClientVerifier, sign::SingleCertAndKey};
 use time::OffsetDateTime;
 use tokio::net::TcpStream;
@@ -184,9 +184,9 @@ async fn exchange(
     request: Request<Incoming>,
 ) -> Response<Body> {
     let path = if peer.is_some() {
-        "/hub/v1/rotate"
+        NodeCsr::ROTATE_PATH
     } else {
-        "/hub/v1/enroll"
+        EnrollRequest::PATH
     };
     if request.uri().path() != path {
         return empty(StatusCode::NOT_FOUND);
@@ -301,7 +301,7 @@ pub(super) async fn serve(
         let peer = session_peer.clone();
         async move {
             let response = if let Some(authority) = &peer.authority
-                && req.uri().path() == "/hub/v1/rotate"
+                && req.uri().path() == NodeCsr::ROTATE_PATH
             {
                 exchange(authority, Some(&peer), req).await
             } else {

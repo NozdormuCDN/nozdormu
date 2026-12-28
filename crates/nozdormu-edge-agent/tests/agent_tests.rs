@@ -540,6 +540,15 @@ async fn cluster_pqc_enroll_watch_snapshot_v2_and_cert_rotation_e2e() {
     assert_eq!(initial.bundle.chain.pem(), issued.node_cert_pem);
     assert_eq!(initial.identity, identity);
     cfg.join_token = None;
+    let mesh = cfg.node_client().mesh_identity().await.unwrap();
+    assert_ne!(mesh.bundle.key_pem(), initial.bundle.key_pem());
+    assert_eq!(mesh.identity.profile, Profile::Peer);
+    let peer_leaf = mesh.bundle.chain.der().unwrap();
+    assert_eq!(
+        zilliax::principal_uri(&peer_leaf[0], Profile::Peer).unwrap(),
+        node_id.identity_uri()
+    );
+    assert!(zilliax::principal_uri(&peer_leaf[0], Profile::Client).is_err());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -634,8 +643,20 @@ async fn cluster_pqc_enroll_watch_snapshot_v2_and_cert_rotation_e2e() {
     .await
     .unwrap();
     let rev = handle.applied_rev();
+    let next_peer = cfg.node_client().renew_mesh().await.unwrap();
+    assert_ne!(next_peer.bundle.key_pem(), mesh.bundle.key_pem());
     handle.shutdown().await;
     server.shutdown().await;
+    assert_eq!(
+        cfg.node_client()
+            .mesh_identity()
+            .await
+            .unwrap()
+            .bundle
+            .chain
+            .pem(),
+        next_peer.bundle.chain.pem()
+    );
     tls_state.shutdown();
     let key_raw = std::fs::read(cfg.resolved_snapshot_key_path()).unwrap();
     assert_eq!(key_raw.len(), 4744);

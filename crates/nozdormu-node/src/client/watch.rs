@@ -1,4 +1,4 @@
-use super::{Client, Driver, Error, Exchange, ParsedEndpoint, TIMEOUT, tls};
+use super::{Client, CredentialKind, Driver, Error, Exchange, ParsedEndpoint, TIMEOUT, tls};
 use bytes::{Bytes, BytesMut};
 use http::header::{CONTENT_TYPE, HOST};
 use http::{Request, StatusCode};
@@ -18,7 +18,6 @@ use std::time::Duration;
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout};
-use zilliax::{Credentials, Enrollment};
 
 struct ChannelBody {
     rx: mpsc::Receiver<Bytes>,
@@ -98,10 +97,14 @@ impl Client<'_> {
         rev: Revision,
         capabilities: &[String],
     ) -> Result<Watch<T>, Error> {
-        if !self.dir().join("current").is_symlink() {
-            self.ensure().await?;
+        let connect = || timeout(TIMEOUT, self.connect(rev, capabilities, false));
+        match connect().await? {
+            Err(Error::MissingJoinToken) => {
+                self.ensure().await?;
+                connect().await?
+            }
+            result => result,
         }
-        timeout(TIMEOUT, self.connect(rev, capabilities, false)).await?
     }
 
     async fn connect<T: WatchFrame>(
@@ -112,23 +115,23 @@ impl Client<'_> {
     ) -> Result<Watch<T>, Error> {
         let endpoint = ParsedEndpoint::secure(self.watch_url)?;
         let ca = self.ca()?;
-        let mut pending = Enrollment::resume(&self.dir())?;
-        let staged = pending
-            .as_ref()
-            .map(Enrollment::staged)
-            .transpose()?
-            .flatten();
+        let (mut pending, staged) = match self.resume(CredentialKind::Agent)? {
+            Some((request, staged)) => (Some(request), staged),
+            None => (None, None),
+        };
         let resume_rotation = !rotate && pending.is_some() && staged.is_none();
         let credentials = if let Some(staged) = staged {
             staged
         } else {
-            let current = Credentials::current(&self.dir())?.ok_or(Error::MissingJoinToken)?;
-            self.validate(&current.identity)?;
+            let current = self
+                .current(CredentialKind::Agent)?
+                .ok_or(Error::MissingJoinToken)?;
             if rotate {
                 drop(pending);
                 let exchange = Exchange {
                     endpoint: &endpoint,
                     tls: tls::mtls(&current, ca.as_deref())?,
+                    kind: CredentialKind::Agent,
                     bootstrap: None,
                 };
                 let (request, staged) = self.issue(&exchange).await?;
@@ -138,7 +141,6 @@ impl Client<'_> {
                 current
             }
         };
-        self.validate(&credentials.identity)?;
         let config = tls::mtls(&credentials, ca.as_deref())?;
         let node_id = self.node_id.clone();
         let capabilities = capabilities.to_vec();

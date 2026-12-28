@@ -1,6 +1,7 @@
 mod tls;
 mod watch;
 
+use crate::CredentialKind;
 use bytes::Bytes;
 use http::header::{CONTENT_TYPE, HOST};
 use http::{Method, Request, StatusCode};
@@ -15,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use zeroize::Zeroizing;
-use zilliax::{Chain, Credentials, Enrollment, Identity, Profile};
+use zilliax::{Chain, Credentials, Enrollment, Identity};
 
 pub use tls::{ParsedEndpoint, build_server_auth_client_config};
 pub use watch::{Watch, WatchFrame, send_frame};
@@ -86,8 +87,11 @@ pub struct Client<'a> {
 }
 
 impl Client<'_> {
-    fn dir(&self) -> PathBuf {
-        self.state_dir.join("identity")
+    fn dir(&self, kind: CredentialKind) -> PathBuf {
+        self.state_dir.join(match kind {
+            CredentialKind::Agent => "identity",
+            CredentialKind::MeshPeer => "mesh",
+        })
     }
 
     fn ca(&self) -> Result<Option<String>, Error> {
@@ -110,13 +114,42 @@ impl Client<'_> {
         Err(Error::MissingJoinToken)
     }
 
-    fn validate(&self, identity: &Identity) -> Result<(), Error> {
-        if identity.profile != Profile::Client
-            || identity.uri.as_deref() != Some(self.node_id.identity_uri().as_str())
-        {
-            return Err(Error::Protocol("credential belongs to a different node"));
+    fn validate(&self, kind: CredentialKind, identity: &Identity) -> Result<(), Error> {
+        if identity != &kind.identity(self.node_id, identity.algorithm)? {
+            return Err(Error::Protocol(
+                "credential belongs to a different node or profile",
+            ));
         }
         Ok(())
+    }
+
+    fn current(&self, kind: CredentialKind) -> Result<Option<Credentials>, Error> {
+        match Credentials::current(&self.dir(kind)) {
+            Ok(Some(current)) => {
+                self.validate(kind, &current.identity)?;
+                Ok(Some(current))
+            }
+            Ok(None) | Err(zilliax::Error::Expired) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn resume(
+        &self,
+        kind: CredentialKind,
+    ) -> Result<Option<(Enrollment, Option<Credentials>)>, Error> {
+        let Some(request) = Enrollment::resume(&self.dir(kind))? else {
+            return Ok(None);
+        };
+        self.validate(kind, request.identity())?;
+        match request.staged() {
+            Ok(staged) => Ok(Some((request, staged))),
+            Err(zilliax::Error::Expired) => {
+                request.discard()?;
+                Ok(None)
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 
     #[doc = "Load a local credential or resume the exact bootstrap request after an interruption."]
@@ -124,17 +157,14 @@ impl Client<'_> {
     #[doc = "Rejects invalid stored credentials, transport failures and unauthorized enrollment."]
     pub async fn ensure(&self) -> Result<(), Error> {
         ParsedEndpoint::secure(self.watch_url)?;
-        if let Some(pending) = Enrollment::resume(&self.dir())?
-            && pending.staged()?.is_some()
-        {
-            self.validate(pending.identity())?;
-            if !self.dir().join("current").is_symlink() {
+        if let Some((pending, Some(_))) = self.resume(CredentialKind::Agent)? {
+            if !self.dir(CredentialKind::Agent).join("current").is_symlink() {
                 pending.activate()?;
             }
             return Ok(());
         }
-        if let Some(current) = Credentials::current(&self.dir())? {
-            return self.validate(&current.identity);
+        if self.current(CredentialKind::Agent)?.is_some() {
+            return Ok(());
         }
         let token = self.token()?;
         let endpoint = ParsedEndpoint::secure(self.enroll_url)?;
@@ -142,6 +172,7 @@ impl Client<'_> {
         let exchange = Exchange {
             endpoint: &endpoint,
             tls,
+            kind: CredentialKind::Agent,
             bootstrap: Some(token),
         };
         let (request, _) = tokio::time::timeout(TIMEOUT, self.issue(&exchange)).await??;
@@ -149,18 +180,51 @@ impl Client<'_> {
         Ok(())
     }
 
-    async fn issue(&self, exchange: &Exchange<'_>) -> Result<(Enrollment, Credentials), Error> {
-        let request = if let Some(pending) = Enrollment::resume(&self.dir())? {
-            self.validate(pending.identity())?;
-            pending
-        } else {
-            let mut id = Identity::new(Profile::Client).with_uri(self.node_id.identity_uri())?;
-            id.algorithm = exchange.json(None).await?;
-            Enrollment::prepare(&self.dir(), &id)?
-        };
-        if let Some(staged) = request.staged()? {
-            return Ok((request, staged));
+    #[doc = "Reuse the node's verified mesh identity offline or request a new one."]
+    #[doc = "# Errors"]
+    #[doc = "Fails on corrupt credentials, a mismatched principal or an unauthorized request."]
+    pub async fn mesh_identity(&self) -> Result<Credentials, Error> {
+        if self.role != NodeRole::Edge {
+            return Err(Error::Protocol(
+                "mesh identity requires an Edge registration",
+            ));
         }
+        if let Some(current) = self.current(CredentialKind::MeshPeer)? {
+            return Ok(current);
+        }
+        self.ensure().await?;
+        self.renew_mesh().await
+    }
+
+    #[doc = "Request a peer certificate with a separate node-owned key over WatchHub mTLS."]
+    #[doc = "# Errors"]
+    #[doc = "Fails if the Edge registration, CSR or authenticated exchange is invalid."]
+    pub async fn renew_mesh(&self) -> Result<Credentials, Error> {
+        let agent = self
+            .current(CredentialKind::Agent)?
+            .ok_or(Error::MissingJoinToken)?;
+        let endpoint = ParsedEndpoint::secure(self.watch_url)?;
+        let exchange = Exchange {
+            endpoint: &endpoint,
+            tls: tls::mtls(&agent, self.ca()?.as_deref())?,
+            kind: CredentialKind::MeshPeer,
+            bootstrap: None,
+        };
+        let (request, credentials) = tokio::time::timeout(TIMEOUT, self.issue(&exchange)).await??;
+        request.activate()?;
+        Ok(credentials)
+    }
+
+    async fn issue(&self, exchange: &Exchange<'_>) -> Result<(Enrollment, Credentials), Error> {
+        let kind = exchange.kind;
+        let request = match self.resume(kind)? {
+            Some((pending, Some(staged))) => return Ok((pending, staged)),
+            Some((pending, None)) => pending,
+            None => {
+                let id = kind.identity(self.node_id, exchange.json(None).await?)?;
+                Enrollment::prepare(&self.dir(kind), &id)?
+            }
+        };
         let node = NodeCsr {
             node_id: self.node_id.clone(),
             role: self.role,
@@ -183,8 +247,14 @@ impl Client<'_> {
                 "certificate receipt does not match the pending request",
             ));
         }
-        let staged = request.stage(chain, &issued.cluster_ca_pem)?;
-        Ok((request, staged))
+        match request.stage(chain, &issued.cluster_ca_pem) {
+            Ok(staged) => Ok((request, staged)),
+            Err(zilliax::Error::Expired) => {
+                request.discard()?;
+                Err(zilliax::Error::Expired.into())
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 }
 
@@ -199,6 +269,7 @@ impl Drop for Driver {
 struct Exchange<'a> {
     endpoint: &'a ParsedEndpoint,
     tls: Arc<ClientConfig>,
+    kind: CredentialKind,
     bootstrap: Option<SecretText>,
 }
 
@@ -212,9 +283,11 @@ impl Exchange<'_> {
                 Method::GET
             })
             .uri(if self.bootstrap.is_some() {
-                "/hub/v1/enroll"
+                EnrollRequest::PATH
+            } else if self.kind == CredentialKind::MeshPeer {
+                NodeCsr::MESH_PATH
             } else {
-                "/hub/v1/rotate"
+                NodeCsr::ROTATE_PATH
             })
             .header(HOST, &self.endpoint.host_header)
             .header(CONTENT_TYPE, "application/json")

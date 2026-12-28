@@ -20,8 +20,15 @@ pub struct NodeCsr {
     pub role: crate::NodeRole,
     #[doc = "Stable request identifier preserved across retries."]
     pub operation: String,
-    #[doc = "Signed PKCS#10 request containing only the node URI."]
+    #[doc = "Signed PKCS#10 request for the authorized node profile."]
     pub csr_pem: String,
+}
+
+impl NodeCsr {
+    #[doc = "Authenticated WatchHub client renewal endpoint."]
+    pub const ROTATE_PATH: &str = "/hub/v1/rotate";
+    #[doc = "Authenticated Edge peer enrollment and renewal endpoint."]
+    pub const MESH_PATH: &str = "/hub/v1/mesh";
 }
 
 #[doc = "The initial request authenticated by a single-use token."]
@@ -32,6 +39,11 @@ pub struct EnrollRequest {
     pub request: NodeCsr,
     #[doc = "Token issued for this role and optional node identifier."]
     pub join_token: SecretText,
+}
+
+impl EnrollRequest {
+    #[doc = "Bootstrap endpoint for token-bound requests."]
+    pub const PATH: &str = "/hub/v1/enroll";
 }
 
 #[doc = "Public material returned by enrollment and authenticated renewal."]

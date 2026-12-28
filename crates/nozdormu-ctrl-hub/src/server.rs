@@ -20,7 +20,7 @@ use nozdormu_ctrl_store::StoreError;
 use nozdormu_proto::tls::cluster_mtls_provider;
 use nozdormu_proto::{
     CtrlToDnsFrame, CtrlToEdgeFrame, DEFAULT_MAX_FRAME_BYTES, DnsToCtrlFrame, EdgeToCtrlFrame,
-    EnrollRequest, NodeRole, encode_frame, try_decode_frame,
+    EnrollRequest, NodeCsr, NodeRole, encode_frame, try_decode_frame,
 };
 use rustls::ServerConfig;
 use tokio::net::{TcpListener, TcpStream};
@@ -418,9 +418,16 @@ async fn serve_mtls_connection(
         }
     };
 
+    let Ok(info) = zilliax::CertificateInfo::from_der(leaf_der.as_ref()) else {
+        return;
+    };
+    let valid_ms = u64::try_from(info.not_after)
+        .unwrap_or_default()
+        .saturating_mul(1000)
+        .saturating_sub(nozdormu_ctrl_store::now_unix_ms());
     let peer = Peer {
         node: peer_node_id,
-        fingerprint: zilliax::fingerprint(leaf_der.as_ref()),
+        fingerprint: info.fingerprint,
     };
     let io = TokioIo::new(tls_stream);
     let svc = service_fn(move |req| {
@@ -428,16 +435,17 @@ async fn serve_mtls_connection(
         let peer = peer.clone();
         async move { Ok::<_, Infallible>(handle_mtls_stream_request(hub, peer, req).await) }
     });
-    if let Err(err) = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
-        .serve_connection(io, svc)
-        .await
+    let connection =
+        hyper::server::conn::http2::Builder::new(TokioExecutor::new()).serve_connection(io, svc);
+    if let Ok(Err(err)) =
+        tokio::time::timeout(std::time::Duration::from_millis(valid_ms), connection).await
     {
         debug!(%peer_addr, error = %err, "mTLS WatchHub H2 connection closed");
     }
 }
 
 async fn handle_enroll_or_challenge(hub: WatchHub, req: Request<Incoming>) -> Response<BoxBody> {
-    if req.uri().path() == "/hub/v1/enroll" {
+    if req.uri().path() == EnrollRequest::PATH {
         return match *req.method() {
             Method::GET => policy(&hub),
             Method::POST => issue(&hub, req, None).await,
@@ -485,6 +493,7 @@ fn policy(hub: &WatchHub) -> Response<BoxBody> {
 }
 
 async fn issue(hub: &WatchHub, req: Request<Incoming>, peer: Option<&Peer>) -> Response<BoxBody> {
+    let mesh = req.uri().path() == NodeCsr::MESH_PATH;
     let body = match read_bounded_body(req.into_body(), hub.config().max_enroll_body_bytes).await {
         Ok(bytes) => bytes,
         Err(status) => return text_response(status, "request body too large or unreadable"),
@@ -497,13 +506,17 @@ async fn issue(hub: &WatchHub, req: Request<Incoming>, peer: Option<&Peer>) -> R
             hub.handle_enroll(enrollment).await
         }
         Some(peer) => {
-            let Ok(request) = serde_json::from_slice::<nozdormu_proto::NodeCsr>(&body) else {
+            let Ok(request) = serde_json::from_slice::<NodeCsr>(&body) else {
                 return text_response(StatusCode::BAD_REQUEST, "invalid signing request");
             };
-            hub.cluster_ca()
-                .rotate_node(&peer.node, &peer.fingerprint, request)
-                .await
-                .map_err(HubError::from)
+            let ca = hub.cluster_ca();
+            if mesh {
+                ca.issue_mesh_peer(&peer.node, &peer.fingerprint, request)
+                    .await
+            } else {
+                ca.rotate_node(&peer.node, &peer.fingerprint, request).await
+            }
+            .map_err(HubError::from)
         }
     };
     match signed {
@@ -512,7 +525,9 @@ async fn issue(hub: &WatchHub, req: Request<Incoming>, peer: Option<&Peer>) -> R
             Err(e) => text_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         },
         Err(HubError::Pki(
-            PkiError::InvalidNodeId(_) | PkiError::Store(StoreError::InvalidInput(_)),
+            PkiError::InvalidNodeId(_)
+            | PkiError::Store(StoreError::InvalidInput(_))
+            | PkiError::Certificate(zilliax::Error::Policy(_) | zilliax::Error::Invalid(_)),
         )) => text_response(StatusCode::BAD_REQUEST, "invalid node identity or CSR"),
         Err(HubError::Pki(PkiError::Store(
             StoreError::InvalidJoinToken
@@ -565,7 +580,7 @@ async fn handle_mtls_stream_request(
     peer: Peer,
     req: Request<Incoming>,
 ) -> Response<BoxBody> {
-    if req.uri().path() == "/hub/v1/rotate" {
+    if matches!(req.uri().path(), NodeCsr::ROTATE_PATH | NodeCsr::MESH_PATH) {
         return match *req.method() {
             Method::GET => policy(&hub),
             Method::POST => issue(&hub, req, Some(&peer)).await,
