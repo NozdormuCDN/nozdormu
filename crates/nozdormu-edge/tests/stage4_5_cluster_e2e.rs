@@ -546,6 +546,7 @@ async fn cluster_enroll_sync_purge_prefetch_cert_rotation_offline_autonomy_and_t
     // Seed tenant, upstream, WAF profile (blocks ?attack=sqli), and site in CtrlStore.
     ctrl.store
         .upsert_tenant(TenantConfig {
+            certificates: None,
             id: TenantId::new("t1"),
             name: "Tenant One".to_owned(),
             enabled: true,
@@ -1468,6 +1469,7 @@ async fn distributed_acme_http01_ctrl_fallback_tls_alpn01_and_live_https_cert_pu
 
     ctrl.store
         .upsert_tenant(TenantConfig {
+            certificates: None,
             id: TenantId::new("t1"),
             name: "ACME Tenant".to_owned(),
             enabled: true,
@@ -1835,6 +1837,7 @@ async fn pqc_cluster_mtls_nozkemk1_acme_mldsa_and_dual_cert_h2_negotiation() {
     // 2. Seed tenant, upstream pool, and site for dual.example.com
     ctrl.store
         .upsert_tenant(TenantConfig {
+            certificates: None,
             id: TenantId::new("t-pqc"),
             name: "PQC Tenant".to_owned(),
             enabled: true,

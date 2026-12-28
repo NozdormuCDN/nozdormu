@@ -1,14 +1,8 @@
-//! Integration tests for `EnvelopeCipher`, `RedbCtrlStore`, and `CtrlLersStore`.
+#![doc = "Encrypted redb control storage contracts."]
 
-use std::sync::Arc;
-
-use lers::storage::{
-    AccountId, AccountStore, CertName, CertStore, CertificateBundle, RenewalFailure, RenewalState,
-    RenewalStateStore, StoredAccount,
-};
 use nozdormu_ctrl_store::{
-    ALG_ML_KEM_1024_HKDF_SHA384_AES_256_GCM, ClusterCaState, CreateJoinToken, CtrlLersStore,
-    CtrlStore, DeltaResult, DnsDeltaResult, EnvelopeCipher, RedbCtrlStore, SecretAad, StoreError,
+    ALG_ML_KEM_1024_HKDF_SHA384_AES_256_GCM, ClusterCaState, CreateJoinToken, CtrlStore,
+    DeltaResult, DnsDeltaResult, EnvelopeCipher, RedbCtrlStore, SecretAad, StoreError,
     project_upstream, sha256_bytes,
 };
 use nozdormu_proto::{
@@ -21,11 +15,7 @@ use nozdormu_proto::{
     UpstreamPoolConfig, UpstreamPoolId, UrlAuthConfig, UrlAuthMode, WafMode, WafProfileConfig,
     WafProfileId,
 };
-use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
-use secrecy::{ExposeSecret, SecretString};
 use tempfile::TempDir;
-use time::OffsetDateTime;
-use url::Url;
 
 fn test_cipher() -> Result<EnvelopeCipher, StoreError> {
     EnvelopeCipher::new(1, [0x42u8; 32])
@@ -176,6 +166,7 @@ async fn redb_tenants_tokens_and_idempotent_bootstrap_admin() {
 
     // Tenants CRUD
     let t1 = TenantConfig {
+        certificates: None,
         id: TenantId::new("t-alpha"),
         name: "Alpha".to_owned(),
         enabled: true,
@@ -575,73 +566,6 @@ async fn redb_cluster_ca_and_leader_leases() {
     );
     assert!(!store.release_lease("ctrl-leader", "ctrl-a").await.unwrap());
     assert!(store.release_lease("ctrl-leader", "ctrl-b").await.unwrap());
-}
-
-#[tokio::test]
-async fn redb_lers_storage_adapter_roundtrip() {
-    let dir = TempDir::new().unwrap();
-    let store = Arc::new(
-        RedbCtrlStore::open(dir.path().join("lers.redb"))
-            .await
-            .unwrap(),
-    );
-    let cipher = Arc::new(test_cipher().unwrap());
-    let lers = CtrlLersStore::new(store, cipher);
-
-    let acc_id = AccountId::try_new("le-prod").unwrap();
-    let account = StoredAccount {
-        directory: Url::parse("https://acme.example.com/dir").unwrap(),
-        account_url: Url::parse("https://acme.example.com/acct/1").unwrap(),
-        contact: vec![Url::parse("mailto:ops@example.com").unwrap()],
-        private_key_pem: SecretString::from("ACCT-KEY-PEM".to_owned()),
-        pending_private_key_pem: Some(SecretString::from("PENDING-KEY-PEM".to_owned())),
-        created_at: OffsetDateTime::UNIX_EPOCH,
-    };
-    lers.save_account(&acc_id, &account).await.unwrap();
-    let loaded_acc = lers.load_account(&acc_id).await.unwrap().unwrap();
-    assert_eq!(loaded_acc.account_url, account.account_url);
-    assert_eq!(loaded_acc.private_key_pem.expose_secret(), "ACCT-KEY-PEM");
-    assert_eq!(
-        loaded_acc
-            .pending_private_key_pem
-            .as_ref()
-            .unwrap()
-            .expose_secret(),
-        "PENDING-KEY-PEM"
-    );
-
-    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let cert_params = CertificateParams::new(vec!["cdn.example.com".to_owned()]).unwrap();
-    let cert = cert_params.self_signed(&key).unwrap();
-    let cert_name = CertName::try_new("cdn-example").unwrap();
-    let bundle = CertificateBundle::try_new(
-        cert_name.clone(),
-        cert.pem(),
-        SecretString::from(key.serialize_pem()),
-    )
-    .unwrap();
-    lers.save_certificate(&bundle).await.unwrap();
-    assert_eq!(
-        lers.list_certificates().await.unwrap(),
-        vec![cert_name.clone()]
-    );
-    let loaded_bundle = lers.load_certificate(&cert_name).await.unwrap().unwrap();
-    assert_eq!(loaded_bundle.chain_pem(), cert.pem());
-    assert_eq!(
-        loaded_bundle.private_key_pem().expose_secret(),
-        key.serialize_pem()
-    );
-
-    let mut renewal = RenewalState::default();
-    renewal.entropy = 999;
-    renewal.failures = 2;
-    renewal.last_failure = Some(RenewalFailure::new(
-        OffsetDateTime::UNIX_EPOCH,
-        "transient".to_owned(),
-    ));
-    lers.save_renewal_state(&cert_name, &renewal).await.unwrap();
-    let loaded_renewal = lers.load_renewal_state(&cert_name).await.unwrap().unwrap();
-    assert_eq!(loaded_renewal, renewal);
 }
 
 #[test]

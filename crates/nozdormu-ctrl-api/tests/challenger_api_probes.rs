@@ -202,6 +202,7 @@ async fn api_rejects_malformed_json_invalid_tokens_and_cross_tenant_site_id_acce
                 .post(format!("{base}/api/v1/tenants"))
                 .bearer_auth(&admin_tok)
                 .json(&UpsertTenantRequest {
+                    certificates: None,
                     id: TenantId::new(tid),
                     name: format!("Tenant {tid}"),
                     enabled: true,
@@ -682,6 +683,7 @@ async fn api_pqc_strict_and_acme_mldsa_error_contract_probes() {
             .post(format!("{base}/api/v1/tenants"))
             .bearer_auth(admin_secret)
             .json(&UpsertTenantRequest {
+                certificates: None,
                 id: TenantId::new("t-pqc"),
                 name: "PQC Tenant".to_owned(),
                 enabled: true,

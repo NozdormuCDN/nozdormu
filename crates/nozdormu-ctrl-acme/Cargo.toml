@@ -1,6 +1,6 @@
 [package]
 name = "nozdormu-ctrl-acme"
-description = "Distributed lers ACME challenge solvers, certificate issuance, custom PEM validation, and ARI/expiry renewal manager for NozdormuCDN."
+description = "Host-backed Zilliax issuance, proof distribution and certificate deployment for NozdormuCDN."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 aws-lc-rs.workspace = true
+hickory-resolver.workspace = true
+nozdormu-dns-wire.workspace = true
 http.workspace = true
 lers = { workspace = true, features = ["core", "crypto", "dns", "http", "solver", "storage", "ml-dsa"] }
 nozdormu-ctrl-hub.workspace = true
@@ -26,6 +28,7 @@ tracing.workspace = true
 url.workspace = true
 x509-parser.workspace = true
 zeroize.workspace = true
+zilliax = { workspace = true, features = ["hosted-acme"] }
 
 [dev-dependencies]
 bytes.workspace = true

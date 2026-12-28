@@ -287,6 +287,7 @@ fn sample_edge_frames(applied_rev: Revision) -> Vec<EdgeToCtrlFrame> {
 #[test]
 fn tenant_and_rbac_models_json_roundtrip() {
     let tenant = TenantConfig {
+        certificates: None,
         id: TenantId::new("tenant-a"),
         name: "Acme Corp".to_owned(),
         enabled: true,

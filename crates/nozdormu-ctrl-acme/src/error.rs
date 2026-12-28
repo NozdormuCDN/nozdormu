@@ -11,6 +11,12 @@ use thiserror::Error;
 /// Errors raised by [`AcmeManager`](crate::AcmeManager) and distributed challenge solvers.
 #[derive(Debug, Error)]
 pub enum AcmeError {
+    #[doc = "A lifecycle, issuance or verification failure."]
+    #[error(transparent)]
+    Lifecycle(#[from] zilliax::Error),
+    #[doc = "The tenant lacks a grant for this identity."]
+    #[error("certificate issuance is not authorized for {0}")]
+    Unauthorized(String),
     /// Control-plane store error.
     #[error(transparent)]
     Store(#[from] StoreError),

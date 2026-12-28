@@ -511,7 +511,6 @@ async fn cli_pqc_strict_certs_issue_ml_dsa_upload_and_upstream_manifest() {
                 Ok(IssuedCertRecord {
                     certificate: dto,
                     revision,
-                    cert_name: None,
                 })
             })
         }

@@ -514,6 +514,7 @@ async fn cluster_cli_apply_pqc_mtls_delta_health_cert_rotation_and_nozdnss1_offl
 
     let manifest = ApplyManifest {
         tenants: vec![UpsertTenantRequest {
+            certificates: None,
             id: TenantId::new("t-dns"),
             name: "DNS E2E Tenant".to_owned(),
             enabled: true,
@@ -1698,6 +1699,10 @@ async fn cname_delegated_acme_dns01_wildcard_issuance_and_lease_cleanup() {
         .apply_manifest(
             ApplyManifest {
                 tenants: vec![UpsertTenantRequest {
+                    certificates: Some(nozdormu_proto::CertificatePolicy {
+                        domains: ["customer.test".to_owned()].into(),
+                        targets: None,
+                    }),
                     id: TenantId::new("t-acme"),
                     name: "ACME DNS-01 Tenant".to_owned(),
                     enabled: true,
@@ -1763,6 +1768,7 @@ async fn cname_delegated_acme_dns01_wildcard_issuance_and_lease_cleanup() {
     let mock_acme = MockDns01AcmeServer::start(customer_dns_addr, dns_udp_addr).await;
 
     let mut acme_cfg = AcmeManagerConfig::default();
+    acme_cfg.leaf_roots = vec![mock_acme.ca_cert_der.clone()];
     acme_cfg.transport_options.trust_anchors =
         TrustAnchors::Only(vec![mock_acme.ca_cert_der.clone()]);
     acme_cfg.issue_options.poll_interval = Duration::from_millis(10);

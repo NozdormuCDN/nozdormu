@@ -968,6 +968,7 @@ async fn measure_gslb_failover_convergence() -> BenchResult<ConvergenceReport> {
     let tenant_id = TenantId::new("t-bench");
     store
         .upsert_tenant(TenantConfig {
+            certificates: None,
             id: tenant_id.clone(),
             name: "Bench".to_owned(),
             enabled: true,

@@ -1783,6 +1783,7 @@ version = "0.9.0"
 dependencies = [
  "aws-lc-rs",
  "bytes",
+ "hickory-resolver",
  "http",
  "http-body-util",
  "hyper",
@@ -1791,6 +1792,7 @@ dependencies = [
  "nozdormu-ctrl-hub",
  "nozdormu-ctrl-pki",
  "nozdormu-ctrl-store",
+ "nozdormu-dns-wire",
  "nozdormu-proto",
  "rcgen",
  "reqwest",
@@ -1809,6 +1811,7 @@ dependencies = [
  "url",
  "x509-parser",
  "zeroize",
+ "zilliax",
 ]
 
 [[package]]
@@ -1900,13 +1903,11 @@ version = "0.9.0"
 dependencies = [
  "aws-lc-rs",
  "futures-util",
- "lers-acme",
  "nozdormu-proto",
  "rcgen",
  "redb",
  "rustls",
  "rustls-pki-types",
- "secrecy",
  "serde",
  "serde_json",
  "tempfile",
@@ -1916,7 +1917,6 @@ dependencies = [
  "tokio-postgres",
  "tokio-postgres-rustls",
  "tracing",
- "url",
  "zeroize",
  "zilliax",
 ]
@@ -4451,7 +4451,7 @@ dependencies = [
 [[package]]
 name = "zilliax"
 version = "0.1.0"
-source = "git+ssh://git@github.com/NozdormuCDN/zilliax.git?rev=78cb6e4d3e60bbcc35f4e05aa100e866e5d511df#78cb6e4d3e60bbcc35f4e05aa100e866e5d511df"
+source = "git+ssh://git@github.com/NozdormuCDN/zilliax.git?rev=fca5a0f1dc52d0e8baa8de61e90e2764c33d0006#fca5a0f1dc52d0e8baa8de61e90e2764c33d0006"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
@@ -4464,6 +4464,7 @@ dependencies = [
  "hyper-util",
  "idna",
  "instant-acme",
+ "lers-acme",
  "rcgen",
  "redb",
  "rustls",

@@ -34,6 +34,25 @@ async fn exercise(
     second: &dyn CtrlStore,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let cipher = EnvelopeCipher::generate_random(1)?;
+    let mut account = nozdormu_ctrl_store::StoredAcmeAccountRecord {
+        account_id: "account".into(),
+        directory_url: "https://ca.example.org/dir".into(),
+        account_url: None,
+        contact_urls: vec![],
+        encrypted_private_key: cipher.seal(SecretAad::acme_account("account"), b"first")?,
+        encrypted_pending_private_key: None,
+        created_at_rfc3339: "2026-12-28T00:00:00Z".into(),
+    };
+    store.save_acme_account(account.clone()).await?;
+    let mut rival = account.clone();
+    rival.encrypted_private_key = cipher.seal(SecretAad::acme_account("account"), b"other")?;
+    assert!(matches!(
+        second.save_acme_account(rival).await,
+        Err(StoreError::Conflict)
+    ));
+    account.account_url = Some("https://ca.example.org/acct/1".into());
+    second.save_acme_account(account.clone()).await?;
+    assert_eq!(store.load_acme_account("account").await?, Some(account));
     let clock = OffsetDateTime::now_utc();
     let now = clock.unix_timestamp();
     let id = CertId::new("app");

@@ -318,8 +318,12 @@ async fn upsert_tenant(
             "tenant name must not be empty".to_owned(),
         ));
     }
+    if let Some(policy) = &req.certificates {
+        nozdormu_ctrl_acme::validate_policy(policy)?;
+    }
     let existing = state.hub.store().get_tenant(&req.id).await?;
     let tenant = TenantConfig {
+        certificates: req.certificates,
         id: req.id,
         name: req.name,
         enabled: req.enabled,

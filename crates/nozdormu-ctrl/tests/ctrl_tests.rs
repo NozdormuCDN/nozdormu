@@ -293,6 +293,7 @@ async fn daemon_startup_kek_permissions_api_and_graceful_shutdown() {
         .post(format!("http://{api_addr}/api/v1/tenants"))
         .bearer_auth(raw_bootstrap)
         .json(&UpsertTenantRequest {
+            certificates: None,
             id: TenantId::new("smoke-tenant"),
             name: "Smoke Tenant".to_owned(),
             enabled: true,
@@ -345,6 +346,7 @@ async fn legacy_32b_kek_compatibility_and_kem_upgrade() {
     assert!(legacy_secret.kem_ciphertext.is_none());
     store
         .upsert_tenant(TenantConfig {
+            certificates: None,
             id: TenantId::new("t-legacy"),
             name: "Legacy".to_owned(),
             enabled: true,
@@ -600,6 +602,7 @@ admin_addr = "127.0.0.1:0"
     handle
         .store()
         .upsert_tenant(TenantConfig {
+            certificates: None,
             id: TenantId::new("t-emb"),
             name: "Embedded".to_owned(),
             enabled: true,

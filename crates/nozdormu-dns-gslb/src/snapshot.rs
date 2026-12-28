@@ -9,6 +9,7 @@ use nozdormu_dns_dnssec::{
     DEFAULT_DNSKEY_TTL, DNSSEC_ALG_ECDSAP256SHA256, DnssecKeyPair, ZoneSigningState,
 };
 use nozdormu_dns_geo::GeoOverrideEntry;
+use nozdormu_dns_wire::name::{normalize_record_owner, parse_zone_target};
 use nozdormu_dns_wire::{
     DnsKeyData, DnsName, DnsRecord, RData, RecordType, SvcbData, SvcbParam,
     next_parent_wire_offset, precompile_static_rrset_wire,
@@ -910,74 +911,6 @@ fn parse_zone_origin(raw: &str) -> Result<DnsName, GslbError> {
         });
     }
     Ok(DnsName::from_str(trimmed)?.to_canonical())
-}
-
-pub(crate) fn parse_zone_target(raw: &str, origin: &DnsName) -> Result<DnsName, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("target domain name must not be empty".to_owned());
-    }
-    if trimmed == "." {
-        return Ok(DnsName::root());
-    }
-    if trimmed == "@" {
-        return Ok(origin.clone());
-    }
-    if trimmed.ends_with('.') || trimmed.contains('.') {
-        let parsed = DnsName::from_str(trimmed).map_err(|e| e.to_string())?;
-        return Ok(parsed.to_canonical());
-    }
-    if origin.is_root() {
-        let parsed = DnsName::from_str(trimmed).map_err(|e| e.to_string())?;
-        return Ok(parsed.to_canonical());
-    }
-    let combined = format!("{trimmed}.{}", origin.to_zone_origin_string());
-    let parsed = DnsName::from_str(&combined).map_err(|e| e.to_string())?;
-    Ok(parsed.to_canonical())
-}
-
-fn normalize_record_owner(raw_name: &str, origin: &DnsName) -> Result<DnsName, String> {
-    let trimmed = raw_name.trim();
-    if trimmed.is_empty() || trimmed == "@" {
-        return Ok(origin.clone());
-    }
-    if trimmed == "." {
-        if origin.is_root() {
-            return Ok(DnsName::root());
-        }
-        return Err(format!("owner '.' is outside zone '{origin}'"));
-    }
-
-    if trimmed.ends_with('.') {
-        let parsed = DnsName::from_str(trimmed)
-            .map_err(|e| e.to_string())?
-            .to_canonical();
-        if !parsed.is_subdomain_of(origin) {
-            return Err(format!("owner '{parsed}' is outside zone '{origin}'"));
-        }
-        return Ok(parsed);
-    }
-
-    let parsed = DnsName::from_str(trimmed)
-        .map_err(|e| e.to_string())?
-        .to_canonical();
-    if parsed.is_subdomain_of(origin) {
-        return Ok(parsed);
-    }
-
-    let origin_str = origin.to_zone_origin_string();
-    let fqdn_str = if origin.is_root() {
-        trimmed.to_owned()
-    } else {
-        format!("{trimmed}.{origin_str}")
-    };
-    let combined = DnsName::from_str(&fqdn_str)
-        .map_err(|e| e.to_string())?
-        .to_canonical();
-    if !combined.is_subdomain_of(origin) {
-        return Err(format!("owner '{combined}' is outside zone '{origin}'"));
-    }
-    Ok(combined)
 }
 
 fn compile_record_payload(

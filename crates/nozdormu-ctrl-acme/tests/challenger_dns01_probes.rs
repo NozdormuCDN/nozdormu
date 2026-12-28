@@ -368,6 +368,10 @@ async fn connect_dns_node(
 #[tokio::test]
 async fn self_hosted_dns01_rejects_cname_loops_over_16_hops_unmanaged_targets_and_bad_subjects() {
     let (_dir, _store, _ca, hub, _tls_id, handle) = setup_hub_with_zones(vec![
+        DnsZoneConfig {
+            tenant_id: TenantId::new("foreign"),
+            ..zone_cfg("z-foreign", "other.dcv.noz.test", true)
+        },
         zone_cfg("z-managed", "dcv.noz.test", true),
         zone_cfg("z-disabled", "disabled.noz.test", false),
     ])
@@ -440,10 +444,18 @@ async fn self_hosted_dns01_rejects_cname_loops_over_16_hops_unmanaged_targets_an
         "_acme-challenge.disabled.noz.test.".to_owned(),
     );
 
+    cnames.insert(
+        "_acme-challenge.foreign.ext.test.".into(),
+        "_acme-challenge.other.dcv.noz.test.".into(),
+    );
+    cnames.insert(
+        "_acme-challenge.other.dcv.noz.test.".into(),
+        "_acme-challenge.dcv.noz.test.".into(),
+    );
     let (stub_addr, stub_task) = spawn_cname_map_stub_dns(cnames).await;
     let locator = Arc::new(ZoneLocator::with_nameservers(&[stub_addr]).unwrap());
     let reaper = CleanupReaper::spawn(ReaperOptions::default());
-    let solver = SelfHostedDns01Solver::new(hub.clone(), reaper.clone())
+    let solver = SelfHostedDns01Solver::new(hub.clone(), reaper.clone(), "t-acme".into())
         .with_ttl_secs(60)
         .with_zone_locator(locator);
 
@@ -466,6 +478,8 @@ async fn self_hosted_dns01_rejects_cname_loops_over_16_hops_unmanaged_targets_an
     // All adversarial CNAME cases MUST fail with SolverError::Dns and emit ZERO commands to sink!
     for (label, domain) in [
         ("CNAME loop A->B->A", "loop-a.ext.test"),
+        ("tenant crossing", "foreign.ext.test"),
+        ("foreign subzone", "other.dcv.noz.test"),
         ("16-hop CNAME chain", "hop16-0.ext.test"),
         ("18-hop CNAME chain", "hop18-0.ext.test"),
         ("unmanaged zone delegation", "unmanaged.ext.test"),
@@ -552,7 +566,7 @@ async fn self_hosted_dns01_quorum_timeout_rejection_and_no_nodes_trigger_cleanup
         let (_dir, _store, _ca, hub, _tls_id, handle) =
             setup_hub_with_zones(vec![zone_cfg("z1", "noz.test", true)]).await;
         let reaper = CleanupReaper::spawn(ReaperOptions::default());
-        let solver = SelfHostedDns01Solver::new(hub.clone(), reaper.clone())
+        let solver = SelfHostedDns01Solver::new(hub.clone(), reaper.clone(), "t-acme".into())
             .with_ack_timeout(Duration::from_millis(80));
         let mut rx = hub.subscribe_dns_frames();
         let thumb = JwkThumbprint::from_digest(&[0x11; 32]);
@@ -627,7 +641,7 @@ async fn self_hosted_dns01_quorum_timeout_rejection_and_no_nodes_trigger_cleanup
         assert!(matches!(first, CtrlToDnsFrame::FullSnapshot(_)));
 
         let reaper = CleanupReaper::spawn(ReaperOptions::default());
-        let solver = SelfHostedDns01Solver::new(hub.clone(), reaper.clone())
+        let solver = SelfHostedDns01Solver::new(hub.clone(), reaper.clone(), "t-acme".into())
             .with_quorum(ChallengeQuorumPolicy::RequireAllConnected)
             .with_ack_timeout(Duration::from_millis(120));
 
@@ -716,7 +730,7 @@ async fn self_hosted_dns01_quorum_timeout_rejection_and_no_nodes_trigger_cleanup
         let _ = dns_rx.recv().await; // FullSnapshot
 
         let reaper = CleanupReaper::spawn(ReaperOptions::default());
-        let solver = SelfHostedDns01Solver::new(hub.clone(), reaper.clone())
+        let solver = SelfHostedDns01Solver::new(hub.clone(), reaper.clone(), "t-acme".into())
             .with_quorum(ChallengeQuorumPolicy::RequireAllConnected)
             .with_ack_timeout(Duration::from_secs(5));
 

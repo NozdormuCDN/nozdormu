@@ -315,6 +315,7 @@ async fn stage7_mesh_roster_convergence_ctrl_kill_self_heal_and_gslb_loop() {
     let pool_id = UpstreamPoolId::new("pool-origin");
     store
         .upsert_tenant(TenantConfig {
+            certificates: None,
             id: tenant_id.clone(),
             name: "mesh".to_owned(),
             created_at_ms: 1_000,

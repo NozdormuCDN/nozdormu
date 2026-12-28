@@ -20,6 +20,9 @@ pub enum ApiTokenRole {
 /// Control-plane tenant record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TenantConfig {
+    #[doc = "Administrator-approved issuance and delivery scope."]
+    #[serde(default)]
+    pub certificates: Option<CertificatePolicy>,
     /// Unique tenant identifier.
     pub id: TenantId,
     /// Human-readable tenant name.
@@ -28,6 +31,32 @@ pub struct TenantConfig {
     pub enabled: bool,
     /// Creation timestamp in Unix milliseconds.
     pub created_at_ms: u64,
+}
+
+#[doc = "Tenant certificate authority limits."]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CertificatePolicy {
+    #[doc = "Authorized DNS suffixes and exact IP addresses."]
+    pub domains: std::collections::BTreeSet<String>,
+    #[doc = "Authorized Edge nodes. Omission assigns all enrolled Edge nodes."]
+    #[serde(default)]
+    pub targets: Option<std::collections::BTreeSet<String>>,
+}
+
+impl CertificatePolicy {
+    #[doc = "Check a normalized DNS name, wildcard or IP against the tenant grants."]
+    #[must_use]
+    pub fn allows(&self, name: &str) -> bool {
+        let name = name.strip_prefix("*.").unwrap_or(name);
+        self.domains.contains(name)
+            || (name.parse::<std::net::IpAddr>().is_err()
+                && self.domains.iter().any(|domain| {
+                    name.strip_suffix(domain)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+                        && domain.parse::<std::net::IpAddr>().is_err()
+                }))
+    }
 }
 
 /// Public summary of a control-plane API token (never exposes the raw secret or hash).

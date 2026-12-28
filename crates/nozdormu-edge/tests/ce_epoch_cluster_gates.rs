@@ -453,6 +453,7 @@ async fn ce11_post_restart_http_body_sha256_and_origin_delta_idempotency() {
 
     store
         .upsert_tenant(TenantConfig {
+            certificates: None,
             id: TenantId::new("t-ce11"),
             name: "CE11".to_owned(),
             enabled: true,

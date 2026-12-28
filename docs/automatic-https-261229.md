@@ -26,3 +26,11 @@ zilliax --state .zilliax --tenant standalone --domain sites renew localhost --re
 ## Control plane
 
 Back up the complete Ctrl store and the matching envelope key together. Treat managed bindings, deployment cursors and the Edge changelog as one recovery unit. [Binding ownership](../crates/nozdormu-ctrl-store/src/certificates.rs) · [redb transactions](../crates/nozdormu-ctrl-store/src/redb_store/certificates.rs) · [PostgreSQL transactions](../crates/nozdormu-ctrl-store/src/pg_store/certificates.rs)
+
+Give each tenant an administrator-approved `certificates` policy. A domain grant covers its apex and DNS descendants. An IP grant covers a single address. Use `targets` to restrict key delivery to named Edge nodes. [Tenant policy](../crates/nozdormu-proto/src/domain.rs) · [Domain delegation](../crates/nozdormu-ctrl-acme/src/delegation.rs)
+
+```json
+{"id":"shop","name":"Shop","certificates":{"domains":["shop.example.org"],"targets":["pop-a","pop-b"]}}
+```
+
+For a private ACME service, set `acme.ca_cert_path` for transport authentication and `acme.leaf_ca_cert_path` for the issued chain. Keep account and certificate keys under the same Ctrl envelope configuration on every replica. Supply DNS or IP SANs when uploading an external server certificate. [ACME settings](../crates/nozdormu-ctrl/src/config.rs) · [Account registration](../crates/nozdormu-ctrl-acme/src/manager/account.rs) · [Order recovery](../crates/nozdormu-ctrl-acme/src/manager/lifecycle.rs)

@@ -230,6 +230,12 @@ pub async fn open_store(cfg: &CtrlConfig) -> Result<Arc<dyn CtrlStore>, CtrlErro
             let store = RedbCtrlStore::open(&path).await?;
             Ok(Arc::new(store))
         }
+        #[cfg(not(feature = "postgres"))]
+        StoreConfig::Postgres { .. } => Err(CtrlError::Config(
+            "postgres store backend requires compiling nozdormu-ctrl with `--features postgres`"
+                .to_owned(),
+        )),
+        #[cfg(feature = "postgres")]
         StoreConfig::Postgres {
             url,
             tls_ca_cert_path,
@@ -268,20 +274,6 @@ async fn open_postgres_store(
     pg_cfg.enable_listen_notify = enable_listen_notify;
     let store = PgCtrlStore::connect(pg_cfg).await?;
     Ok(Arc::new(store))
-}
-
-#[cfg(not(feature = "postgres"))]
-async fn open_postgres_store(
-    _url: &str,
-    _tls_ca_cert_path: Option<&Path>,
-    _max_connections: usize,
-    _enable_listen_notify: bool,
-    _pqc_strict: bool,
-) -> Result<Arc<dyn CtrlStore>, CtrlError> {
-    Err(CtrlError::Config(
-        "postgres store backend requires compiling nozdormu-ctrl with `--features postgres`"
-            .to_owned(),
-    ))
 }
 
 /// Ensures or creates an `Admin` API token in the configured [`CtrlStore`] without starting any
@@ -788,6 +780,15 @@ fn build_acme_config(cfg: &CtrlConfig) -> Result<AcmeManagerConfig, CtrlError> {
         out.default_cert_key_algorithm = Some(parse_key_algorithm(alg)?);
     }
 
+    if let Some(path) = &cfg.acme.leaf_ca_cert_path {
+        let roots = fs::read(path)?;
+        out.leaf_roots = CertificateDer::pem_slice_iter(&roots)
+            .collect::<Result<_, _>>()
+            .map_err(|err| CtrlError::Config(err.to_string()))?;
+        if out.leaf_roots.is_empty() {
+            return Err(CtrlError::Config("empty ACME leaf trust bundle".into()));
+        }
+    }
     if let Some(ref ca_path) = cfg.acme.ca_cert_path {
         let ca_pem = fs::read(ca_path)?;
         let certs = CertificateDer::pem_slice_iter(&ca_pem)

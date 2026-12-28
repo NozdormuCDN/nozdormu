@@ -1895,15 +1895,27 @@ impl CtrlStore for PgCtrlStore {
 
     fn save_acme_account(&self, record: StoredAcmeAccountRecord) -> StoreFuture<'_, ()> {
         Box::pin(async move {
-            let payload_json = serde_json::to_string(&record)?;
-            let conn = self.pool.checkout().await?;
-            conn.client()?
-                .execute(
-                    "INSERT INTO ctrl_acme_accounts (account_id, payload_json) VALUES ($1, $2)
-                     ON CONFLICT (account_id) DO UPDATE SET payload_json = EXCLUDED.payload_json",
-                    &[&record.account_id, &payload_json],
+            let mut conn = self.pool.checkout().await?;
+            let txn = conn.client_mut()?.transaction().await?;
+            txn.query_one(
+                "SELECT pg_advisory_xact_lock(3,hashtext($1))",
+                &[&record.account_id],
+            )
+            .await?;
+            let prior = txn
+                .query_opt(
+                    "SELECT payload_json FROM ctrl_acme_accounts WHERE account_id=$1",
+                    &[&record.account_id],
                 )
                 .await?;
+            record.check_binding(prior.map(|r| serde_json::from_str(r.get(0))).transpose()?)?;
+            txn.execute(
+                "INSERT INTO ctrl_acme_accounts (account_id,payload_json) VALUES ($1,$2)
+                        ON CONFLICT (account_id) DO UPDATE SET payload_json=EXCLUDED.payload_json",
+                &[&record.account_id, &serde_json::to_string(&record)?],
+            )
+            .await?;
+            txn.commit().await?;
             Ok(())
         })
     }
@@ -1922,21 +1934,6 @@ impl CtrlStore for PgCtrlStore {
             row.map(|r| serde_json::from_str(r.get::<_, &str>(0)))
                 .transpose()
                 .map_err(Into::into)
-        })
-    }
-
-    fn save_acme_cert(&self, record: StoredAcmeCertRecord) -> StoreFuture<'_, ()> {
-        Box::pin(async move {
-            let payload_json = serde_json::to_string(&record)?;
-            let conn = self.pool.checkout().await?;
-            conn.client()?
-                .execute(
-                    "INSERT INTO ctrl_acme_certs (cert_name, payload_json) VALUES ($1, $2)
-                     ON CONFLICT (cert_name) DO UPDATE SET payload_json = EXCLUDED.payload_json",
-                    &[&record.cert_name, &payload_json],
-                )
-                .await?;
-            Ok(())
         })
     }
 
@@ -1966,22 +1963,6 @@ impl CtrlStore for PgCtrlStore {
                 )
                 .await?;
             Ok(row.map(|r| r.get(0)))
-        })
-    }
-
-    fn save_acme_renewal_state(&self, cert_name: &str, state_json: &str) -> StoreFuture<'_, ()> {
-        let cert_name = cert_name.to_owned();
-        let state_json = state_json.to_owned();
-        Box::pin(async move {
-            let conn = self.pool.checkout().await?;
-            conn.client()?
-                .execute(
-                    "INSERT INTO ctrl_acme_renewal_state (cert_name, state_json) VALUES ($1, $2)
-                     ON CONFLICT (cert_name) DO UPDATE SET state_json = EXCLUDED.state_json",
-                    &[&cert_name, &state_json],
-                )
-                .await?;
-            Ok(())
         })
     }
 

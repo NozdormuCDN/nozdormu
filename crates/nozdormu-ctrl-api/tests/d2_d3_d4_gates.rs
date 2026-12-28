@@ -201,6 +201,7 @@ fn make_tenant_and_pool() -> (TenantConfig, UpstreamPoolConfig) {
     let tid = TenantId::new("t1");
     (
         TenantConfig {
+            certificates: None,
             id: tid.clone(),
             name: "Tenant 1".to_owned(),
             enabled: true,

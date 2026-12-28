@@ -68,6 +68,20 @@ macro_rules! string_id {
 string_id!(TenantId, "Unique identifier for a control-plane tenant.");
 string_id!(SiteId, "Unique identifier for a CDN site.");
 string_id!(NodeId, "Unique identifier for an enrolled edge node.");
+impl NodeId {
+    #[doc = "Check the enrollment and certificate recipient identifier grammar."]
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        let value = self.as_str();
+        !value.is_empty()
+            && value.len() <= 253
+            && !matches!(value, "." | "..")
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    }
+}
+
 string_id!(CertId, "Unique identifier for a TLS certificate bundle.");
 string_id!(WafProfileId, "Unique identifier for a WAF rule profile.");
 string_id!(

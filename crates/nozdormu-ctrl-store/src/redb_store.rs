@@ -1154,6 +1154,11 @@ impl CtrlStore for RedbCtrlStore {
             self.write_task(move |txn| {
                 let bytes = serde_json::to_vec(&record)?;
                 let mut tbl = txn.open_table(ACME_ACCOUNTS)?;
+                record.check_binding(
+                    tbl.get(record.account_id.as_str())?
+                        .map(|v| serde_json::from_slice(v.value()))
+                        .transpose()?,
+                )?;
                 tbl.insert(record.account_id.as_str(), bytes.as_slice())?;
                 Ok(())
             })
@@ -1170,18 +1175,6 @@ impl CtrlStore for RedbCtrlStore {
                     Some(v) => Ok(Some(serde_json::from_slice(v.value())?)),
                     None => Ok(None),
                 }
-            })
-            .await
-        })
-    }
-
-    fn save_acme_cert(&self, record: StoredAcmeCertRecord) -> StoreFuture<'_, ()> {
-        Box::pin(async move {
-            self.write_task(move |txn| {
-                let bytes = serde_json::to_vec(&record)?;
-                let mut tbl = txn.open_table(ACME_CERTS)?;
-                tbl.insert(record.cert_name.as_str(), bytes.as_slice())?;
-                Ok(())
             })
             .await
         })
@@ -1208,19 +1201,6 @@ impl CtrlStore for RedbCtrlStore {
             self.read_task(move |txn| {
                 let tbl = txn.open_table(ACME_RENEWAL)?;
                 Ok(tbl.get(cert_name.as_str())?.map(|v| v.value().to_owned()))
-            })
-            .await
-        })
-    }
-
-    fn save_acme_renewal_state(&self, cert_name: &str, state_json: &str) -> StoreFuture<'_, ()> {
-        let cert_name = cert_name.to_owned();
-        let state_json = state_json.to_owned();
-        Box::pin(async move {
-            self.write_task(move |txn| {
-                let mut tbl = txn.open_table(ACME_RENEWAL)?;
-                tbl.insert(cert_name.as_str(), state_json.as_str())?;
-                Ok(())
             })
             .await
         })

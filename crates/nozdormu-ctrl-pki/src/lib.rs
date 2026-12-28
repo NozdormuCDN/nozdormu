@@ -767,17 +767,11 @@ pub fn verify_edge_peer_san(der_cert: &[u8]) -> Result<NodeId, PkiError> {
 }
 
 fn validate_node_id(node_id: &NodeId) -> Result<(), PkiError> {
-    let s = node_id.as_str();
-    if s.is_empty() || s.len() > 253 {
-        return Err(PkiError::InvalidNodeId(s.to_owned()));
+    if node_id.is_valid() {
+        Ok(())
+    } else {
+        Err(PkiError::InvalidNodeId(node_id.to_string()))
     }
-    if !s
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    {
-        return Err(PkiError::InvalidNodeId(s.to_owned()));
-    }
-    Ok(())
 }
 
 fn is_valid_dns_san(s: &str) -> bool {

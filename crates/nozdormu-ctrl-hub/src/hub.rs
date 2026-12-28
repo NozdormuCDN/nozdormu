@@ -133,7 +133,7 @@ struct DnsNodeSession {
 
 #[derive(Debug)]
 struct PendingAckWaiter {
-    expected_total: usize,
+    recipients: HashSet<NodeId>,
     required_acks: usize,
     acked_nodes: HashSet<NodeId>,
     rejected_nodes: HashSet<NodeId>,
@@ -676,12 +676,29 @@ impl WatchHub {
         quorum_policy: ChallengeQuorumPolicy,
         timeout: Duration,
     ) -> Result<(), HubError> {
-        self.apply_http01_fallback_op(&challenge_id, &op).await;
+        self.broadcast_scoped_challenge(challenge_id, op, quorum_policy, timeout, None)
+            .await
+    }
 
-        let targets = self.snapshot_session_senders().await;
+    #[doc = "Dispatch a proof to authorized connected nodes and await their acknowledgements."]
+    #[doc = "# Errors"]
+    #[doc = "Returns an error when the selected recipients fail to confirm the proof."]
+    pub async fn broadcast_scoped_challenge(
+        &self,
+        challenge_id: String,
+        op: ChallengeOp,
+        quorum_policy: ChallengeQuorumPolicy,
+        timeout: Duration,
+        recipients: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<(), HubError> {
+        let mut targets = self.snapshot_session_senders().await;
+        if let Some(permitted) = recipients {
+            targets.retain(|(node, _)| permitted.contains(node.as_str()));
+        }
         let required_acks =
             compute_required_acks(&challenge_id, &op, quorum_policy, targets.len())?;
 
+        self.apply_http01_fallback_op(&challenge_id, &op).await;
         if required_acks == 0 {
             let frame = CtrlToEdgeFrame::ChallengeCommand { challenge_id, op };
             for (_, tx) in targets {
@@ -691,7 +708,11 @@ impl WatchHub {
         }
 
         let done_rx = self
-            .register_ack_waiter(&challenge_id, targets.len(), required_acks)
+            .register_ack_waiter(
+                &challenge_id,
+                targets.iter().map(|(node, _)| node.clone()).collect(),
+                required_acks,
+            )
             .await;
 
         let frame = CtrlToEdgeFrame::ChallengeCommand {
@@ -756,7 +777,7 @@ impl WatchHub {
     async fn register_ack_waiter(
         &self,
         challenge_id: &str,
-        expected_total: usize,
+        recipients: HashSet<NodeId>,
         required_acks: usize,
     ) -> oneshot::Receiver<Result<(), HubError>> {
         let (done_tx, done_rx) = oneshot::channel();
@@ -764,7 +785,7 @@ impl WatchHub {
         waiters.insert(
             challenge_id.to_owned(),
             PendingAckWaiter {
-                expected_total,
+                recipients,
                 required_acks,
                 acked_nodes: std::collections::HashSet::new(),
                 rejected_nodes: std::collections::HashSet::new(),
@@ -2583,6 +2604,12 @@ impl WatchHub {
         let Some(waiter) = waiters.get_mut(challenge_id) else {
             return;
         };
+        if !waiter.recipients.contains(node_id)
+            || waiter.rejected_nodes.contains(node_id)
+            || waiter.acked_nodes.contains(node_id)
+        {
+            return;
+        }
         if ok {
             waiter.acked_nodes.insert(node_id.clone());
             if waiter.acked_nodes.len() >= waiter.required_acks {
@@ -2600,7 +2627,8 @@ impl WatchHub {
                 ));
             }
             let remaining_possible = waiter
-                .expected_total
+                .recipients
+                .len()
                 .saturating_sub(waiter.rejected_nodes.len());
             if remaining_possible < waiter.required_acks {
                 if let Some(tx) = waiter.completion.take() {

@@ -220,14 +220,13 @@ async fn upload_custom_cert_rejects_malformed_mldsa_pems_and_cross_alg_mismatch(
         .unwrap_err();
     assert!(matches!(no_subj_err, AcmeError::InvalidCertificate(_)));
 
-    // Confirm CN fallback still works for ML-DSA-65 cert with CN only and no SANs.
     let mut cn_only_params = CertificateParams::default();
     cn_only_params.distinguished_name = rcgen::DistinguishedName::new();
     cn_only_params
         .distinguished_name
         .push(DnType::CommonName, "cn-only.example.com");
     let cn_only_cert = cn_only_params.self_signed(&*key65).unwrap();
-    let uploaded_cn = manager
+    let invalid_cn = manager
         .upload_custom_certificate(
             TenantId::new("t-probe"),
             None,
@@ -236,15 +235,8 @@ async fn upload_custom_cert_rejects_malformed_mldsa_pems_and_cross_alg_mismatch(
             key65_pem,
         )
         .await
-        .unwrap();
-    assert_eq!(
-        uploaded_cn.certificate.subjects,
-        vec!["cn-only.example.com"]
-    );
-    assert_eq!(
-        detect_cert_key_algorithm_from_pem(&uploaded_cn.certificate.chain_pem).as_deref(),
-        Some("ml-dsa-65")
-    );
+        .unwrap_err();
+    assert!(matches!(invalid_cn, AcmeError::InvalidCertificate(_)));
 
     // 4. parse_key_algorithm & detect_cert_key_algorithm_from_pem boundary inputs.
     for invalid in ["", "   ", "ml-dsa-99", "ec-p521", "rsa1024", "rsa-1024"] {

@@ -26,6 +26,9 @@ pub struct HealthResponse {
 /// Request body for `POST /api/v1/tenants`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpsertTenantRequest {
+    #[doc = "Administrator-approved certificate domains and recipients."]
+    #[serde(default)]
+    pub certificates: Option<nozdormu_proto::CertificatePolicy>,
     /// Unique tenant identifier.
     pub id: TenantId,
     /// Human-readable tenant name.

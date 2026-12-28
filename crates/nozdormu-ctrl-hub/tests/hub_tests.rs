@@ -355,6 +355,7 @@ async fn enroll_h2_stream_snapshot_delta_telemetry_renew_and_http01_fallback() {
     // Seed initial tenant & site (rev 1) before edge connects.
     store
         .upsert_tenant(TenantConfig {
+            certificates: None,
             id: TenantId::new("t1"),
             name: "Tenant One".to_owned(),
             enabled: true,

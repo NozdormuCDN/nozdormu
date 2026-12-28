@@ -64,7 +64,7 @@ pub struct StoredAcmeAccountRecord {
     /// ACME directory URL.
     pub directory_url: String,
     /// Account URL assigned by the ACME server.
-    pub account_url: String,
+    pub account_url: Option<String>,
     /// Contact URLs.
     pub contact_urls: Vec<String>,
     /// Primary account private key (PKCS#8 PEM) sealed with [`SecretAad::acme_account`](crate::SecretAad::acme_account).
@@ -73,6 +73,20 @@ pub struct StoredAcmeAccountRecord {
     pub encrypted_pending_private_key: Option<SealedBlob>,
     /// Creation timestamp in RFC 3339 format.
     pub created_at_rfc3339: String,
+}
+
+impl StoredAcmeAccountRecord {
+    pub(crate) fn check_binding(&self, prior: Option<Self>) -> Result<(), crate::StoreError> {
+        if let Some(mut prior) = prior {
+            if prior.account_url.is_none() {
+                prior.account_url.clone_from(&self.account_url);
+            }
+            if prior != *self {
+                return Err(crate::StoreError::Conflict);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Persisted ACME certificate bundle record stored with an AEAD-sealed private key.

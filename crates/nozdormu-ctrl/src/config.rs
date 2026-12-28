@@ -371,6 +371,9 @@ pub struct ApiConfig {
 /// ACME manager configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcmeConfig {
+    #[doc = "PEM trust anchors for issued leaves."]
+    #[serde(default)]
+    pub leaf_ca_cert_path: Option<PathBuf>,
     /// Optional default ACME directory URL used when `/api/v1/certs/issue` omits it.
     #[serde(default)]
     pub default_directory_url: Option<String>,
@@ -401,6 +404,7 @@ impl Default for AcmeConfig {
             renewal_interval_secs: default_renewal_interval_secs(),
             contact_urls: Vec::new(),
             ca_cert_path: None,
+            leaf_ca_cert_path: None,
             pqc_strict: false,
             default_account_key_algorithm: None,
             default_cert_key_algorithm: None,

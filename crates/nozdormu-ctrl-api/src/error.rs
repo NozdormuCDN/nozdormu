@@ -99,6 +99,10 @@ impl IntoResponse for ApiError {
                 _ => (StatusCode::INTERNAL_SERVER_ERROR, "hub_error"),
             },
             Self::Acme(err) => match err {
+                AcmeError::Unauthorized(_) => (StatusCode::FORBIDDEN, "unauthorized_identity"),
+                AcmeError::Store(StoreError::Conflict) => {
+                    (StatusCode::CONFLICT, "revision_conflict")
+                }
                 AcmeError::InvalidInput(_)
                 | AcmeError::InvalidCertificate(_)
                 | AcmeError::UnsupportedChallenge(_)

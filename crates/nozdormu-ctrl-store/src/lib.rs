@@ -1,12 +1,10 @@
 #![forbid(unsafe_code)]
-//! Encrypted control-plane persistence, monotonic revision changelog, leader leases, and
-//! `lers-storage` adapters for NozdormuCDN.
+#![doc = "Encrypted control-plane persistence, revision streams and leadership."]
 
 mod certificates;
 pub use certificates::CertificateLifecycle;
 pub mod cipher;
 pub mod error;
-pub mod lers_adapter;
 #[cfg(feature = "postgres")]
 pub mod pg_store;
 pub mod redb_store;
@@ -18,7 +16,6 @@ pub use cipher::{
     bytes_to_hex, random_bytes, sha256_bytes, sha256_hex,
 };
 pub use error::StoreError;
-pub use lers_adapter::CtrlLersStore;
 #[cfg(feature = "postgres")]
 pub use pg_store::{
     MIGRATION_STATEMENTS, PG_NOTIFY_CHANNEL, PgCtrlStore, PgStoreConfig, PgTlsMode,

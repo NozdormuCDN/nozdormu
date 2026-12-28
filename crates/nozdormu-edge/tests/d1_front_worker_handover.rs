@@ -914,6 +914,7 @@ async fn d1_cluster_mode_l2_handover_and_readonly_sync_abort() {
         // Seed Tenant, Upstream, and Cacheable Site in CtrlStore
         store
             .upsert_tenant(TenantConfig {
+                certificates: None,
                 id: TenantId::new("t-d1"),
                 name: "D1 Tenant".to_owned(),
                 enabled: true,

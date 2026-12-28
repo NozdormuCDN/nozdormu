@@ -6,12 +6,11 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lers::storage::{AccountId, AccountStore, StoredAccount};
 use nozdormu_ctrl_store::{
-    ALG_ML_KEM_1024_HKDF_SHA384_AES_256_GCM, CreateJoinToken, CtrlLersStore, CtrlStore,
-    DeltaResult, DnsDeltaResult, EnvelopeCipher, MIGRATION_STATEMENTS, PgCtrlStore, PgStoreConfig,
-    PgTlsMode, SecretAad, StoreError, build_rustls_client_config,
-    build_rustls_client_config_with_pqc, migration_sql, sha256_bytes,
+    ALG_ML_KEM_1024_HKDF_SHA384_AES_256_GCM, CreateJoinToken, CtrlStore, DeltaResult,
+    DnsDeltaResult, EnvelopeCipher, MIGRATION_STATEMENTS, PgCtrlStore, PgStoreConfig, PgTlsMode,
+    SecretAad, StoreError, build_rustls_client_config, build_rustls_client_config_with_pqc,
+    migration_sql, sha256_bytes,
 };
 use nozdormu_proto::{
     ApiTokenDto, ApiTokenRole, CachePolicyConfig, CompressionConfig, DnsConfigDeltaOp,
@@ -24,10 +23,7 @@ use nozdormu_proto::{
 use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject as _};
 use rustls::{ClientConfig, ClientConnection, NamedGroup, ServerConfig, ServerConnection};
-use secrecy::{ExposeSecret, SecretString};
-use time::OffsetDateTime;
 use tokio::sync::broadcast;
-use url::Url;
 
 #[test]
 fn pg_ddl_migrations_are_idempotent_and_complete() {
@@ -277,6 +273,7 @@ fn test_pg_dsn() -> Option<String> {
 
 async fn verify_tenants_and_tokens(store: &PgCtrlStore) -> Result<(), StoreError> {
     let tenant = TenantConfig {
+        certificates: None,
         id: TenantId::new("pg-t1"),
         name: "PG Tenant".to_owned(),
         enabled: true,
@@ -479,21 +476,6 @@ async fn pg_live_crud_revisions_leases_concurrency_and_listen_notify() {
 
     verify_join_tokens_and_leases(&store).await.unwrap();
 
-    let lers = CtrlLersStore::new(Arc::new(store.clone()), cipher);
-    let acc_id = AccountId::try_new("pg-acme").unwrap();
-    let account = StoredAccount {
-        directory: Url::parse("https://acme.example.com/dir").unwrap(),
-        account_url: Url::parse("https://acme.example.com/acct/9").unwrap(),
-        contact: Vec::new(),
-        private_key_pem: SecretString::from("PG-ACCT-KEY".to_owned()),
-        pending_private_key_pem: None,
-        created_at: OffsetDateTime::UNIX_EPOCH,
-    };
-    lers.save_account(&acc_id, &account).await.unwrap();
-    let loaded = lers.load_account(&acc_id).await.unwrap().unwrap();
-    assert_eq!(loaded.private_key_pem.expose_secret(), "PG-ACCT-KEY");
-
-    // Verify ML-KEM-1024 envelope cipher + pqc_strict upstream pool roundtrip on live PG.
     let (kem_cipher, _) = EnvelopeCipher::generate_kem_1024(1).unwrap();
     let kem_pool = UpstreamPoolConfig {
         id: UpstreamPoolId::new("pg-kem-pool"),

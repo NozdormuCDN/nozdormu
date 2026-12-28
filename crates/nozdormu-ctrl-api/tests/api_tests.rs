@@ -188,6 +188,7 @@ async fn rbac_multi_tenant_isolation_and_read_only_enforcement() {
             .post(format!("{}/api/v1/tenants", h.base_url))
             .bearer_auth(&h.admin_token)
             .json(&UpsertTenantRequest {
+                certificates: None,
                 id: TenantId::new(id),
                 name: name.to_owned(),
                 enabled: true,
@@ -502,6 +503,7 @@ async fn full_crud_purge_prefetch_nodes_telemetry_and_tls() {
         .post(format!("{}/api/v1/tenants", h.base_url))
         .bearer_auth(&h.admin_token)
         .json(&UpsertTenantRequest {
+            certificates: None,
             id: TenantId::new("acme"),
             name: "Acme Corp".to_owned(),
             enabled: true,
@@ -873,6 +875,7 @@ async fn api_mutations_push_watchhub_deltas_and_scope_telemetry_by_tenant() {
                 .post(format!("{}/api/v1/tenants", h.base_url))
                 .bearer_auth(&h.admin_token)
                 .json(&UpsertTenantRequest {
+                    certificates: None,
                     id: TenantId::new(id),
                     name: format!("Tenant {id}"),
                     enabled: true,
@@ -1373,7 +1376,6 @@ async fn api_pqc_cert_algorithms_upstream_pqc_strict_and_tls_pqc_strict() {
                 Ok(IssuedCertRecord {
                     certificate: dto,
                     revision,
-                    cert_name: None,
                 })
             })
         }
@@ -1496,6 +1498,7 @@ async fn api_pqc_cert_algorithms_upstream_pqc_strict_and_tls_pqc_strict() {
             .post(format!("{base_url}/api/v1/tenants"))
             .bearer_auth(admin_token)
             .json(&UpsertTenantRequest {
+                certificates: None,
                 id: TenantId::new("t-pqc"),
                 name: "PQC Tenant".to_owned(),
                 enabled: true,

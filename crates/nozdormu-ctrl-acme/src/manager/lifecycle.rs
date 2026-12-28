@@ -1,0 +1,523 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use lers::core::{CheckOutcome, HttpTransport, RenewalReason};
+use lers::crypto::KeyAlgorithm;
+use lers::proto::{ChallengeToken, JwkThumbprint, SubjectId};
+use lers::solver::{ChallengeContext, ChallengeLease, ChallengeSolver};
+use lers::storage::CertMetadata;
+use nozdormu_ctrl_store::{
+    CertificateLifecycle, SecretAad, StoreError, bytes_to_hex, random_bytes, sha256_hex,
+};
+use nozdormu_proto::{CertId, CertificatePolicy, SealedBlob, TenantId};
+use time::OffsetDateTime;
+use tokio::sync::watch;
+use tracing::warn;
+use url::Url;
+use zeroize::Zeroizing;
+use zilliax::hosted::{
+    Intent, Managed, Proof,
+    acme::{Host, Issuer},
+};
+use zilliax::{Chain, Challenge, Error, Identity, Plan, Slot, Source, Trust};
+
+use super::{AcmeError, AcmeManager, RenewalCheckReport, RenewalLoopHandle};
+
+fn now() -> i64 {
+    OffsetDateTime::now_utc().unix_timestamp()
+}
+
+struct Controller<'a, T: HttpTransport> {
+    manager: &'a AcmeManager<T>,
+    record: CertificateLifecycle,
+    leases: BTreeMap<String, ChallengeLease>,
+}
+
+fn host_error(err: impl std::fmt::Display) -> Error {
+    Error::Host(err.to_string())
+}
+
+impl<T: HttpTransport + Clone + 'static> Host<SealedBlob> for Controller<'_, T> {
+    async fn checkpoint(&mut self, state: &Managed<SealedBlob>) -> zilliax::Result<()> {
+        let store = self.manager.hub.store();
+        loop {
+            let mut next = self.record.clone();
+            next.state.checkpoint(state, now())?;
+            match store.commit_certificate_lifecycle(next).await {
+                Ok(saved) => {
+                    if saved.revision != self.record.revision {
+                        self.manager.hub.notify_revision();
+                    }
+                    self.record = saved;
+                    return Ok(());
+                }
+                Err(StoreError::Conflict) => {
+                    let prior = self.record.version;
+                    self.record = store
+                        .get_certificate_lifecycle(&self.record.id())
+                        .await
+                        .map_err(host_error)?
+                        .ok_or(Error::Conflict)?;
+                    if self.record.version == prior {
+                        return Err(Error::Conflict);
+                    }
+                }
+                Err(e) => return Err(host_error(e)),
+            }
+        }
+    }
+
+    async fn publish(&mut self, proof: &Proof) -> zilliax::Result<()> {
+        let subject = SubjectId::try_new(&proof.host).map_err(host_error)?;
+        let token = ChallengeToken::try_new(&proof.token).map_err(host_error)?;
+        let thumbprint = proof
+            .authorization
+            .strip_prefix(&proof.token)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .ok_or(Error::Challenge("proof token mismatch"))?;
+        let ctx = ChallengeContext::new(
+            subject,
+            token,
+            &JwkThumbprint::try_new(thumbprint).map_err(host_error)?,
+        );
+        let ttl = self.manager.config.challenge_ttl_secs.min(
+            u64::try_from(proof.expires - now()).map_err(|_| Error::Challenge("expired proof"))?,
+        );
+        let delivery = Some((
+            proof.id.clone(),
+            self.record.state.intent.plan.targets.clone(),
+        ));
+        let lease = match proof.method {
+            Challenge::Http01 => {
+                let mut solver = self.manager.http01_solver().with_ttl_secs(ttl);
+                solver.delivery = delivery;
+                solver.present(&ctx).await
+            }
+            Challenge::TlsAlpn01 => {
+                let mut solver = self.manager.tls_alpn01_solver().with_ttl_secs(ttl);
+                solver.delivery = delivery;
+                solver.present(&ctx).await
+            }
+            Challenge::Dns01 => {
+                if let Some(solver) = &self.manager.dns01_solver {
+                    solver.present(&ctx).await
+                } else {
+                    let mut solver = self
+                        .manager
+                        .self_hosted_dns01_solver(self.record.tenant())
+                        .with_ttl_secs(ttl);
+                    solver.owner = Some(proof.id.clone());
+                    solver.present(&ctx).await
+                }
+            }
+            Challenge::Auto => return Err(Error::Challenge("unresolved challenge")),
+        }
+        .map_err(host_error)?;
+        self.leases.insert(proof.id.clone(), lease);
+        Ok(())
+    }
+
+    async fn cleanup(&mut self, proof: &Proof) -> zilliax::Result<()> {
+        if let Some(lease) = self.leases.remove(&proof.id) {
+            return lease.release().await.map_err(host_error);
+        }
+        if proof.method == Challenge::Dns01 {
+            self.manager
+                .hub
+                .remove_dns_challenge(&proof.id)
+                .await
+                .map_err(host_error)
+        } else {
+            self.manager
+                .hub
+                .remove_challenge(&proof.id)
+                .await
+                .map_err(host_error)
+        }
+    }
+}
+
+impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
+    async fn authorize(
+        &self,
+        tenant: &TenantId,
+        identity: &Identity,
+    ) -> Result<CertificatePolicy, AcmeError> {
+        let policy = self
+            .hub
+            .store()
+            .get_tenant(tenant)
+            .await?
+            .filter(|entry| entry.enabled)
+            .and_then(|entry| entry.certificates)
+            .ok_or_else(|| AcmeError::Unauthorized(tenant.to_string()))?;
+        if let Some(name) = identity.names.iter().find(|name| !policy.allows(name)) {
+            return Err(AcmeError::Unauthorized(name.clone()));
+        }
+        Ok(policy)
+    }
+
+    async fn recipients(&self, policy: CertificatePolicy) -> Result<BTreeSet<String>, AcmeError> {
+        if let Some(targets) = policy.targets {
+            return Ok(targets);
+        }
+        let mut nodes: BTreeSet<String> = self
+            .hub
+            .store()
+            .list_nodes()
+            .await?
+            .into_iter()
+            .map(|node| node.node_id.into_inner())
+            .collect();
+        nodes.extend(
+            self.hub
+                .connected_nodes()
+                .await
+                .into_iter()
+                .map(nozdormu_proto::NodeId::into_inner),
+        );
+        Ok(nodes)
+    }
+
+    async fn preflight(&self, tenant: &TenantId, intent: &Intent) -> Result<(), AcmeError> {
+        if intent.challenge == Challenge::Dns01 && self.dns01_solver.is_none() {
+            let solver = self.self_hosted_dns01_solver(tenant.clone());
+            for name in &intent.plan.identity.names {
+                let subject = SubjectId::try_new(name)?;
+                let fqdn = subject
+                    .as_dns()
+                    .ok_or_else(|| AcmeError::InvalidInput("DNS-01 requires a DNS name".into()))?
+                    .acme_challenge_fqdn()?;
+                solver
+                    .resolve_target_fqdn(&fqdn)
+                    .await
+                    .map_err(|e| AcmeError::InvalidInput(e.to_string()))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn intent(
+        &self,
+        tenant: &TenantId,
+        id: Option<CertId>,
+        identity: Identity,
+        source: Source,
+        challenge: Challenge,
+        account: Option<KeyAlgorithm>,
+    ) -> Result<Intent, AcmeError> {
+        let policy = self.authorize(tenant, &identity).await?;
+        let domain = match source {
+            Source::Private => "private",
+            Source::Acme { .. } => "public",
+            _ => return Err(AcmeError::InvalidInput("unsupported issuer".into())),
+        };
+        let id = id.unwrap_or_else(|| {
+            let key = format!(
+                "{tenant}/{domain}/{:?}/{:?}",
+                identity.algorithm, identity.names
+            );
+            CertId::new(format!("cert_{}", &sha256_hex(key.as_bytes())[..32]))
+        });
+        let plan = Plan {
+            slot: Slot::new(tenant.as_str(), domain, id.as_str())?,
+            identity,
+            source,
+            targets: self.recipients(policy).await?,
+        };
+        let intent = Intent::new(
+            plan,
+            challenge,
+            account
+                .unwrap_or(self.config.default_account_key_algorithm)
+                .try_into()?,
+        )?;
+        self.preflight(tenant, &intent).await?;
+        Ok(intent)
+    }
+
+    pub(super) async fn ensure(&self, intent: Intent) -> Result<CertificateLifecycle, AcmeError> {
+        let id = CertId::from(intent.plan.slot.name.as_str());
+        let store = self.hub.store();
+        let deadline = tokio::time::Instant::now() + self.config.issue_options.timeout;
+        loop {
+            let record = if let Some(mut existing) = store.get_certificate_lifecycle(&id).await? {
+                if !existing.state.intent.same_issuance(&intent) {
+                    return Err(StoreError::Conflict.into());
+                }
+                existing.state.reconcile(intent.clone())?;
+                existing
+            } else {
+                if store.get_certificate(&id).await?.is_some() {
+                    return Err(StoreError::Conflict.into());
+                }
+                CertificateLifecycle::new(intent.clone())
+            };
+            if record.state.due(now()) {
+                match self.drive(record).await {
+                    Err(AcmeError::Store(StoreError::Conflict))
+                        if tokio::time::Instant::now() < deadline => {}
+                    result => return result,
+                }
+            } else if record.state.serving().is_some() {
+                return Ok(store.commit_certificate_lifecycle(record).await?);
+            } else if let Some(at) = record.state.next_action.filter(|at| *at > now()) {
+                return Err(Error::RetryAt(at).into());
+            } else if let Some(pending) = record.state.pending.as_ref()
+                && record.state.next_action.is_none()
+            {
+                return Err(Error::Uncertain(pending.operation.clone()).into());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Error::Busy.into());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn drive(
+        &self,
+        mut record: CertificateLifecycle,
+    ) -> Result<CertificateLifecycle, AcmeError> {
+        let store = self.hub.store();
+        let tenant = record.tenant();
+        let id = record.id();
+        let instant = now();
+        let ttl = u32::try_from(self.config.issue_options.timeout.as_secs())
+            .unwrap_or(u32::MAX)
+            .saturating_add(60);
+        let epoch = record
+            .state
+            .claim(&bytes_to_hex(&random_bytes::<12>()?), instant, ttl)?;
+        let refresh = record.state.pending.is_none()
+            && record.state.serving().is_some_and(|m| {
+                m.version.ari_at.is_some_and(|at| at <= instant)
+                    && m.version.renew_at.is_some_and(|at| at > instant)
+                    && record.state.next_action == m.version.ari_at
+            });
+        let aad = SecretAad::certificate_key(tenant.as_str(), id.as_str());
+        if !refresh && record.state.pending.is_none() {
+            let algorithm = record.state.intent.plan.identity.algorithm;
+            let key = tokio::task::spawn_blocking(move || algorithm.private_key_pem())
+                .await
+                .map_err(StoreError::TaskJoin)??;
+            record
+                .state
+                .prepare(epoch, self.hub.cipher().seal(aad, key.as_bytes())?, instant)?;
+        }
+        let mut record = store.commit_certificate_lifecycle(record).await?;
+        let result = async {
+            self.authorize(&tenant, &record.state.intent.plan.identity)
+                .await?;
+            self.preflight(&tenant, &record.state.intent).await?;
+            let Source::Acme { directory } = &record.state.intent.plan.source else {
+                return Err(AcmeError::InvalidInput("missing ACME issuer".into()));
+            };
+            let url = Url::parse(directory).map_err(|e| AcmeError::InvalidInput(e.to_string()))?;
+            let client = self
+                .client(&url, record.state.intent.account_algorithm.into())
+                .await?;
+            let roots = if self.config.leaf_roots.is_empty() {
+                Trust::public()
+            } else {
+                Trust::from_der(&self.config.leaf_roots)?
+            };
+            Ok((
+                Issuer::new(
+                    client,
+                    self.config.issue_options,
+                    self.config.renewal_policy,
+                ),
+                roots,
+            ))
+        }
+        .await;
+        let (issuer, roots) = match result {
+            Ok(pair) => pair,
+            Err(err) => {
+                record.state.failed(epoch, now(), &err.to_string(), None)?;
+                store.commit_certificate_lifecycle(record).await?;
+                return Err(err);
+            }
+        };
+        if refresh {
+            let chain = Chain::from_pem(
+                record
+                    .state
+                    .serving()
+                    .ok_or(Error::Conflict)?
+                    .chain_pem
+                    .clone(),
+            )?;
+            let (renew_at, ari_at) = issuer.schedule(&chain).await?;
+            record.state.reschedule(epoch, now(), renew_at, ari_at)?;
+            return Ok(self
+                .hub
+                .store()
+                .commit_certificate_lifecycle(record)
+                .await?);
+        }
+        let raw = self.hub.cipher().open_text(
+            aad,
+            &record.state.pending.as_ref().ok_or(Error::Conflict)?.key,
+        )?;
+        let key = Zeroizing::new(raw.expose_secret().to_owned());
+        let mut state = record.state.clone();
+        let mut host = Controller {
+            manager: self,
+            record,
+            leases: BTreeMap::new(),
+        };
+        issuer
+            .drive(&mut state, epoch, &mut host, key, &roots)
+            .await?;
+        Ok(host.record)
+    }
+
+    async fn reconcile(
+        &self,
+        mut record: CertificateLifecycle,
+    ) -> Result<Option<RenewalCheckReport>, AcmeError> {
+        let tenant = record.tenant();
+        if !record.state.withdrawn {
+            match self
+                .authorize(&tenant, &record.state.intent.plan.identity)
+                .await
+            {
+                Ok(policy) => {
+                    let targets = self.recipients(policy).await?;
+                    if record.state.intent.plan.targets != targets {
+                        let mut intent = record.state.intent.clone();
+                        intent.plan.targets = targets;
+                        record.state.reconcile(intent)?;
+                        record = self
+                            .hub
+                            .store()
+                            .commit_certificate_lifecycle(record)
+                            .await?;
+                    }
+                }
+                Err(AcmeError::Unauthorized(_)) => {
+                    record.state.withdraw();
+                    record = self
+                        .hub
+                        .store()
+                        .commit_certificate_lifecycle(record)
+                        .await?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if !record.state.proofs.is_empty()
+            && (record.state.withdrawn || record.state.failure.is_some())
+        {
+            let mut host = Controller {
+                manager: self,
+                record,
+                leases: BTreeMap::new(),
+            };
+            for proof in host.record.state.proofs.clone().into_values() {
+                host.cleanup(&proof).await?;
+                host.record.state.proofs.remove(&proof.id);
+            }
+            record = self
+                .hub
+                .store()
+                .commit_certificate_lifecycle(host.record)
+                .await?;
+        }
+        if record.state.withdrawn {
+            return Ok(None);
+        }
+        let before = record.state.serving().map(|m| m.version.generation);
+        if record.state.due(now()) {
+            record = self.drive(record).await?;
+        }
+        let Some(next) = record.state.next_action else {
+            return Ok(None);
+        };
+        let at = OffsetDateTime::from_unix_timestamp(next)
+            .map_err(|e| AcmeError::InvalidInput(e.to_string()))?;
+        let outcome = if let Some(current) = record.state.serving()
+            && Some(current.version.generation) != before
+        {
+            let der = Chain::from_pem(current.chain_pem.clone())?.der()?;
+            CheckOutcome::Renewed {
+                metadata: CertMetadata::from_leaf_der(&der[0])?,
+            }
+        } else if record.state.failures > 0 {
+            CheckOutcome::BackingOff { until: at }
+        } else {
+            CheckOutcome::Scheduled {
+                at,
+                reason: RenewalReason::Threshold,
+            }
+        };
+        Ok(Some(RenewalCheckReport {
+            cert_id: record.id(),
+            tenant_id: tenant,
+            outcome,
+            next_check: at,
+        }))
+    }
+
+    #[doc = "Reconcile stored work including operations recovered after leadership changes."]
+    pub async fn check_renewals(&self) -> Vec<RenewalCheckReport> {
+        let mut reports = Vec::new();
+        let records = match self.hub.store().list_certificate_lifecycles(None).await {
+            Ok(records) => records,
+            Err(err) => {
+                warn!(error=%err,"cannot read certificate lifecycles");
+                return reports;
+            }
+        };
+        for record in records {
+            let id = record.id();
+            match self.reconcile(record).await {
+                Ok(Some(report)) => reports.push(report),
+                Ok(None) | Err(AcmeError::Store(StoreError::Conflict)) => {}
+                Err(err) => warn!(certificate=%id,error=%err,"certificate reconciliation failed"),
+            }
+        }
+        reports
+    }
+
+    #[doc = "Wake the owner after committing desired state."]
+    pub fn wake(&self) {
+        self.wake.notify_one();
+    }
+
+    #[doc = "Process durable deadlines and accepted site mutations on the host runtime."]
+    #[must_use]
+    pub fn spawn_renewal_loop(&self) -> RenewalLoopHandle {
+        let (shutdown_tx, mut shutdown) = watch::channel(false);
+        let manager = self.clone();
+        let task = tokio::spawn(async move {
+            let interval = manager
+                .config
+                .renewal_check_interval
+                .max(Duration::from_millis(50));
+            let mut wait = Duration::ZERO;
+            loop {
+                tokio::select! {
+                    biased;
+                    _=shutdown.changed()=>break,
+                    ()=manager.wake.notified()=>{},
+                    ()=tokio::time::sleep(wait)=>{},
+                }
+                let reports = manager.check_renewals().await;
+                let clock = OffsetDateTime::now_utc();
+                wait = reports
+                    .into_iter()
+                    .filter_map(|r| Duration::try_from(r.next_check - clock).ok())
+                    .min()
+                    .unwrap_or(interval)
+                    .clamp(Duration::from_millis(50), interval);
+            }
+        });
+        RenewalLoopHandle {
+            shutdown_tx,
+            task: Some(task),
+        }
+    }
+}
