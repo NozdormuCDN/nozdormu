@@ -3,6 +3,7 @@
 //! embedded K8s configuration provider (`--mode kubernetes`) for `nozdormu-edge`.
 
 mod error;
+mod https;
 mod kube_secret_store;
 mod models;
 mod policies;

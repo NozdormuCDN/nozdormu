@@ -61,3 +61,7 @@ nozdormu-ctrl --config ctrl.toml trust activate --digest "$verified_digest"
 ```
 
 Restart replicas to load the selected signer. Use `trust rollback --digest` during overlap. A direct-signing root requires the matching original server for rollback. Use `trust retire --digest` after all clients have rotated and the rollback window has closed. Export the final bundle with `trust show`.
+
+## Kubernetes Gateway
+
+Supply an existing `kubernetes.io/tls` Secret through `certificateRefs` to retain external ownership. Grant cross-namespace access at the target. A listener without a hostname uses the certificate's server SANs. [Reference authorization](../crates/nozdormu-gateway-k8s/src/reference_grant.rs) · [Secret validation](../crates/nozdormu-gateway-k8s/src/https.rs)

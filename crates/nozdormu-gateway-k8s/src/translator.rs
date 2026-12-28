@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
+use crate::https::decode_and_validate_tls_secret;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use nozdormu_gateway_ir::{
@@ -17,12 +18,7 @@ use nozdormu_gateway_ir::{
     UpstreamProtocol, WeightedBackendRef,
 };
 use nozdormu_k8s_client::Condition;
-use nozdormu_proto::{
-    CertId, CertSource, EdgeCertificateBundle, IpAclConfig, SecretText, SiteId, TenantId,
-    UpstreamPoolId,
-};
-use rustls_pki_types::pem::PemObject as _;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use nozdormu_proto::{EdgeCertificateBundle, IpAclConfig, SecretText, SiteId, UpstreamPoolId};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -214,6 +210,7 @@ pub struct TranslationOutput {
 }
 
 struct EvaluatedListener<'a> {
+    certificates: Vec<EdgeCertificateBundle>,
     listener: &'a KubeListener,
     protocol: Option<ListenerProtocol>,
     tls_mode: TlsMode,
@@ -430,21 +427,17 @@ impl GatewayTranslator {
             };
             gw_addresses_map.insert(key, gw_addrs);
 
-            let mut evaluated = evaluate_gateway_listeners(
-                gw,
-                gw_ns,
-                gw_name,
-                &grants,
-                &secret_map,
-                &port_alloc,
-                &mut certificates,
-            );
+            let mut evaluated =
+                evaluate_gateway_listeners(gw, gw_ns, gw_name, &grants, &secret_map, &port_alloc);
 
-            for ev in &evaluated {
+            for ev in &mut evaluated {
                 if ev.accepted_ok
                     && !ev.conflicted
                     && let Some(protocol) = ev.protocol
                 {
+                    if ev.resolved_refs_ok {
+                        certificates.append(&mut ev.certificates);
+                    }
                     let hostnames = ev.listener.hostname.iter().cloned().collect();
                     listeners.push(ListenerSpec {
                         id: ListenerId::new(format!("{gw_ns}/{gw_name}/{}", ev.listener.name)),
@@ -462,7 +455,6 @@ impl GatewayTranslator {
                 }
             }
             // Keep stable ordering matching spec.listeners.
-            let _ = &mut evaluated;
             eval_by_gw.insert(key, evaluated);
         }
 
@@ -1304,10 +1296,10 @@ fn evaluate_gateway_listeners<'a>(
     grants: &ReferenceGrantIndex,
     secret_map: &HashMap<(&str, &str), &Secret>,
     port_alloc: &HashMap<(&str, &str, u16), u16>,
-    certificates: &mut Vec<EdgeCertificateBundle>,
 ) -> Vec<EvaluatedListener<'a>> {
     let mut out = Vec::with_capacity(gw.spec.listeners.len());
     for l in &gw.spec.listeners {
+        let mut certificates = Vec::new();
         let mut accepted_ok = true;
         let mut accepted_reason = "Accepted";
         let mut accepted_msg = "Listener accepted".to_owned();
@@ -1460,6 +1452,7 @@ fn evaluate_gateway_listeners<'a>(
             .copied()
             .unwrap_or(l.port);
         out.push(EvaluatedListener {
+            certificates,
             listener: l,
             protocol,
             tls_mode,
@@ -2640,53 +2633,6 @@ fn derive_upstream_protocol(
         "http" => UpstreamProtocol::Http1,
         _ => UpstreamProtocol::Auto,
     }
-}
-
-fn decode_and_validate_tls_secret(
-    secret: &Secret,
-    hostname: Option<&str>,
-    cert_id: &str,
-) -> Option<EdgeCertificateBundle> {
-    let crt_b64 = secret.data.get("tls.crt")?;
-    let key_b64 = secret.data.get("tls.key")?;
-    let crt_bytes = BASE64_STANDARD.decode(crt_b64.trim()).ok()?;
-    let key_bytes = BASE64_STANDARD.decode(key_b64.trim()).ok()?;
-    let chain_pem = String::from_utf8(crt_bytes).ok()?;
-    let key_pem = String::from_utf8(key_bytes).ok()?;
-
-    // Strictly validate at least one PEM certificate and a valid private key.
-    let mut cert_count = 0usize;
-    for item in CertificateDer::pem_slice_iter(chain_pem.as_bytes()) {
-        if item.is_err() {
-            return None;
-        }
-        cert_count += 1;
-    }
-    if cert_count == 0 {
-        return None;
-    }
-    let _key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).ok()?;
-
-    let subjects = match hostname {
-        Some(h) if !h.trim().is_empty() => vec![h.trim().to_owned()],
-        _ => vec!["*".to_owned()],
-    };
-    Some(EdgeCertificateBundle {
-        delivery: None,
-        id: CertId::new(cert_id.to_owned()),
-        tenant_id: TenantId::new(
-            secret
-                .metadata
-                .namespace
-                .clone()
-                .unwrap_or_else(|| "default".to_owned()),
-        ),
-        subjects,
-        chain_pem,
-        key_pem: SecretText::new(key_pem),
-        not_after_unix: i64::MAX,
-        source: CertSource::Custom,
-    })
 }
 
 fn resolve_btp_ca_pem(

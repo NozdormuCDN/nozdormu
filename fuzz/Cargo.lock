@@ -1631,6 +1631,8 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "zeroize",
+ "zilliax",
 ]
 
 [[package]]
