@@ -210,16 +210,12 @@ async fn forward_to_l4_route<C>(
         );
         return;
     };
-    let Some(pool) = upstreams.get(&backend.pool_id) else {
-        tracing::warn!(
-            route = route.id.as_str(),
-            pool = backend.pool_id.as_str(),
-            "L4 backend pool not found"
-        );
-        return;
-    };
-    let (mut upstream, _) = match pool
-        .dial_tcp_l4(&client_addr.ip().to_string(), Some(DEFAULT_CONNECT_TIMEOUT))
+    let (mut upstream, _) = match upstreams
+        .dial_l4_stream(
+            &backend.pool_id,
+            &client_addr.ip().to_string(),
+            Some(DEFAULT_CONNECT_TIMEOUT),
+        )
         .await
     {
         Ok(pair) => pair,
@@ -228,7 +224,10 @@ async fn forward_to_l4_route<C>(
             return;
         }
     };
-    if pool.proxy_protocol_v2_outbound() {
+    let outbound_pp = upstreams
+        .get(&backend.pool_id)
+        .is_some_and(|p| p.proxy_protocol_v2_outbound());
+    if outbound_pp {
         let pp = encode_proxy_protocol_v2(client_addr, local_addr);
         if upstream.write_all(&pp).await.is_err() {
             return;

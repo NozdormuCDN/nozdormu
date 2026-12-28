@@ -18,12 +18,14 @@ use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
 use tokio::sync::Mutex as AsyncMutex;
 use windlord::quinn::{
-    H3CongestionAlgo, H3TransportOptions, MAX_H3_MAX_WINDOW_BYTES, build_controller_factory,
+    H3CongestionAlgo, H3TransportOptions, MAX_H3_MAX_WINDOW_BYTES, ProbTelemetryCollector,
+    build_controller_factory_with_telemetry,
 };
 use zeroize::Zeroizing;
 
 use crate::body::BoxBody;
 use crate::error::UpstreamError;
+use crate::pool::EndpointState;
 use crate::tuning::tune_udp_socket_buffers;
 
 /// Default handshake timeout (`500 ms`) for `AutoH3` UDP blackhole probing.
@@ -57,6 +59,7 @@ impl H3ConnHandle {
 pub(crate) struct H3ClientState {
     endpoint: AsyncMutex<Option<Endpoint>>,
     client_config: ClientConfig,
+    telemetry: Arc<ProbTelemetryCollector>,
     is_v6: bool,
     max_window_bytes: u64,
 }
@@ -85,11 +88,15 @@ impl H3ClientState {
         let quic_crypto = QuicClientConfig::try_from(tls_cfg)
             .map_err(|err| UpstreamError::TlsConfig(format!("invalid QUIC TLS config: {err}")))?;
 
+        let telemetry = Arc::new(ProbTelemetryCollector::new());
         let mut transport = TransportConfig::default();
-        transport.congestion_controller_factory(build_controller_factory(H3TransportOptions {
-            congestion,
-            max_window_bytes: clamped_win,
-        }));
+        transport.congestion_controller_factory(build_controller_factory_with_telemetry(
+            H3TransportOptions {
+                congestion,
+                max_window_bytes: clamped_win,
+            },
+            Some(Arc::clone(&telemetry)),
+        ));
         let win_varint = VarInt::from_u32(u32::try_from(clamped_win).unwrap_or(u32::MAX));
         transport.receive_window(win_varint);
         transport.stream_receive_window(win_varint);
@@ -102,9 +109,14 @@ impl H3ClientState {
         Ok(Self {
             endpoint: AsyncMutex::new(None),
             client_config,
+            telemetry,
             is_v6,
             max_window_bytes: clamped_win,
         })
+    }
+
+    pub(crate) fn last_cong_q_ema(&self) -> u16 {
+        self.telemetry.snapshot().last_cong_q_ema
     }
 
     async fn get_or_bind_endpoint(&self) -> Result<Endpoint, UpstreamError> {
@@ -178,6 +190,7 @@ pub(crate) async fn send_on_h3_handle(
     mut handle: H3ConnHandle,
     req: Request<BoxBody>,
     fallback_authority: &str,
+    endpoint: Arc<EndpointState>,
 ) -> Result<Response<BoxBody>, UpstreamError> {
     let (mut parts, mut body) = req.into_parts();
     parts.version = http::Version::HTTP_3;
@@ -230,12 +243,13 @@ pub(crate) async fn send_on_h3_handle(
     let (resp_parts, ()) = resp.into_parts();
     Ok(Response::from_parts(
         resp_parts,
-        BoxBody::boxed(H3ResponseBody { stream }),
+        BoxBody::boxed(H3ResponseBody { stream, endpoint }),
     ))
 }
 
 struct H3ResponseBody {
     stream: h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    endpoint: Arc<EndpointState>,
 }
 
 impl Body for H3ResponseBody {
@@ -250,6 +264,7 @@ impl Body for H3ResponseBody {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(Some(mut buf))) => {
                 let bytes = buf.copy_to_bytes(buf.remaining());
+                self.endpoint.record_rx_bytes(bytes.len() as u64);
                 Poll::Ready(Some(Ok(Frame::data(bytes))))
             }
             Poll::Ready(Ok(None)) => Poll::Ready(None),

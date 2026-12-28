@@ -159,6 +159,101 @@ pub struct EdgeConfig {
     /// Kubernetes Gateway API controller settings (`[kubernetes]`).
     #[serde(default)]
     pub kubernetes: Option<KubernetesConfig>,
+    /// Cross-continent directional mesh routing settings (`[mesh]`).
+    #[serde(default)]
+    pub mesh: MeshConfig,
+}
+
+/// Cross-continent directional mesh routing configuration (`[mesh]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshConfig {
+    /// Enables P2P UDP probes, CSPF solver, and `windlord` mTLS QUIC L7/L4 relay.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Optional explicit mesh `PoP` node identifier (defaults to `[cluster].node_id` or `"edge-local"`).
+    #[serde(default)]
+    pub node_id: Option<String>,
+    /// Optional geographic region tag (e.g. `"ap-northeast"`).
+    #[serde(default)]
+    pub region: Option<String>,
+    /// Execution mode (`off`, `observe`, `simulate`, `enforce`).
+    #[serde(default)]
+    pub mode: nozdormu_proto::MeshExecutionMode,
+    /// Maximum intermediate relay hops (`0..=3`, default `2`).
+    #[serde(default = "default_mesh_max_relay_hops")]
+    pub max_relay_hops: u8,
+    /// Local UDP bind address for authenticated P2P probes/LSAs.
+    #[serde(default)]
+    pub probe_bind_addr: Option<SocketAddr>,
+    /// Advertised UDP probe/LSA address pushed to `WatchHub` (defaults to actual bound addr).
+    #[serde(default)]
+    pub probe_advertise_addr: Option<SocketAddr>,
+    /// Local UDP bind address for mTLS QUIC relay traffic.
+    #[serde(default)]
+    pub relay_bind_addr: Option<SocketAddr>,
+    /// Advertised UDP QUIC relay address pushed to `WatchHub` (defaults to actual bound addr).
+    #[serde(default)]
+    pub relay_advertise_addr: Option<SocketAddr>,
+    /// Optional hex-encoded 32-byte cluster secret for standalone mode.
+    #[serde(default)]
+    pub cluster_secret_hex: Option<SecretText>,
+    /// Optional inline PEM cluster CA for mTLS QUIC relay.
+    #[serde(default)]
+    pub ca_pem: Option<String>,
+    /// Optional inline PEM node cert chain for mTLS QUIC relay.
+    #[serde(default)]
+    pub cert_pem: Option<String>,
+    /// Optional inline PEM node private key for mTLS QUIC relay.
+    #[serde(default)]
+    pub key_pem: Option<SecretText>,
+    /// Optional file path to mesh CA PEM.
+    #[serde(default)]
+    pub ca_path: Option<PathBuf>,
+    /// Optional file path to mesh node cert PEM.
+    #[serde(default)]
+    pub cert_path: Option<PathBuf>,
+    /// Optional file path to mesh node key PEM.
+    #[serde(default)]
+    pub key_path: Option<PathBuf>,
+    /// Optional TLS server name verified on outbound mesh QUIC connections.
+    #[serde(default)]
+    pub server_name: Option<String>,
+    /// Restrict mesh QUIC TLS 1.3 key exchange strictly to post-quantum `ML-KEM` groups.
+    #[serde(default)]
+    pub pqc_strict: bool,
+    /// Optional static peer roster entries (standalone/hybrid bootstrap).
+    #[serde(default)]
+    pub peers: Vec<nozdormu_proto::MeshPeerEndpointDto>,
+}
+
+impl Default for MeshConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            node_id: None,
+            region: None,
+            mode: nozdormu_proto::MeshExecutionMode::Off,
+            max_relay_hops: default_mesh_max_relay_hops(),
+            probe_bind_addr: None,
+            probe_advertise_addr: None,
+            relay_bind_addr: None,
+            relay_advertise_addr: None,
+            cluster_secret_hex: None,
+            ca_pem: None,
+            cert_pem: None,
+            key_pem: None,
+            ca_path: None,
+            cert_path: None,
+            key_path: None,
+            server_name: None,
+            pqc_strict: false,
+            peers: Vec::new(),
+        }
+    }
+}
+
+const fn default_mesh_max_relay_hops() -> u8 {
+    2
 }
 
 /// Embedded Kubernetes Gateway API controller configuration (`[kubernetes]`).

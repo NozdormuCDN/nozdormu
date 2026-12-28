@@ -34,6 +34,7 @@ members = [
     "crates/nozdormu-gateway-file",
     "crates/nozdormu-gateway-k8s",
     "crates/nozdormu-k8s-ctrl",
+    "crates/nozdormu-mesh-te",
     "crates/nozdormu-edge",
 ]
 
@@ -77,6 +78,7 @@ nozdormu-gateway-l4 = { path = "crates/nozdormu-gateway-l4" }
 nozdormu-gateway-file = { path = "crates/nozdormu-gateway-file" }
 nozdormu-gateway-k8s = { path = "crates/nozdormu-gateway-k8s" }
 nozdormu-k8s-ctrl = { path = "crates/nozdormu-k8s-ctrl" }
+nozdormu-mesh-te = { path = "crates/nozdormu-mesh-te" }
 nozdormu-edge = { path = "crates/nozdormu-edge" }
 
 # External proprietary WAF repository (private SSH Git; zero `../` path coupling)

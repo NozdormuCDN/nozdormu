@@ -4,14 +4,14 @@
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash as _, Hasher as _};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use nozdormu_edge_proxy::select_weighted_backend;
-use nozdormu_edge_upstream::UpstreamPoolManager;
+use nozdormu_edge_upstream::{MeshUdpSocket, UpstreamPoolManager};
 use parking_lot::Mutex;
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
@@ -25,7 +25,7 @@ const DEFAULT_MAX_NAT_SESSIONS: usize = 65_536;
 const EVICTION_INTERVAL: Duration = Duration::from_secs(5);
 
 struct NatSession {
-    backend_sock: Arc<UdpSocket>,
+    backend_sock: Arc<MeshUdpSocket>,
     last_active_ms: Arc<AtomicU64>,
     idle_ms: u64,
     reply_task: JoinHandle<()>,
@@ -67,7 +67,7 @@ impl NatTable {
         usize::try_from(hasher.finish()).unwrap_or(0) & (NAT_SHARDS - 1)
     }
 
-    fn get_and_touch(&self, client: SocketAddr, now_ms: u64) -> Option<Arc<UdpSocket>> {
+    fn get_and_touch(&self, client: SocketAddr, now_ms: u64) -> Option<Arc<MeshUdpSocket>> {
         let shard = &self.shards[Self::shard_index(client)];
         let guard = shard.entries.lock();
         guard.get(&client).map(|sess| {
@@ -79,7 +79,7 @@ impl NatTable {
     fn insert(
         &self,
         client: SocketAddr,
-        backend_sock: Arc<UdpSocket>,
+        backend_sock: Arc<MeshUdpSocket>,
         last_active_ms: Arc<AtomicU64>,
         idle_ms: u64,
         reply_task: JoinHandle<()>,
@@ -179,25 +179,12 @@ pub async fn serve_udp_listener(
                     let Some(backend_ref) = select_weighted_backend(&route.backends) else {
                         continue;
                     };
-                    let Some(pool) = upstreams.get(&backend_ref.pool_id) else {
+                    let Ok(raw_sock) = upstreams
+                        .bind_l4_udp_socket(&backend_ref.pool_id, &client_addr.ip().to_string())
+                        .await
+                    else {
                         continue;
                     };
-                    let Some(target_addr_str) = pool.select_endpoint_addr(&client_addr.ip().to_string()) else {
-                        continue;
-                    };
-                    let Ok(target_addr) = target_addr_str.parse::<SocketAddr>() else {
-                        continue;
-                    };
-                    let bind_ip = match target_addr.ip() {
-                        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-                    };
-                    let Ok(raw_sock) = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await else {
-                        continue;
-                    };
-                    if raw_sock.connect(target_addr).await.is_err() {
-                        continue;
-                    }
                     let backend_sock = Arc::new(raw_sock);
                     let last_active = Arc::new(AtomicU64::new(now_ms));
                     let idle_ms = u64::try_from(route.idle_timeout.as_millis()).unwrap_or(60_000).max(1);

@@ -8,6 +8,7 @@ pub mod edge;
 pub mod framing;
 pub mod hub;
 pub mod ids;
+pub mod mesh;
 pub mod obs;
 pub mod secret;
 #[cfg(feature = "tls")]
@@ -45,6 +46,11 @@ pub use hub::{
 pub use ids::{
     CertId, DnsRecordId, DnsZoneId, GslbPoolId, NodeId, Revision, SiteId, TenantId, UpstreamPoolId,
     WafProfileId,
+};
+pub use mesh::{
+    CAP_MESH_GSLB_V1, CAP_MESH_ROUTE_V1, MeshEdgeEgressSummaryDto, MeshExecutionMode,
+    MeshGslbHealthSnapshotV1, MeshGslbNodeHealthDto, MeshNodeTelemetryDto, MeshPeerEndpointDto,
+    MeshRosterPayloadV1, MeshRouteColor,
 };
 pub use obs::{
     ObservationMetricSample, ObservationSessionRegistry, ObservationSessionSnapshot,

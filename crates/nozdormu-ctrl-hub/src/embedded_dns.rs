@@ -13,7 +13,8 @@ use nozdormu_dns_server::{
     TlsIdentityConfig,
 };
 use nozdormu_proto::{
-    Dns01ChallengeOp, DnsClusterSnapshot, DnsRevisionEvent, GslbHealthSnapshot, Revision,
+    Dns01ChallengeOp, DnsClusterSnapshot, DnsRevisionEvent, GslbHealthSnapshot,
+    MeshGslbHealthSnapshotV1, Revision,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -139,6 +140,10 @@ impl DnsSyncSink for HubDnsSyncSink {
 
     fn apply_health_snapshot(&self, health: GslbHealthSnapshot) {
         self.engine.apply_health_snapshot(health);
+    }
+
+    fn apply_mesh_gslb_health(&self, snapshot: MeshGslbHealthSnapshotV1) {
+        self.engine.apply_mesh_gslb_health(snapshot);
     }
 
     fn apply_dns01_challenge(

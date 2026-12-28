@@ -227,6 +227,14 @@ pub struct MetricsRegistry {
     pub queue_depth: AtomicU64,
     /// Total access log entries dropped due to bounded queue saturation.
     pub access_log_drops_total: AtomicU64,
+    /// Current active directional mesh relay streams/flows.
+    pub mesh_active_relays: AtomicU64,
+    /// Total committed directional mesh route switches.
+    pub mesh_reroutes_total: AtomicU64,
+    /// Latest estimated one-way delay shift in microseconds from mesh attribution.
+    pub mesh_owd_shift_us: AtomicU64,
+    /// Total times `DataLiveness` suppressed a false mesh/origin failover.
+    pub mesh_data_liveness_saves_total: AtomicU64,
     /// Total ingress bytes.
     pub bytes_in_total: AtomicU64,
     /// Total egress bytes.
@@ -291,6 +299,10 @@ impl MetricsRegistry {
             active_connections: AtomicU64::new(0),
             queue_depth: AtomicU64::new(0),
             access_log_drops_total: AtomicU64::new(0),
+            mesh_active_relays: AtomicU64::new(0),
+            mesh_reroutes_total: AtomicU64::new(0),
+            mesh_owd_shift_us: AtomicU64::new(0),
+            mesh_data_liveness_saves_total: AtomicU64::new(0),
             bytes_in_total: AtomicU64::new(0),
             bytes_out_total: AtomicU64::new(0),
             latency_sum_us: AtomicU64::new(0),
@@ -752,6 +764,30 @@ impl MetricsRegistry {
         let _ = writeln!(
             out,
             "nozdormu_edge_h3_congestion_info{{algorithm=\"{cc_label}\"}} 1"
+        );
+        write_gauge(
+            &mut out,
+            "nozdormu_mesh_active_relays",
+            "Current number of active directional mesh L7/L4 relay streams and flows.",
+            self.mesh_active_relays.load(Ordering::Relaxed),
+        );
+        write_counter(
+            &mut out,
+            "nozdormu_mesh_reroutes_total",
+            "Total committed directional mesh route switches.",
+            self.mesh_reroutes_total.load(Ordering::Relaxed),
+        );
+        write_gauge(
+            &mut out,
+            "nozdormu_mesh_owd_shift_us",
+            "Estimated directional one-way delay savings/shift in microseconds.",
+            self.mesh_owd_shift_us.load(Ordering::Relaxed),
+        );
+        write_counter(
+            &mut out,
+            "nozdormu_mesh_data_liveness_saves_total",
+            "Total false link-down failovers suppressed by DataLiveness.",
+            self.mesh_data_liveness_saves_total.load(Ordering::Relaxed),
         );
 
         let guard = self.sites.load();

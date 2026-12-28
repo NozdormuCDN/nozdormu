@@ -14,10 +14,32 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 use crate::body::BoxBody;
 use crate::direct_h1::{DirectH1Lease, bump_endpoint_gc_epoch};
 use crate::error::UpstreamError;
+use crate::mesh_hook::{
+    MeshL4Stream, MeshL7DispatchOutcome, MeshRelayClient, MeshUdpSocket, OriginLegSnapshot,
+    infer_l7_route_color,
+};
 use crate::pool::{SendOptions, UpstreamPool, UpstreamResponse};
 use crate::tuning::IngressTransportTuning;
 
 static NEXT_MANAGER_ID: AtomicU64 = AtomicU64::new(1);
+
+tokio::task_local! {
+    static MESH_DIRECT_ONLY: bool;
+}
+
+/// Returns `true` when the current task is executing inside a terminal mesh exit scope and must
+/// dispatch directly to local upstream pools without re-entering the mesh relay.
+#[must_use]
+pub fn is_mesh_direct_only() -> bool {
+    MESH_DIRECT_ONLY.try_with(|v| *v).unwrap_or(false)
+}
+
+/// Executes `fut` in a task-local scope that bypasses the attached mesh relay hook on every
+/// upstream dispatch call (`send_request`, `send_request_with_host`, `send_request_fast`,
+/// `dial_l4_stream`, `bind_l4_udp_socket`).
+pub async fn with_mesh_direct_only<F: std::future::Future>(fut: F) -> F::Output {
+    MESH_DIRECT_ONLY.scope(true, fut).await
+}
 
 /// Thread-safe, lock-free reloadable registry of [`UpstreamPool`] instances.
 #[derive(Debug)]
@@ -26,6 +48,7 @@ pub struct UpstreamPoolManager {
     epoch: AtomicU64,
     pools: ArcSwap<FxHashMap<UpstreamPoolId, Arc<UpstreamPool>>>,
     transport_tuning: ArcSwap<IngressTransportTuning>,
+    mesh_relay: ArcSwap<Option<Arc<dyn MeshRelayClient>>>,
 }
 
 impl Default for UpstreamPoolManager {
@@ -35,6 +58,7 @@ impl Default for UpstreamPoolManager {
             epoch: AtomicU64::new(0),
             pools: ArcSwap::from_pointee(FxHashMap::default()),
             transport_tuning: ArcSwap::from_pointee(IngressTransportTuning::default()),
+            mesh_relay: ArcSwap::from_pointee(None),
         }
     }
 }
@@ -54,7 +78,29 @@ impl UpstreamPoolManager {
             epoch: AtomicU64::new(0),
             pools: ArcSwap::from(self.pools.load_full()),
             transport_tuning: ArcSwap::from(self.transport_tuning.load_full()),
+            mesh_relay: ArcSwap::from(self.mesh_relay.load_full()),
         }
+    }
+
+    /// Attaches or clears the directional mesh relay client hook used for cross-continent steering.
+    pub fn set_mesh_relay(&self, relay: Option<Arc<dyn MeshRelayClient>>) {
+        self.mesh_relay.store(Arc::new(relay));
+    }
+
+    /// Returns `true` when a mesh relay client hook is currently attached.
+    #[must_use]
+    pub fn has_mesh_relay(&self) -> bool {
+        self.mesh_relay.load().is_some()
+    }
+
+    /// Collects direct origin-pool snapshots for `nozdormu-mesh-te` LSA origination.
+    #[must_use]
+    pub fn collect_origin_leg_snapshots(&self) -> Vec<OriginLegSnapshot> {
+        self.pools
+            .load()
+            .values()
+            .map(|pool| pool.origin_leg_snapshot())
+            .collect()
     }
 
     /// Sets outbound TCP (`TCP_NOTSENT_LOWAT`, optional `TCP_CONGESTION`) and HTTP/2 flow-control
@@ -285,13 +331,54 @@ impl UpstreamPoolManager {
         self.pools.load().values().map(Arc::clone).collect()
     }
 
-    /// Dispatches a request to `pool_id`, using `lb_key` for consistent hashing when configured.
+    /// Dispatches a request to `pool_id`, consulting the attached mesh relay hook first unless
+    /// running inside [`with_mesh_direct_only`].
     ///
     /// # Errors
     ///
     /// Returns [`UpstreamError::PoolNotFound`] if `pool_id` does not exist, or errors from
     /// [`UpstreamPool::send_request`].
     pub async fn send_request(
+        &self,
+        pool_id: &UpstreamPoolId,
+        lb_key: &str,
+        mut req: Request<BoxBody>,
+        options: SendOptions,
+    ) -> Result<UpstreamResponse, UpstreamError> {
+        if !is_mesh_direct_only()
+            && let Some(relay) = self.mesh_relay.load().as_ref().clone()
+        {
+            let host = req
+                .headers()
+                .get(http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .or_else(|| req.uri().authority().map(http::uri::Authority::host))
+                .unwrap_or("")
+                .to_owned();
+            let color = infer_l7_route_color(req.method(), options.force_h1);
+            match relay.try_send_l7(pool_id, &host, color, req, options).await {
+                MeshL7DispatchOutcome::Relayed(resp) => return Ok(resp),
+                MeshL7DispatchOutcome::Failed(err) => return Err(err),
+                MeshL7DispatchOutcome::Bypass(orig) => {
+                    req = orig;
+                }
+                MeshL7DispatchOutcome::Fallback { req: orig, error } => {
+                    tracing::debug!(pool = pool_id.as_str(), error = %error, "mesh L7 relay failed pre-send; falling back direct");
+                    req = orig;
+                }
+            }
+        }
+        self.send_request_direct(pool_id, lb_key, req, options)
+            .await
+    }
+
+    /// Dispatches a request directly to `pool_id`, bypassing any mesh relay hook.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UpstreamError::PoolNotFound`] if `pool_id` does not exist, or errors from
+    /// [`UpstreamPool::send_request`].
+    pub async fn send_request_direct(
         &self,
         pool_id: &UpstreamPoolId,
         lb_key: &str,
@@ -304,14 +391,48 @@ impl UpstreamPoolManager {
         pool.send_request(lb_key, req, options).await
     }
 
-    /// Dispatches a request to `pool_id`, computing the `KetamaHash` key lazily only when the
-    /// pool uses consistent hashing (avoiding per-request `String` allocation under `P2cEwma`).
+    /// Dispatches a request to `pool_id`, consulting the attached mesh relay hook first unless
+    /// running inside [`with_mesh_direct_only`].
     ///
     /// # Errors
     ///
     /// Returns [`UpstreamError::PoolNotFound`] if `pool_id` does not exist, or errors from
     /// [`UpstreamPool::send_request`].
     pub async fn send_request_with_host(
+        &self,
+        pool_id: &UpstreamPoolId,
+        host: &str,
+        mut req: Request<BoxBody>,
+        options: SendOptions,
+    ) -> Result<UpstreamResponse, UpstreamError> {
+        if !is_mesh_direct_only()
+            && let Some(relay) = self.mesh_relay.load().as_ref().clone()
+        {
+            let color = infer_l7_route_color(req.method(), options.force_h1);
+            match relay.try_send_l7(pool_id, host, color, req, options).await {
+                MeshL7DispatchOutcome::Relayed(resp) => return Ok(resp),
+                MeshL7DispatchOutcome::Failed(err) => return Err(err),
+                MeshL7DispatchOutcome::Bypass(orig) => {
+                    req = orig;
+                }
+                MeshL7DispatchOutcome::Fallback { req: orig, error } => {
+                    tracing::debug!(pool = pool_id.as_str(), error = %error, "mesh L7 relay failed pre-send; falling back direct");
+                    req = orig;
+                }
+            }
+        }
+        self.send_request_with_host_direct(pool_id, host, req, options)
+            .await
+    }
+
+    /// Dispatches a request directly to the local `pool_id`, bypassing any mesh relay hook
+    /// (used by terminal relay exit/Shield nodes to guarantee loop freedom).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UpstreamError::PoolNotFound`] if `pool_id` does not exist, or errors from
+    /// [`UpstreamPool::send_request`].
+    pub async fn send_request_with_host_direct(
         &self,
         pool_id: &UpstreamPoolId,
         host: &str,
@@ -327,6 +448,112 @@ impl UpstreamPoolManager {
         } else {
             pool.send_request("", req, options).await
         }
+    }
+
+    /// Opens an L4 TCP/TLS stream to `pool_id`, preferring an enforced mesh relay path and
+    /// falling back transparently to a direct TCP dial on pre-connect failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UpstreamError`] if neither relay nor direct dial succeeds.
+    pub async fn dial_l4_stream(
+        &self,
+        pool_id: &UpstreamPoolId,
+        lb_key: &str,
+        connect_timeout: Option<Duration>,
+    ) -> Result<(MeshL4Stream, String), UpstreamError> {
+        if !is_mesh_direct_only()
+            && let Some(relay) = self.mesh_relay.load().as_ref().clone()
+            && let Some(res) = relay
+                .try_dial_l4_tcp(pool_id, lb_key, connect_timeout)
+                .await
+        {
+            match res {
+                Ok((stream, addr)) => return Ok((MeshL4Stream::Relayed(stream), addr)),
+                Err(err) => {
+                    tracing::debug!(pool = pool_id.as_str(), error = %err, "mesh L4 TCP relay failed; falling back direct");
+                }
+            }
+        }
+        let (stream, addr) = self
+            .dial_tcp_l4_direct(pool_id, lb_key, connect_timeout)
+            .await?;
+        Ok((MeshL4Stream::Direct(stream), addr))
+    }
+
+    /// Dials a local direct L4 TCP socket to `pool_id`, bypassing any mesh relay hook.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UpstreamError::PoolNotFound`] or dial errors.
+    pub async fn dial_tcp_l4_direct(
+        &self,
+        pool_id: &UpstreamPoolId,
+        lb_key: &str,
+        connect_timeout: Option<Duration>,
+    ) -> Result<(tokio::net::TcpStream, String), UpstreamError> {
+        let pool = self
+            .get(pool_id)
+            .ok_or_else(|| UpstreamError::PoolNotFound(pool_id.clone()))?;
+        pool.dial_tcp_l4(lb_key, connect_timeout).await
+    }
+
+    /// Opens an L4 UDP socket/flow to `pool_id`, preferring an enforced QUIC datagram relay path
+    /// and falling back transparently to a direct connected kernel `UdpSocket`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UpstreamError`] if neither relay nor direct socket setup succeeds.
+    pub async fn bind_l4_udp_socket(
+        &self,
+        pool_id: &UpstreamPoolId,
+        lb_key: &str,
+    ) -> Result<MeshUdpSocket, UpstreamError> {
+        if !is_mesh_direct_only()
+            && let Some(relay) = self.mesh_relay.load().as_ref().clone()
+            && let Some(res) = relay.try_open_l4_udp(pool_id, lb_key).await
+        {
+            match res {
+                Ok(flow) => return Ok(MeshUdpSocket::Relayed(flow)),
+                Err(err) => {
+                    tracing::debug!(pool = pool_id.as_str(), error = %err, "mesh L4 UDP relay failed; falling back direct");
+                }
+            }
+        }
+        let sock = self.bind_l4_udp_direct(pool_id, lb_key).await?;
+        Ok(MeshUdpSocket::Direct(Arc::new(sock)))
+    }
+
+    /// Binds and connects a direct kernel `UdpSocket` to a selected endpoint in `pool_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UpstreamError`] if the pool or endpoint is missing or socket I/O fails.
+    pub async fn bind_l4_udp_direct(
+        &self,
+        pool_id: &UpstreamPoolId,
+        lb_key: &str,
+    ) -> Result<tokio::net::UdpSocket, UpstreamError> {
+        let pool = self
+            .get(pool_id)
+            .ok_or_else(|| UpstreamError::PoolNotFound(pool_id.clone()))?;
+        let target_addr_str = pool
+            .select_endpoint_addr(lb_key)
+            .ok_or_else(|| UpstreamError::NoHealthyEndpoints(pool_id.clone()))?;
+        let target_addr: std::net::SocketAddr =
+            target_addr_str
+                .parse()
+                .map_err(|_| UpstreamError::InvalidEndpoint {
+                    addr: target_addr_str,
+                    reason: "expected numeric ip:port for UDP upstream",
+                })?;
+        let bind_ip = match target_addr.ip() {
+            std::net::IpAddr::V4(_) => std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            std::net::IpAddr::V6(_) => std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+        };
+        let raw_sock = tokio::net::UdpSocket::bind(std::net::SocketAddr::new(bind_ip, 0)).await?;
+        raw_sock.connect(target_addr).await?;
+        Ok(raw_sock)
     }
 
     /// Acquires a [`DirectH1Lease`] for `pool_id` using the thread-local epoch cache.
@@ -350,13 +577,47 @@ impl UpstreamPoolManager {
             .await
     }
 
-    /// Low-overhead dispatch skipping `endpoint_addr` cloning on the proxy hot path.
+    /// Low-overhead dispatch skipping `endpoint_addr` cloning on the proxy hot path, consulting
+    /// the attached mesh relay hook first when configured.
     ///
     /// # Errors
     ///
     /// Returns [`UpstreamError::PoolNotFound`] if `pool_id` does not exist, or errors from
     /// [`UpstreamPool::send_request_fast`].
     pub async fn send_request_fast(
+        &self,
+        pool_id: &UpstreamPoolId,
+        host: &str,
+        mut req: Request<BoxBody>,
+        options: SendOptions,
+    ) -> Result<Response<BoxBody>, UpstreamError> {
+        if !is_mesh_direct_only()
+            && let Some(relay) = self.mesh_relay.load().as_ref().clone()
+        {
+            let color = infer_l7_route_color(req.method(), options.force_h1);
+            match relay.try_send_l7(pool_id, host, color, req, options).await {
+                MeshL7DispatchOutcome::Relayed(resp) => return Ok(resp.response),
+                MeshL7DispatchOutcome::Failed(err) => return Err(err),
+                MeshL7DispatchOutcome::Bypass(orig) => {
+                    req = orig;
+                }
+                MeshL7DispatchOutcome::Fallback { req: orig, error } => {
+                    tracing::debug!(pool = pool_id.as_str(), error = %error, "mesh L7 relay failed pre-send; falling back direct");
+                    req = orig;
+                }
+            }
+        }
+        self.send_request_fast_direct(pool_id, host, req, options)
+            .await
+    }
+
+    /// Low-overhead dispatch directly to the local `pool_id`, bypassing any mesh relay hook.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UpstreamError::PoolNotFound`] if `pool_id` does not exist, or errors from
+    /// [`UpstreamPool::send_request_fast`].
+    pub async fn send_request_fast_direct(
         &self,
         pool_id: &UpstreamPoolId,
         host: &str,

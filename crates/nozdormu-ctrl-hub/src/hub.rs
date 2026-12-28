@@ -10,11 +10,13 @@ use std::time::Duration;
 use nozdormu_ctrl_pki::{ClusterCa, RenewedNodeCert};
 use nozdormu_ctrl_store::{CtrlStore, DeltaResult, DnsDeltaResult, EnvelopeCipher, now_unix_ms};
 use nozdormu_proto::{
-    CAP_GATEWAY_V3, ChallengeOp, CtrlToDnsFrame, CtrlToEdgeFrame, Dns01ChallengeOp,
-    DnsClusterSnapshot, DnsRevisionEvent, DnsToCtrlFrame, EdgeToCtrlFrame, EnrollRequest,
-    EnrollResponse, GslbEndpointHealth, GslbHealthSnapshot, GslbPoolId, NodeId, NodeStatusDto,
-    ObservationSessionRegistry, Revision, SiteId, SiteMetricsSummary, check_delta_batch_wire_limit,
-    current_open_fds,
+    CAP_GATEWAY_V3, CAP_MESH_GSLB_V1, CAP_MESH_ROUTE_V1, ChallengeOp, CtrlToDnsFrame,
+    CtrlToEdgeFrame, Dns01ChallengeOp, DnsClusterSnapshot, DnsRevisionEvent, DnsToCtrlFrame,
+    EdgeToCtrlFrame, EnrollRequest, EnrollResponse, GslbEndpointHealth, GslbHealthSnapshot,
+    GslbPoolId, MeshExecutionMode, MeshGslbHealthSnapshotV1, MeshGslbNodeHealthDto,
+    MeshNodeTelemetryDto, MeshPeerEndpointDto, MeshRosterPayloadV1, NodeId, NodeStatusDto,
+    ObservationSessionRegistry, Revision, SecretBytes, SiteId, SiteMetricsSummary,
+    check_delta_batch_wire_limit, current_open_fds,
 };
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Notify, RwLock, broadcast, mpsc, oneshot, watch};
@@ -66,6 +68,9 @@ pub trait DnsSyncSink: Send + Sync {
 
     /// Applies an updated `GSLB` endpoint health snapshot.
     fn apply_health_snapshot(&self, health: GslbHealthSnapshot);
+
+    /// Applies condensed mesh `GSLB` egress health summaries (default no-op for older sinks).
+    fn apply_mesh_gslb_health(&self, _snapshot: MeshGslbHealthSnapshotV1) {}
 
     /// Applies or removes an ephemeral ACME `DNS-01` challenge lease.
     ///
@@ -193,6 +198,94 @@ impl MetricsBuffer {
 
 type CachedV3Snapshot = (u64, u64, Vec<u8>);
 
+#[derive(Debug, Clone)]
+struct MeshNodeState {
+    probe_addr: Option<String>,
+    relay_addr: Option<String>,
+    region: Option<String>,
+    can_relay: bool,
+    latest_telemetry: Option<MeshNodeTelemetryDto>,
+}
+
+#[derive(Debug, Clone)]
+struct MeshClusterState {
+    cluster_secret: [u8; 32],
+    generation: u64,
+    mode: MeshExecutionMode,
+    max_relay_hops: u8,
+    nodes: HashMap<NodeId, MeshNodeState>,
+}
+
+impl MeshClusterState {
+    fn new_random() -> Self {
+        let mut cluster_secret = [0u8; 32];
+        let _ = aws_lc_rs::rand::fill(&mut cluster_secret);
+        Self {
+            cluster_secret,
+            generation: 1,
+            mode: MeshExecutionMode::Enforce,
+            max_relay_hops: 2,
+            nodes: HashMap::new(),
+        }
+    }
+
+    fn build_roster(&self) -> MeshRosterPayloadV1 {
+        let mut peers: Vec<MeshPeerEndpointDto> = self
+            .nodes
+            .iter()
+            .filter_map(|(id, st)| {
+                let probe_addr = st.probe_addr.clone()?;
+                let relay_addr = st.relay_addr.clone()?;
+                Some(MeshPeerEndpointDto {
+                    node_id: id.clone(),
+                    probe_addr,
+                    relay_addr,
+                    region: st.region.clone(),
+                    can_relay: st.can_relay,
+                })
+            })
+            .collect();
+        peers.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        MeshRosterPayloadV1 {
+            generation: self.generation,
+            cluster_secret: SecretBytes::new(self.cluster_secret.to_vec()),
+            peers,
+            mode: self.mode,
+            max_relay_hops: self.max_relay_hops,
+        }
+    }
+
+    fn build_gslb_snapshot(&self, timestamp_ms: u64) -> MeshGslbHealthSnapshotV1 {
+        let mut nodes: Vec<MeshGslbNodeHealthDto> = self
+            .nodes
+            .values()
+            .filter_map(|st| {
+                let t = st.latest_telemetry.as_ref()?;
+                let relay_rescued = t.pools.iter().any(|p| p.relay_rescued);
+                let effective_origin_cost_ms = t
+                    .pools
+                    .iter()
+                    .map(|p| p.effective_cost_ms)
+                    .min()
+                    .unwrap_or(0);
+                Some(MeshGslbNodeHealthDto {
+                    node_id: t.node_id.clone(),
+                    relay_rescued,
+                    all_egress_isolated: t.all_egress_isolated,
+                    effective_origin_cost_ms,
+                    bottleneck_bw_kbps: t.min_bottleneck_bw_kbps,
+                    egress_cong_q16: t.max_egress_cong_q16,
+                })
+            })
+            .collect();
+        nodes.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        MeshGslbHealthSnapshotV1 {
+            timestamp_ms,
+            nodes,
+        }
+    }
+}
+
 /// Control-plane `WatchHub` coordinating edge node enrollment, mTLS HTTP/2 configuration sync,
 /// distributed ACME challenges, node certificate rotation, and edge telemetry ingestion.
 #[derive(Clone)]
@@ -220,6 +313,7 @@ pub struct WatchHub {
     dns_sinks: Arc<RwLock<Vec<Arc<dyn DnsSyncSink>>>>,
     dns_frame_tx: broadcast::Sender<CtrlToDnsFrame>,
     obs: Arc<ObservationSessionRegistry>,
+    mesh: Arc<RwLock<MeshClusterState>>,
 }
 
 impl std::fmt::Debug for WatchHub {
@@ -264,6 +358,7 @@ impl WatchHub {
             dns_sinks: Arc::new(RwLock::new(Vec::new())),
             dns_frame_tx,
             obs: Arc::new(ObservationSessionRegistry::new()),
+            mesh: Arc::new(RwLock::new(MeshClusterState::new_random())),
         }
     }
 
@@ -310,6 +405,129 @@ impl WatchHub {
     #[must_use]
     pub fn config(&self) -> &WatchHubConfig {
         &self.config
+    }
+
+    /// Updates the cluster-wide mesh execution mode and broadcasts a refreshed roster.
+    pub async fn set_mesh_execution_mode(&self, mode: MeshExecutionMode) {
+        let roster = {
+            let mut guard = self.mesh.write().await;
+            guard.mode = mode;
+            guard.generation = guard.generation.saturating_add(1);
+            guard.build_roster()
+        };
+        let _ = self.broadcast_mesh_roster(roster).await;
+    }
+
+    /// Registers or updates a mesh peer endpoint and broadcasts the refreshed roster.
+    pub async fn upsert_mesh_peer(&self, peer: MeshPeerEndpointDto) -> usize {
+        let roster = {
+            let mut guard = self.mesh.write().await;
+            guard.nodes.insert(
+                peer.node_id,
+                MeshNodeState {
+                    probe_addr: Some(peer.probe_addr),
+                    relay_addr: Some(peer.relay_addr),
+                    region: peer.region,
+                    can_relay: peer.can_relay,
+                    latest_telemetry: None,
+                },
+            );
+            guard.generation = guard.generation.saturating_add(1);
+            guard.build_roster()
+        };
+        self.broadcast_mesh_roster(roster).await
+    }
+
+    /// Returns the current synthesized [`MeshRosterPayloadV1`].
+    pub async fn current_mesh_roster(&self) -> MeshRosterPayloadV1 {
+        self.mesh.read().await.build_roster()
+    }
+
+    async fn broadcast_mesh_roster(&self, roster: MeshRosterPayloadV1) -> usize {
+        let frame = CtrlToEdgeFrame::MeshRosterV1(roster);
+        let senders: Vec<mpsc::Sender<CtrlToEdgeFrame>> = self
+            .sessions
+            .read()
+            .await
+            .values()
+            .filter(|s| s.capabilities.iter().any(|c| c == CAP_MESH_ROUTE_V1))
+            .map(|s| s.tx.clone())
+            .collect();
+        let mut sent = 0usize;
+        for tx in senders {
+            if tx.try_send(frame.clone()).is_ok() {
+                sent += 1;
+            }
+        }
+        sent
+    }
+
+    async fn handle_mesh_telemetry_report(
+        &self,
+        authenticated_node: &NodeId,
+        report: MeshNodeTelemetryDto,
+    ) -> Result<(), HubError> {
+        if &report.node_id != authenticated_node {
+            return Err(HubError::InvalidNode(report.node_id));
+        }
+        let (roster_to_push, gslb_snap) = {
+            let mut guard = self.mesh.write().await;
+            let mut roster_changed = false;
+            let entry = guard
+                .nodes
+                .entry(report.node_id.clone())
+                .or_insert_with(|| {
+                    roster_changed = true;
+                    MeshNodeState {
+                        probe_addr: None,
+                        relay_addr: None,
+                        region: None,
+                        can_relay: true,
+                        latest_telemetry: None,
+                    }
+                });
+            if report.probe_addr.is_some() && entry.probe_addr != report.probe_addr {
+                entry.probe_addr.clone_from(&report.probe_addr);
+                roster_changed = true;
+            }
+            if report.relay_addr.is_some() && entry.relay_addr != report.relay_addr {
+                entry.relay_addr.clone_from(&report.relay_addr);
+                roster_changed = true;
+            }
+            if report.region.is_some() && entry.region != report.region {
+                entry.region.clone_from(&report.region);
+                roster_changed = true;
+            }
+            entry.latest_telemetry = Some(report);
+            let roster = if roster_changed {
+                guard.generation = guard.generation.saturating_add(1);
+                Some(guard.build_roster())
+            } else {
+                None
+            };
+            let gslb = guard.build_gslb_snapshot(now_unix_ms());
+            (roster, gslb)
+        };
+        if let Some(roster) = roster_to_push {
+            let _ = self.broadcast_mesh_roster(roster).await;
+        }
+        let sinks = self.snapshot_dns_sinks().await;
+        for sink in &sinks {
+            sink.apply_mesh_gslb_health(gslb_snap.clone());
+        }
+        let frame = CtrlToDnsFrame::MeshGslbHealthV1(gslb_snap);
+        let senders: Vec<mpsc::Sender<CtrlToDnsFrame>> = self
+            .dns_sessions
+            .read()
+            .await
+            .values()
+            .filter(|s| s.capabilities.iter().any(|c| c == CAP_MESH_GSLB_V1))
+            .map(|s| s.tx.clone())
+            .collect();
+        for tx in senders {
+            let _ = tx.try_send(frame.clone());
+        }
+        Ok(())
     }
 
     /// Caches and broadcasts a V3 Gateway API IR full snapshot ONLY to connected edge nodes
@@ -2075,6 +2293,10 @@ impl WatchHub {
                 })
                 .await;
         }
+        if capabilities.iter().any(|c| c == CAP_MESH_ROUTE_V1) {
+            let roster = self.mesh.read().await.build_roster();
+            let _ = tx.send(CtrlToEdgeFrame::MeshRosterV1(roster)).await;
+        }
 
         let connected_count = {
             let mut guard = self.sessions.write().await;
@@ -2204,6 +2426,10 @@ impl WatchHub {
                 }
                 self.store
                     .record_node_cache_epoch_ack(&node_id, cache_epoch)
+                    .await?;
+            }
+            EdgeToCtrlFrame::MeshTelemetryReportV1(report) => {
+                self.handle_mesh_telemetry_report(authenticated_node, report)
                     .await?;
             }
         }

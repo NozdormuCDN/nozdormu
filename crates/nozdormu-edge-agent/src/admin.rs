@@ -28,7 +28,6 @@ use crate::metrics::MetricsRegistry;
 type BoxBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
 
 /// Shared cluster sync status exposed on `GET /healthz`.
-#[derive(Debug)]
 pub struct AgentStatus {
     /// Latest applied configuration revision.
     pub applied_rev: AtomicU64,
@@ -68,10 +67,26 @@ pub struct AgentStatus {
     pub feature_auto_tls_active: AtomicBool,
     /// Optional sanitized JSON snapshot of `Front` handover / lease arbitrator state.
     pub handover_json: Mutex<Option<String>>,
+    /// Optional live JSON provider for `GET /mesh/status`.
+    pub mesh_status_fn: Mutex<Option<Arc<dyn Fn() -> String + Send + Sync>>>,
     /// Candidate forward-execution witness (`D1.4`).
     pub witness: Mutex<ForwardExecutionWitness>,
     /// Per-run read-only `observation_session_id` high-water observers (`D4`).
     pub obs: Arc<ObservationSessionRegistry>,
+}
+
+impl std::fmt::Debug for AgentStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentStatus")
+            .field("applied_rev", &self.applied_rev.load(Ordering::Relaxed))
+            .field("connected", &self.connected.load(Ordering::Relaxed))
+            .field("cache_epoch", &self.cache_epoch.load(Ordering::Relaxed))
+            .field(
+                "data_plane_ready",
+                &self.data_plane_ready.load(Ordering::Relaxed),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for AgentStatus {
@@ -96,6 +111,7 @@ impl Default for AgentStatus {
             feature_shield_active: AtomicBool::new(false),
             feature_auto_tls_active: AtomicBool::new(false),
             handover_json: Mutex::new(None),
+            mesh_status_fn: Mutex::new(None),
             witness: Mutex::new(ForwardExecutionWitness::default()),
             obs: Arc::new(ObservationSessionRegistry::new()),
         }
@@ -331,6 +347,17 @@ fn handle_admin_request(
                 "witness": witness,
             });
             json_response(StatusCode::OK, &payload)
+        }
+        "/mesh/status" => {
+            let provider = status.mesh_status_fn.lock().clone();
+            let raw = provider.map_or_else(|| r#"{"enabled":false}"#.to_owned(), |f| f());
+            let mut resp = Response::new(Full::new(Bytes::from(raw.into_bytes())).boxed());
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut().insert(
+                CONTENT_TYPE,
+                http::HeaderValue::from_static("application/json"),
+            );
+            resp
         }
         "/front/handover" => status.handover_json.lock().as_ref().map_or_else(
             || text_response(StatusCode::NOT_FOUND, "not front role"),

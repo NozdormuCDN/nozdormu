@@ -250,10 +250,20 @@ impl AuthoritativeEngine {
         self.cluster_dns.load()
     }
 
-    /// Atomically replaces the active [`GslbHealthIndex`] from a control-plane [`GslbHealthSnapshot`].
+    /// Atomically replaces the active [`GslbHealthIndex`] endpoint telemetry from a control-plane
+    /// [`GslbHealthSnapshot`] while preserving the latest mesh health summaries.
     pub fn apply_health_snapshot(&self, health: GslbHealthSnapshot) {
+        let current = self.health_snapshot.load();
         self.health_snapshot
-            .store(Arc::new(GslbHealthIndex::from_snapshot(health)));
+            .store(Arc::new(current.with_endpoint_snapshot(health)));
+    }
+
+    /// Atomically updates condensed mesh `GSLB` health summaries while preserving existing
+    /// endpoint telemetry.
+    pub fn apply_mesh_gslb_health(&self, snapshot: nozdormu_proto::MeshGslbHealthSnapshotV1) {
+        let current = self.health_snapshot.load();
+        self.health_snapshot
+            .store(Arc::new(current.with_mesh_snapshot(snapshot)));
     }
 
     /// Inserts or replaces an authoritative zone (`Standalone` helper).

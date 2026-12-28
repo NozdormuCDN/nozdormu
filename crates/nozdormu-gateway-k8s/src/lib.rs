@@ -22,12 +22,12 @@ pub use models::{
     IpAclPolicySpec, KubeCorsFilter, KubeEndpoint, KubeFraction, KubeHeaderFilter, KubeHeaderPair,
     KubeHttpRouteRetry, KubeKeyValueMatch, KubeListener, KubeNamespace, KubePathMatch,
     KubePathModifier, KubeRequestMirror, KubeRequestRedirect, KubeUrlRewrite, L4KubeRouteRule,
-    L4KubeRouteSpec, LabelSelector, LabelSelectorRequirement, NozdormuCachePolicy,
-    NozdormuShieldPolicy, NozdormuTrafficPolicy, NozdormuWafPolicy, ParentReference,
-    PolicyTargetRef, RateLimitPolicySpec, ReferenceGrant, ReferenceGrantFrom, ReferenceGrantSpec,
-    ReferenceGrantTo, RetryPolicySpec, RouteGroupKind, RouteNamespaces, Secret,
-    SecretObjectReference, Service, ServicePort, ServiceSpec, ShieldPolicySpec, TcpRoute, TlsRoute,
-    TrafficPolicySpec, UdpRoute, WafPolicySpec,
+    L4KubeRouteSpec, LabelSelector, LabelSelectorRequirement, MeshPeerCrdSpec, MeshPolicySpec,
+    NozdormuCachePolicy, NozdormuMeshPolicy, NozdormuShieldPolicy, NozdormuTrafficPolicy,
+    NozdormuWafPolicy, ParentReference, PolicyTargetRef, RateLimitPolicySpec, ReferenceGrant,
+    ReferenceGrantFrom, ReferenceGrantSpec, ReferenceGrantTo, RetryPolicySpec, RouteGroupKind,
+    RouteNamespaces, Secret, SecretObjectReference, Service, ServicePort, ServiceSpec,
+    ShieldPolicySpec, TcpRoute, TlsRoute, TrafficPolicySpec, UdpRoute, WafPolicySpec,
 };
 pub use provider::{KubeEmbeddedProvider, KubeProviderConfig, KubeProviderHandle};
 pub use reference_grant::ReferenceGrantIndex;

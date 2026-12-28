@@ -626,6 +626,10 @@ async fn handle_ctrl_frame(
             applier.apply_health_snapshot(health).await;
             Ok(())
         }
+        CtrlToDnsFrame::MeshGslbHealthV1(snapshot) => {
+            applier.apply_mesh_gslb_health(snapshot);
+            Ok(())
+        }
         CtrlToDnsFrame::Dns01ChallengeCommand { challenge_id, op } => {
             let res = applier.apply_dns01_challenge(&op);
             let (ok, error) = match res {

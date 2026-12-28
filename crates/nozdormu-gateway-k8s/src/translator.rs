@@ -30,9 +30,9 @@ use time::format_description::well_known::Rfc3339;
 use crate::models::{
     BackendObjectReference, BackendTlsPolicy, ConfigMap, EndpointSlice, Gateway, GatewayClass,
     GrpcRoute, HttpRoute, HttpRouteFilter, KubeHeaderFilter, KubeListener, KubeNamespace,
-    KubePathModifier, LabelSelector, NozdormuCachePolicy, NozdormuShieldPolicy,
-    NozdormuTrafficPolicy, NozdormuWafPolicy, ParentReference, ReferenceGrant, Secret, Service,
-    TcpRoute, TlsRoute, UdpRoute,
+    KubePathModifier, LabelSelector, MeshPolicySpec, NozdormuCachePolicy, NozdormuMeshPolicy,
+    NozdormuShieldPolicy, NozdormuTrafficPolicy, NozdormuWafPolicy, ParentReference,
+    ReferenceGrant, Secret, Service, TcpRoute, TlsRoute, UdpRoute,
 };
 use crate::policies::{apply_policy_crds, shield_lb_policy};
 use crate::reference_grant::ReferenceGrantIndex;
@@ -137,6 +137,8 @@ pub struct ClusterSnapshotInput {
     pub shield_policies: Vec<NozdormuShieldPolicy>,
     /// `NozdormuTrafficPolicy` CRDs.
     pub traffic_policies: Vec<NozdormuTrafficPolicy>,
+    /// `NozdormuMeshPolicy` CRDs.
+    pub mesh_policies: Vec<NozdormuMeshPolicy>,
 }
 
 /// Configuration controlling translation behavior.
@@ -204,6 +206,8 @@ pub struct TranslationOutput {
     pub route_statuses: Vec<ResourceStatusUpdate>,
     /// Desired `gateway.nozdormu.io/v1alpha1` Policy status patches.
     pub policy_statuses: Vec<ResourceStatusUpdate>,
+    /// Latest accepted `NozdormuMeshPolicy` spec, if present.
+    pub mesh_policy: Option<MeshPolicySpec>,
     /// Desired managed per-Gateway `Service` definitions (empty when `auto_provision_service` is
     /// `false`).
     pub managed_services: Vec<DesiredGatewayService>,
@@ -1227,6 +1231,7 @@ impl GatewayTranslator {
             gateway_statuses,
             route_statuses,
             policy_statuses: applied_policies.policy_statuses,
+            mesh_policy: applied_policies.mesh_policy,
             managed_services,
         }
     }
@@ -3284,5 +3289,95 @@ mod tests {
         assert_eq!(exact[0].0, "abc.example.com");
         assert_eq!(wc[0].0, "abc.example.com");
         assert!(exact[0].1 > wc[0].1);
+    }
+
+    #[test]
+    fn nozdormu_mesh_policy_emits_accepted_status_and_output() {
+        use crate::models::{MeshPeerCrdSpec, MeshPolicySpec, NozdormuMeshPolicy, PolicyTargetRef};
+
+        let cfg = TranslatorConfig {
+            controller_name: "gw.test/ctrl".to_owned(),
+            global_features: GlobalFeatureGates::on_demand(),
+            pod_ip: None,
+            auto_tls: None,
+            shield_headless_service: None,
+            gateway_addresses: Vec::new(),
+            auto_provision_service: false,
+            service_type: "ClusterIP".to_owned(),
+            service_namespace: None,
+        };
+        let input = ClusterSnapshotInput {
+            gateway_classes: vec![GatewayClass {
+                metadata: ObjectMeta {
+                    name: "cls".to_owned(),
+                    generation: Some(1),
+                    ..Default::default()
+                },
+                spec: GatewayClassSpec {
+                    controller_name: "gw.test/ctrl".to_owned(),
+                },
+                status: None,
+            }],
+            gateways: vec![Gateway {
+                metadata: ObjectMeta {
+                    name: "gw".to_owned(),
+                    namespace: Some("infra".to_owned()),
+                    generation: Some(1),
+                    ..Default::default()
+                },
+                spec: GatewaySpec {
+                    gateway_class_name: "cls".to_owned(),
+                    listeners: vec![KubeListener {
+                        name: "http".to_owned(),
+                        port: 80,
+                        protocol: "HTTP".to_owned(),
+                        hostname: Some("cdn.example.com".to_owned()),
+                        tls: None,
+                        allowed_routes: None,
+                    }],
+                },
+                status: None,
+            }],
+            mesh_policies: vec![NozdormuMeshPolicy {
+                metadata: ObjectMeta {
+                    name: "mesh-global".to_owned(),
+                    namespace: Some("infra".to_owned()),
+                    generation: Some(2),
+                    ..Default::default()
+                },
+                spec: MeshPolicySpec {
+                    target_ref: PolicyTargetRef {
+                        group: Some("gateway.networking.k8s.io".to_owned()),
+                        kind: "Gateway".to_owned(),
+                        name: "gw".to_owned(),
+                        section_name: None,
+                    },
+                    enabled: Some(true),
+                    mode: Some("enforce".to_owned()),
+                    max_relay_hops: Some(2),
+                    peers: vec![MeshPeerCrdSpec {
+                        node_id: "pop-sjc".to_owned(),
+                        probe_addr: "198.51.100.2:9450".to_owned(),
+                        relay_addr: "198.51.100.2:9451".to_owned(),
+                        region: Some("us-west".to_owned()),
+                        can_relay: Some(true),
+                    }],
+                },
+            }],
+            ..Default::default()
+        };
+        let out = GatewayTranslator::translate(&input, &cfg, 1, 1);
+        let mesh = out.mesh_policy.expect("mesh policy output");
+        assert_eq!(mesh.mode.as_deref(), Some("enforce"));
+        assert_eq!(mesh.peers.len(), 1);
+        let st = out
+            .policy_statuses
+            .iter()
+            .find(|p| p.resource_path.contains("nozdormumeshpolicies/mesh-global"))
+            .expect("mesh policy status patch");
+        assert_eq!(
+            st.status_json["status"]["ancestors"][0]["conditions"][0]["status"],
+            "True"
+        );
     }
 }

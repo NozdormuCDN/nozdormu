@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::HealthCheckConfig;
 use crate::ids::{DnsRecordId, DnsZoneId, GslbPoolId, NodeId, Revision, TenantId};
+use crate::mesh::MeshGslbHealthSnapshotV1;
 use crate::secret::{SealedBlob, SecretBytes, SecretText};
 
 /// Normalizes a DNS zone origin to lowercase without a trailing dot, keeping `"."` for the root.
@@ -528,6 +529,8 @@ pub enum CtrlToDnsFrame {
         /// Whether `D3` `migration_committed` has been lifted.
         migration_committed: bool,
     },
+    /// Aggregated directional mesh health snapshot (only sent to DNS nodes advertising `CAP_MESH_GSLB_V1`).
+    MeshGslbHealthV1(MeshGslbHealthSnapshotV1),
 }
 
 /// Frames sent from a DNS node to the control plane (`WatchHub`) over HTTP/2.

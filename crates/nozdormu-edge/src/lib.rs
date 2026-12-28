@@ -14,11 +14,11 @@ pub mod worker;
 pub use applier::GatewayApplier;
 pub use config::{
     AdminConfig, ClusterConfig, EdgeAccessLogConfig, EdgeConfig, EdgeMode, EdgeRole,
-    KubernetesConfig, ListenersConfig, PemCertConfig, StandaloneCacheConfig, StandaloneCertConfig,
-    StandaloneHealthCheckConfig, StandaloneLbPolicy, StandaloneOriginMtlsConfig,
-    StandaloneSiteCachePolicy, StandaloneSiteConfig, StandaloneSiteGovernanceConfig,
-    StandaloneUpstreamConfig, StandaloneUrlAuthConfig, StandaloneWafFile,
-    StandaloneWafProfileConfig, TlsConfig, UpstreamEndpointConfig,
+    KubernetesConfig, ListenersConfig, MeshConfig, PemCertConfig, StandaloneCacheConfig,
+    StandaloneCertConfig, StandaloneHealthCheckConfig, StandaloneLbPolicy,
+    StandaloneOriginMtlsConfig, StandaloneSiteCachePolicy, StandaloneSiteConfig,
+    StandaloneSiteGovernanceConfig, StandaloneUpstreamConfig, StandaloneUrlAuthConfig,
+    StandaloneWafFile, StandaloneWafProfileConfig, TlsConfig, UpstreamEndpointConfig,
 };
 pub use error::EdgeError;
 pub use front::{FrontHandle, FrontRuntime};

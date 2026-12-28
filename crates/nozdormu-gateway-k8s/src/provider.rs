@@ -18,8 +18,9 @@ use tokio::task::JoinHandle;
 
 use crate::models::{
     BackendTlsPolicy, CONTROLLER_NAME, ConfigMap, EndpointSlice, Gateway, GatewayClass, GrpcRoute,
-    HttpRoute, KubeNamespace, NozdormuCachePolicy, NozdormuShieldPolicy, NozdormuTrafficPolicy,
-    NozdormuWafPolicy, ReferenceGrant, Secret, Service, TcpRoute, TlsRoute, UdpRoute,
+    HttpRoute, KubeNamespace, NozdormuCachePolicy, NozdormuMeshPolicy, NozdormuShieldPolicy,
+    NozdormuTrafficPolicy, NozdormuWafPolicy, ReferenceGrant, Secret, Service, TcpRoute, TlsRoute,
+    UdpRoute,
 };
 use crate::translator::{
     ClusterSnapshotInput, DesiredGatewayService, GatewayTranslator, MANAGED_BY_LABEL,
@@ -171,6 +172,7 @@ struct Stores {
     cache_policies: Arc<ReflectorStore<NozdormuCachePolicy>>,
     shield_policies: Arc<ReflectorStore<NozdormuShieldPolicy>>,
     traffic_policies: Arc<ReflectorStore<NozdormuTrafficPolicy>>,
+    mesh_policies: Arc<ReflectorStore<NozdormuMeshPolicy>>,
 }
 
 impl Stores {
@@ -194,6 +196,7 @@ impl Stores {
             cache_policies: Arc::new(ReflectorStore::new()),
             shield_policies: Arc::new(ReflectorStore::new()),
             traffic_policies: Arc::new(ReflectorStore::new()),
+            mesh_policies: Arc::new(ReflectorStore::new()),
         }
     }
 
@@ -216,6 +219,7 @@ impl Stores {
         self.cache_policies.wait_synced().await;
         self.shield_policies.wait_synced().await;
         self.traffic_policies.wait_synced().await;
+        self.mesh_policies.wait_synced().await;
     }
 
     fn snapshot_input(&self) -> ClusterSnapshotInput {
@@ -238,6 +242,7 @@ impl Stores {
             cache_policies: self.cache_policies.list(),
             shield_policies: self.shield_policies.list(),
             traffic_policies: self.traffic_policies.list(),
+            mesh_policies: self.mesh_policies.list(),
         }
     }
 }
@@ -356,6 +361,12 @@ impl KubeEmbeddedProvider {
             traffic_policies,
             "/apis/gateway.nozdormu.io/v1alpha1/nozdormutrafficpolicies",
             "NozdormuTrafficPolicy",
+            true
+        );
+        watch_col!(
+            mesh_policies,
+            "/apis/gateway.nozdormu.io/v1alpha1/nozdormumeshpolicies",
+            "NozdormuMeshPolicy",
             true
         );
 

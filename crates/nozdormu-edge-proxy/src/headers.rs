@@ -14,6 +14,26 @@ const TRAILERS: HeaderName = HeaderName::from_static("trailers");
 const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
+const MESH_HEADER_PREFIX: &str = "x-nozdormu-mesh-";
+
+/// Strips any inbound `x-nozdormu-mesh-*` headers on public ingress so external clients cannot
+/// smuggle internal mesh routing metadata. Zero-alloc when no matching header is present.
+pub(crate) fn strip_public_mesh_headers(headers: &mut HeaderMap) {
+    if !headers
+        .keys()
+        .any(|k| k.as_str().starts_with(MESH_HEADER_PREFIX))
+    {
+        return;
+    }
+    let to_remove: Vec<HeaderName> = headers
+        .keys()
+        .filter(|k| k.as_str().starts_with(MESH_HEADER_PREFIX))
+        .cloned()
+        .collect();
+    for name in to_remove {
+        headers.remove(name);
+    }
+}
 
 const BIT_CONNECTION: u16 = 1 << 0;
 const BIT_UPGRADE: u16 = 1 << 1;

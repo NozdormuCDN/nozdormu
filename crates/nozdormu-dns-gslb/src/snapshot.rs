@@ -16,7 +16,8 @@ use nozdormu_dns_wire::{
 use nozdormu_proto::{
     DnsClusterSnapshot, DnsConfigDeltaOp, DnsRecordConfig, DnsRecordData, DnsRecordId,
     DnsRevisionEvent, DnsZoneConfig, DnsZoneId, EdgeDnssecKeyMaterial, GeoOverrideRule,
-    GslbEndpointHealth, GslbHealthSnapshot, GslbPoolConfig, GslbPoolId, Revision,
+    GslbEndpointHealth, GslbHealthSnapshot, GslbPoolConfig, GslbPoolId, MeshGslbHealthSnapshotV1,
+    MeshGslbNodeHealthDto, Revision,
 };
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
@@ -310,7 +311,8 @@ impl ZoneSnapshot {
     }
 }
 
-/// Indexed view of the latest [`GslbHealthSnapshot`] pushed from the control plane.
+/// Indexed view of the latest [`GslbHealthSnapshot`] and optional [`MeshGslbHealthSnapshotV1`]
+/// pushed from the control plane.
 #[derive(Debug, Clone, Default)]
 pub struct GslbHealthIndex {
     /// Snapshot timestamp in Unix milliseconds.
@@ -319,27 +321,64 @@ pub struct GslbHealthIndex {
     pub by_endpoint: FxHashMap<(GslbPoolId, String), GslbEndpointHealth>,
     /// Zero-allocation lookup index nested by `GslbPoolId` -> `endpoint_id`.
     by_pool: FxHashMap<GslbPoolId, FxHashMap<String, GslbEndpointHealth>>,
+    /// Timestamp of the latest mesh `GSLB` health snapshot.
+    pub mesh_timestamp_ms: u64,
+    /// Per-node mesh health summaries indexed by node/endpoint identifier.
+    pub mesh_nodes: FxHashMap<String, MeshGslbNodeHealthDto>,
 }
 
 impl GslbHealthIndex {
     /// Builds a [`GslbHealthIndex`] from a [`GslbHealthSnapshot`].
     #[must_use]
     pub fn from_snapshot(snapshot: GslbHealthSnapshot) -> Self {
-        let mut by_endpoint =
+        let mut out = Self::default();
+        out.apply_endpoint_snapshot(snapshot);
+        out
+    }
+
+    /// Replaces endpoint health telemetry while preserving existing mesh node summaries.
+    #[must_use]
+    pub fn with_endpoint_snapshot(&self, snapshot: GslbHealthSnapshot) -> Self {
+        let mut next = Self {
+            timestamp_ms: 0,
+            by_endpoint: FxHashMap::default(),
+            by_pool: FxHashMap::default(),
+            mesh_timestamp_ms: self.mesh_timestamp_ms,
+            mesh_nodes: self.mesh_nodes.clone(),
+        };
+        next.apply_endpoint_snapshot(snapshot);
+        next
+    }
+
+    /// Replaces mesh node health summaries while preserving existing endpoint health telemetry.
+    #[must_use]
+    pub fn with_mesh_snapshot(&self, snapshot: MeshGslbHealthSnapshotV1) -> Self {
+        let mut mesh_nodes =
+            FxHashMap::with_capacity_and_hasher(snapshot.nodes.len(), FxBuildHasher);
+        for node in snapshot.nodes {
+            mesh_nodes.insert(node.node_id.as_str().to_owned(), node);
+        }
+        Self {
+            timestamp_ms: self.timestamp_ms,
+            by_endpoint: self.by_endpoint.clone(),
+            by_pool: self.by_pool.clone(),
+            mesh_timestamp_ms: snapshot.timestamp_ms,
+            mesh_nodes,
+        }
+    }
+
+    fn apply_endpoint_snapshot(&mut self, snapshot: GslbHealthSnapshot) {
+        self.timestamp_ms = snapshot.timestamp_ms;
+        self.by_endpoint =
             FxHashMap::with_capacity_and_hasher(snapshot.endpoints.len(), FxBuildHasher);
-        let mut by_pool: FxHashMap<GslbPoolId, FxHashMap<String, GslbEndpointHealth>> =
-            FxHashMap::default();
+        self.by_pool = FxHashMap::default();
         for ep in snapshot.endpoints {
-            by_pool
+            self.by_pool
                 .entry(ep.pool_id.clone())
                 .or_default()
                 .insert(ep.endpoint_id.clone(), ep.clone());
-            by_endpoint.insert((ep.pool_id.clone(), ep.endpoint_id.clone()), ep);
-        }
-        Self {
-            timestamp_ms: snapshot.timestamp_ms,
-            by_endpoint,
-            by_pool,
+            self.by_endpoint
+                .insert((ep.pool_id.clone(), ep.endpoint_id.clone()), ep);
         }
     }
 
@@ -350,6 +389,13 @@ impl GslbHealthIndex {
         self.by_pool
             .get(pool_id)
             .and_then(|pool_map| pool_map.get(endpoint_id))
+    }
+
+    /// Returns condensed mesh egress health for `endpoint_id`, if reported.
+    #[must_use]
+    #[inline]
+    pub fn get_mesh_node(&self, endpoint_id: &str) -> Option<&MeshGslbNodeHealthDto> {
+        self.mesh_nodes.get(endpoint_id)
     }
 }
 

@@ -17,8 +17,8 @@ use nozdormu_proto::{
 use serde_json::json;
 
 use crate::models::{
-    ConfigMap, NozdormuCachePolicy, NozdormuShieldPolicy, NozdormuTrafficPolicy, NozdormuWafPolicy,
-    PolicyTargetRef, Secret,
+    ConfigMap, MeshPolicySpec, NozdormuCachePolicy, NozdormuMeshPolicy, NozdormuShieldPolicy,
+    NozdormuTrafficPolicy, NozdormuWafPolicy, PolicyTargetRef, Secret,
 };
 use crate::translator::{ClusterSnapshotInput, ResourceStatusUpdate, service_pool_id};
 
@@ -34,12 +34,13 @@ SecResponseBodyAccess On\n\
 SecRule ARGS|REQUEST_URI \"@rx (?i)(union\\s+select|select\\s+.+\\s+from|or\\s+1\\s*=\\s*1|<script|\\.\\./\\.\\./)\" \"id:900200,phase:1,deny,status:403,msg:'Nozdormu semantic v3 SQLi/XSS/LFI'\"\n\
 SecRule REQUEST_BODY \"@rx (?i)(union\\s+select|select\\s+.+\\s+from|<script|\\.\\./\\.\\./)\" \"id:900201,phase:2,deny,status:403,msg:'Nozdormu semantic v3 body'\"\n";
 
-/// Extra outputs produced while applying the four `gateway.nozdormu.io/v1alpha1` Policy CRDs.
+/// Extra outputs produced while applying the `gateway.nozdormu.io/v1alpha1` Policy CRDs.
 #[derive(Debug, Default)]
 pub(crate) struct AppliedPoliciesOutput {
     pub waf_profiles: Vec<WafProfileConfig>,
     pub shield_ring: Option<ShieldRingSpec>,
     pub ketama_pools: HashSet<UpstreamPoolId>,
+    pub mesh_policy: Option<MeshPolicySpec>,
     pub policy_statuses: Vec<ResourceStatusUpdate>,
 }
 
@@ -316,6 +317,44 @@ pub(crate) fn apply_policy_crds(
         ));
     }
 
+    // 5. NozdormuMeshPolicy (Gateway / Route targetRef validation and status patch).
+    for policy in sorted_mesh_policies(&input.mesh_policies) {
+        let p_ns = policy.metadata.namespace.as_deref().unwrap_or("default");
+        let p_name = policy.metadata.name.as_str();
+        let p_gen = policy.metadata.generation.unwrap_or(0);
+        let tref = &policy.spec.target_ref;
+        let matched = if tref.kind == "Gateway" {
+            listeners
+                .iter()
+                .any(|l| listener_matches_target(l, p_ns, tref))
+                || routes
+                    .iter()
+                    .any(|r| route_attached_to_gateway(r, p_ns, tref))
+        } else if tref.kind == "HTTPRoute" || tref.kind == "GRPCRoute" {
+            routes.iter().any(|r| route_matches_target(r, p_ns, tref))
+        } else {
+            false
+        };
+        if matched {
+            out.mesh_policy = Some(policy.spec.clone());
+        }
+        out.policy_statuses.push(policy_status_patch(
+            "nozdormumeshpolicies",
+            p_ns,
+            p_name,
+            p_gen,
+            controller_name,
+            now_rfc3339,
+            tref,
+            matched,
+            if matched {
+                "Mesh policy applied"
+            } else {
+                "Target not found"
+            },
+        ));
+    }
+
     out.waf_profiles = waf_profile_map.into_values().collect();
     out.shield_ring = shield_ring;
     out
@@ -373,6 +412,19 @@ fn sorted_cache_policies(policies: &[NozdormuCachePolicy]) -> Vec<&NozdormuCache
 
 fn sorted_shield_policies(policies: &[NozdormuShieldPolicy]) -> Vec<&NozdormuShieldPolicy> {
     let mut v: Vec<&NozdormuShieldPolicy> = policies.iter().collect();
+    v.sort_by_key(|p| {
+        (
+            target_tier(&p.spec.target_ref),
+            p.metadata.creation_timestamp_unix(),
+            p.metadata.namespace.as_deref().unwrap_or(""),
+            p.metadata.name.as_str(),
+        )
+    });
+    v
+}
+
+fn sorted_mesh_policies(policies: &[NozdormuMeshPolicy]) -> Vec<&NozdormuMeshPolicy> {
+    let mut v: Vec<&NozdormuMeshPolicy> = policies.iter().collect();
     v.sort_by_key(|p| {
         (
             target_tier(&p.spec.target_ref),

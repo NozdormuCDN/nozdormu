@@ -49,6 +49,7 @@ rules:
       - "nozdormucachepolicies"
       - "nozdormushieldpolicies"
       - "nozdormutrafficpolicies"
+      - "nozdormumeshpolicies"
     verbs: ["get", "list", "watch"]
   - apiGroups: ["gateway.nozdormu.io"]
     resources:
@@ -56,6 +57,7 @@ rules:
       - "nozdormucachepolicies/status"
       - "nozdormushieldpolicies/status"
       - "nozdormutrafficpolicies/status"
+      - "nozdormumeshpolicies/status"
     verbs: ["update", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

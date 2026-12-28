@@ -1272,6 +1272,62 @@ impl KubeResource for NozdormuTrafficPolicy {
     }
 }
 
+/// Custom resource `gateway.nozdormu.io/v1alpha1` `NozdormuMeshPolicy`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NozdormuMeshPolicy {
+    /// Metadata.
+    #[serde(default)]
+    pub metadata: ObjectMeta,
+    /// Spec.
+    #[serde(default)]
+    pub spec: MeshPolicySpec,
+}
+
+/// Spec for [`NozdormuMeshPolicy`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeshPolicySpec {
+    /// Attachment target (`Gateway` or `HTTPRoute`).
+    pub target_ref: PolicyTargetRef,
+    /// Enables or disables mesh steering for this target.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Execution mode (`"off"`, `"observe"`, `"simulate"`, `"enforce"`).
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Maximum intermediate relay hops (`0..=3`, default `2`).
+    #[serde(default)]
+    pub max_relay_hops: Option<u8>,
+    /// Explicit peer roster entries for static/Kubernetes discovery.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub peers: Vec<MeshPeerCrdSpec>,
+}
+
+/// Peer endpoint entry inside [`MeshPolicySpec`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeshPeerCrdSpec {
+    /// Peer `PoP` node identifier.
+    pub node_id: String,
+    /// Reachable UDP probe/LSA address (`ip:port`).
+    pub probe_addr: String,
+    /// Reachable UDP QUIC relay address (`ip:port`).
+    pub relay_addr: String,
+    /// Optional geographic region tag.
+    #[serde(default)]
+    pub region: Option<String>,
+    /// Whether this peer permits transit relay forwarding.
+    #[serde(default)]
+    pub can_relay: Option<bool>,
+}
+
+impl KubeResource for NozdormuMeshPolicy {
+    fn meta(&self) -> &ObjectMeta {
+        &self.metadata
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

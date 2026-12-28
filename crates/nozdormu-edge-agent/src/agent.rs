@@ -19,8 +19,8 @@ use nozdormu_edge_tls::TlsIngressState;
 use nozdormu_edge_upstream::UpstreamPoolManager;
 use nozdormu_edge_waf::WafProfilePool;
 use nozdormu_proto::{
-    CAP_GATEWAY_V3, CtrlToEdgeFrame, DEFAULT_MAX_FRAME_BYTES, EdgeToCtrlFrame, Revision, SiteId,
-    encode_frame, try_decode_frame,
+    CAP_GATEWAY_V3, CAP_MESH_ROUTE_V1, CtrlToEdgeFrame, DEFAULT_MAX_FRAME_BYTES, EdgeToCtrlFrame,
+    Revision, SiteId, encode_frame, try_decode_frame,
 };
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
@@ -376,6 +376,9 @@ async fn run_single_session(
     if config.gateway_event_tx.is_some() && !capabilities.iter().any(|c| c == CAP_GATEWAY_V3) {
         capabilities.push(CAP_GATEWAY_V3.to_owned());
     }
+    if config.mesh_bridge.is_some() && !capabilities.iter().any(|c| c == CAP_MESH_ROUTE_V1) {
+        capabilities.push(CAP_MESH_ROUTE_V1.to_owned());
+    }
     if let Err(err) = send_edge_frame(
         &raw_tx,
         &EdgeToCtrlFrame::Hello {
@@ -437,6 +440,7 @@ async fn run_single_session(
                                             status,
                                             &raw_tx,
                                             config.gateway_event_tx.as_ref(),
+                                            config.mesh_bridge.as_deref(),
                                         ).await {
                                             Ok(true) => return_rotated(&h2_task),
                                             Ok(false) => {}
@@ -504,6 +508,15 @@ async fn run_single_session(
                 }
             }
             _ = metrics_tick.tick() => {
+                if let Some(bridge) = config.mesh_bridge.as_ref()
+                    && let Some(report) = bridge.build_telemetry()
+                    && let Err(err) = send_edge_frame(
+                        &raw_tx,
+                        &EdgeToCtrlFrame::MeshTelemetryReportV1(report),
+                    ).await
+                {
+                    break SessionExit::Disconnected(format!("failed to send MeshTelemetryReportV1: {err}"));
+                }
                 let sites = metrics.snapshot_site_summaries();
                 if !sites.is_empty()
                     && let Err(err) = send_edge_frame(
@@ -567,6 +580,7 @@ async fn handle_ctrl_frame(
     status: &Arc<AgentStatus>,
     raw_tx: &mpsc::Sender<Bytes>,
     gateway_event_tx: Option<&mpsc::Sender<nozdormu_gateway_ir::ProviderEvent>>,
+    mesh_bridge: Option<&dyn crate::config::EdgeMeshAgentBridge>,
 ) -> Result<bool, FrameControl> {
     match frame {
         CtrlToEdgeFrame::FullSnapshot(snapshot) => {
@@ -785,6 +799,12 @@ async fn handle_ctrl_frame(
                 {
                     status.applied_rev.store(revision, Ordering::Relaxed);
                 }
+            }
+            Ok(false)
+        }
+        CtrlToEdgeFrame::MeshRosterV1(roster) => {
+            if let Some(bridge) = mesh_bridge {
+                bridge.apply_roster(roster);
             }
             Ok(false)
         }

@@ -83,6 +83,7 @@ impl DnsAgentConfig {
                 "doh".to_owned(),
                 "dnssec".to_owned(),
                 "gslb".to_owned(),
+                nozdormu_proto::CAP_MESH_GSLB_V1.to_owned(),
             ],
         }
     }

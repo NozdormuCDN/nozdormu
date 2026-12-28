@@ -29,6 +29,7 @@ nozdormu-gateway-ir.workspace = true
 nozdormu-gateway-k8s.workspace = true
 nozdormu-gateway-l4.workspace = true
 nozdormu-k8s-client.workspace = true
+nozdormu-mesh-te.workspace = true
 nozdormu-proto = { workspace = true, features = ["tls"] }
 quinn.workspace = true
 rustls.workspace = true
@@ -40,6 +41,7 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-th
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
@@ -71,6 +73,9 @@ nozdormu-ctrl-api.workspace = true
 nozdormu-ctrl-hub.workspace = true
 nozdormu-ctrl-pki.workspace = true
 nozdormu-ctrl-store.workspace = true
+nozdormu-dns-geo.workspace = true
+nozdormu-dns-gslb.workspace = true
+nozdormu-dns-wire.workspace = true
 nozdormu-k8s-ctrl.workspace = true
 url.workspace = true
 x509-parser.workspace = true

@@ -1814,6 +1814,7 @@ dependencies = [
 name = "nozdormu-ctrl-hub"
 version = "0.1.1"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "http",
  "http-body-util",
@@ -2089,6 +2090,9 @@ dependencies = [
  "nozdormu-ctrl-hub",
  "nozdormu-ctrl-pki",
  "nozdormu-ctrl-store",
+ "nozdormu-dns-geo",
+ "nozdormu-dns-gslb",
+ "nozdormu-dns-wire",
  "nozdormu-edge-acme",
  "nozdormu-edge-agent",
  "nozdormu-edge-cache",
@@ -2104,6 +2108,7 @@ dependencies = [
  "nozdormu-gateway-l4",
  "nozdormu-k8s-client",
  "nozdormu-k8s-ctrl",
+ "nozdormu-mesh-te",
  "nozdormu-proto",
  "parking_lot",
  "quinn",
@@ -2477,6 +2482,38 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "nozdormu-mesh-te"
+version = "0.1.1"
+dependencies = [
+ "arc-swap",
+ "aws-lc-rs",
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "lers-acme",
+ "nozdormu-edge-cache",
+ "nozdormu-edge-proxy",
+ "nozdormu-edge-upstream",
+ "nozdormu-proto",
+ "parking_lot",
+ "postcard",
+ "quinn",
+ "rcgen",
+ "rustc-hash",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "windlord",
+ "zeroize",
 ]
 
 [[package]]

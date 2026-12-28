@@ -860,6 +860,7 @@ async fn handle_expired_revalidation(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 fn spawn_background_swr(
     pipeline: &ProxyPipeline,
     cache: &Arc<CacheEngine>,
@@ -903,69 +904,82 @@ fn spawn_background_swr(
     attach_conditional_headers(outbound.headers_mut(), &meta);
     let lb_key = format!("{}{}", meta.site_id, outbound.uri());
 
+    let direct_only = nozdormu_edge_upstream::is_mesh_direct_only();
     tokio::spawn(async move {
-        let _sem_guard = sem_permit;
-        if let Ok(upstream_res) = upstreams
-            .send_request(
-                &target_pool,
-                &lb_key,
-                outbound,
-                SendOptions {
-                    force_h1: false,
-                    connect_timeout: None,
-                },
-            )
-            .await
-        {
-            let mut resp = upstream_res.response;
-            clean_hop_by_hop_headers(resp.headers_mut(), false);
-            if resp.status() == StatusCode::NOT_MODIFIED {
-                meta.revive_from_304(
-                    resp.headers(),
-                    &policy,
-                    None,
-                    unix_now_ms(),
-                    cache.next_seq(),
-                );
-                let _ = cache.put_meta_for_epoch(meta, swr_epoch);
-            } else {
-                let status = resp.status();
-                let cc = parse_cache_control(resp.headers());
-                if classify_response_cacheability(status, resp.headers(), &policy, &cc)
-                    == Cacheability::Cacheable
-                    && let Some(vary_headers) = extract_vary_headers(resp.headers(), &policy)
-                {
-                    let actual_var = VarianceKey::compute(&vary_headers, &req_headers);
-                    let actual_key = CacheKey::new(primary_key, actual_var);
-                    let content_len = resp
-                        .headers()
-                        .get(CONTENT_LENGTH)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.trim().parse::<u64>().ok());
-                    let chunk_size = u32::try_from(cache.chunk_size()).unwrap_or(1_048_576);
-                    let mut new_meta = build_object_meta(
-                        actual_key,
-                        site_id.as_str(),
-                        &url_key,
-                        status,
+        let work = async move {
+            let _sem_guard = sem_permit;
+            if let Ok(upstream_res) = upstreams
+                .send_request(
+                    &target_pool,
+                    &lb_key,
+                    outbound,
+                    SendOptions {
+                        force_h1: false,
+                        connect_timeout: None,
+                    },
+                )
+                .await
+            {
+                let mut resp = upstream_res.response;
+                clean_hop_by_hop_headers(resp.headers_mut(), false);
+                if resp.status() == StatusCode::NOT_MODIFIED {
+                    meta.revive_from_304(
                         resp.headers(),
                         &policy,
                         None,
-                        vary_headers,
-                        content_len,
-                        chunk_size,
                         unix_now_ms(),
                         cache.next_seq(),
                     );
-                    if let Ok(collected) = resp.into_body().collect().await {
-                        let bytes = collected.to_bytes();
-                        let len_u64 = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-                        if len_u64 <= policy.max_object_bytes {
-                            store_full_bytes_into_cache(&cache, &mut new_meta, &bytes, swr_epoch);
+                    let _ = cache.put_meta_for_epoch(meta, swr_epoch);
+                } else {
+                    let status = resp.status();
+                    let cc = parse_cache_control(resp.headers());
+                    if classify_response_cacheability(status, resp.headers(), &policy, &cc)
+                        == Cacheability::Cacheable
+                        && let Some(vary_headers) = extract_vary_headers(resp.headers(), &policy)
+                    {
+                        let actual_var = VarianceKey::compute(&vary_headers, &req_headers);
+                        let actual_key = CacheKey::new(primary_key, actual_var);
+                        let content_len = resp
+                            .headers()
+                            .get(CONTENT_LENGTH)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.trim().parse::<u64>().ok());
+                        let chunk_size = u32::try_from(cache.chunk_size()).unwrap_or(1_048_576);
+                        let mut new_meta = build_object_meta(
+                            actual_key,
+                            site_id.as_str(),
+                            &url_key,
+                            status,
+                            resp.headers(),
+                            &policy,
+                            None,
+                            vary_headers,
+                            content_len,
+                            chunk_size,
+                            unix_now_ms(),
+                            cache.next_seq(),
+                        );
+                        if let Ok(collected) = resp.into_body().collect().await {
+                            let bytes = collected.to_bytes();
+                            let len_u64 = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                            if len_u64 <= policy.max_object_bytes {
+                                store_full_bytes_into_cache(
+                                    &cache,
+                                    &mut new_meta,
+                                    &bytes,
+                                    swr_epoch,
+                                );
+                            }
                         }
                     }
                 }
             }
+        };
+        if direct_only {
+            Box::pin(nozdormu_edge_upstream::with_mesh_direct_only(work)).await;
+        } else {
+            work.await;
         }
         tracker.leave(&cache_key);
     });
@@ -1064,8 +1078,9 @@ async fn serve_cached_meta(
     let t1_epoch = req_meta.t1_epoch;
     let t1_purge_seq = req_meta.t1_purge_seq;
 
+    let direct_only = nozdormu_edge_upstream::is_mesh_direct_only();
     tokio::spawn(async move {
-        stream_chunks_from_idx(
+        let fut = stream_chunks_from_idx(
             tx,
             cache_clone,
             upstreams,
@@ -1077,8 +1092,12 @@ async fn serve_cached_meta(
             0,
             t1_epoch,
             t1_purge_seq,
-        )
-        .await;
+        );
+        if direct_only {
+            Box::pin(nozdormu_edge_upstream::with_mesh_direct_only(fut)).await;
+        } else {
+            fut.await;
+        }
     });
 
     let mut resp = build_response_from_meta(meta, BoxBody::boxed(ChannelBody::new(rx)));
@@ -1651,55 +1670,63 @@ fn stream_from_watcher(
     let t1_epoch = req_meta.t1_epoch;
     let t1_purge_seq = req_meta.t1_purge_seq;
 
+    let direct_only = nozdormu_edge_upstream::is_mesh_direct_only();
     tokio::spawn(async move {
-        // 1. Drain chunk 0 frames from watcher cursor
-        let mut chunk0_len = 0usize;
-        loop {
-            match watcher.next_frames().await {
-                FrameBatch::Frames { frames, eof } => {
-                    for f in frames {
-                        chunk0_len += f.len();
-                        if tx.send(Ok(Frame::data(f))).await.is_err() {
-                            return;
+        let work = async move {
+            // 1. Drain chunk 0 frames from watcher cursor
+            let mut chunk0_len = 0usize;
+            loop {
+                match watcher.next_frames().await {
+                    FrameBatch::Frames { frames, eof } => {
+                        for f in frames {
+                            chunk0_len += f.len();
+                            if tx.send(Ok(Frame::data(f))).await.is_err() {
+                                return;
+                            }
+                        }
+                        if eof {
+                            break;
                         }
                     }
-                    if eof {
-                        break;
+                    FrameBatch::Dangling | FrameBatch::Failed => {
+                        let _ = tx.send(Err(UpstreamError::PoolNotFound(target_pool))).await;
+                        return;
                     }
                 }
-                FrameBatch::Dangling | FrameBatch::Failed => {
-                    let _ = tx.send(Err(UpstreamError::PoolNotFound(target_pool))).await;
+            }
+
+            let chunk_size = usize::try_from(meta_for_task.chunk_size.max(1)).unwrap_or(1_048_576);
+            if meta_for_task.total_chunks.is_none() && chunk0_len < chunk_size {
+                let refreshed = cache_clone.lookup_meta(&cache_key);
+                if refreshed
+                    .as_ref()
+                    .is_none_or(|m| m.total_chunks.is_some_and(|t| t <= 1))
+                {
                     return;
                 }
             }
-        }
 
-        let chunk_size = usize::try_from(meta_for_task.chunk_size.max(1)).unwrap_or(1_048_576);
-        if meta_for_task.total_chunks.is_none() && chunk0_len < chunk_size {
-            let refreshed = cache_clone.lookup_meta(&cache_key);
-            if refreshed
-                .as_ref()
-                .is_none_or(|m| m.total_chunks.is_some_and(|t| t <= 1))
-            {
-                return;
-            }
+            // 2. Dynamically advance across chunks 1.. until total_chunks is reached or stream ends
+            stream_chunks_from_idx(
+                tx,
+                cache_clone,
+                upstreams,
+                target_pool,
+                host,
+                url_key,
+                next_hop,
+                meta_for_task,
+                1,
+                t1_epoch,
+                t1_purge_seq,
+            )
+            .await;
+        };
+        if direct_only {
+            Box::pin(nozdormu_edge_upstream::with_mesh_direct_only(work)).await;
+        } else {
+            work.await;
         }
-
-        // 2. Dynamically advance across chunks 1.. until total_chunks is reached or stream ends
-        stream_chunks_from_idx(
-            tx,
-            cache_clone,
-            upstreams,
-            target_pool,
-            host,
-            url_key,
-            next_hop,
-            meta_for_task,
-            1,
-            t1_epoch,
-            t1_purge_seq,
-        )
-        .await;
     });
 
     let mut resp = build_response_from_meta(meta, BoxBody::boxed(ChannelBody::new(rx)));

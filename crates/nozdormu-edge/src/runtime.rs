@@ -11,7 +11,8 @@ use std::time::Duration;
 use nozdormu_edge_acme::AutoTlsSubsystem;
 use nozdormu_edge_agent::{
     AccessLogHandle, AccessLogWriter, AdminServerHandle, AgentStatus, EdgeAgent, EdgeAgentHandle,
-    EdgeTelemetrySink, HubHttp01FallbackClient, MetricsRegistry, spawn_admin_server,
+    EdgeMeshAgentBridge, EdgeTelemetrySink, HubHttp01FallbackClient, MetricsRegistry,
+    spawn_admin_server,
 };
 use nozdormu_edge_cache::{CacheEngine, CacheSubsystem};
 use nozdormu_edge_h3::{bind_h3_endpoint_with_options, serve_h3_endpoint};
@@ -21,7 +22,7 @@ use nozdormu_edge_proxy::{
 };
 use nozdormu_edge_rules::SiteGovernanceTable;
 use nozdormu_edge_tls::{CertRoutingTable, SniCertRouter, TlsIngressState};
-use nozdormu_edge_upstream::{UpstreamPoolManager, spawn_health_prober};
+use nozdormu_edge_upstream::{MeshTerminalL7Handler, UpstreamPoolManager, spawn_health_prober};
 use nozdormu_edge_waf::{
     ChannelWafAuditSink, WafAuditSink, WafProfilePool, WafSubsystem, noop_audit_sink,
 };
@@ -31,13 +32,18 @@ use nozdormu_gateway_ir::{
     ListenerSpec, TlsMode,
 };
 use nozdormu_gateway_l4::ListenerManager;
-use nozdormu_proto::WafMode;
+use nozdormu_mesh_te::{
+    MeshEngineState, MeshProbeHandle, MeshQuicRelay, MeshRelayTlsConfig, OriginLegEdgeV1,
+    spawn_mesh_probe_runtime,
+};
+use nozdormu_proto::{MeshNodeTelemetryDto, MeshRosterPayloadV1, NodeId, WafMode};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
+use zeroize::Zeroizing;
 
 use crate::applier::GatewayApplier;
 
-use crate::config::{EdgeConfig, EdgeMode, EdgeRole};
+use crate::config::{EdgeConfig, EdgeMode, EdgeRole, MeshConfig};
 use crate::error::EdgeError;
 use crate::front::{FrontHandle, FrontRuntime};
 use crate::socket::{bind_std_tcp_listener, bind_tcp_listener, bind_udp_socket_with_buf};
@@ -67,6 +73,7 @@ pub struct EdgeServerHandle {
     tasks: Vec<JoinHandle<()>>,
     front: Option<FrontHandle>,
     worker: Option<WorkerHandle>,
+    mesh: Option<MeshRuntimeBundle>,
 }
 
 impl std::fmt::Debug for EdgeServerHandle {
@@ -243,6 +250,18 @@ impl EdgeServerHandle {
         self.agent.as_ref()
     }
 
+    /// Returns the running directional mesh engine when `[mesh].enabled = true`.
+    #[must_use]
+    pub fn mesh_engine(&self) -> Option<&Arc<MeshEngineState>> {
+        self.mesh.as_ref().map(|m| &m.engine)
+    }
+
+    /// Returns the running mTLS QUIC mesh relay when `[mesh].enabled = true` with TLS credentials.
+    #[must_use]
+    pub fn mesh_relay(&self) -> Option<&MeshQuicRelay> {
+        self.mesh.as_ref().and_then(|m| m.relay.as_ref())
+    }
+
     /// Resolves when a `--role worker` receives `Retire` from `Front` (pending forever otherwise).
     pub async fn wait_retired(&self) {
         if let Some(worker) = &self.worker {
@@ -289,6 +308,9 @@ impl EdgeServerHandle {
         }
         if let Some(agent) = self.agent.take() {
             agent.shutdown().await;
+        }
+        if let Some(mesh) = self.mesh.take() {
+            mesh.shutdown().await;
         }
         if let Some(access_log) = self.access_log.take() {
             access_log.shutdown().await;
@@ -436,6 +458,7 @@ impl EdgeRuntime {
             tasks,
             front: None,
             worker: None,
+            mesh: None,
         })
     }
 
@@ -446,6 +469,7 @@ impl EdgeRuntime {
     ///
     /// Returns [`EdgeError`] if configuration, enrollment, encrypted snapshot recovery, TLS, or
     /// listener setup fails.
+    #[allow(clippy::too_many_lines)]
     pub async fn start_async(config: &EdgeConfig) -> Result<EdgeServerHandle, EdgeError> {
         match config.role {
             EdgeRole::Front => {
@@ -474,6 +498,7 @@ impl EdgeRuntime {
                     tasks: Vec::new(),
                     front: Some(front),
                     worker: None,
+                    mesh: None,
                 });
             }
             EdgeRole::Worker => {
@@ -502,6 +527,7 @@ impl EdgeRuntime {
                     tasks: Vec::new(),
                     front: None,
                     worker: Some(worker),
+                    mesh: None,
                 });
             }
             EdgeRole::Native => {}
@@ -510,6 +536,28 @@ impl EdgeRuntime {
         match config.mode {
             EdgeMode::Standalone => {
                 let mut handle = Self::start(config)?;
+                if config.mesh.enabled
+                    && let (Some(pipeline), Some(upstreams)) =
+                        (handle.pipeline.as_ref(), handle.upstreams.as_ref())
+                {
+                    let node_id = NodeId::new(
+                        config
+                            .mesh
+                            .node_id
+                            .clone()
+                            .unwrap_or_else(|| "edge-local".to_owned()),
+                    );
+                    let bundle = start_mesh_runtime(
+                        &config.mesh,
+                        node_id,
+                        Arc::clone(pipeline),
+                        Arc::clone(upstreams),
+                        Arc::clone(&handle.metrics),
+                        Arc::clone(&handle.admin_status),
+                    )
+                    .await?;
+                    handle.mesh = Some(bundle);
+                }
                 if let Some(admin_cfg) = config.admin.to_admin_server_config() {
                     let admin_handle = spawn_admin_server(
                         admin_cfg,
@@ -790,6 +838,7 @@ impl EdgeRuntime {
             tasks,
             front: None,
             worker: None,
+            mesh: None,
         })
     }
 
@@ -958,12 +1007,13 @@ impl EdgeRuntime {
             tasks: vec![applier_task, prober_task],
             front: None,
             worker: None,
+            mesh: None,
         })
     }
 
     #[allow(clippy::too_many_lines)]
     async fn start_cluster(config: &EdgeConfig) -> Result<EdgeServerHandle, EdgeError> {
-        let (agent_cfg, fallback_cert) = config.validate_cluster()?;
+        let (mut agent_cfg, fallback_cert) = config.validate_cluster()?;
         let cluster_cfg = config
             .cluster
             .as_ref()
@@ -1024,6 +1074,27 @@ impl EdgeRuntime {
         }
 
         let pipeline = Arc::new(pipeline_builder);
+        let admin_status_pre = Arc::new(AgentStatus::default());
+        let mesh_bundle = if config.mesh.enabled {
+            let mesh_node_id = config
+                .mesh
+                .node_id
+                .as_deref()
+                .map_or_else(|| agent_cfg.node_id.clone(), NodeId::new);
+            let bundle = start_mesh_runtime(
+                &config.mesh,
+                mesh_node_id,
+                Arc::clone(&pipeline),
+                Arc::clone(&upstreams),
+                Arc::clone(&metrics),
+                Arc::clone(&admin_status_pre),
+            )
+            .await?;
+            agent_cfg.mesh_bridge = Some(Arc::clone(&bundle.bridge));
+            Some(bundle)
+        } else {
+            None
+        };
 
         let agent_handle = EdgeAgent::start(
             agent_cfg,
@@ -1036,6 +1107,10 @@ impl EdgeRuntime {
             waf_audit_rx,
         )
         .await?;
+
+        if let Some(status_fn) = admin_status_pre.mesh_status_fn.lock().clone() {
+            *agent_handle.status().mesh_status_fn.lock() = Some(status_fn);
+        }
 
         let (admin_addr, admin_handle) = match config.admin.to_admin_server_config() {
             Some(admin_cfg) => {
@@ -1087,8 +1162,293 @@ impl EdgeRuntime {
             tasks,
             front: None,
             worker: None,
+            mesh: mesh_bundle,
         })
     }
+}
+
+struct MeshRuntimeBundle {
+    engine: Arc<MeshEngineState>,
+    probe: Option<MeshProbeHandle>,
+    relay: Option<MeshQuicRelay>,
+    bridge: Arc<dyn EdgeMeshAgentBridge>,
+    metrics_shutdown_tx: watch::Sender<bool>,
+    metrics_task: Option<JoinHandle<()>>,
+}
+
+impl MeshRuntimeBundle {
+    async fn shutdown(mut self) {
+        let _ = self.metrics_shutdown_tx.send(true);
+        if let Some(task) = self.metrics_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        if let Some(relay) = self.relay.take() {
+            relay.shutdown().await;
+        }
+        if let Some(probe) = self.probe.take() {
+            probe.shutdown().await;
+        }
+    }
+}
+
+struct RuntimeMeshBridge {
+    engine: Arc<MeshEngineState>,
+    relay: Option<MeshQuicRelay>,
+    probe_addr: SocketAddr,
+    relay_addr: Option<SocketAddr>,
+}
+
+impl EdgeMeshAgentBridge for RuntimeMeshBridge {
+    fn apply_roster(&self, roster: MeshRosterPayloadV1) {
+        let secret_opt = if roster.cluster_secret.len() == 32 {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(roster.cluster_secret.as_slice());
+            Some(arr)
+        } else {
+            None
+        };
+        if let Err(err) = self.engine.apply_roster(
+            secret_opt,
+            &roster.peers,
+            roster.mode,
+            roster.max_relay_hops,
+        ) {
+            tracing::warn!(error = %err, "failed to apply MeshRosterV1");
+        }
+    }
+
+    fn build_telemetry(&self) -> Option<MeshNodeTelemetryDto> {
+        Some(self.engine.build_telemetry_report(now_unix_ms()))
+    }
+
+    fn status_json(&self) -> String {
+        let table = self.engine.route_table();
+        let report = self.engine.build_telemetry_report(now_unix_ms());
+        let active_relays = self.relay.as_ref().map_or(0, MeshQuicRelay::active_relays);
+        let loop_rejections = self
+            .relay
+            .as_ref()
+            .map_or(0, MeshQuicRelay::loop_rejections);
+        let payload = serde_json::json!({
+            "enabled": true,
+            "node_id": self.engine.self_node().as_str(),
+            "mode": self.engine.mode().as_str(),
+            "probe_addr": self.probe_addr.to_string(),
+            "relay_addr": self.relay_addr.map(|a| a.to_string()),
+            "active_peer_links": report.active_peer_links,
+            "active_relays": active_relays,
+            "active_relay_routes": table.active_relay_count(),
+            "simulated_saved_us": table.simulated_saved_us,
+            "reroutes_total": self.engine.reroutes_total(),
+            "data_liveness_saves_total": self.engine.data_liveness_saves_total(),
+            "loop_rejections": loop_rejections,
+            "all_egress_isolated": report.all_egress_isolated,
+            "pools": report.pools,
+        });
+        serde_json::to_string(&payload).unwrap_or_else(|_| r#"{"enabled":true}"#.to_owned())
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn start_mesh_runtime(
+    cfg: &MeshConfig,
+    node_id: NodeId,
+    pipeline: Arc<ProxyPipeline>,
+    upstreams: Arc<UpstreamPoolManager>,
+    metrics: Arc<MetricsRegistry>,
+    admin_status: Arc<AgentStatus>,
+) -> Result<MeshRuntimeBundle, EdgeError> {
+    let secret = parse_mesh_secret(
+        cfg.cluster_secret_hex
+            .as_ref()
+            .map(nozdormu_proto::SecretText::expose_secret),
+    )?;
+    let engine = Arc::new(MeshEngineState::new(
+        node_id.clone(),
+        now_unix_ms().max(1),
+        secret,
+        cfg.mode,
+        cfg.max_relay_hops,
+    ));
+    let upstreams_cb = Arc::clone(&upstreams);
+    engine.set_origin_legs_callback(Arc::new(move || {
+        upstreams_cb
+            .collect_origin_leg_snapshots()
+            .into_iter()
+            .map(|s| OriginLegEdgeV1 {
+                pool_id: s.pool_id,
+                healthy: s.healthy,
+                ttfb_ewma_us: s.ttfb_ewma_us,
+                rev_goodput_kbps: s.rev_goodput_kbps,
+                error_rate_bps: s.error_rate_bps,
+                windlord_q_ema_u16: s.windlord_q_ema_u16,
+            })
+            .collect()
+    }));
+
+    let probe_bind = cfg
+        .probe_bind_addr
+        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+    let probe = spawn_mesh_probe_runtime(Arc::clone(&engine), probe_bind).await?;
+    let adv_probe = cfg
+        .probe_advertise_addr
+        .unwrap_or_else(|| probe.local_addr());
+
+    let relay = if let Some(tls) = load_mesh_tls_config(cfg)? {
+        let relay_bind = cfg
+            .relay_bind_addr
+            .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+        let r = MeshQuicRelay::bind(
+            relay_bind,
+            node_id,
+            Arc::clone(&engine),
+            Arc::clone(&upstreams),
+            &tls,
+        )?;
+        let terminal: Arc<dyn MeshTerminalL7Handler> = pipeline;
+        r.set_terminal_l7_handler(Some(terminal));
+        upstreams.set_mesh_relay(Some(Arc::new(r.clone())));
+        Some(r)
+    } else {
+        None
+    };
+    let adv_relay = relay
+        .as_ref()
+        .map(|r| cfg.relay_advertise_addr.unwrap_or_else(|| r.local_addr()));
+
+    engine.set_advertised_info(
+        Some(adv_probe.to_string()),
+        adv_relay.map(|a| a.to_string()),
+        cfg.region.clone(),
+    );
+    if !cfg.peers.is_empty() {
+        engine.apply_roster(Some(secret), &cfg.peers, cfg.mode, cfg.max_relay_hops)?;
+    }
+
+    let bridge_impl = Arc::new(RuntimeMeshBridge {
+        engine: Arc::clone(&engine),
+        relay: relay.clone(),
+        probe_addr: adv_probe,
+        relay_addr: adv_relay,
+    });
+    let status_bridge = Arc::clone(&bridge_impl);
+    *admin_status.mesh_status_fn.lock() = Some(Arc::new(move || status_bridge.status_json()));
+
+    let (metrics_shutdown_tx, mut metrics_shutdown_rx) = watch::channel(false);
+    let m_engine = Arc::clone(&engine);
+    let m_relay = relay.clone();
+    let metrics_task = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    let active = m_relay.as_ref().map_or(0, MeshQuicRelay::active_relays);
+                    let table = m_engine.route_table();
+                    metrics.mesh_active_relays.store(active, Ordering::Relaxed);
+                    metrics.mesh_reroutes_total.store(m_engine.reroutes_total(), Ordering::Relaxed);
+                    metrics.mesh_owd_shift_us.store(table.simulated_saved_us, Ordering::Relaxed);
+                    metrics.mesh_data_liveness_saves_total.store(
+                        m_engine.data_liveness_saves_total(),
+                        Ordering::Relaxed,
+                    );
+                }
+                changed = metrics_shutdown_rx.changed() => {
+                    if changed.is_err() || *metrics_shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(MeshRuntimeBundle {
+        engine,
+        probe: Some(probe),
+        relay,
+        bridge: bridge_impl,
+        metrics_shutdown_tx,
+        metrics_task: Some(metrics_task),
+    })
+}
+
+fn load_mesh_tls_config(cfg: &MeshConfig) -> Result<Option<MeshRelayTlsConfig>, EdgeError> {
+    let ca_pem = if let Some(ref pem) = cfg.ca_pem {
+        Some(pem.clone())
+    } else if let Some(ref path) = cfg.ca_path {
+        Some(
+            std::fs::read_to_string(path).map_err(|source| EdgeError::IoPath {
+                path: path.clone(),
+                source,
+            })?,
+        )
+    } else {
+        None
+    };
+    let cert_pem = if let Some(ref pem) = cfg.cert_pem {
+        Some(pem.clone())
+    } else if let Some(ref path) = cfg.cert_path {
+        Some(
+            std::fs::read_to_string(path).map_err(|source| EdgeError::IoPath {
+                path: path.clone(),
+                source,
+            })?,
+        )
+    } else {
+        None
+    };
+    let key_pem = if let Some(ref pem) = cfg.key_pem {
+        Some(Zeroizing::new(pem.expose_secret().to_owned()))
+    } else if let Some(ref path) = cfg.key_path {
+        Some(Zeroizing::new(std::fs::read_to_string(path).map_err(
+            |source| EdgeError::IoPath {
+                path: path.clone(),
+                source,
+            },
+        )?))
+    } else {
+        None
+    };
+
+    match (ca_pem, cert_pem, key_pem) {
+        (None, None, None) => Ok(None),
+        (Some(ca), Some(cert), Some(key)) => Ok(Some(MeshRelayTlsConfig {
+            ca_pem: ca,
+            cert_pem: cert,
+            key_pem: key,
+            server_name: cfg.server_name.clone(),
+            pqc_strict: cfg.pqc_strict,
+        })),
+        _ => Err(EdgeError::Config(
+            "mesh TLS requires ca, cert, and key together".to_owned(),
+        )),
+    }
+}
+
+fn parse_mesh_secret(hex_opt: Option<&str>) -> Result<[u8; 32], EdgeError> {
+    let Some(raw) = hex_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok([0u8; 32]);
+    };
+    if raw.len() != 64 {
+        return Err(EdgeError::Config(
+            "mesh.cluster_secret_hex must be exactly 64 hex characters (32 bytes)".to_owned(),
+        ));
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let pair = &raw[i * 2..i * 2 + 2];
+        *slot = u8::from_str_radix(pair, 16).map_err(|_| {
+            EdgeError::Config("invalid hex byte in mesh.cluster_secret_hex".to_owned())
+        })?;
+    }
+    Ok(out)
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 type ListenerSpawnTuple = (

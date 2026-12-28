@@ -21,7 +21,10 @@ pub use access_log::{AccessLogEntry, AccessLogHandle, AccessLogWriter};
 pub use admin::{AdminServerHandle, AgentStatus, spawn_admin_server};
 pub use agent::{EdgeAgent, EdgeAgentHandle};
 pub use applier::{ClusterStateApplier, ForwardExecutionWitness};
-pub use config::{AccessLogConfig, AccessLogFormat, AccessLogSink, AdminServerConfig, AgentConfig};
+pub use config::{
+    AccessLogConfig, AccessLogFormat, AccessLogSink, AdminServerConfig, AgentConfig,
+    EdgeMeshAgentBridge,
+};
 pub use error::AgentError;
 pub use http01_fallback::HubHttp01FallbackClient;
 pub use identity::{NodeIdentity, NodeIdentityStore, enroll_via_https, ensure_node_identity};

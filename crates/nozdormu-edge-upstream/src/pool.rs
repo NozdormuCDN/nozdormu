@@ -117,6 +117,8 @@ pub(crate) struct EndpointState {
     pub(crate) tls: bool,
     pub(crate) inflight: AtomicUsize,
     ewma_ns: AtomicU64,
+    rx_bytes_total: AtomicU64,
+    last_rx_unix_ms: AtomicU64,
     active_healthy: AtomicBool,
     breaker_clean: AtomicBool,
     draining: AtomicBool,
@@ -170,6 +172,8 @@ impl EndpointState {
             tls: ep.tls,
             inflight: AtomicUsize::new(0),
             ewma_ns: AtomicU64::new(INITIAL_EWMA_NS),
+            rx_bytes_total: AtomicU64::new(0),
+            last_rx_unix_ms: AtomicU64::new(0),
             active_healthy: AtomicBool::new(true),
             breaker_clean: AtomicBool::new(true),
             draining: AtomicBool::new(false),
@@ -302,6 +306,24 @@ impl EndpointState {
             .store(guard.is_clean_closed(), Ordering::Relaxed);
     }
 
+    /// Records payload bytes received from this endpoint (feeds `DataLiveness` suppression).
+    pub(crate) fn record_rx_bytes(&self, bytes: u64) {
+        if bytes > 0 {
+            self.rx_bytes_total.fetch_add(bytes, Ordering::Relaxed);
+            self.last_rx_unix_ms.store(now_unix_ms(), Ordering::Release);
+        }
+    }
+
+    /// Returns `true` when recent payload RX activity proves the endpoint is still delivering
+    /// (`>= 512 B` total with activity within `250 ms` and zero consecutive `5xx`).
+    pub(crate) fn data_liveness_alive(&self, now_ms: u64) -> bool {
+        let last_rx = self.last_rx_unix_ms.load(Ordering::Acquire);
+        last_rx > 0
+            && now_ms.saturating_sub(last_rx) <= 250
+            && self.rx_bytes_total.load(Ordering::Relaxed) >= 512
+            && self.consecutive_5xx.load(Ordering::Relaxed) == 0
+    }
+
     pub(crate) fn record_probe_result(
         &self,
         ok: bool,
@@ -317,6 +339,10 @@ impl EndpointState {
                 self.set_active_healthy(true);
             }
         } else {
+            // DataLiveness: suppress false probe-timeout failover while payload bytes still arrive.
+            if self.data_liveness_alive(now_unix_ms()) {
+                return;
+            }
             self.probe_consecutive_successes.store(0, Ordering::Relaxed);
             let prev = self
                 .probe_consecutive_failures
@@ -964,6 +990,69 @@ impl UpstreamPool {
             .map(|e| (e.is_active_healthy(), e.is_circuit_open()))
     }
 
+    /// Exports an aggregated [`crate::OriginLegSnapshot`] for `nozdormu-mesh-te` CSPF routing.
+    #[must_use]
+    pub fn origin_leg_snapshot(&self) -> crate::OriginLegSnapshot {
+        let mut healthy = false;
+        let mut best_ewma_ns = u64::MAX;
+        let mut rx_total = 0u64;
+        let mut err_count = 0u32;
+        for ep in &self.endpoints {
+            rx_total = rx_total.saturating_add(ep.rx_bytes_total.load(Ordering::Relaxed));
+            if ep.is_active_healthy() && !ep.is_circuit_open() && !ep.is_outlier_ejected() {
+                healthy = true;
+                let ewma = ep.ewma_ns.load(Ordering::Relaxed);
+                if ewma < best_ewma_ns {
+                    best_ewma_ns = ewma;
+                }
+            }
+            if ep.consecutive_5xx.load(Ordering::Relaxed) > 0
+                || ep.consecutive_connect_err.load(Ordering::Relaxed) > 0
+            {
+                err_count = err_count.saturating_add(1);
+            }
+        }
+        let ttfb_ewma_us = if best_ewma_ns == u64::MAX {
+            0
+        } else {
+            u32::try_from(best_ewma_ns / 1_000).unwrap_or(u32::MAX)
+        };
+        let total_eps = u32::try_from(self.endpoints.len().max(1)).unwrap_or(1);
+        let error_rate_bps = u16::try_from((err_count.saturating_mul(10_000)) / total_eps)
+            .unwrap_or(10_000)
+            .min(10_000);
+        let q_ema = self.h3_client.as_ref().map_or(0, |h| h.last_cong_q_ema());
+
+        crate::OriginLegSnapshot {
+            pool_id: self.id.clone(),
+            healthy,
+            ttfb_ewma_us,
+            rev_goodput_kbps: 0,
+            error_rate_bps,
+            windlord_q_ema_u16: q_ema,
+            rx_bytes_total: rx_total,
+        }
+    }
+
+    /// Records observed payload bytes received for `addr` (supports `DataLiveness` tests & hooks).
+    pub fn record_endpoint_rx_bytes(&self, addr: &str, bytes: u64) {
+        if let Some(ep) = self.endpoints.iter().find(|e| e.addr == addr) {
+            ep.record_rx_bytes(bytes);
+        }
+    }
+
+    /// Injects a probe outcome directly for `addr` (used by unit tests verifying `DataLiveness`).
+    #[doc(hidden)]
+    pub fn record_endpoint_probe_for_test(&self, addr: &str, ok: bool) {
+        if let Some(ep) = self.endpoints.iter().find(|e| e.addr == addr) {
+            ep.record_probe_result(
+                ok,
+                self.health_check.unhealthy_threshold,
+                self.health_check.healthy_threshold,
+            );
+        }
+    }
+
     /// Selects an available endpoint using the configured LB policy and forwards `req`.
     ///
     /// # Errors
@@ -1280,7 +1369,10 @@ impl UpstreamPool {
             match sender.send_request(req).await {
                 Ok(resp) => {
                     let (parts, incoming) = resp.into_parts();
-                    return Ok(Response::from_parts(parts, BoxBody::incoming(incoming)));
+                    return Ok(Response::from_parts(
+                        parts,
+                        BoxBody::counted_incoming(incoming, Arc::clone(ep)),
+                    ));
                 }
                 Err(err) => {
                     let mut guard = ep.h2_conns.lock().await;
@@ -1339,7 +1431,10 @@ impl UpstreamPool {
         sender.ready().await?;
         let resp = sender.send_request(req).await?;
         let (parts, incoming) = resp.into_parts();
-        Ok(Response::from_parts(parts, BoxBody::incoming(incoming)))
+        Ok(Response::from_parts(
+            parts,
+            BoxBody::counted_incoming(incoming, Arc::clone(ep)),
+        ))
     }
 
     async fn get_or_connect_h3(
@@ -1384,7 +1479,7 @@ impl UpstreamPool {
         if !options.force_h1 && self.protocol == UpstreamProtocol::H3 {
             let handle = self.get_or_connect_h3(ep, timeout).await?;
             let authority = self.origin_sni.as_deref().unwrap_or(&ep.addr);
-            let resp = send_on_h3_handle(handle, req, authority).await?;
+            let resp = send_on_h3_handle(handle, req, authority, Arc::clone(ep)).await?;
             return Ok((resp, true));
         }
         if !options.force_h1
@@ -1395,7 +1490,7 @@ impl UpstreamPool {
             match self.get_or_connect_h3(ep, probe_timeout).await {
                 Ok(handle) => {
                     let authority = self.origin_sni.as_deref().unwrap_or(&ep.addr);
-                    match send_on_h3_handle(handle, req, authority).await {
+                    match send_on_h3_handle(handle, req, authority, Arc::clone(ep)).await {
                         Ok(resp) => return Ok((resp, true)),
                         Err(err) => {
                             ep.mark_h3_cooldown(DEFAULT_AUTO_H3_COOLDOWN);
@@ -1432,7 +1527,10 @@ impl UpstreamPool {
                 Ok(resp) => {
                     let (parts, incoming) = resp.into_parts();
                     return Ok((
-                        Response::from_parts(parts, BoxBody::incoming(incoming)),
+                        Response::from_parts(
+                            parts,
+                            BoxBody::counted_incoming(incoming, Arc::clone(ep)),
+                        ),
                         true,
                     ));
                 }
@@ -1500,7 +1598,10 @@ impl UpstreamPool {
                 let resp = h2_sender.send_request(h2_req).await?;
                 let (parts, incoming) = resp.into_parts();
                 return Ok((
-                    Response::from_parts(parts, BoxBody::incoming(incoming)),
+                    Response::from_parts(
+                        parts,
+                        BoxBody::counted_incoming(incoming, Arc::clone(ep)),
+                    ),
                     true,
                 ));
             }
@@ -1555,7 +1656,7 @@ async fn send_via_h1(
     if status == StatusCode::SWITCHING_PROTOCOLS {
         // Upgraded sockets (e.g. WebSocket) cannot return to the idle pool.
         return Ok((
-            Response::from_parts(parts, BoxBody::incoming(incoming)),
+            Response::from_parts(parts, BoxBody::counted_incoming(incoming, Arc::clone(ep))),
             false,
         ));
     }

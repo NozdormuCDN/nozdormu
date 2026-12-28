@@ -9,6 +9,7 @@ mod error;
 mod h3_pool;
 mod lb;
 mod manager;
+mod mesh_hook;
 mod pool;
 mod prober;
 mod tuning;
@@ -21,7 +22,12 @@ pub use direct_h1::{
 };
 pub use error::UpstreamError;
 pub use h3_pool::{DEFAULT_AUTO_H3_COOLDOWN, DEFAULT_AUTO_H3_PROBE_TIMEOUT};
-pub use manager::UpstreamPoolManager;
+pub use manager::{UpstreamPoolManager, is_mesh_direct_only, with_mesh_direct_only};
+pub use mesh_hook::{
+    BoxMeshFuture, MeshL4DialOutcome, MeshL4Io, MeshL4Stream, MeshL7DispatchOutcome,
+    MeshRelayClient, MeshTerminalL7Handler, MeshUdpFlow, MeshUdpSocket, OriginLegSnapshot,
+    infer_l7_route_color,
+};
 pub use pool::{SendOptions, UpstreamPool, UpstreamResponse};
 pub use prober::spawn_health_prober;
 pub use tuning::{

@@ -5,8 +5,21 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nozdormu_proto::NodeId;
+use nozdormu_proto::{MeshNodeTelemetryDto, MeshRosterPayloadV1, NodeId};
 use rustls::sign::CertifiedKey;
+
+/// Callback bridge connecting `EdgeAgent` to an optional `nozdormu-mesh-te` runtime without
+/// introducing a hard dependency from `nozdormu-edge-agent` to `nozdormu-mesh-te`.
+pub trait EdgeMeshAgentBridge: Send + Sync {
+    /// Applies a control-plane [`MeshRosterPayloadV1`] received over `WatchHub`.
+    fn apply_roster(&self, roster: MeshRosterPayloadV1);
+
+    /// Builds a periodic [`MeshNodeTelemetryDto`] report to push over `WatchHub`.
+    fn build_telemetry(&self) -> Option<MeshNodeTelemetryDto>;
+
+    /// Returns a JSON snapshot served by `GET /mesh/status`.
+    fn status_json(&self) -> String;
+}
 
 /// Configuration for the cluster-mode `EdgeAgent`.
 #[derive(Clone)]
@@ -49,6 +62,8 @@ pub struct AgentConfig {
     pub fallback_cert: Option<Arc<CertifiedKey>>,
     /// Optional channel receiving decoded V3 Gateway API IR snapshots and fast endpoint deltas.
     pub gateway_event_tx: Option<tokio::sync::mpsc::Sender<nozdormu_gateway_ir::ProviderEvent>>,
+    /// Optional bridge to `nozdormu-mesh-te` for `MeshRosterV1` and telemetry reporting.
+    pub mesh_bridge: Option<Arc<dyn EdgeMeshAgentBridge>>,
 }
 
 impl std::fmt::Debug for AgentConfig {
@@ -97,6 +112,7 @@ impl AgentConfig {
             capabilities: vec!["waf".to_owned(), "l2-cache".to_owned()],
             fallback_cert: None,
             gateway_event_tx: None,
+            mesh_bridge: None,
         }
     }
 

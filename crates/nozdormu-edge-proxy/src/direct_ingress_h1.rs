@@ -60,6 +60,7 @@ const FALLBACK_IDLE_IO_TIMEOUT: Duration = Duration::from_secs(120);
 
 const WELL_KNOWN_PREFIX: &[u8] = b"/.well-known/acme-challenge/";
 const SHIELD_HOP_HEADER_LOWER: &[u8] = b"x-nozdormu-shield-hop";
+const MESH_HEADER_PREFIX_LOWER: &[u8] = b"x-nozdormu-mesh-";
 
 const BAD_REQUEST_RESP: &[u8] =
     b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad request";
@@ -189,8 +190,11 @@ pub(crate) async fn serve_direct_h1_connection<G>(
             }
         };
 
-        // Fall back losslessly if runtime state changed or rare feature is hit.
-        if !pipeline.is_direct_h1_eligible() || parsed.needs_hyper_fallback {
+        // Fall back losslessly if runtime state changed, mesh routing is active, or rare feature is hit.
+        if !pipeline.is_direct_h1_eligible()
+            || pipeline.upstreams().has_mesh_relay()
+            || parsed.needs_hyper_fallback
+        {
             handoff_to_hyper(
                 client_stream,
                 read_buf,
@@ -1142,6 +1146,12 @@ fn classify_parsed_req(
                 }
             }
             21 if name.eq_ignore_ascii_case(SHIELD_HOP_HEADER_LOWER) => {
+                has_shield_hop = true;
+            }
+            n if n >= MESH_HEADER_PREFIX_LOWER.len()
+                && name[..MESH_HEADER_PREFIX_LOWER.len()]
+                    .eq_ignore_ascii_case(MESH_HEADER_PREFIX_LOWER) =>
+            {
                 has_shield_hop = true;
             }
             _ => {}

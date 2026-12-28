@@ -236,11 +236,18 @@ fn filter_healthy_candidates<'a>(
 ) -> Vec<Candidate<'a>> {
     let mut out = Vec::with_capacity(supporting.len());
     for &ep in supporting {
-        if !prober_health.is_healthy(&pool.id, &ep.id) {
+        let mesh = health_index.get_mesh_node(&ep.id);
+        // Total isolation drain: exclude PoP when neither direct nor relayed egress is healthy
+        // (anti-avalanche `fail_open` still catches the case where every PoP is isolated).
+        if mesh.is_some_and(|m| m.all_egress_isolated) {
+            continue;
+        }
+        let relay_rescued = mesh.is_some_and(|m| m.relay_rescued);
+        if !prober_health.is_healthy(&pool.id, &ep.id) && !relay_rescued {
             continue;
         }
         if let Some(h) = health_index.get(&pool.id, &ep.id) {
-            if !h.healthy {
+            if !h.healthy && !relay_rescued {
                 continue;
             }
             let effective_max = if h.max_conns > 0 {
@@ -255,7 +262,7 @@ fn filter_healthy_candidates<'a>(
             {
                 continue;
             }
-            if h.error_5xx_rate_bps >= pool.error_5xx_threshold_bps {
+            if h.error_5xx_rate_bps >= pool.error_5xx_threshold_bps && !relay_rescued {
                 continue;
             }
         }
@@ -314,7 +321,7 @@ fn build_candidate<'a>(
         u64::MAX
     };
 
-    let (active_conns, max_conns, rtt_ms) = match health_index.get(&pool.id, &ep.id) {
+    let (active_conns, max_conns, mut rtt_ms) = match health_index.get(&pool.id, &ep.id) {
         Some(h) => {
             let max_c = if h.max_conns > 0 {
                 h.max_conns
@@ -326,13 +333,34 @@ fn build_candidate<'a>(
         None => (0, ep.max_conns, 0),
     };
 
-    let load_ratio = if max_conns > 0 {
+    let base_load_ratio = if max_conns > 0 {
         (active_conns as f64) / (max_conns as f64)
     } else {
         0.0
     };
+    let (load_ratio, relay_penalty) = if let Some(mesh) = health_index.get_mesh_node(&ep.id) {
+        // Use windlord Q0.16 early congestion as a load-ratio floor so ties shift before loss.
+        let cong_ratio = f64::from(mesh.egress_cong_q16) / 65_535.0;
+        let penalty = if mesh.relay_rescued {
+            let bw_pen = if mesh.bottleneck_bw_kbps > 0 {
+                (10_000.0 / f64::from(mesh.bottleneck_bw_kbps)).min(0.25)
+            } else {
+                0.05
+            };
+            rtt_ms = rtt_ms.saturating_add(mesh.effective_origin_cost_ms);
+            0.15 + bw_pen
+        } else {
+            if rtt_ms == 0 {
+                rtt_ms = mesh.effective_origin_cost_ms;
+            }
+            0.0
+        };
+        (base_load_ratio.max(cong_ratio), penalty)
+    } else {
+        (base_load_ratio, 0.0)
+    };
     let weight = f64::from(ep.weight.max(1));
-    let load_score = (load_ratio + 0.01) / weight;
+    let load_score = (load_ratio + relay_penalty + 0.01) / weight;
 
     let mut hasher = FxHasher::default();
     target_ip.hash(&mut hasher);

@@ -1293,6 +1293,9 @@ async fn read_response_head(
             && conn.read_buf.len() >= cl_usize
         {
             let data = conn.read_buf.split_to(cl_usize).freeze();
+            if let Some(ep) = conn.weak_ep.upgrade() {
+                ep.record_rx_bytes(data.len() as u64);
+            }
             if meta.keep_alive && conn.read_buf.is_empty() {
                 return_conn_to_pool(conn);
             } else {
@@ -1362,11 +1365,17 @@ impl Body for DirectH1Body {
     type Data = Bytes;
     type Error = UpstreamError;
 
+    #[allow(clippy::too_many_lines)]
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         if let Some(bytes) = self.pending.pop_front() {
+            if let Some(conn) = self.conn.as_ref()
+                && let Some(ep) = conn.weak_ep.upgrade()
+            {
+                ep.record_rx_bytes(bytes.len() as u64);
+            }
             return Poll::Ready(Some(Ok(Frame::data(bytes))));
         }
 
@@ -1387,6 +1396,9 @@ impl Body for DirectH1Body {
                         let avail = conn.read_buf.len();
                         let take = usize::try_from((*remaining).min(avail as u64)).unwrap_or(avail);
                         let chunk = conn.read_buf.split_to(take).freeze();
+                        if let Some(ep) = conn.weak_ep.upgrade() {
+                            ep.record_rx_bytes(chunk.len() as u64);
+                        }
                         *remaining -= take as u64;
                         if *remaining == 0 {
                             this.finish_conn();
@@ -1398,6 +1410,9 @@ impl Body for DirectH1Body {
                     match decoder.decode(&mut conn.read_buf, &mut this.pending) {
                         Ok(done) => {
                             if let Some(bytes) = this.pending.pop_front() {
+                                if let Some(ep) = conn.weak_ep.upgrade() {
+                                    ep.record_rx_bytes(bytes.len() as u64);
+                                }
                                 if done {
                                     this.finish_conn();
                                 }
@@ -1417,6 +1432,9 @@ impl Body for DirectH1Body {
                 BodyFraming::CloseDelimited => {
                     if !conn.read_buf.is_empty() {
                         let chunk = conn.read_buf.split().freeze();
+                        if let Some(ep) = conn.weak_ep.upgrade() {
+                            ep.record_rx_bytes(chunk.len() as u64);
+                        }
                         return Poll::Ready(Some(Ok(Frame::data(chunk))));
                     }
                 }

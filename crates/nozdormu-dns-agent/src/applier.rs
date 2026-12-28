@@ -324,6 +324,11 @@ impl DnsStateApplier {
         }
     }
 
+    /// Applies condensed mesh `GSLB` health summaries into [`AuthoritativeEngine`].
+    pub fn apply_mesh_gslb_health(&self, snapshot: nozdormu_proto::MeshGslbHealthSnapshotV1) {
+        self.engine.apply_mesh_gslb_health(snapshot);
+    }
+
     /// Applies or withdraws an ephemeral `ACME` `DNS-01` challenge lease in [`AuthoritativeEngine`].
     ///
     /// # Errors

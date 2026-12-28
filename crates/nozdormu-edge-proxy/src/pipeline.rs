@@ -42,6 +42,7 @@ use crate::gateway_router::GatewayRouter;
 use crate::headers::{
     apply_forwarding_headers_with_xff, clean_hop_by_hop_headers, extract_request_host,
     extract_request_host_fast, is_websocket_upgrade, normalize_outbound_uri_in_place,
+    strip_public_mesh_headers,
 };
 use crate::hooks::{
     HookDecision, Http01FallbackClient, PipelineContext, ProxyHooks, ProxyTelemetry,
@@ -715,6 +716,7 @@ impl ProxyPipeline {
         conn_ctx: &ConnContext,
         precomputed_xff: Option<&HeaderValue>,
     ) -> Response<BoxBody> {
+        strip_public_mesh_headers(req.headers_mut());
         let needs_path = self
             .telemetry
             .as_ref()
@@ -2179,6 +2181,48 @@ fn redirect_response(status: StatusCode, location: &str) -> Response<BoxBody> {
     builder
         .body(empty_body())
         .unwrap_or_else(|_| Response::new(empty_body()))
+}
+
+impl nozdormu_edge_upstream::MeshTerminalL7Handler for ProxyPipeline {
+    fn handle_terminal_l7<'a>(
+        &'a self,
+        pool_id: &'a UpstreamPoolId,
+        host: &'a str,
+        mut req: Request<BoxBody>,
+        opts: SendOptions,
+    ) -> nozdormu_edge_upstream::BoxMeshFuture<'a, Result<Response<BoxBody>, UpstreamError>> {
+        Box::pin(async move {
+            strip_public_mesh_headers(req.headers_mut());
+            Box::pin(nozdormu_edge_upstream::with_mesh_direct_only(async move {
+                let can_use_cache = self.is_cache_active()
+                    && self
+                        .sites_snapshot()
+                        .resolve(host)
+                        .is_some_and(|s| s.upstream_pool == *pool_id && s.cache_policy.enabled);
+                if can_use_cache {
+                    if !host.is_empty()
+                        && !req.headers().contains_key(http::header::HOST)
+                        && let Ok(val) = HeaderValue::from_str(host)
+                    {
+                        req.headers_mut().insert(http::header::HOST, val);
+                    }
+                    let conn_ctx = ConnContext {
+                        client_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                        local_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                        is_tls: true,
+                        tls_sni: (!host.is_empty()).then(|| host.to_owned()),
+                        protocol: IngressProtocol::Http2,
+                    };
+                    return Ok(self.handle(req, &conn_ctx).await);
+                }
+                self.upstreams
+                    .send_request_with_host_direct(pool_id, host, req, opts)
+                    .await
+                    .map(|u| u.response)
+            }))
+            .await
+        })
+    }
 }
 
 #[cfg(test)]

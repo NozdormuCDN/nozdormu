@@ -87,6 +87,43 @@ impl EdgeBody {
             reclaim: Some((sender, endpoint)),
         }))
     }
+
+    pub(crate) fn counted_incoming(inner: Incoming, endpoint: Arc<EndpointState>) -> Self {
+        Self::boxed(CountedIncoming { inner, endpoint })
+    }
+}
+
+struct CountedIncoming {
+    inner: Incoming,
+    endpoint: Arc<EndpointState>,
+}
+
+impl Body for CountedIncoming {
+    type Data = Bytes;
+    type Error = UpstreamError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let poll = Pin::new(&mut self.inner)
+            .poll_frame(cx)
+            .map(|opt| opt.map(|res| res.map_err(UpstreamError::Hyper)));
+        if let Poll::Ready(Some(Ok(ref frame))) = poll
+            && let Some(data) = frame.data_ref()
+        {
+            self.endpoint.record_rx_bytes(data.len() as u64);
+        }
+        poll
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
 }
 
 impl From<HyperBoxBody<Bytes, UpstreamError>> for EdgeBody {
@@ -199,6 +236,11 @@ impl Body for ReclaimH1Inner {
             .poll_frame(cx)
             .map(|opt| opt.map(|res| res.map_err(UpstreamError::Hyper)));
         match &poll {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let (Some((_, endpoint)), Some(data)) = (&self.reclaim, frame.data_ref()) {
+                    endpoint.record_rx_bytes(data.len() as u64);
+                }
+            }
             Poll::Ready(None) => {
                 self.return_sender();
             }

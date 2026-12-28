@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::domain::SiteMetricsSummary;
 use crate::edge::{EdgeClusterSnapshot, EdgeClusterSnapshotV2, EdgeRevisionEvent};
 use crate::ids::{NodeId, Revision};
+use crate::mesh::{MeshNodeTelemetryDto, MeshRosterPayloadV1};
 use crate::secret::SecretText;
 
 /// JSON request payload sent to `POST /hub/v1/enroll`.
@@ -153,6 +154,8 @@ pub enum CtrlToEdgeFrame {
         /// UTF-8 JSON payload encoding an `EndpointDelta`.
         payload_json: Vec<u8>,
     },
+    /// Additive V1 directional mesh roster and probe/LSA key seed (only sent to nodes advertising `CAP_MESH_ROUTE_V1`).
+    MeshRosterV1(MeshRosterPayloadV1),
 }
 
 /// Frames sent from an edge node to the control plane (`WatchHub`) over HTTP/2.
@@ -214,4 +217,6 @@ pub enum EdgeToCtrlFrame {
         /// Applied configuration revision at acknowledgement time.
         applied_rev: Revision,
     },
+    /// Periodic directional mesh egress telemetry emitted by nodes advertising `CAP_MESH_ROUTE_V1`.
+    MeshTelemetryReportV1(MeshNodeTelemetryDto),
 }

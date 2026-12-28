@@ -75,4 +75,8 @@ pub enum EdgeError {
     /// Kubernetes Gateway API controller error.
     #[error("kubernetes gateway error: {0}")]
     K8s(#[from] nozdormu_gateway_k8s::K8sGatewayError),
+
+    /// Cross-continent directional mesh routing error.
+    #[error("mesh routing error: {0}")]
+    Mesh(#[from] nozdormu_mesh_te::MeshError),
 }
