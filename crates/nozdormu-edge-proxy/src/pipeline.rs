@@ -478,7 +478,8 @@ impl ProxyPipeline {
             || site.waf.profile_id.is_none();
         let shield_off =
             !features.origin_shield.allows_activation() || site.origin_shield.is_none();
-        waf_off
+        site.automatic_https.is_empty()
+            && waf_off
             && shield_off
             && !site.compression.gzip
             && !site.compression.brotli
@@ -501,7 +502,8 @@ impl ProxyPipeline {
             });
         let shield_off =
             !features.origin_shield.allows_activation() || site.origin_shield.is_none();
-        waf_ok
+        site.automatic_https.is_empty()
+            && waf_ok
             && shield_off
             && !site.compression.gzip
             && !site.compression.brotli
@@ -917,6 +919,37 @@ impl ProxyPipeline {
         };
 
         // 3. Origin Shield loop detection (zero-overhead skip when Shield disabled)
+        if !site.automatic_https.is_empty()
+            && let Some(id) = site.automatic_https.get(&norm_host_lookup).or_else(|| {
+                let (_, domain) = norm_host_lookup.split_once('.')?;
+                site.automatic_https.get(&format!("*.{domain}"))
+            })
+        {
+            if !conn_ctx.is_tls {
+                let port = self
+                    .tls_router
+                    .as_ref()
+                    .and_then(|router| router.snapshot_table().verified_port(id));
+                return zilliax::listener::automatic_response(
+                    &norm_host_lookup,
+                    req.method(),
+                    req.uri(),
+                    port,
+                )
+                .map(full_body);
+            }
+            let identity = conn_ctx
+                .tls_sni
+                .clone()
+                .unwrap_or_else(|| conn_ctx.local_addr.ip().to_string());
+            if !identity
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(&norm_host_lookup)
+            {
+                return plain_error(StatusCode::MISDIRECTED_REQUEST, "misdirected request");
+            }
+        }
+
         let incoming_hop = if self.any_shield_enabled.load(Ordering::Relaxed)
             && req.headers().contains_key(&SHIELD_HOP_HEADER)
         {

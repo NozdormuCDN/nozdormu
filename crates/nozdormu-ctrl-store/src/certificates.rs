@@ -324,7 +324,7 @@ pub(crate) struct Reservation {
     id: CertId,
     tenant: TenantId,
     subjects: BTreeSet<String>,
-    issuer: CertSource,
+    private_trust: bool,
     family: Option<zilliax::Algorithm>,
 }
 
@@ -336,7 +336,7 @@ impl Reservation {
             id: record.id(),
             tenant: record.tenant(),
             subjects: plan.identity.names.clone(),
-            issuer: record.source(),
+            private_trust: record.source() == CertSource::Private,
             family: match plan.identity.algorithm {
                 alg @ (MlDsa44 | MlDsa65 | MlDsa87) => Some(alg),
                 _ => None,
@@ -349,7 +349,7 @@ impl Reservation {
             id: cert.id.clone(),
             tenant: cert.tenant_id.clone(),
             subjects: cert.subjects.iter().cloned().collect(),
-            issuer: cert.source,
+            private_trust: cert.source == CertSource::Private,
             family: match detect_cert_key_algorithm_from_pem(&cert.chain_pem).as_deref() {
                 Some("ml-dsa-44") => Some(zilliax::Algorithm::MlDsa44),
                 Some("ml-dsa-65") => Some(zilliax::Algorithm::MlDsa65),
@@ -382,7 +382,7 @@ impl Reservation {
         if self.id != other.id
             && !self.subjects.is_disjoint(&other.subjects)
             && (self.tenant != other.tenant
-                || self.issuer != other.issuer
+                || self.private_trust != other.private_trust
                 || self.family == other.family)
         {
             return Err(StoreError::Conflict);

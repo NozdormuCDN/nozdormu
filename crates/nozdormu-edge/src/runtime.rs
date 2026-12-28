@@ -629,6 +629,7 @@ impl EdgeRuntime {
         ));
         let pipeline = Arc::new(
             ProxyPipeline::new(Arc::clone(&upstreams), tls_state.http01_responder().clone())
+                .with_tls_router(Arc::clone(tls_state.sni_router()))
                 .with_global_features(config.features.clone())
                 .with_cache_subsystem(Arc::clone(&cache_subsystem))
                 .with_skip_waf_on_cache_hit(config.cache.skip_waf_on_cache_hit)
@@ -1067,6 +1068,7 @@ impl EdgeRuntime {
 
         let mut pipeline_builder =
             ProxyPipeline::new(Arc::clone(&upstreams), tls_state.http01_responder().clone())
+                .with_tls_router(Arc::clone(tls_state.sni_router()))
                 .with_cache(Arc::clone(&cache))
                 .with_skip_waf_on_cache_hit(config.cache.skip_waf_on_cache_hit)
                 .with_governance(governance)
@@ -1149,6 +1151,12 @@ impl EdgeRuntime {
                 &cache_subsystem,
                 &upstreams,
             )?;
+        agent_handle
+            .applier()
+            .set_serving_listeners(nozdormu_edge_tls::ServingListeners {
+                https: tls_addrs.clone(),
+                h3: h3_addrs.clone(),
+            });
 
         Ok(EdgeServerHandle {
             http_addrs: plain_addrs,

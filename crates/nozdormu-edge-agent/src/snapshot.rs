@@ -1,6 +1,5 @@
 //! Post-quantum `ML-KEM-1024` + `HKDF-SHA384` + `AES-256-GCM` (`aws-lc-rs`) encryption for
-//! offline autonomous `snapshot.enc` storage, with lossless migration from legacy 32-byte
-//! `NOZSNAP1` snapshots.
+//! offline autonomous `snapshot.enc` storage.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -19,6 +18,15 @@ use zeroize::Zeroizing;
 
 use crate::error::AgentError;
 use crate::identity::{write_atomic, write_atomic_with_dir_sync};
+
+const SNAPSHOT_SCHEMA: &[u8] = nozdormu_proto::framing::WATCH_CONTENT_TYPE.as_bytes();
+
+fn decode_snapshot<T: serde::de::DeserializeOwned>(plaintext: &[u8]) -> Result<T, AgentError> {
+    let payload = plaintext
+        .strip_prefix(SNAPSHOT_SCHEMA)
+        .ok_or(AgentError::SnapshotSchema)?;
+    Ok(postcard::from_bytes(payload)?)
+}
 
 const KEY_MAGIC_V1: &[u8; 8] = b"NOZKEMK1";
 const KEYRING_MAGIC_V1: &[u8; 8] = b"NOZKEMR1";
@@ -420,7 +428,8 @@ impl SnapshotCipher {
     /// Returns [`AgentError`] if serialization, KEM encapsulation, HKDF, CSPRNG, or AEAD
     /// encryption fails.
     pub fn seal(&self, snapshot: &EdgeClusterSnapshot) -> Result<Vec<u8>, AgentError> {
-        let mut plaintext = Zeroizing::new(postcard::to_stdvec(snapshot)?);
+        let mut plaintext =
+            Zeroizing::new(postcard::to_extend(snapshot, SNAPSHOT_SCHEMA.to_vec())?);
         if plaintext.len() > DEFAULT_MAX_FRAME_BYTES {
             return Err(AgentError::Config(
                 "serialized edge snapshot exceeds the frame payload limit".into(),
@@ -518,7 +527,7 @@ impl SnapshotCipher {
         {
             return self.seal(&snap.snapshot);
         }
-        let mut plaintext = Zeroizing::new(postcard::to_stdvec(snap)?);
+        let mut plaintext = Zeroizing::new(postcard::to_extend(snap, SNAPSHOT_SCHEMA.to_vec())?);
         let kem_opt = {
             let guard = self.kem.lock();
             guard.as_ref().map(clone_kem_pair).transpose()?
@@ -641,7 +650,7 @@ impl SnapshotCipher {
                         "AES-256-GCM authentication failed for NOZSNAP3 snapshot.enc".to_owned(),
                     )
                 })?;
-            return Ok(postcard::from_bytes(plaintext)?);
+            return decode_snapshot(plaintext);
         }
 
         let snap = self.open(blob)?;
@@ -722,7 +731,7 @@ impl SnapshotCipher {
                     Aad::from(aad),
                     &mut in_out,
                 ) {
-                    return Ok(postcard::from_bytes(plaintext)?);
+                    return decode_snapshot(plaintext);
                 }
             }
             return Err(AgentError::Crypto(
@@ -760,7 +769,7 @@ impl SnapshotCipher {
                         "AES-256-GCM authentication failed for snapshot.enc".to_owned(),
                     )
                 })?;
-            return Ok(postcard::from_bytes(plaintext)?);
+            return decode_snapshot(plaintext);
         }
 
         Err(AgentError::Crypto(

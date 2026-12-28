@@ -115,7 +115,7 @@ struct WorkerRuntimeState {
     metrics: Arc<MetricsRegistry>,
     deferred_l2_dir: Option<PathBuf>,
     l2_writer_lock: StdMutex<Option<fs::File>>,
-    agent: Option<Arc<EdgeAgentHandle>>,
+    listeners: nozdormu_edge_tls::ServingListeners,
     retired_tx: watch::Sender<bool>,
     drain_timeout: Duration,
     h3_pqc_strict: bool,
@@ -248,6 +248,7 @@ impl WorkerRuntime {
                         Arc::clone(&upstreams),
                         tls_state.http01_responder().clone(),
                     )
+                    .with_tls_router(Arc::clone(tls_state.sni_router()))
                     .with_cache(Arc::clone(&cache))
                     .with_skip_waf_on_cache_hit(config.cache.skip_waf_on_cache_hit)
                     .with_governance(governance)
@@ -335,7 +336,10 @@ impl WorkerRuntime {
             metrics,
             deferred_l2_dir,
             l2_writer_lock: StdMutex::new(None),
-            agent: None,
+            listeners: nozdormu_edge_tls::ServingListeners {
+                https: config.listeners.https.clone(),
+                h3: config.h3_listen_addrs.clone(),
+            },
             retired_tx,
             drain_timeout: Duration::from_secs(config.drain_timeout_secs.max(1)),
             h3_pqc_strict: config.h3_pqc_strict,
@@ -348,7 +352,6 @@ impl WorkerRuntime {
             admit_notify: Notify::new(),
         });
         // Keep agent handle inside WorkerHandle so shutdown cleanly stops EdgeAgent.
-        let _ = &state.agent;
 
         let mut tasks = Vec::new();
         if let Some(prefetch_h) =
@@ -667,6 +670,9 @@ async fn run_worker_ctrl(
                             state.lease_epoch.store(lease_epoch, Ordering::Release);
                             state.status.lease_epoch.store(lease_epoch, Ordering::Relaxed);
                             state.admit_notify.notify_waiters();
+                            if let Some(app) = &applier {
+                                app.set_serving_listeners(state.listeners.clone());
+                            }
                         }
                     }
                     FrontToWorkerMsg::ReadonlySync { op_id, lease_epoch, snapshot_v2 } => {
@@ -700,6 +706,9 @@ async fn run_worker_ctrl(
                     }
                     FrontToWorkerMsg::Seal { op_id: _, lease_epoch } => {
                         if lease_epoch < state.lease_epoch.load(Ordering::Acquire) { continue; }
+                        if let Some(app) = &applier {
+                            app.set_serving_listeners(nozdormu_edge_tls::ServingListeners::default());
+                        }
                         owner.shutdown().await;
                         state.status.feature_auto_tls_active.store(false,Ordering::Release);
                         state.sealed.store(true, Ordering::Release);

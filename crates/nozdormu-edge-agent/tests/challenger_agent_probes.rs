@@ -599,3 +599,36 @@ fn corrupt_nozkemk1_and_truncated_nozsnap2_boundaries() {
         );
     }
 }
+
+#[tokio::test]
+async fn unversioned_snapshot_requires_a_full_resync_before_serving() {
+    use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("snapshot.enc");
+    let key = [0x13; 32];
+    let cipher = Arc::new(SnapshotCipher::from_raw_key(&key).unwrap());
+    let aead = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key).unwrap());
+    let mut unversioned = postcard::to_stdvec(&sample_snapshot(2)).unwrap();
+    let nonce = [0x42; 12];
+    aead.seal_in_place_append_tag(
+        Nonce::assume_unique_for_key(nonce),
+        Aad::from(b"nozdormu-edge-snapshot-v1"),
+        &mut unversioned,
+    )
+    .unwrap();
+    let encrypted = [b"NOZSNAP1".as_slice(), &nonce, &unversioned].concat();
+    std::fs::write(&path, &encrypted).unwrap();
+    let (applier, _, pipeline) = make_applier(cipher, path.clone());
+    assert_eq!(applier.restore_from_disk().await.unwrap(), None);
+    assert!(!pipeline.is_data_plane_ready());
+    assert_eq!(std::fs::read(&path).unwrap(), encrypted);
+    applier
+        .apply_full_snapshot(sample_snapshot(3))
+        .await
+        .unwrap();
+    assert!(pipeline.is_data_plane_ready());
+    assert_eq!(
+        applier.restore_from_disk().await.unwrap(),
+        Some(Revision::new(3))
+    );
+}

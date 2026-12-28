@@ -5,6 +5,12 @@ use thiserror::Error;
 /// Error returned when loading certificates, building TLS configs, or managing ACME challenges.
 #[derive(Debug, Error)]
 pub enum TlsError {
+    #[doc = "Certificate validation failed."]
+    #[error(transparent)]
+    Certificate(#[from] zilliax::Error),
+    #[doc = "The active listener could not prove its identity."]
+    #[error("serving probe: {0}")]
+    Probe(String),
     /// Failed to parse or validate a PEM certificate chain or private key.
     #[error("certificate or private key error: {0}")]
     Crypto(#[from] lers::crypto::CryptoError),

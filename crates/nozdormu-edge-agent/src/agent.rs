@@ -185,7 +185,8 @@ impl EdgeAgent {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let status_clone = Arc::clone(&status);
         let applier_clone = Arc::clone(&applier);
-        let task = tokio::spawn(run_agent_loop(
+        let observer = Arc::clone(&applier);
+        let session = run_agent_loop(
             config,
             watch_endpoint,
             identity_store,
@@ -196,8 +197,13 @@ impl EdgeAgent {
             status_clone,
             waf_audit_rx,
             shutdown_rx,
-        ));
-
+        );
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                () = session => {},
+                () = observer.observe_certificates() => {},
+            }
+        });
         Ok(EdgeAgentHandle {
             status,
             applier: applier_clone,
@@ -421,6 +427,9 @@ async fn run_single_session(
     let mut waf_tick = tokio::time::interval(waf_interval);
     waf_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    let mut sent = std::collections::HashMap::new();
+    let mut receipts = applier.receipts();
+    receipts.mark_changed();
     let exit = loop {
         tokio::select! {
             biased;
@@ -479,6 +488,22 @@ async fn run_single_session(
                         break SessionExit::Disconnected("WatchHub closed H2 stream".to_owned());
                     }
                 }
+            }
+            Ok(()) = receipts.changed() => {
+                let published = Arc::clone(&receipts.borrow_and_update());
+                let mut next = std::collections::HashMap::with_capacity(published.len());
+                for receipt in published.iter() {
+                    next.insert(receipt.id.clone(), Arc::clone(receipt));
+                    if sent.get(&receipt.id).is_some_and(|prior| Arc::ptr_eq(prior, receipt)) {
+                        continue;
+                    }
+                    let frame = EdgeToCtrlFrame::CertificateReceiptV1((**receipt).clone());
+                    if let Err(error) = send_edge_frame(&raw_tx, &frame).await {
+                        h2_task.abort();
+                        return SessionExit::Disconnected(format!("failed to send certificate receipt: {error}"));
+                    }
+                }
+                sent = next;
             }
             maybe_waf = waf_audit_rx.recv() => {
                 if let Some(first) = maybe_waf {

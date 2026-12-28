@@ -12,6 +12,7 @@ arc-swap.workspace = true
 lers = { workspace = true, features = ["crypto", "solver"] }
 nozdormu-gateway-ir.workspace = true
 nozdormu-proto = { workspace = true, features = ["tls"] }
+quinn.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 secrecy.workspace = true

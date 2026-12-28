@@ -31,6 +31,7 @@ rustc-hash.workspace = true
 serde.workspace = true
 tempfile.workspace = true
 lers = { workspace = true, features = ["solver"] }
+zilliax = { workspace = true, features = ["listener"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
 tracing.workspace = true

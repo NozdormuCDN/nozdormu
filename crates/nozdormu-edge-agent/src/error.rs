@@ -7,6 +7,10 @@ use thiserror::Error;
 /// Error returned by `nozdormu-edge-agent` operations.
 #[derive(Debug, Error)]
 pub enum AgentError {
+    #[doc = "A previous WatchHub schema requires an authoritative snapshot."]
+    #[error("the authenticated snapshot uses a different WatchHub schema")]
+    SnapshotSchema,
+
     /// Invalid agent configuration.
     #[error("invalid agent configuration: {0}")]
     Config(String),

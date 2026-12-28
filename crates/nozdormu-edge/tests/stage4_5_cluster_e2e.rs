@@ -43,7 +43,7 @@ use nozdormu_ctrl_hub::{
     WatchHubConfig,
 };
 use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig};
-use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore, SecretAad, sha256_bytes};
+use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore, sha256_bytes};
 use nozdormu_edge::{
     AdminConfig, ClusterConfig, EdgeAccessLogConfig, EdgeConfig, EdgeMode, EdgeRuntime,
     ListenersConfig, StandaloneCacheConfig,
@@ -58,10 +58,9 @@ use nozdormu_proto::{
     WafProfileConfig, WafProfileId,
 };
 use rcgen::{
-    BasicConstraints, CertificateParams, CertificateSigningRequestParams, DistinguishedName,
-    DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose,
-    PKCS_ECDSA_P256_SHA256, PKCS_ML_DSA_44, PKCS_ML_DSA_65, PKCS_ML_DSA_87, PublicKeyData, SanType,
-    SignatureAlgorithm,
+    BasicConstraints, CertificateParams, CertificateSigningRequestParams, DnType,
+    ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, PKCS_ECDSA_P256_SHA256, PKCS_ML_DSA_44,
+    PKCS_ML_DSA_65, PKCS_ML_DSA_87, PublicKeyData, SanType, SignatureAlgorithm,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::pem::PemObject as _;
@@ -154,13 +153,22 @@ impl ServerCertVerifier for AcceptAnyCert {
 }
 
 async fn send_h1(addr: SocketAddr, host: &str, path: &str) -> (StatusCode, http::HeaderMap, Bytes) {
+    send_plain(addr, host, path, Method::GET).await
+}
+
+async fn send_plain(
+    addr: SocketAddr,
+    host: &str,
+    path: &str,
+    method: Method,
+) -> (StatusCode, http::HeaderMap, Bytes) {
     let tcp = TcpStream::connect(addr).await.unwrap();
     let (mut sender, conn) = http1::handshake(TokioIo::new(tcp)).await.unwrap();
     tokio::spawn(async move {
         let _ = conn.await;
     });
     let req = Request::builder()
-        .method(Method::GET)
+        .method(method)
         .uri(path)
         .header(HOST, host)
         .body(Empty::<Bytes>::new())
@@ -324,32 +332,6 @@ async fn spawn_origin() -> (SocketAddr, Arc<AtomicUsize>) {
     (addr, hits)
 }
 
-async fn build_hub_tls_identity(store: &dyn CtrlStore, cipher: &EnvelopeCipher) -> HubTlsIdentity {
-    let ca_state = store.get_cluster_ca().await.unwrap().unwrap();
-    let ca_key_secret = cipher
-        .open_text(SecretAad::cluster_ca(), &ca_state.encrypted_ca_key)
-        .unwrap();
-    let ca_key = KeyPair::from_pem(ca_key_secret.expose_secret()).unwrap();
-    let issuer = Issuer::from_ca_cert_pem(&ca_state.ca_cert_pem, ca_key).unwrap();
-
-    let leaf_key = Zeroizing::new(KeyPair::generate_for(&PKCS_ML_DSA_65).unwrap());
-    let mut params =
-        CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()]).unwrap();
-    params.distinguished_name = DistinguishedName::new();
-    params
-        .distinguished_name
-        .push(DnType::CommonName, "nozdormu-ctrl-hub");
-    params.is_ca = IsCa::NoCa;
-    params.key_usages = vec![
-        KeyUsagePurpose::DigitalSignature,
-        KeyUsagePurpose::KeyEncipherment,
-    ];
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let leaf_cert = params.signed_by(&*leaf_key, &issuer).unwrap();
-    let chain_pem = format!("{}\n{}", leaf_cert.pem(), ca_state.ca_cert_pem);
-    HubTlsIdentity::from_pem(chain_pem, SecretText::new(leaf_key.serialize_pem()))
-}
-
 struct CtrlHarness {
     _dir: TempDir,
     store: Arc<dyn CtrlStore>,
@@ -409,7 +391,10 @@ impl CtrlHarness {
                 ..WatchHubConfig::default()
             },
         );
-        let tls_identity = build_hub_tls_identity(store.as_ref(), &cipher).await;
+        let tls = ca
+            .sign_server_cert("localhost", &["localhost".into(), "127.0.0.1".into()], 5)
+            .unwrap();
+        let tls_identity = HubTlsIdentity::from_pem(tls.chain_pem, tls.key_pem);
         let hub_handle = HubServer::new(
             hub.clone(),
             HubServerConfig {
@@ -1469,7 +1454,10 @@ async fn distributed_acme_http01_ctrl_fallback_tls_alpn01_and_live_https_cert_pu
 
     ctrl.store
         .upsert_tenant(TenantConfig {
-            certificates: None,
+            certificates: Some(nozdormu_proto::CertificatePolicy {
+                domains: ["example.com".into()].into(),
+                targets: None,
+            }),
             id: TenantId::new("t1"),
             name: "ACME Tenant".to_owned(),
             enabled: true,
@@ -1486,7 +1474,7 @@ async fn distributed_acme_http01_ctrl_fallback_tls_alpn01_and_live_https_cert_pu
         .await
         .unwrap();
     let edge_dir = TempDir::new().unwrap();
-    let cfg = cluster_edge_config(
+    let mut cfg = cluster_edge_config(
         node_id.as_str(),
         edge_dir.path().join("state"),
         ctrl.hub_handle.enroll_addr(),
@@ -1497,6 +1485,7 @@ async fn distributed_acme_http01_ctrl_fallback_tls_alpn01_and_live_https_cert_pu
         None,
         None,
     );
+    cfg.h3_listen_addrs.push("127.0.0.1:0".parse().unwrap());
     let edge = EdgeRuntime::start_async(&cfg).await.unwrap();
     let edge_http_addr = edge.http_addrs()[0];
     let edge_https_addr = edge.https_addrs()[0];
@@ -1541,12 +1530,20 @@ async fn distributed_acme_http01_ctrl_fallback_tls_alpn01_and_live_https_cert_pu
     .await;
     assert_eq!(fb_status, StatusCode::OK);
     assert_eq!(fb_body.as_ref(), b"fallback-tok-123.thumbprint");
+    let (wrong, _, _) = send_h1(
+        edge_http_addr,
+        "wrong.example.com",
+        "/.well-known/acme-challenge/fallback-tok-123",
+    )
+    .await;
+    assert_ne!(wrong, StatusCode::OK);
     ctrl.hub.remove_challenge("fallback-only").await.unwrap();
 
     // 2. Start local Mock RFC 8555 ACME CA pointing HTTP-01 at edge HTTP port and TLS-ALPN-01 at
     //    edge HTTPS port!
     let mock_acme = MockAcmeServer::start(edge_http_addr, edge_https_addr).await;
     let mut acme_cfg = AcmeManagerConfig::default();
+    acme_cfg.leaf_roots = vec![mock_acme.ca_cert_der.clone()];
     acme_cfg.transport_options.trust_anchors =
         TrustAnchors::Only(vec![mock_acme.ca_cert_der.clone()]);
     acme_cfg.issue_options.poll_interval = Duration::from_millis(10);
@@ -1554,6 +1551,101 @@ async fn distributed_acme_http01_ctrl_fallback_tls_alpn01_and_live_https_cert_pu
     let acme = AcmeManager::with_reqwest_transport(ctrl.hub.clone(), acme_cfg).unwrap();
 
     // 2a. Issue certificate via distributed HTTP-01 through edge!
+    let (origin_addr, origin_hits) = spawn_origin().await;
+    ctrl.store
+        .upsert_upstream_pool(UpstreamPoolConfig {
+            id: UpstreamPoolId::new("pool-origin"),
+            tenant_id: TenantId::new("t1"),
+            endpoints: vec![UpstreamEndpoint {
+                addr: origin_addr.to_string(),
+                weight: 1,
+                tls: false,
+            }],
+            lb_policy: LbPolicy::P2cEwma,
+            health_check: HealthCheckConfig {
+                enabled: false,
+                ..HealthCheckConfig::default()
+            },
+            origin_sni: None,
+            origin_mtls: None,
+            pqc_strict: false,
+        })
+        .await
+        .unwrap();
+    let host = "private.example.com";
+    let mut site = SiteConfig {
+        id: SiteId::new("private"),
+        tenant_id: TenantId::new("t1"),
+        hosts: vec![host.into()],
+        upstream_pool: UpstreamPoolId::new("pool-origin"),
+        origin_shield: None,
+        cache_policy: CachePolicyConfig::default(),
+        rules: vec![],
+        acl: IpAclConfig::default(),
+        rate_limit: None,
+        url_auth: None,
+        compression: CompressionConfig::default(),
+        waf: SiteWafBinding::default(),
+        h3_alt_svc: true,
+        automatic_https: Default::default(),
+    };
+    let plans = acme
+        .plan_site(
+            &mut site,
+            Some(nozdormu_ctrl_acme::SiteHttps::Private),
+            &mock_acme.directory_url,
+        )
+        .await
+        .unwrap();
+    let private_id = nozdormu_proto::CertId::new(&plans[0].plan.slot.name);
+    let site_id = site.id.clone();
+    let revision = ctrl
+        .store
+        .upsert_site_with_intents(site, plans)
+        .await
+        .unwrap();
+    ctrl.hub.notify_revision();
+    wait_until(Duration::from_secs(5), async || {
+        edge.agent().unwrap().applied_rev() >= revision
+    })
+    .await;
+    let (status, headers, _) = send_h1(edge_http_addr, host, "/pending").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(headers.contains_key(http::header::RETRY_AFTER));
+    acme.check_renewals().await;
+    wait_until(Duration::from_secs(5), async || {
+        ctrl.store
+            .get_certificate_lifecycle(&private_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+            .active
+            .is_some()
+    })
+    .await;
+    let (status, headers, _) = send_plain(edge_http_addr, host, "/a%2Fb?x=y", Method::POST).await;
+    assert_eq!(status, StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(
+        headers[http::header::LOCATION],
+        format!("https://{host}:{}/a%2Fb?x=y", edge_https_addr.port())
+    );
+    assert_eq!(origin_hits.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        send_https_h1(edge_https_addr, host, "/", None).await.0,
+        StatusCode::OK
+    );
+    ctrl.store.delete_site(&site_id).await.unwrap();
+    ctrl.hub.notify_revision();
+    wait_until(Duration::from_secs(5), async || {
+        edge.tls_state().sni_router().resolve_host(host).is_none()
+    })
+    .await;
+    assert_eq!(
+        send_h1(edge_http_addr, host, "/").await.0,
+        StatusCode::NOT_FOUND
+    );
+
     let issued_http = acme
         .issue_acme_certificate(
             TenantId::new("t1"),
@@ -1609,6 +1701,19 @@ async fn distributed_acme_http01_ctrl_fallback_tls_alpn01_and_live_https_cert_pu
         CertificateDer::from_pem_slice(issued_alpn.certificate.chain_pem.as_bytes()).unwrap();
     assert_eq!(alpn_peer_certs[0], expected_alpn_leaf_der);
 
+    for id in [&issued_http.certificate.id, &issued_alpn.certificate.id] {
+        wait_until(Duration::from_secs(5), async || {
+            ctrl.store
+                .get_certificate_lifecycle(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state
+                .active
+                .is_some()
+        })
+        .await;
+    }
     mock_acme.shutdown().await;
     edge.shutdown().await;
     ctrl.shutdown().await;
@@ -1837,7 +1942,10 @@ async fn pqc_cluster_mtls_nozkemk1_acme_mldsa_and_dual_cert_h2_negotiation() {
     // 2. Seed tenant, upstream pool, and site for dual.example.com
     ctrl.store
         .upsert_tenant(TenantConfig {
-            certificates: None,
+            certificates: Some(nozdormu_proto::CertificatePolicy {
+                domains: ["example.com".into()].into(),
+                targets: None,
+            }),
             id: TenantId::new("t-pqc"),
             name: "PQC Tenant".to_owned(),
             enabled: true,
@@ -1966,6 +2074,7 @@ async fn pqc_cluster_mtls_nozkemk1_acme_mldsa_and_dual_cert_h2_negotiation() {
     // 5. Issue ML-DSA-65 cert via MockAcmeServer (AKP account) AND upload classical ECDSA cert on same domain
     let mock_acme = MockAcmeServer::start(edge_http_addr, edge_https_addr).await;
     let mut acme_cfg = AcmeManagerConfig::default();
+    acme_cfg.leaf_roots = vec![mock_acme.ca_cert_der.clone()];
     acme_cfg.transport_options.trust_anchors =
         TrustAnchors::Only(vec![mock_acme.ca_cert_der.clone()]);
     acme_cfg.issue_options.poll_interval = Duration::from_millis(10);

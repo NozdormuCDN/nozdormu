@@ -82,7 +82,7 @@ nozdormu-mesh-te = { path = "crates/nozdormu-mesh-te" }
 nozdormu-edge = { path = "crates/nozdormu-edge" }
 
 # External proprietary WAF repository (private SSH Git; zero `../` path coupling)
-zilliax = { git = "ssh://git@github.com/NozdormuCDN/zilliax.git", rev = "ea062f3fb9ab893ac453427db1f1ad6e645ec734", default-features = false }
+zilliax = { git = "ssh://git@github.com/NozdormuCDN/zilliax.git", rev = "a2be906e4007e00eb7db0c4d8aabbced51406cd2", default-features = false }
 zephrys = { git = "ssh://git@github.com/NozdormuCDN/zephrys.git", branch = "main" }
 
 # Open-source ecosystem single-crate packages managed via crates.io

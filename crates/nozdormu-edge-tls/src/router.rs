@@ -4,9 +4,13 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use crate::{ServingListeners, ServingProbe};
 use arc_swap::{ArcSwap, ArcSwapOption};
-use nozdormu_proto::EdgeCertificateBundle;
+use nozdormu_proto::{
+    CertId, CertificateDelivery, CertificateReceiptV1, EdgeCertificateBundle, Revision,
+};
 use rustls::SignatureScheme;
+use rustls::pki_types::UnixTime;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use zilliax::gateway::AutomaticHttps;
@@ -126,9 +130,69 @@ pub struct CertRoutingTable {
     wildcard: HashMap<String, CertSlot>,
     ip_certs: HashMap<IpAddr, CertSlot>,
     fallback: CertSlot,
+    deployments: HashMap<CertId, Arc<Deployment>>,
+}
+
+#[doc = "One authorized delivery in an immutable routing table."]
+#[derive(Debug)]
+pub struct Deployment {
+    id: CertId,
+    subjects: Vec<String>,
+    delivery: CertificateDelivery,
+    probe: Arc<ServingProbe>,
+    observed: ArcSwapOption<(Arc<ServingListeners>, Arc<CertificateReceiptV1>)>,
+}
+
+impl Deployment {
+    #[doc = "Verify the exact deployed leaf, publishing readiness only for this table entry."]
+    #[doc = "# Errors"]
+    #[doc = "Fails when any enabled listener or protocol cannot present this certificate."]
+    pub async fn observe(
+        &self,
+        listeners: &Arc<ServingListeners>,
+        revision: Revision,
+    ) -> Result<Arc<CertificateReceiptV1>, TlsError> {
+        if let Some(observed) = self.observed.load().as_ref()
+            && Arc::ptr_eq(&observed.0, listeners)
+        {
+            return Ok(Arc::clone(&observed.1));
+        }
+        let observed = self.probe.verify(listeners, &self.subjects).await?;
+        let receipt = Arc::new(CertificateReceiptV1 {
+            id: self.id.clone(),
+            revision,
+            operation: self.delivery.operation.clone(),
+            deployment: self.delivery.deployment,
+            fingerprint: self.probe.info().fingerprint.clone(),
+            listener: observed.listener,
+            protocol: observed.protocol.to_owned(),
+        });
+        self.observed.store(Some(Arc::new((
+            Arc::clone(listeners),
+            Arc::clone(&receipt),
+        ))));
+        Ok(receipt)
+    }
 }
 
 impl CertRoutingTable {
+    #[doc = "Authorized projections installed with this revision."]
+    pub fn deployments(&self) -> impl Iterator<Item = &Arc<Deployment>> {
+        self.deployments.values()
+    }
+
+    #[doc = "A live TCP port for an unexpired, verified automatic site binding."]
+    #[must_use]
+    pub fn verified_port(&self, id: &CertId) -> Option<u16> {
+        let deployment = self.deployments.get(id)?;
+        let verified = deployment.observed.load();
+        let (_, endpoint) = verified.as_deref()?;
+        let info = deployment.probe.info();
+        let now = i64::try_from(UnixTime::now().as_secs()).ok()?;
+        (endpoint.protocol != "h3" && (info.not_before..info.not_after).contains(&now))
+            .then_some(endpoint.listener.port())
+    }
+
     /// Creates an empty certificate routing table.
     #[must_use]
     pub fn new() -> Self {
@@ -246,6 +310,16 @@ impl CertRoutingTable {
         let mut table = Self::new().with_fallback(fallback);
         for bundle in bundles {
             let cert = certified_key_from_pem(&bundle.chain_pem, &bundle.key_pem)?;
+            if let Some(delivery) = &bundle.delivery {
+                let entry = Deployment {
+                    id: bundle.id.clone(),
+                    subjects: bundle.subjects.clone(),
+                    delivery: delivery.clone(),
+                    probe: ServingProbe::new(&cert, &bundle.chain_pem)?,
+                    observed: ArcSwapOption::empty(),
+                };
+                table.deployments.insert(bundle.id.clone(), Arc::new(entry));
+            }
             for subject in &bundle.subjects {
                 table.insert_subject(subject, Arc::clone(&cert));
             }
@@ -385,7 +459,17 @@ impl SniCertRouter {
     }
 
     /// Atomically replaces the active routing table.
-    pub fn reload(&self, table: CertRoutingTable) {
+    pub fn reload(&self, mut table: CertRoutingTable) {
+        let previous = self.table.load();
+        for (id, next) in &mut table.deployments {
+            if let Some(prior) = previous.deployments.get(id)
+                && prior.delivery == next.delivery
+                && prior.subjects == next.subjects
+                && prior.probe.info() == next.probe.info()
+            {
+                *next = Arc::clone(prior);
+            }
+        }
         self.table.store(Arc::new(table));
     }
 
