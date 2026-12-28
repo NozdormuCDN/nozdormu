@@ -2,5 +2,5 @@ apiVersion: v2
 name: nozdormu-dns
 description: Pure-Rust Kubernetes Cluster DNS, TTL forward cache (UDP/TCP/DoT), ExternalDNS, and GSLB powered by nozdormu-dns
 type: application
-version: 0.1.1
-appVersion: "0.1.1"
+version: 0.9.0
+appVersion: "0.9.0"

@@ -35,7 +35,7 @@
 
 ---
 
-## 架构与工作区结构（33 个 Crate）
+## 架构与工作区结构（34 个 Crate）
 
 ### 核心二进制产物
 
@@ -50,7 +50,7 @@
 ### 共享与分层库 Crate
 
 - **共享协议与 K8s 基础**：`nozdormu-proto`、`nozdormu-k8s-client`、`nozdormu-gateway-ir`
-- **边缘数据面层**：`nozdormu-edge-tls`、`nozdormu-edge-rules`、`nozdormu-edge-waf`、`nozdormu-edge-cache`、`nozdormu-edge-upstream`、`nozdormu-edge-proxy`、`nozdormu-edge-agent`、`nozdormu-edge-h3`、`nozdormu-edge-acme`、`nozdormu-gateway-l4`、`nozdormu-gateway-file`、`nozdormu-gateway-k8s`
+- **边缘数据面层**：`nozdormu-edge-tls`、`nozdormu-edge-rules`、`nozdormu-edge-waf`、`nozdormu-edge-cache`、`nozdormu-edge-upstream`、`nozdormu-edge-proxy`、`nozdormu-edge-agent`、`nozdormu-edge-h3`、`nozdormu-edge-acme`、`nozdormu-gateway-l4`、`nozdormu-gateway-file`、`nozdormu-gateway-k8s`、`nozdormu-mesh-te`
 - **控制面层**：`nozdormu-ctrl-store`、`nozdormu-ctrl-pki`、`nozdormu-ctrl-hub`、`nozdormu-ctrl-acme`、`nozdormu-ctrl-api`
 - **权威 DNS / GSLB 层**：`nozdormu-dns-wire`、`nozdormu-dns-geo`、`nozdormu-dns-dnssec`、`nozdormu-dns-gslb`、`nozdormu-dns-server`、`nozdormu-dns-agent`、`nozdormu-dns-k8s`
 - **自动化门禁**：`xtask`（`fmt`、`lint`、`test`、`doc`、`deny`、`ci`）
