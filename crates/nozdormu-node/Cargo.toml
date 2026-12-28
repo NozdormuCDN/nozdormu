@@ -1,0 +1,33 @@
+[package]
+name = "nozdormu-node"
+description = "Node-local credentials and authenticated WatchHub transport for Edge and DNS."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+nozdormu-proto = { workspace = true, features = ["tls"] }
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+zeroize.workspace = true
+zilliax = { workspace = true, features = ["credentials"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

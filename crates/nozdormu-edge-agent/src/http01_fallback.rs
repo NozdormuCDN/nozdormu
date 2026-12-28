@@ -6,7 +6,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http::header::HOST;
 use http::{Method, Request, StatusCode};
-use http_body_util::{BodyExt as _, Empty};
+use http_body_util::{BodyExt as _, Empty, Limited};
 use hyper_util::rt::TokioIo;
 use nozdormu_edge_proxy::{BoxFuture, Http01FallbackClient};
 use rustls::ClientConfig;
@@ -14,7 +14,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 use crate::error::AgentError;
-use crate::identity::{ParsedEndpoint, build_server_auth_client_config};
+use nozdormu_node::{ParsedEndpoint, build_server_auth_client_config};
 
 const FALLBACK_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_KEY_AUTH_BYTES: usize = 8192;
@@ -113,11 +113,14 @@ impl HubHttp01FallbackClient {
         if resp.status() != StatusCode::OK {
             return None;
         }
-        let body = tokio::time::timeout(FALLBACK_TIMEOUT, resp.into_body().collect())
-            .await
-            .ok()?
-            .ok()?
-            .to_bytes();
+        let body = tokio::time::timeout(
+            FALLBACK_TIMEOUT,
+            Limited::new(resp.into_body(), MAX_KEY_AUTH_BYTES).collect(),
+        )
+        .await
+        .ok()?
+        .ok()?
+        .to_bytes();
         if body.is_empty() || body.len() > MAX_KEY_AUTH_BYTES {
             return None;
         }

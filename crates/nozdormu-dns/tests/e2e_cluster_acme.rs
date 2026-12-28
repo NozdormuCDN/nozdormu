@@ -21,6 +21,9 @@
 //!    (`AcmeManager` + `SelfHostedDns01Solver` + `ZoneLocator`), `WatchHub`, and `nozdormu-dns`,
 //!    including automatic `TXT` lease cleanup after issuance.
 
+#[path = "../../nozdormu-ctrl-pki/tests/support/mod.rs"]
+mod support;
+
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::fs;
@@ -431,10 +434,13 @@ async fn connect_mock_edge_stream(
         .issue_join_token(Some(node_id.clone()), nozdormu_proto::NodeRole::Edge, 300)
         .await
         .unwrap();
-    let enrolled = ca
-        .enroll_node(node_id, jt.raw_token.expose_secret())
-        .await
-        .unwrap();
+    let (request, enrolled_key) = support::prepare(
+        &ca,
+        node_id,
+        nozdormu_proto::NodeRole::Edge,
+        jt.raw_token.expose_secret(),
+    );
+    let enrolled = ca.enroll_node(request).await.unwrap();
 
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_slice_iter(enrolled.cluster_ca_pem.as_bytes()) {
@@ -445,7 +451,7 @@ async fn connect_mock_edge_stream(
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
     let client_key =
-        PrivateKeyDer::from_pem_slice(enrolled.node_key_pem.expose_secret().as_bytes()).unwrap();
+        PrivateKeyDer::from_pem_slice(enrolled_key.expose_secret().as_bytes()).unwrap();
 
     let mut tls_cfg = ClientConfig::builder_with_provider(cluster_mtls_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -737,7 +743,11 @@ async fn cluster_cli_apply_pqc_mtls_delta_health_cert_rotation_and_nozdnss1_offl
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        for fname in ["node_key.pem", "dns_snapshot.key", "dns_snapshot.enc"] {
+        for fname in [
+            "identity/current/key.pem",
+            "dns_snapshot.key",
+            "dns_snapshot.enc",
+        ] {
             let mode = fs::metadata(state_dir.join(fname))
                 .unwrap()
                 .permissions()
@@ -864,13 +874,14 @@ async fn cluster_cli_apply_pqc_mtls_delta_health_cert_rotation_and_nozdnss1_offl
     .await;
 
     // 5. RenewNodeCert rotation -> atomic disk update + immediate reconnect + subsequent DeltaBatch
-    let cert_before = fs::read_to_string(state_dir.join("node_cert.pem")).unwrap();
+    let cert_before = fs::read_to_string(state_dir.join("identity/current/fullchain.pem")).unwrap();
     let _renewed = client.renew_node_cert(&dns_node_id).await.unwrap();
     wait_until(
         Duration::from_secs(5),
-        "RenewNodeCert rotated node_cert.pem on DNS node",
+        "RenewNodeCert rotated identity/current/fullchain.pem on DNS node",
         async || {
-            fs::read_to_string(state_dir.join("node_cert.pem")).is_ok_and(|cur| cur != cert_before)
+            fs::read_to_string(state_dir.join("identity/current/fullchain.pem"))
+                .is_ok_and(|cur| cur != cert_before)
                 && agent.is_connected()
         },
     )

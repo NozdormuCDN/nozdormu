@@ -44,6 +44,8 @@ tracing-subscriber.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+nozdormu-node.workspace = true
+zilliax = { workspace = true, features = ["credentials"] }
 base64.workspace = true
 brotli.workspace = true
 bytes.workspace = true

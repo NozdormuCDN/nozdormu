@@ -7,7 +7,6 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::fs;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,7 +38,6 @@ use nozdormu_proto::{
     encode_frame,
 };
 use parking_lot::Mutex;
-use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
@@ -225,30 +223,8 @@ async fn http_get_body(addr: SocketAddr, host: &str, uri: &str) -> (StatusCode, 
     (st, body)
 }
 
-fn gen_mtls_bundle() -> (String, String, String, String, String) {
-    let mut ca_params = CertificateParams::new(vec!["nozdormu-ca".to_owned()]).unwrap();
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let ca_key = KeyPair::generate().unwrap();
-    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-    let ca_issuer = Issuer::from_params(&ca_params, &ca_key);
-
-    let srv_params =
-        CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()]).unwrap();
-    let srv_key = KeyPair::generate().unwrap();
-    let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
-
-    let cli_params = CertificateParams::new(vec!["edge-k8s-01".to_owned()]).unwrap();
-    let cli_key = KeyPair::generate().unwrap();
-    let cli_cert = cli_params.signed_by(&cli_key, &ca_issuer).unwrap();
-
-    (
-        ca_cert.pem(),
-        srv_cert.pem(),
-        srv_key.serialize_pem(),
-        cli_cert.pem(),
-        cli_key.serialize_pem(),
-    )
-}
+#[path = "../../nozdormu-node/tests/support/mod.rs"]
+mod support;
 
 #[test]
 fn proto_v3_frames_preserve_legacy_wire_compatibility() {
@@ -325,14 +301,15 @@ async fn stateless_k8s_ctrl_pushes_v3_snapshot_and_endpoint_delta_over_mtls() {
         }),
     );
 
-    let (ca_pem, srv_cert, srv_key, cli_cert, cli_key) = gen_mtls_bundle();
+    let state_dir = TempDir::new().unwrap();
+    let (ca_pem, server) = support::provision(state_dir.path(), "edge-k8s-01");
     let kube_client = KubeClient::new(KubeClientConfig::plain(api.base_url())).unwrap();
     let ctrl = K8sCtrlServer::start(
         K8sCtrlConfig {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             cluster_ca_pem: ca_pem.clone(),
-            server_cert_pem: srv_cert,
-            server_key_pem: srv_key,
+            server_cert_pem: server.chain.pem().to_owned(),
+            server_key_pem: server.key_pem().to_owned(),
             provider: KubeProviderConfig {
                 enable_status_updates: false,
                 ..KubeProviderConfig::default()
@@ -345,11 +322,6 @@ async fn stateless_k8s_ctrl_pushes_v3_snapshot_and_endpoint_delta_over_mtls() {
     ctrl.wait_initial_sync().await;
 
     // Prepare Edge node state dir with pre-enrolled mTLS identity.
-    let state_dir = TempDir::new().unwrap();
-    fs::write(state_dir.path().join("cluster_ca.pem"), &ca_pem).unwrap();
-    fs::write(state_dir.path().join("node_cert.pem"), &cli_cert).unwrap();
-    fs::write(state_dir.path().join("node_key.pem"), &cli_key).unwrap();
-
     let upstreams = Arc::new(UpstreamPoolManager::new());
     let tls_state = Arc::new(TlsIngressState::new(Arc::new(SniCertRouter::new())).unwrap());
     let cache_cfg = CacheConfig {

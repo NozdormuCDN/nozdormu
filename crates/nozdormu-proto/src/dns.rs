@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::domain::HealthCheckConfig;
 use crate::ids::{DnsRecordId, DnsZoneId, GslbPoolId, NodeId, Revision, TenantId};
 use crate::mesh::MeshGslbHealthSnapshotV1;
-use crate::secret::{SealedBlob, SecretBytes, SecretText};
+use crate::secret::{SealedBlob, SecretBytes};
 
 /// Normalizes a DNS zone origin to lowercase without a trailing dot, keeping `"."` for the root.
 #[must_use]
@@ -500,13 +500,8 @@ pub enum CtrlToDnsFrame {
         /// Challenge operation to apply or remove.
         op: Dns01ChallengeOp,
     },
-    /// Rotated DNS node mTLS client certificate and private key.
-    RenewNodeCert {
-        /// New leaf certificate chain in PEM format.
-        chain_pem: String,
-        /// New private key in PEM format (redacted in `Debug`, zeroized on drop).
-        key_pem: SecretText,
-    },
+    #[doc = "Start a client-owned CSR rotation over the authenticated connection."]
+    RenewNodeCert,
     /// Keepalive pong matching a client [`DnsToCtrlFrame::Ping`].
     Pong(u64),
     /// Epoch-aware full DNS snapshot (only emitted after `migration_committed`).

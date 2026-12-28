@@ -42,7 +42,7 @@ pub use framing::{
 };
 pub use hub::{
     CAP_GATEWAY_V3, CertificateReceiptV1, ChallengeOp, CtrlToEdgeFrame, EdgeToCtrlFrame,
-    EnrollRequest, EnrollResponse,
+    EnrollRequest, EnrollResponse, NodeCsr,
 };
 pub use ids::{
     CertId, DnsRecordId, DnsZoneId, GslbPoolId, NodeId, Revision, SiteId, TenantId, UpstreamPoolId,

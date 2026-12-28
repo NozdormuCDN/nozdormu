@@ -22,8 +22,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, watch};
 
 use crate::error::AgentError;
-use crate::identity::bytes_to_hex;
 use crate::snapshot::{PersistCutpoint, SnapshotCipher};
+use nozdormu_node::bytes_to_hex;
 
 /// Sanitized candidate forward-execution witness (`D1.4`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

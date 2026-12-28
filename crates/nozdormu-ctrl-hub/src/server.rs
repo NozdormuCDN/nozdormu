@@ -362,11 +362,15 @@ async fn serve_mtls_connection(
         }
     };
 
+    let peer = Peer {
+        node: peer_node_id,
+        fingerprint: zilliax::fingerprint(leaf_der.as_ref()),
+    };
     let io = TokioIo::new(tls_stream);
     let svc = service_fn(move |req| {
         let hub = hub.clone();
-        let node_id = peer_node_id.clone();
-        async move { Ok::<_, Infallible>(handle_mtls_stream_request(&hub, &node_id, req).await) }
+        let peer = peer.clone();
+        async move { Ok::<_, Infallible>(handle_mtls_stream_request(hub, peer, req).await) }
     });
     if let Err(err) = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
         .serve_connection(io, svc)
@@ -377,8 +381,12 @@ async fn serve_mtls_connection(
 }
 
 async fn handle_enroll_or_challenge(hub: WatchHub, req: Request<Incoming>) -> Response<BoxBody> {
-    if req.method() == Method::POST && req.uri().path() == "/hub/v1/enroll" {
-        return serve_enroll(&hub, req).await;
+    if req.uri().path() == "/hub/v1/enroll" {
+        return match *req.method() {
+            Method::GET => policy(&hub),
+            Method::POST => issue(&hub, req, None).await,
+            _ => text_response(StatusCode::METHOD_NOT_ALLOWED, "expected GET or POST"),
+        };
     }
     handle_http01_only(hub, req).await
 }
@@ -413,45 +421,101 @@ async fn handle_http01_only(hub: WatchHub, req: Request<Incoming>) -> Response<B
     text_response(StatusCode::NOT_FOUND, "challenge token not found")
 }
 
-async fn serve_enroll(hub: &WatchHub, req: Request<Incoming>) -> Response<BoxBody> {
-    let max_bytes = hub.config().max_enroll_body_bytes;
-    let body_bytes = match read_bounded_body(req.into_body(), max_bytes).await {
-        Ok(b) => b,
+fn policy(hub: &WatchHub) -> Response<BoxBody> {
+    match serde_json::to_vec(&hub.cluster_ca().node_algorithm()) {
+        Ok(json) => json_response(StatusCode::OK, json),
+        Err(err) => text_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn issue(hub: &WatchHub, req: Request<Incoming>, peer: Option<&Peer>) -> Response<BoxBody> {
+    let body = match read_bounded_body(req.into_body(), hub.config().max_enroll_body_bytes).await {
+        Ok(bytes) => bytes,
         Err(status) => return text_response(status, "request body too large or unreadable"),
     };
-    let enroll_req: EnrollRequest = match serde_json::from_slice(&body_bytes) {
-        Ok(parsed) => parsed,
-        Err(err) => return text_response(StatusCode::BAD_REQUEST, format!("invalid JSON: {err}")),
-    };
-    match hub.handle_enroll(enroll_req).await {
-        Ok(resp) => match serde_json::to_vec(&resp) {
-            Ok(json) => json_response(StatusCode::OK, json),
-            Err(err) => text_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to encode enrollment response: {err}"),
-            ),
-        },
-        Err(err) => {
-            let status = match &err {
-                HubError::Pki(PkiError::InvalidNodeId(_)) => StatusCode::BAD_REQUEST,
-                HubError::Pki(PkiError::Store(
-                    StoreError::InvalidJoinToken
-                    | StoreError::JoinTokenAlreadyUsed
-                    | StoreError::JoinTokenExpired
-                    | StoreError::JoinTokenNodeMismatch { .. },
-                )) => StatusCode::UNAUTHORIZED,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
+    let signed = match peer {
+        None => {
+            let Ok(enrollment) = serde_json::from_slice::<EnrollRequest>(&body) else {
+                return text_response(StatusCode::BAD_REQUEST, "invalid enrollment request");
             };
-            text_response(status, err.to_string())
+            hub.handle_enroll(enrollment).await
+        }
+        Some(peer) => {
+            let Ok(request) = serde_json::from_slice::<nozdormu_proto::NodeCsr>(&body) else {
+                return text_response(StatusCode::BAD_REQUEST, "invalid signing request");
+            };
+            hub.cluster_ca()
+                .rotate_node(&peer.node, &peer.fingerprint, request)
+                .await
+                .map_err(HubError::from)
+        }
+    };
+    match signed {
+        Ok(response) => match serde_json::to_vec(&response) {
+            Ok(json) => json_response(StatusCode::OK, json),
+            Err(e) => text_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        },
+        Err(HubError::Pki(
+            PkiError::InvalidNodeId(_) | PkiError::Store(StoreError::InvalidInput(_)),
+        )) => text_response(StatusCode::BAD_REQUEST, "invalid node identity or CSR"),
+        Err(HubError::Pki(PkiError::Store(
+            StoreError::InvalidJoinToken
+            | StoreError::JoinTokenAlreadyUsed
+            | StoreError::JoinTokenExpired
+            | StoreError::JoinTokenNodeMismatch { .. },
+        ))) => text_response(StatusCode::UNAUTHORIZED, "enrollment rejected"),
+        Err(HubError::Pki(PkiError::Store(StoreError::Conflict))) => {
+            text_response(StatusCode::CONFLICT, "stale node credential")
+        }
+        Err(err) => {
+            warn!(error=%err,"agent certificate issuance failed");
+            text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "certificate issuance unavailable",
+            )
         }
     }
 }
 
+#[derive(Clone)]
+struct Peer {
+    node: nozdormu_proto::NodeId,
+    fingerprint: String,
+}
+
+impl Peer {
+    async fn authorize(
+        &self,
+        hub: &WatchHub,
+        role: NodeRole,
+        confirm: bool,
+    ) -> Result<(), HubError> {
+        hub.store()
+            .update_node(
+                &self.node,
+                nozdormu_ctrl_store::NodeUpdate::Authorize {
+                    role,
+                    fingerprint: self.fingerprint.clone(),
+                    confirm,
+                },
+            )
+            .await?;
+        Ok(())
+    }
+}
+
 async fn handle_mtls_stream_request(
-    hub: &WatchHub,
-    authenticated_node: &nozdormu_proto::NodeId,
+    hub: WatchHub,
+    peer: Peer,
     req: Request<Incoming>,
 ) -> Response<BoxBody> {
+    if req.uri().path() == "/hub/v1/rotate" {
+        return match *req.method() {
+            Method::GET => policy(&hub),
+            Method::POST => issue(&hub, req, Some(&peer)).await,
+            _ => text_response(StatusCode::METHOD_NOT_ALLOWED, "expected GET or POST"),
+        };
+    }
     if req.method() != Method::POST {
         return text_response(StatusCode::NOT_FOUND, "not found");
     }
@@ -470,246 +534,154 @@ async fn handle_mtls_stream_request(
         "/hub/v1/dns-stream" => NodeRole::Dns,
         _ => return text_response(StatusCode::NOT_FOUND, "not found"),
     };
-    match hub.store().get_node(authenticated_node).await {
-        Ok(Some(node)) if node.role == role => {}
-        Ok(_) => return text_response(StatusCode::FORBIDDEN, "unauthorized node role"),
+    match peer.authorize(&hub, role, false).await {
+        Ok(()) => {}
+        Err(HubError::Store(StoreError::Conflict)) => {
+            return text_response(
+                StatusCode::FORBIDDEN,
+                "unauthorized node certificate or role",
+            );
+        }
         Err(_) => {
             return text_response(StatusCode::SERVICE_UNAVAILABLE, "node registry unavailable");
         }
     }
-    match role {
-        NodeRole::Edge => handle_edge_mtls_stream_request(hub, authenticated_node, req),
-        NodeRole::Dns => handle_dns_mtls_stream_request(hub, authenticated_node, req),
+    let capacity = hub.config().outbound_channel_capacity.max(1);
+    let (tx, response) = match role {
+        NodeRole::Edge => {
+            let (tx, resp) = outbound(capacity);
+            (Stream::Edge(tx), resp)
+        }
+        NodeRole::Dns => {
+            let (tx, resp) = outbound(capacity);
+            (Stream::Dns(tx), resp)
+        }
+    };
+    let id = hub.allocate_session_id();
+    tokio::spawn(async move {
+        if let Err(error) = tx.consume(&peer, &hub, id, req.into_body()).await {
+            debug!(node=%peer.node,%error,"WatchHub input closed");
+        }
+        match role {
+            NodeRole::Edge => hub.unregister_session(&peer.node, id).await,
+            NodeRole::Dns => hub.unregister_dns_session(&peer.node, id).await,
+        }
+    });
+    response
+}
+
+enum Stream {
+    Edge(mpsc::Sender<CtrlToEdgeFrame>),
+    Dns(mpsc::Sender<CtrlToDnsFrame>),
+}
+
+impl Stream {
+    async fn consume(
+        &self,
+        peer: &Peer,
+        hub: &WatchHub,
+        session_id: u64,
+        mut body: Incoming,
+    ) -> Result<(), HubError> {
+        let mut buf = BytesMut::with_capacity(4096);
+        let mut registered = false;
+        while let Some(frame) = body.frame().await {
+            let Ok(data) = frame.map_err(|_| HubError::ChannelClosed)?.into_data() else {
+                continue;
+            };
+            if buf.len().saturating_add(data.len()) > DEFAULT_MAX_FRAME_BYTES * 2 {
+                return Err(HubError::ChannelClosed);
+            }
+            buf.extend_from_slice(&data);
+            loop {
+                match self {
+                    Self::Edge(tx) => {
+                        let Some(frame) =
+                            try_decode_frame::<EdgeToCtrlFrame>(&mut buf, DEFAULT_MAX_FRAME_BYTES)?
+                        else {
+                            break;
+                        };
+                        let hello = match &frame {
+                            EdgeToCtrlFrame::Hello { node_id, .. } => Some(node_id),
+                            _ => None,
+                        };
+                        peer.check_frame(hub, session_id, NodeRole::Edge, registered, hello)
+                            .await?;
+                        hub.handle_authenticated_frame(&peer.node, session_id, tx, frame)
+                            .await?;
+                    }
+                    Self::Dns(tx) => {
+                        let Some(frame) =
+                            try_decode_frame::<DnsToCtrlFrame>(&mut buf, DEFAULT_MAX_FRAME_BYTES)?
+                        else {
+                            break;
+                        };
+                        let hello = match &frame {
+                            DnsToCtrlFrame::Hello { node_id, .. } => Some(node_id),
+                            _ => None,
+                        };
+                        peer.check_frame(hub, session_id, NodeRole::Dns, registered, hello)
+                            .await?;
+                        hub.handle_authenticated_dns_frame(&peer.node, session_id, tx, frame)
+                            .await?;
+                    }
+                }
+                registered = true;
+            }
+        }
+        Ok(())
     }
 }
 
-fn handle_edge_mtls_stream_request(
-    hub: &WatchHub,
-    authenticated_node: &nozdormu_proto::NodeId,
-    req: Request<Incoming>,
-) -> Response<BoxBody> {
-    let (tx, rx) = mpsc::channel::<CtrlToEdgeFrame>(hub.config().outbound_channel_capacity.max(1));
-    let session_id = hub.allocate_session_id();
-    let mut in_body = req.into_body();
-    let hub_clone = hub.clone();
-    let node_clone = authenticated_node.clone();
-    let tx_clone = tx.clone();
-
-    tokio::spawn(async move {
-        let mut buf = BytesMut::with_capacity(4096);
-        let mut registered = false;
-
-        loop {
-            match in_body.frame().await {
-                Some(Ok(frame)) => {
-                    if let Ok(data) = frame.into_data() {
-                        if buf.len().saturating_add(data.len()) > DEFAULT_MAX_FRAME_BYTES * 2 {
-                            warn!(node = %node_clone, "edge stream buffer exceeded limit");
-                            break;
-                        }
-                        buf.extend_from_slice(&data);
-                        loop {
-                            match try_decode_frame::<EdgeToCtrlFrame>(
-                                &mut buf,
-                                DEFAULT_MAX_FRAME_BYTES,
-                            ) {
-                                Ok(Some(edge_frame)) => {
-                                    if matches!(edge_frame, EdgeToCtrlFrame::Hello { .. }) {
-                                        registered = true;
-                                    }
-                                    if let Err(err) = hub_clone
-                                        .handle_authenticated_frame(
-                                            &node_clone,
-                                            session_id,
-                                            &tx_clone,
-                                            edge_frame,
-                                        )
-                                        .await
-                                    {
-                                        warn!(node = %node_clone, error = %err, "invalid or rejected edge frame");
-                                        if registered {
-                                            hub_clone
-                                                .unregister_session(&node_clone, session_id)
-                                                .await;
-                                        }
-                                        return;
-                                    }
-                                }
-                                Ok(None) => break,
-                                Err(err) => {
-                                    warn!(node = %node_clone, error = %err, "failed to decode edge frame");
-                                    if registered {
-                                        hub_clone.unregister_session(&node_clone, session_id).await;
-                                    }
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                }
-                Some(Err(err)) => {
-                    debug!(node = %node_clone, error = %err, "edge stream read error");
-                    break;
-                }
-                None => break,
-            }
-        }
-
-        if registered {
-            hub_clone.unregister_session(&node_clone, session_id).await;
-        }
-    });
-
-    let body = OutboundFrameBody { rx };
-    let mut resp = Response::new(body.boxed());
-    *resp.status_mut() = StatusCode::OK;
-    resp.headers_mut().insert(
-        CONTENT_TYPE,
-        http::HeaderValue::from_static(nozdormu_proto::framing::WATCH_CONTENT_TYPE),
-    );
-    resp
-}
-
-struct OutboundFrameBody {
-    rx: mpsc::Receiver<CtrlToEdgeFrame>,
-}
-
-impl Body for OutboundFrameBody {
-    type Data = Bytes;
-    type Error = Infallible;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        match self.rx.poll_recv(cx) {
-            Poll::Ready(Some(frame)) => match encode_frame(&frame) {
-                Ok(encoded) => Poll::Ready(Some(Ok(Frame::data(Bytes::from(encoded))))),
-                Err(err) => {
-                    warn!(error = %err, "failed to encode CtrlToEdgeFrame");
-                    Poll::Ready(None)
-                }
-            },
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
+impl Peer {
+    async fn check_frame(
+        &self,
+        hub: &WatchHub,
+        session_id: u64,
+        role: NodeRole,
+        registered: bool,
+        hello: Option<&nozdormu_proto::NodeId>,
+    ) -> Result<(), HubError> {
+        match (registered, hello) {
+            (false, Some(node)) if node == &self.node => self.authorize(hub, role, true).await,
+            (true, None) if hub.current_session(&self.node, role, session_id).await => Ok(()),
+            _ => Err(HubError::InvalidNode(self.node.clone())),
         }
     }
 }
 
-fn handle_dns_mtls_stream_request(
-    hub: &WatchHub,
-    authenticated_node: &nozdormu_proto::NodeId,
-    req: Request<Incoming>,
-) -> Response<BoxBody> {
-    let (tx, rx) = mpsc::channel::<CtrlToDnsFrame>(hub.config().outbound_channel_capacity.max(1));
-    let session_id = hub.allocate_session_id();
-    let mut in_body = req.into_body();
-    let hub_clone = hub.clone();
-    let node_clone = authenticated_node.clone();
-    let tx_clone = tx.clone();
-
-    tokio::spawn(async move {
-        let mut buf = BytesMut::with_capacity(4096);
-        let mut registered = false;
-
-        loop {
-            match in_body.frame().await {
-                Some(Ok(frame)) => {
-                    if let Ok(data) = frame.into_data() {
-                        if buf.len().saturating_add(data.len()) > DEFAULT_MAX_FRAME_BYTES * 2 {
-                            warn!(node = %node_clone, "DNS stream buffer exceeded limit");
-                            break;
-                        }
-                        buf.extend_from_slice(&data);
-                        loop {
-                            match try_decode_frame::<DnsToCtrlFrame>(
-                                &mut buf,
-                                DEFAULT_MAX_FRAME_BYTES,
-                            ) {
-                                Ok(Some(dns_frame)) => {
-                                    if matches!(dns_frame, DnsToCtrlFrame::Hello { .. }) {
-                                        registered = true;
-                                    }
-                                    if let Err(err) = hub_clone
-                                        .handle_authenticated_dns_frame(
-                                            &node_clone,
-                                            session_id,
-                                            &tx_clone,
-                                            dns_frame,
-                                        )
-                                        .await
-                                    {
-                                        warn!(node = %node_clone, error = %err, "invalid or rejected DNS frame");
-                                        if registered {
-                                            hub_clone
-                                                .unregister_dns_session(&node_clone, session_id)
-                                                .await;
-                                        }
-                                        return;
-                                    }
-                                }
-                                Ok(None) => break,
-                                Err(err) => {
-                                    warn!(node = %node_clone, error = %err, "failed to decode DNS frame");
-                                    if registered {
-                                        hub_clone
-                                            .unregister_dns_session(&node_clone, session_id)
-                                            .await;
-                                    }
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                }
-                Some(Err(err)) => {
-                    debug!(node = %node_clone, error = %err, "DNS stream read error");
-                    break;
-                }
-                None => break,
-            }
-        }
-
-        if registered {
-            hub_clone
-                .unregister_dns_session(&node_clone, session_id)
-                .await;
-        }
-    });
-
-    let body = DnsOutboundFrameBody { rx };
-    let mut resp = Response::new(body.boxed());
-    *resp.status_mut() = StatusCode::OK;
-    resp.headers_mut().insert(
+fn outbound<T: serde::Serialize + Send + 'static>(
+    capacity: usize,
+) -> (mpsc::Sender<T>, Response<BoxBody>) {
+    let (tx, rx) = mpsc::channel(capacity);
+    let mut response = Response::new(OutboundFrameBody { rx }.boxed());
+    response.headers_mut().insert(
         CONTENT_TYPE,
         http::HeaderValue::from_static(nozdormu_proto::framing::WATCH_CONTENT_TYPE),
     );
-    resp
+    (tx, response)
 }
 
-struct DnsOutboundFrameBody {
-    rx: mpsc::Receiver<CtrlToDnsFrame>,
+struct OutboundFrameBody<T> {
+    rx: mpsc::Receiver<T>,
 }
 
-impl Body for DnsOutboundFrameBody {
+impl<T: serde::Serialize> Body for OutboundFrameBody<T> {
     type Data = Bytes;
     type Error = Infallible;
-
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        match self.rx.poll_recv(cx) {
-            Poll::Ready(Some(frame)) => match encode_frame(&frame) {
-                Ok(encoded) => Poll::Ready(Some(Ok(Frame::data(Bytes::from(encoded))))),
-                Err(err) => {
-                    warn!(error = %err, "failed to encode CtrlToDnsFrame");
-                    Poll::Ready(None)
+        self.rx.poll_recv(cx).map(|next| {
+            next.and_then(|frame| match encode_frame(&frame) {
+                Ok(encoded) => Some(Ok(Frame::data(Bytes::from(encoded)))),
+                Err(error) => {
+                    warn!(%error,"failed to encode WatchHub frame");
+                    None
                 }
-            },
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
+            })
+        })
     }
 }
 

@@ -2,6 +2,9 @@
 //! Isolated Type 2 tests for `D2` (64 MiB 3-length limits + `compact-epoch`), `D3` (`O <-> A'`
 //! migration compatibility gate), and `D4` (`observation_session_id` high-water observers).
 
+#[path = "../../nozdormu-ctrl-pki/tests/support/mod.rs"]
+mod support;
+
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
@@ -25,7 +28,7 @@ use nozdormu_ctrl_store::{
 use nozdormu_proto::{
     ApiTokenDto, ApiTokenRole, CachePolicyConfig, CompressionConfig, CtrlToEdgeFrame,
     EdgeClusterSnapshot, EdgeClusterSnapshotV2, EdgeConfigDeltaOp, EdgeRevisionEvent,
-    EdgeToCtrlFrame, EnrollRequest, EnrollResponse, HealthCheckConfig, IpAclConfig, LbPolicy,
+    EdgeToCtrlFrame, EnrollResponse, HealthCheckConfig, IpAclConfig, LbPolicy,
     MAX_AGENT_ENC_FILE_BYTES, MAX_DELTA_BATCH_WIRE_BYTES, MAX_HUB_WIRE_FRAME_BYTES,
     MAX_SNAPSHOT_ENC_OVERHEAD_BYTES, NodeId, ObservationSessionSnapshot, PurgeKind, PurgeMode,
     PurgeRequest, Revision, SiteConfig, SiteId, SiteWafBinding, TenantConfig, TenantId,
@@ -593,17 +596,19 @@ async fn d4_ctrl_observation_session_id_tracks_high_water_without_zeroing() {
     tokio::spawn(async move {
         let _ = enroll_driver.await;
     });
+    let (request, key) = support::prepare(
+        &h.ca,
+        &NodeId::new("edge-obs-1"),
+        nozdormu_proto::NodeRole::Edge,
+        join.raw_token.expose_secret(),
+    );
     let enroll_req = hyper::Request::builder()
         .method(Method::POST)
         .uri("/hub/v1/enroll")
         .header("host", "localhost")
         .header("content-type", "application/json")
         .body(Full::new(Bytes::from(
-            serde_json::to_vec(&EnrollRequest {
-                join_token: join.raw_token.expose_secret().to_owned(),
-                node_id: NodeId::new("edge-obs-1"),
-            })
-            .unwrap(),
+            serde_json::to_vec(&request).unwrap(),
         )))
         .unwrap();
     let enroll_resp = enroll_sender.send_request(enroll_req).await.unwrap();
@@ -639,7 +644,7 @@ async fn d4_ctrl_observation_session_id_tracks_high_water_without_zeroing() {
     let node_certs = CertificateDer::pem_slice_iter(enrolled.node_cert_pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
-    let node_key = PrivateKeyDer::from_pem_slice(enrolled.node_key_pem.as_bytes()).unwrap();
+    let node_key = PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap();
     let mut mtls_cfg = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()

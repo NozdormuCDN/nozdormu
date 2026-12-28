@@ -220,10 +220,7 @@ fn sample_ctrl_frames(snapshot: &EdgeClusterSnapshot) -> Vec<CtrlToEdgeFrame> {
                 challenge_id: "ch-1".to_owned(),
             },
         },
-        CtrlToEdgeFrame::RenewNodeCert {
-            chain_pem: "NEW-CERT".to_owned(),
-            key_pem: SecretText::new("NEW-KEY"),
-        },
+        CtrlToEdgeFrame::RenewNodeCert,
         CtrlToEdgeFrame::Pong(99),
         CtrlToEdgeFrame::GatewaySnapshotV3 {
             generation: 7,
@@ -310,6 +307,8 @@ fn tenant_and_rbac_models_json_roundtrip() {
         consumed: false,
     };
     let status = NodeStatusDto {
+        certificate_fingerprint: None,
+        renewal_requested: false,
         role: nozdormu_proto::NodeRole::Dns,
         node_id: NodeId::new("edge-fra-01"),
         applied_rev: Revision::new(7),
@@ -423,8 +422,13 @@ fn secrets_and_enrollment_redact_debug_output() {
     assert!(dbg.contains("REDACTED"));
 
     let req = EnrollRequest {
-        node_id: NodeId::new("edge-01"),
-        join_token: "join-token-secret-xyz".to_owned(),
+        request: nozdormu_proto::NodeCsr {
+            node_id: NodeId::new("edge-01"),
+            role: nozdormu_proto::NodeRole::Edge,
+            operation: "renew".into(),
+            csr_pem: "REQUEST".into(),
+        },
+        join_token: SecretText::new("join-token-secret-xyz"),
     };
     let req_dbg = format!("{req:?}");
     assert!(!req_dbg.contains("join-token-secret-xyz"));
@@ -433,11 +437,15 @@ fn secrets_and_enrollment_redact_debug_output() {
     let resp = EnrollResponse {
         cluster_ca_pem: "CA".to_owned(),
         node_cert_pem: "CERT".to_owned(),
-        node_key_pem: "PRIVATE-KEY-SECRET".to_owned(),
+        operation: "renew".into(),
+        not_after_unix: 123,
     };
-    let resp_dbg = format!("{resp:?}");
-    assert!(!resp_dbg.contains("PRIVATE-KEY-SECRET"));
-    assert!(resp_dbg.contains("REDACTED"));
+    assert!(
+        serde_json::to_value(&resp)
+            .unwrap()
+            .get("node_key_pem")
+            .is_none()
+    );
 
     let req_json = serde_json::to_string(&req).expect("serialize enroll request");
     let req_back: EnrollRequest =
@@ -1046,10 +1054,7 @@ fn sample_ctrl_to_dns_frames(snapshot: &DnsClusterSnapshot) -> Vec<CtrlToDnsFram
                 challenge_id: "dns01-1".to_owned(),
             },
         },
-        CtrlToDnsFrame::RenewNodeCert {
-            chain_pem: "NEW-DNS-CERT".to_owned(),
-            key_pem: SecretText::new("NEW-DNS-KEY"),
-        },
+        CtrlToDnsFrame::RenewNodeCert,
         CtrlToDnsFrame::Pong(777),
     ]
 }

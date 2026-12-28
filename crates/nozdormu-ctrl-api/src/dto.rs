@@ -488,8 +488,8 @@ pub struct CreateJoinTokenResponse {
 pub struct RenewNodeCertResponse {
     /// Enrolled node identifier.
     pub node_id: NodeId,
-    /// New leaf mTLS certificate `notAfter` timestamp in Unix seconds.
-    pub not_after_unix: i64,
+    #[doc = "The rotation is durable and awaits the replacement connection."]
+    pub renewal_requested: bool,
 }
 
 /// WAF audit log entry returned by `GET /api/v1/audit/waf`.

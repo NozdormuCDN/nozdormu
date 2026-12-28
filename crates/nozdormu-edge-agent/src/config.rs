@@ -26,8 +26,7 @@ pub trait EdgeMeshAgentBridge: Send + Sync {
 pub struct AgentConfig {
     /// Unique edge node identifier matching the enrolled certificate SAN.
     pub node_id: NodeId,
-    /// Persistent directory storing `cluster_ca.pem`, `node_cert.pem`, `node_key.pem`,
-    /// `snapshot.key`, and `snapshot.enc`.
+    #[doc = "Private directory for credential generations and encrypted snapshots."]
     pub state_dir: PathBuf,
     /// Control-plane enrollment endpoint URL (e.g. `"https://127.0.0.1:9443"`).
     pub enroll_url: String,
@@ -85,6 +84,22 @@ impl std::fmt::Debug for AgentConfig {
 }
 
 impl AgentConfig {
+    #[doc = "Use this agent's principal and stream role for all credential operations."]
+    #[must_use]
+    pub fn node_client(&self) -> nozdormu_node::Client<'_> {
+        nozdormu_node::Client {
+            node_id: &self.node_id,
+            role: nozdormu_proto::NodeRole::Edge,
+            state_dir: &self.state_dir,
+            enroll_url: &self.enroll_url,
+            watch_url: &self.watch_url,
+            join_token: self.join_token.as_deref(),
+            join_token_path: self.join_token_path.as_deref(),
+            ctrl_ca_pem: self.ctrl_ca_pem.as_deref(),
+            ctrl_ca_path: self.ctrl_ca_path.as_deref(),
+        }
+    }
+
     /// Creates an [`AgentConfig`] with production-safe defaults.
     #[must_use]
     pub fn new(

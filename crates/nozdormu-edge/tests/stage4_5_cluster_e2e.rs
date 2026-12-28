@@ -633,11 +633,11 @@ async fn cluster_enroll_sync_purge_prefetch_cert_rotation_offline_autonomy_and_t
     let http_addr = edge.http_addrs()[0];
     let admin_addr = edge.admin_addr().unwrap();
 
-    // Verify 0o600 permissions on node_key.pem and snapshot.key
+    // Verify 0o600 permissions on identity/current/key.pem and snapshot.key
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let key_mode = std::fs::metadata(state_dir.join("node_key.pem"))
+        let key_mode = std::fs::metadata(state_dir.join("identity/current/key.pem"))
             .unwrap()
             .permissions()
             .mode()
@@ -668,17 +668,12 @@ async fn cluster_enroll_sync_purge_prefetch_cert_rotation_offline_autonomy_and_t
     assert_eq!(b1.as_ref(), b"origin:/asset.txt:1");
 
     // Verify single-use join token was consumed and replay is rejected
-    let replay_agent_cfg = cfg.cluster.as_ref().unwrap().to_agent_config(None).unwrap();
-    let replay_err = nozdormu_edge_agent::enroll_via_https(
-        &replay_agent_cfg,
-        jt.raw_token.expose_secret(),
-        Some(ctrl.ca.ca_cert_pem()),
-    )
-    .await
-    .unwrap_err();
+    let mut replay = cfg.cluster.as_ref().unwrap().to_agent_config(None).unwrap();
+    replay.state_dir = state_dir.join("replay");
+    let err = replay.node_client().ensure().await.unwrap_err();
     assert!(matches!(
-        replay_err,
-        nozdormu_edge_agent::AgentError::EnrollmentRejected { status: 401, .. }
+        err,
+        nozdormu_node::Error::Rejected(http::StatusCode::UNAUTHORIZED)
     ));
 
     let (s2, h2, b2) = send_h1(http_addr, "cdn.example.com", "/asset.txt").await;
@@ -730,7 +725,8 @@ async fn cluster_enroll_sync_purge_prefetch_cert_rotation_offline_autonomy_and_t
     assert_eq!(origin_hits.load(Ordering::SeqCst), hits_before_warm_get);
 
     // 3. RenewNodeCert rotation -> atomic disk update + reconnect with rotated credentials
-    let cert_before = std::fs::read_to_string(state_dir.join("node_cert.pem")).unwrap();
+    let cert_before =
+        std::fs::read_to_string(state_dir.join("identity/current/fullchain.pem")).unwrap();
     let _: Value = api_post_json(
         ctrl.api_handle.listen_addr(),
         &ctrl.admin_token,
@@ -740,7 +736,8 @@ async fn cluster_enroll_sync_purge_prefetch_cert_rotation_offline_autonomy_and_t
     .await;
 
     wait_until(Duration::from_secs(5), async || {
-        std::fs::read_to_string(state_dir.join("node_cert.pem")).is_ok_and(|cur| cur != cert_before)
+        std::fs::read_to_string(state_dir.join("identity/current/fullchain.pem"))
+            .is_ok_and(|cur| cur != cert_before)
             && agent.is_connected()
     })
     .await;
@@ -2028,7 +2025,8 @@ async fn pqc_cluster_mtls_nozkemk1_acme_mldsa_and_dual_cert_h2_negotiation() {
     wait_until(Duration::from_secs(5), async || agent.is_connected()).await;
 
     // Verify enrolled node cert is ML-DSA-65 and disk snapshot uses NOZKEMK1 + NOZSNAP2
-    let node_cert_pem = std::fs::read_to_string(state_dir.join("node_cert.pem")).unwrap();
+    let node_cert_pem =
+        std::fs::read_to_string(state_dir.join("identity/current/fullchain.pem")).unwrap();
     assert_eq!(
         detect_cert_key_algorithm_from_pem(&node_cert_pem).as_deref(),
         Some("ml-dsa-65")
@@ -2050,7 +2048,8 @@ async fn pqc_cluster_mtls_nozkemk1_acme_mldsa_and_dual_cert_h2_negotiation() {
         let node_certs = CertificateDer::pem_slice_iter(node_cert_pem.as_bytes())
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
-        let node_key_pem = std::fs::read_to_string(state_dir.join("node_key.pem")).unwrap();
+        let node_key_pem =
+            std::fs::read_to_string(state_dir.join("identity/current/key.pem")).unwrap();
         let node_key = PrivateKeyDer::from_pem_slice(node_key_pem.as_bytes()).unwrap();
         let mut classical_provider = (*pqc_priority_provider()).clone();
         classical_provider.kx_groups = CLASSICAL_KX_GROUPS.to_vec();

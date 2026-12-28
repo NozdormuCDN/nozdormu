@@ -2,6 +2,9 @@
 //! Integration tests for `nozdormu-ctrl-api`: RBAC isolation, full CRUD, WatchHub revision
 //! bumps, purge/prefetch, node management, metrics/WAF audit queries, and TLS serving.
 
+#[path = "../../nozdormu-ctrl-pki/tests/support/mod.rs"]
+mod support;
+
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -710,15 +713,13 @@ async fn full_crud_purge_prefetch_nodes_telemetry_and_tls() {
         .unwrap();
     assert_eq!(jt.info.node_id, Some(NodeId::new("edge-nyc-1")));
 
-    let _enrolled = h
-        .hub
-        .handle_enroll(nozdormu_proto::EnrollRequest {
-            node_id: NodeId::new("edge-nyc-1"),
-            join_token: jt.join_token.expose_secret().to_owned(),
-        })
-        .await
-        .unwrap();
-
+    let (request, _) = support::prepare(
+        h.hub.cluster_ca(),
+        &NodeId::new("edge-nyc-1"),
+        nozdormu_proto::NodeRole::Edge,
+        jt.join_token.expose_secret(),
+    );
+    h.hub.handle_enroll(request).await.unwrap();
     let nodes: Vec<NodeStatusDto> = h
         .client
         .get(format!("{}/api/v1/nodes", h.base_url))
@@ -743,7 +744,7 @@ async fn full_crud_purge_prefetch_nodes_telemetry_and_tls() {
         .await
         .unwrap();
     assert_eq!(renewed.node_id.as_str(), "edge-nyc-1");
-    assert!(renewed.not_after_unix > 0);
+    assert!(renewed.renewal_requested);
 
     // Verify metrics/summary & audit/waf tenant filtering via WatchHub state
     // (Smoke-check empty query returns 200 JSON)
@@ -847,8 +848,8 @@ async fn api_mutations_push_watchhub_deltas_and_scope_telemetry_by_tenant() {
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use nozdormu_ctrl_hub::{HubServer, HubServerConfig, HubTlsIdentity};
     use nozdormu_proto::{
-        CtrlToEdgeFrame, DEFAULT_MAX_FRAME_BYTES, EdgeConfigDeltaOp, EdgeToCtrlFrame,
-        EnrollRequest, encode_frame, try_decode_frame,
+        CtrlToEdgeFrame, DEFAULT_MAX_FRAME_BYTES, EdgeConfigDeltaOp, EdgeToCtrlFrame, encode_frame,
+        try_decode_frame,
     };
     use rustls::pki_types::{PrivateKeyDer, ServerName};
     use tokio::net::TcpStream;
@@ -954,16 +955,13 @@ async fn api_mutations_push_watchhub_deltas_and_scope_telemetry_by_tenant() {
         .json()
         .await
         .unwrap();
-    let enrolled = h
-        .hub
-        .handle_enroll(EnrollRequest {
-            node_id: NodeId::new("edge-stream-1"),
-            join_token: jt.join_token.expose_secret().to_owned(),
-        })
-        .await
-        .unwrap();
-
-    // Connect mTLS H2 stream to HubServer
+    let (request, enrolled_key) = support::prepare(
+        h.hub.cluster_ca(),
+        &NodeId::new("edge-stream-1"),
+        nozdormu_proto::NodeRole::Edge,
+        jt.join_token.expose_secret(),
+    );
+    let enrolled = h.hub.handle_enroll(request).await.unwrap();
     let hub_certs: Vec<CertificateDer<'static>> =
         CertificateDer::pem_slice_iter(hub_tls.cert_chain_pem.as_bytes())
             .collect::<Result<Vec<_>, _>>()
@@ -976,7 +974,7 @@ async fn api_mutations_push_watchhub_deltas_and_scope_telemetry_by_tenant() {
         CertificateDer::pem_slice_iter(enrolled.node_cert_pem.as_bytes())
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
-    let client_key = PrivateKeyDer::from_pem_slice(enrolled.node_key_pem.as_bytes()).unwrap();
+    let client_key = PrivateKeyDer::from_pem_slice(enrolled_key.as_bytes()).unwrap();
     let mut tls_cfg = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()

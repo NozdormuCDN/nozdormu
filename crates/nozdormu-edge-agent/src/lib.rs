@@ -13,7 +13,6 @@ mod applier;
 mod config;
 mod error;
 mod http01_fallback;
-mod identity;
 mod metrics;
 mod snapshot;
 
@@ -27,6 +26,5 @@ pub use config::{
 };
 pub use error::AgentError;
 pub use http01_fallback::HubHttp01FallbackClient;
-pub use identity::{NodeIdentity, NodeIdentityStore, enroll_via_https, ensure_node_identity};
 pub use metrics::{EdgeTelemetrySink, MetricsRegistry, SiteCounters};
 pub use snapshot::{PersistCutpoint, SnapshotCipher};

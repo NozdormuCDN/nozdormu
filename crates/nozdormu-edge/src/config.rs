@@ -374,8 +374,7 @@ const fn default_h2_initial_connection_window_bytes() -> u32 {
 pub struct ClusterConfig {
     /// Edge node identifier matching the enrolled certificate SAN.
     pub node_id: String,
-    /// Persistent state directory storing `cluster_ca.pem`, `node_cert.pem`, `node_key.pem`,
-    /// `snapshot.key`, and `snapshot.enc`.
+    #[doc = "Private directory for credential generations and encrypted snapshots."]
     pub state_dir: PathBuf,
     /// Control-plane enrollment endpoint URL (e.g. `"https://127.0.0.1:9443"`).
     pub enroll_url: String,
@@ -490,7 +489,7 @@ impl ClusterConfig {
             })?;
             return Ok(Some(content));
         }
-        let cluster_ca_file = self.state_dir.join("cluster_ca.pem");
+        let cluster_ca_file = self.state_dir.join("identity/current/roots.pem");
         if cluster_ca_file.is_file() {
             let content =
                 fs::read_to_string(&cluster_ca_file).map_err(|source| EdgeError::IoPath {

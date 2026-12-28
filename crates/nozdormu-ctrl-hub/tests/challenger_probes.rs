@@ -5,6 +5,9 @@
 //! - Malformed JSON, oversized body, expired token, and 16-way concurrent `JoinToken` race on `POST /hub/v1/enroll`
 //! - Untrusted / mismatched-SAN client certificates on mTLS `WatchHub`
 
+#[path = "../../nozdormu-ctrl-pki/tests/support/mod.rs"]
+mod support;
+
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -23,7 +26,7 @@ use nozdormu_ctrl_store::{
     CreateJoinToken, CtrlStore, EnvelopeCipher, RedbCtrlStore, sha256_bytes,
 };
 use nozdormu_proto::{
-    CtrlToEdgeFrame, EdgeToCtrlFrame, EnrollRequest, EnrollResponse, NodeId, Revision, encode_frame,
+    CtrlToEdgeFrame, EdgeToCtrlFrame, EnrollResponse, NodeId, Revision, encode_frame,
 };
 use rcgen::{
     CertificateParams, ExtendedKeyUsagePurpose, Issuer, KeyPair, PKCS_ECDSA_P256_SHA256, SanType,
@@ -156,7 +159,7 @@ async fn setup_hub() -> (
         Arc::clone(&ca),
         WatchHubConfig {
             revision_poll_interval: Duration::from_millis(50),
-            max_enroll_body_bytes: 4096,
+            max_enroll_body_bytes: 16384,
             ..WatchHubConfig::default()
         },
     );
@@ -252,7 +255,7 @@ async fn enroll_rejects_malformed_oversized_expired_and_concurrent_join_token_ra
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
     // 2. Oversized enrollment body (> 4096 bytes) -> 413 Payload Too Large
-    let huge = vec![b'a'; 8192];
+    let huge = vec![b'a'; 16385];
     let (st, _) = post_enroll_raw(enroll_addr, server_der.clone(), Bytes::from(huge)).await;
     assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
 
@@ -269,11 +272,14 @@ async fn enroll_rejects_malformed_oversized_expired_and_concurrent_join_token_ra
         })
         .await
         .unwrap();
-    let expired_body = serde_json::to_vec(&EnrollRequest {
-        node_id: NodeId::new("edge-expired"),
-        join_token: expired_secret.to_owned(),
-    })
-    .unwrap();
+    let expired = support::prepare(
+        &ca,
+        &NodeId::new("edge-expired"),
+        nozdormu_proto::NodeRole::Edge,
+        expired_secret,
+    )
+    .0;
+    let expired_body = serde_json::to_vec(&expired).unwrap();
     let (st, _) = post_enroll_raw(enroll_addr, server_der.clone(), Bytes::from(expired_body)).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
@@ -285,11 +291,14 @@ async fn enroll_rejects_malformed_oversized_expired_and_concurrent_join_token_ra
     let token = issued.raw_token.expose_secret().to_owned();
     let mut futs = Vec::with_capacity(16);
     for i in 0..16usize {
-        let body = serde_json::to_vec(&EnrollRequest {
-            node_id: NodeId::new(format!("edge-race-{i:02}")),
-            join_token: token.clone(),
-        })
-        .unwrap();
+        let req = support::prepare(
+            &ca,
+            &NodeId::new(format!("edge-race-{i:02}")),
+            nozdormu_proto::NodeRole::Edge,
+            &token,
+        )
+        .0;
+        let body = serde_json::to_vec(&req).unwrap();
         let der = server_der.clone();
         futs.push(tokio::spawn(async move {
             post_enroll_raw(enroll_addr, der, Bytes::from(body)).await
@@ -327,11 +336,13 @@ async fn watchhub_h2_stream_rejects_oversized_truncated_corrupt_and_spoofed_fram
         )
         .await
         .unwrap();
-    let enroll_body = serde_json::to_vec(&EnrollRequest {
-        node_id: NodeId::new("edge-probe-1"),
-        join_token: jt.raw_token.expose_secret().to_owned(),
-    })
-    .unwrap();
+    let (req, enrolled_key) = support::prepare(
+        &ca,
+        &NodeId::new("edge-probe-1"),
+        nozdormu_proto::NodeRole::Edge,
+        jt.raw_token.expose_secret(),
+    );
+    let enroll_body = serde_json::to_vec(&req).unwrap();
     let (st, resp_bytes) =
         post_enroll_raw(enroll_addr, server_der.clone(), Bytes::from(enroll_body)).await;
     assert_eq!(st, StatusCode::OK);
@@ -341,7 +352,7 @@ async fn watchhub_h2_stream_rejects_oversized_truncated_corrupt_and_spoofed_fram
     let mut client_cfg = (*mtls_client_config(
         &enrolled.cluster_ca_pem,
         &enrolled.node_cert_pem,
-        &enrolled.node_key_pem,
+        enrolled_key.expose_secret(),
     ))
     .clone();
     client_cfg
@@ -672,10 +683,13 @@ async fn hub_mtls_rejects_downgraded_cipher_suites_even_with_pqc_kx_and_secp384r
         .issue_join_token(Some(node_id.clone()), nozdormu_proto::NodeRole::Edge, 300)
         .await
         .unwrap();
-    let enrolled = ca
-        .enroll_node(&node_id, jt.raw_token.expose_secret())
-        .await
-        .unwrap();
+    let (request, enrolled_key) = support::prepare(
+        &ca,
+        &node_id,
+        nozdormu_proto::NodeRole::Edge,
+        jt.raw_token.expose_secret(),
+    );
+    let enrolled = ca.enroll_node(request).await.unwrap();
     let node_certs: Vec<CertificateDer<'static>> =
         CertificateDer::pem_slice_iter(enrolled.node_cert_pem.as_bytes())
             .collect::<Result<Vec<_>, _>>()
@@ -684,7 +698,7 @@ async fn hub_mtls_rejects_downgraded_cipher_suites_even_with_pqc_kx_and_secp384r
         detect_cert_algorithm(node_certs[0].as_ref()).unwrap(),
         ClusterCertAlgorithm::MlDsa65
     );
-    let node_key = PrivateKeyDer::from_pem_slice(enrolled.node_key_pem.as_bytes()).unwrap();
+    let node_key = PrivateKeyDer::from_pem_slice(enrolled_key.as_bytes()).unwrap();
 
     // 1. Negative probes: PQC KX paired with weaker TLS 1.3 cipher suites MUST be rejected,
     // and SECP384R1 / X25519 with any cipher suite MUST be rejected on both mtls & enroll listeners.

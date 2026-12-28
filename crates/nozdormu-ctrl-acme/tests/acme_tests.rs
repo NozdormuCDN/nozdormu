@@ -1,6 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 //! Unit and end-to-end integration tests for `nozdormu-ctrl-acme`.
 
+#[path = "../../nozdormu-ctrl-pki/tests/support/mod.rs"]
+mod support;
+
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -1051,10 +1054,13 @@ async fn e2e_acme_issuance_http01_and_tls_alpn01_with_watchhub_edge() {
         .issue_join_token(Some(node_id.clone()), nozdormu_proto::NodeRole::Edge, 300)
         .await
         .unwrap();
-    let enrolled = ca
-        .enroll_node(&node_id, jt.raw_token.expose_secret())
-        .await
-        .unwrap();
+    let (request, enrolled_key) = support::prepare(
+        &ca,
+        &node_id,
+        nozdormu_proto::NodeRole::Edge,
+        jt.raw_token.expose_secret(),
+    );
+    let enrolled = ca.enroll_node(request).await.unwrap();
 
     let reaper = CleanupReaper::spawn(ReaperOptions::default());
     let acme_resolver = Arc::new(AcmeResolvesServerCert::new(Arc::new(EmptyResolver)));
@@ -1090,7 +1096,7 @@ async fn e2e_acme_issuance_http01_and_tls_alpn01_with_watchhub_edge() {
     let node_certs = CertificateDer::pem_slice_iter(enrolled.node_cert_pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
-    let node_key = PrivateKeyDer::from_pem_slice(enrolled.node_key_pem.as_bytes()).unwrap();
+    let node_key = PrivateKeyDer::from_pem_slice(enrolled_key.as_bytes()).unwrap();
     let mut client_tls =
         ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions()

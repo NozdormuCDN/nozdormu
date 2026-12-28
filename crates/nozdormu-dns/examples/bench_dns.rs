@@ -11,6 +11,9 @@
 //! 6. `gslb_failover_convergence`: real `WatchHub` `mTLS` health eviction -> `DnsRuntime` `UDP`
 //!    switch to backup `VIP` convergence latency (`ms`).
 
+#[path = "../../nozdormu-ctrl-pki/tests/support/mod.rs"]
+mod support;
+
 use std::convert::Infallible;
 use std::fs;
 use std::io::{self, Write as _};
@@ -912,9 +915,13 @@ async fn measure_gslb_failover_convergence() -> BenchResult<ConvergenceReport> {
             300,
         )
         .await?;
-    let edge_enrolled = ca
-        .enroll_node(&edge_node_id, edge_jt.raw_token.expose_secret())
-        .await?;
+    let (request, edge_enrolled_key) = support::prepare(
+        &ca,
+        &edge_node_id,
+        nozdormu_proto::NodeRole::Edge,
+        edge_jt.raw_token.expose_secret(),
+    );
+    let edge_enrolled = ca.enroll_node(request).await?;
 
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_slice_iter(edge_enrolled.cluster_ca_pem.as_bytes()) {
@@ -923,8 +930,7 @@ async fn measure_gslb_failover_convergence() -> BenchResult<ConvergenceReport> {
     let client_certs: Vec<CertificateDer<'static>> =
         CertificateDer::pem_slice_iter(edge_enrolled.node_cert_pem.as_bytes())
             .collect::<Result<Vec<_>, _>>()?;
-    let client_key =
-        PrivateKeyDer::from_pem_slice(edge_enrolled.node_key_pem.expose_secret().as_bytes())?;
+    let client_key = PrivateKeyDer::from_pem_slice(edge_enrolled_key.expose_secret().as_bytes())?;
     let mut edge_tls_cfg = ClientConfig::builder_with_provider(cluster_mtls_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_root_certificates(roots)

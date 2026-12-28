@@ -32,26 +32,9 @@ pub enum AgentError {
     #[error("cryptographic error: {0}")]
     Crypto(String),
 
-    /// TLS configuration or handshake failure.
-    #[error("TLS error: {0}")]
-    Tls(String),
-
-    /// HTTP client/server or URL parsing error.
-    #[error("HTTP error: {0}")]
-    Http(String),
-
-    /// Node enrollment rejected by control plane.
-    #[error("enrollment failed with HTTP {status}: {message}")]
-    EnrollmentRejected {
-        /// HTTP status code returned by `/hub/v1/enroll`.
-        status: u16,
-        /// Diagnostic body returned by the hub.
-        message: String,
-    },
-
-    /// Cold join attempted without existing credentials or a join token.
-    #[error("missing join token and no persisted node identity found in state_dir")]
-    MissingJoinToken,
+    #[doc = "WatchHub or credential error."]
+    #[error(transparent)]
+    Node(#[from] nozdormu_node::Error),
 
     /// JSON serialization or deserialization error.
     #[error("JSON error: {0}")]

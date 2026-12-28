@@ -9,6 +9,9 @@
 //!   -> `0 bps`, overload `899/1000` vs `900/1000`) and concurrent Edge disconnect/reconnect + `5xx`
 //!   spike convergence in `build_gslb_health_snapshot` (plus `embedded-dns` `A` record failover)
 
+#[path = "../../nozdormu-ctrl-pki/tests/support/mod.rs"]
+mod support;
+
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
@@ -126,15 +129,12 @@ async fn enroll_certs(
         .issue_join_token(Some(nid.clone()), role, 300)
         .await
         .unwrap();
-    let enrolled = ca
-        .enroll_node(&nid, jt.raw_token.expose_secret())
-        .await
-        .unwrap();
+    let (request, enrolled_key) = support::prepare(ca, &nid, role, jt.raw_token.expose_secret());
+    let enrolled = ca.enroll_node(request).await.unwrap();
     let certs = CertificateDer::pem_slice_iter(enrolled.node_cert_pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
-    let key =
-        PrivateKeyDer::from_pem_slice(enrolled.node_key_pem.expose_secret().as_bytes()).unwrap();
+    let key = PrivateKeyDer::from_pem_slice(enrolled_key.expose_secret().as_bytes()).unwrap();
     (certs, key)
 }
 

@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 use zeroize::Zeroizing;
 
 use crate::error::AgentError;
-use crate::identity::{write_atomic, write_atomic_with_dir_sync};
+use nozdormu_node::write_atomic;
 
 const SNAPSHOT_SCHEMA: &[u8] = nozdormu_proto::framing::WATCH_CONTENT_TYPE.as_bytes();
 
@@ -399,7 +399,7 @@ impl SnapshotCipher {
             out.extend_from_slice(ek_bytes.as_ref());
             out.extend_from_slice(dk_bytes.as_ref());
         }
-        write_atomic(&keyring_path_for(key_path), &out, true)
+        Ok(write_atomic(&keyring_path_for(key_path), &out, true)?)
     }
 
     fn commit_pending_key_upgrade(&self) -> Result<(), AgentError> {
@@ -860,7 +860,7 @@ impl SnapshotCipher {
             ));
         }
         if cutpoint == PersistCutpoint::AfterRenameBeforeDirSync {
-            write_atomic_with_dir_sync(snapshot_path, &sealed, true, false)?;
+            write_atomic(snapshot_path, &sealed, false)?;
             return Err(AgentError::Config(
                 "injected crash cutpoint: after rename before dir sync".into(),
             ));

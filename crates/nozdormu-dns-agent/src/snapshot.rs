@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::error::AgentError;
-use crate::identity::{sync_parent_dir, write_atomic};
+use nozdormu_node::write_atomic;
 
 /// Magic header for `ML-KEM-1024` master key files (`4744` bytes total).
 pub const KEY_MAGIC_V1: &[u8; 8] = b"NOZKEMK1";
@@ -703,7 +703,7 @@ fn write_atomic_snapshot_with_cutpoint(
     SystemRandom::new()
         .fill(&mut suffix_bytes)
         .map_err(|_| AgentError::Crypto("CSPRNG failure generating temp suffix".to_owned()))?;
-    let suffix = crate::identity::bytes_to_hex(&suffix_bytes);
+    let suffix = nozdormu_node::bytes_to_hex(&suffix_bytes);
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
     let tmp_path = parent.join(format!(".{file_name}.tmp.{suffix}"));
 
@@ -753,7 +753,7 @@ fn write_atomic_snapshot_with_cutpoint(
         });
     }
     cipher.trigger_cutpoint(PersistCutpoint::AfterRenameBeforeDirSync)?;
-    sync_parent_dir(parent)?;
+    fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
 
@@ -788,7 +788,7 @@ fn persist_keyring_file(
     let mut out = Zeroizing::new(Vec::with_capacity(KEYRING_MAGIC_V1.len() + payload.len()));
     out.extend_from_slice(KEYRING_MAGIC_V1);
     out.extend_from_slice(&payload);
-    write_atomic(ring_path, &out, true)
+    Ok(write_atomic(ring_path, &out, true)?)
 }
 
 fn load_keyring_file(ring_path: &Path) -> Result<PersistedKeyRing, AgentError> {

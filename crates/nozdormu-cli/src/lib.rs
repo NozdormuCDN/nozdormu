@@ -708,8 +708,8 @@ pub async fn execute_cli<W: Write>(cli: Cli, out: &mut W) -> Result<(), CliError
                 } else {
                     writeln!(
                         out,
-                        "renewed node={} not_after_unix={}",
-                        resp.node_id, resp.not_after_unix
+                        "node={} renewal_requested={}",
+                        resp.node_id, resp.renewal_requested
                     )?;
                 }
             }

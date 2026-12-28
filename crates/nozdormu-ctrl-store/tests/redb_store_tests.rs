@@ -1,9 +1,9 @@
 #![doc = "Encrypted redb control storage contracts."]
 
 use nozdormu_ctrl_store::{
-    ALG_ML_KEM_1024_HKDF_SHA384_AES_256_GCM, ClusterCaState, CreateJoinToken, CtrlStore,
-    DeltaResult, DnsDeltaResult, EnvelopeCipher, RedbCtrlStore, SecretAad, StoreError,
-    project_upstream, sha256_bytes,
+    ALG_ML_KEM_1024_HKDF_SHA384_AES_256_GCM, ClusterCaState, CtrlStore, DeltaResult,
+    DnsDeltaResult, EnvelopeCipher, RedbCtrlStore, SecretAad, StoreError, project_upstream,
+    sha256_bytes,
 };
 use nozdormu_proto::{
     ApiTokenDto, ApiTokenRole, CachePolicyConfig, CertId, CertSource, CertificateBundleDto,
@@ -435,78 +435,6 @@ async fn redb_delta_compaction_and_reopen_persistence() {
             .unwrap()
             .unwrap(),
         Revision::new(7)
-    );
-}
-
-#[tokio::test]
-async fn redb_join_tokens_and_node_enrollment() {
-    let dir = TempDir::new().unwrap();
-    let store = RedbCtrlStore::open(dir.path().join("ctrl.redb"))
-        .await
-        .unwrap();
-
-    store
-        .create_join_token(CreateJoinToken {
-            role: nozdormu_proto::NodeRole::Dns,
-            token_id: "jt-1".to_owned(),
-            token_sha256: sha256_bytes(b"join-secret-1"),
-            node_id: Some(NodeId::new("edge-1")),
-            created_at_ms: 1_000,
-            expires_at_ms: 10_000,
-        })
-        .await
-        .unwrap();
-
-    assert!(matches!(
-        store
-            .consume_join_token_and_enroll("join-secret-1", &NodeId::new("edge-2"), 2_000)
-            .await,
-        Err(StoreError::JoinTokenNodeMismatch { .. })
-    ));
-
-    let consumed = store
-        .consume_join_token_and_enroll("join-secret-1", &NodeId::new("edge-1"), 2_000)
-        .await
-        .unwrap();
-    assert!(consumed.consumed);
-    assert_eq!(consumed.role, nozdormu_proto::NodeRole::Dns);
-    assert!(matches!(
-        store
-            .consume_join_token_and_enroll("join-secret-1", &NodeId::new("edge-1"), 2_500)
-            .await,
-        Err(StoreError::JoinTokenAlreadyUsed)
-    ));
-
-    store
-        .create_join_token(CreateJoinToken {
-            role: nozdormu_proto::NodeRole::Dns,
-            token_id: "jt-expired".to_owned(),
-            token_sha256: sha256_bytes(b"join-expired"),
-            node_id: None,
-            created_at_ms: 1_000,
-            expires_at_ms: 5_000,
-        })
-        .await
-        .unwrap();
-    assert!(matches!(
-        store
-            .consume_join_token_and_enroll("join-expired", &NodeId::new("edge-3"), 5_001)
-            .await,
-        Err(StoreError::JoinTokenExpired)
-    ));
-
-    let mut node = store
-        .get_node(&NodeId::new("edge-1"))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(node.role, nozdormu_proto::NodeRole::Dns);
-    node.connected = true;
-    node.applied_rev = Revision::new(4);
-    store.upsert_node_status(node.clone()).await.unwrap();
-    assert_eq!(
-        store.get_node(&NodeId::new("edge-1")).await.unwrap(),
-        Some(node)
     );
 }
 

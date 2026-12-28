@@ -5,7 +5,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
 #[doc = "Negotiated media type for Edge and DNS streams with certificate receipts."]
-pub const WATCH_CONTENT_TYPE: &str = "application/vnd.nozdormu.watch.v2+postcard";
+pub const WATCH_CONTENT_TYPE: &str = "application/vnd.nozdormu.watch.v3+postcard";
 
 /// Number of bytes in the big-endian frame length prefix.
 pub const FRAME_HEADER_BYTES: usize = 4;

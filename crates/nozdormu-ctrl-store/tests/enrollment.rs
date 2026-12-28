@@ -1,0 +1,167 @@
+#![doc = "Transactional agent enrollment and rotation contracts."]
+use nozdormu_ctrl_store::{
+    CreateJoinToken, CtrlStore, NodeRequest, NodeUpdate, RedbCtrlStore, StoreError, sha256_bytes,
+};
+use nozdormu_proto::{NodeId, NodeRole, Revision};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+use time::OffsetDateTime;
+use zilliax::{Algorithm, Authority, Identity, Profile, SigningRequest};
+
+async fn exercise(
+    store: &dyn CtrlStore,
+    second: &dyn CtrlStore,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let id = NodeId::new("edge-1");
+    let now = OffsetDateTime::now_utc();
+    let ca = Arc::new(Authority::generate("control", Algorithm::P256, now)?);
+    let identity = Identity::new(Profile::Client).with_uri("urn:nozdormu:node:edge-1")?;
+    let first = SigningRequest::new(&identity)?;
+    let replacement = SigningRequest::new(&identity)?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let request = |role, op: &str, csr: &str| {
+        let ca = ca.clone();
+        let identity = identity.clone();
+        let count = calls.clone();
+        NodeRequest::new(role, op.to_owned(), csr.to_owned(), move |pem| {
+            count.fetch_add(1, Ordering::SeqCst);
+            ca.issuer.sign(&identity, pem, now)
+        })
+    };
+    let token_sha256 = sha256_bytes(b"one-use");
+    store
+        .create_join_token(CreateJoinToken {
+            token_id: "join-a".into(),
+            token_sha256,
+            role: NodeRole::Edge,
+            node_id: Some(id.clone()),
+            created_at_ms: 1_000,
+            expires_at_ms: 10_000,
+        })
+        .await?;
+    let enroll = |role, op, csr: &str, now_ms| NodeUpdate::Enroll {
+        token_sha256,
+        now_ms,
+        request: request(role, op, csr),
+    };
+    let original = || enroll(NodeRole::Edge, "original", &first.csr, 2_000);
+    assert!(matches!(
+        store.update_node(&NodeId::new("other"), original()).await,
+        Err(StoreError::JoinTokenNodeMismatch { .. })
+    ));
+    assert!(matches!(
+        store
+            .update_node(&id, enroll(NodeRole::Edge, "original", &first.csr, 10_001))
+            .await,
+        Err(StoreError::JoinTokenExpired)
+    ));
+    assert!(
+        store
+            .update_node(&id, enroll(NodeRole::Dns, "original", &first.csr, 2_000))
+            .await
+            .is_err()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(
+        store
+            .update_node(&id, enroll(NodeRole::Edge, "original", "bad-csr", 2_000))
+            .await
+            .is_err()
+    );
+    assert!(!store.list_join_tokens().await?[0].consumed);
+    assert!(store.get_node(&id).await?.is_none());
+    let (a, b) = tokio::join!(
+        store.update_node(&id, original()),
+        second.update_node(&id, original())
+    );
+    let issued = a?.ok_or("missing issuance")?;
+    assert_eq!(b?.as_ref(), Some(&issued));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(store.list_join_tokens().await?[0].consumed);
+    for replay in [
+        enroll(NodeRole::Edge, "original", &replacement.csr, 2_500),
+        enroll(NodeRole::Edge, "other", &first.csr, 2_500),
+    ] {
+        assert!(matches!(
+            store.update_node(&id, replay).await,
+            Err(StoreError::JoinTokenAlreadyUsed)
+        ));
+    }
+    let auth = |role, fp: &str, confirm| NodeUpdate::Authorize {
+        role,
+        fingerprint: fp.to_owned(),
+        confirm,
+    };
+    assert!(
+        store
+            .update_node(&id, auth(NodeRole::Dns, &issued.fingerprint, true))
+            .await
+            .is_err()
+    );
+    second.update_node(&id, NodeUpdate::RequestRotation).await?;
+    let mut status = store.get_node(&id).await?.ok_or("missing enrollment")?;
+    assert!(status.renewal_requested);
+    status.connected = true;
+    status.applied_rev = Revision::new(4);
+    let rotate = || NodeUpdate::Rotate {
+        current: issued.fingerprint.clone(),
+        request: request(NodeRole::Edge, "rotation", &replacement.csr),
+    };
+    let next = store
+        .update_node(&id, rotate())
+        .await?
+        .ok_or("missing rotation")?;
+    assert_eq!(
+        second.update_node(&id, rotate()).await?.as_ref(),
+        Some(&next)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    second
+        .update_node(&id, auth(NodeRole::Edge, &next.fingerprint, false))
+        .await?;
+    store
+        .update_node(&id, auth(NodeRole::Edge, &issued.fingerprint, true))
+        .await?;
+    second
+        .update_node(&id, auth(NodeRole::Edge, &next.fingerprint, true))
+        .await?;
+    store.upsert_node_status(status).await?;
+    let stored = store.get_node(&id).await?.ok_or("missing updated status")?;
+    assert_eq!(
+        stored.certificate_fingerprint.as_deref(),
+        Some(next.fingerprint.as_str())
+    );
+    assert_eq!(stored.applied_rev, Revision::new(4));
+    assert!(!stored.renewal_requested);
+    assert!(
+        store
+            .update_node(&id, auth(NodeRole::Edge, &issued.fingerprint, true))
+            .await
+            .is_err()
+    );
+    assert!(store.update_node(&id, original()).await.is_err());
+    assert!(store.update_node(&id, rotate()).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn redb_node_identity() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let store = RedbCtrlStore::open(dir.path().join("registry.redb")).await?;
+    exercise(&store, &store).await
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[allow(clippy::disallowed_methods)]
+async fn postgres_node_identity() -> Result<(), Box<dyn std::error::Error>> {
+    use nozdormu_ctrl_store::{PgCtrlStore, PgStoreConfig, PgTlsMode};
+    let Ok(url) = std::env::var("NOZDORMU_TEST_PG_URL") else {
+        return Ok(());
+    };
+    let first = PgCtrlStore::connect(PgStoreConfig::new(url.clone(), PgTlsMode::Disable)).await?;
+    let second = PgCtrlStore::connect(PgStoreConfig::new(url, PgTlsMode::Disable)).await?;
+    exercise(&first, &second).await
+}

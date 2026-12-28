@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #![doc = "Encrypted control-plane persistence, revision streams and leadership."]
 
+mod nodes;
+pub use nodes::{NodeCertificate, NodeRequest, NodeUpdate};
 mod certificates;
 pub use certificates::{CertificateLifecycle, detect_cert_key_algorithm_from_pem};
 pub mod cipher;

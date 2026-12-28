@@ -12,6 +12,7 @@
 //! - Atomic `ctrl_leases` leader election via `INSERT ... ON CONFLICT ... WHERE`.
 
 mod certificates;
+use crate::nodes::{NodeCertificate, NodeRecord, NodeUpdate};
 
 use crate::certificates::{CertificateLifecycle, Change};
 use std::fmt;
@@ -757,6 +758,20 @@ fn to_pg_i64(val: u64, field: &str) -> Result<i64, StoreError> {
 fn from_pg_u64(val: i64, field: &str) -> Result<u64, StoreError> {
     u64::try_from(val)
         .map_err(|_| StoreError::PostgresConfig(format!("negative BIGINT `{val}` in `{field}`")))
+}
+
+fn join_token_info(row: &tokio_postgres::Row) -> Result<JoinTokenInfo, StoreError> {
+    Ok(JoinTokenInfo {
+        role: row
+            .get::<_, &str>(5)
+            .parse()
+            .map_err(|e: &str| StoreError::InvalidInput(e.into()))?,
+        token_id: row.get(0),
+        node_id: row.get::<_, Option<String>>(1).map(NodeId::new),
+        created_at_ms: from_pg_u64(row.get(2), "created_at_ms")?,
+        expires_at_ms: from_pg_u64(row.get(3), "expires_at_ms")?,
+        consumed: row.get(4),
+    })
 }
 
 fn role_str(role: ApiTokenRole) -> &'static str {
@@ -1717,145 +1732,56 @@ impl CtrlStore for PgCtrlStore {
                     &[],
                 )
                 .await?;
-            let mut out = Vec::with_capacity(rows.len());
-            for row in rows {
-                let node_opt: Option<String> = row.get(1);
-                out.push(JoinTokenInfo {
-                    role: row
-                        .get::<_, &str>(5)
-                        .parse()
-                        .map_err(|e: &str| StoreError::InvalidInput(e.into()))?,
-                    token_id: row.get(0),
-                    node_id: node_opt.map(NodeId::new),
-                    created_at_ms: from_pg_u64(row.get(2), "created_at_ms")?,
-                    expires_at_ms: from_pg_u64(row.get(3), "expires_at_ms")?,
-                    consumed: row.get(4),
-                });
-            }
-            Ok(out)
+            rows.iter().map(join_token_info).collect()
         })
     }
 
-    fn consume_join_token_and_enroll(
+    fn update_node(
         &self,
-        raw_join_token: &str,
         node_id: &NodeId,
-        now_ms: u64,
-    ) -> StoreFuture<'_, JoinTokenInfo> {
-        let digest = sha256_bytes(raw_join_token.as_bytes());
+        update: NodeUpdate,
+    ) -> StoreFuture<'_, Option<NodeCertificate>> {
         let node_id = node_id.clone();
         Box::pin(async move {
-            let hash_slice: &[u8] = &digest;
             let mut conn = self.pool.checkout().await?;
             let txn = conn.client_mut()?.transaction().await?;
-
-            let Some(row) = txn
-                .query_opt(
-                    "SELECT token_id, node_id, created_at_ms, expires_at_ms, consumed, role
-                     FROM ctrl_join_tokens
-                     WHERE token_sha256 = $1
-                     FOR UPDATE",
-                    &[&hash_slice],
-                )
-                .await?
-            else {
-                txn.commit().await?;
-                return Err(StoreError::InvalidJoinToken);
-            };
-
-            let token_id: String = row.get(0);
-            let bound_node: Option<String> = row.get(1);
-            let created_at_ms = from_pg_u64(row.get(2), "created_at_ms")?;
-            let expires_at_ms = from_pg_u64(row.get(3), "expires_at_ms")?;
-            let consumed: bool = row.get(4);
-            let role = row
-                .get::<_, &str>(5)
-                .parse()
-                .map_err(|e: &str| StoreError::InvalidInput(e.into()))?;
-
-            if consumed {
-                txn.commit().await?;
-                return Err(StoreError::JoinTokenAlreadyUsed);
-            }
-            if now_ms > expires_at_ms {
-                txn.commit().await?;
-                return Err(StoreError::JoinTokenExpired);
-            }
-            if let Some(ref expected) = bound_node
-                && expected != node_id.as_str()
-            {
-                txn.commit().await?;
-                return Err(StoreError::JoinTokenNodeMismatch {
-                    expected: expected.clone(),
-                    actual: node_id.to_string(),
-                });
-            }
-
-            txn.execute(
-                "UPDATE ctrl_join_tokens SET consumed = TRUE WHERE token_id = $1",
-                &[&token_id],
+            txn.query_one(
+                "SELECT pg_advisory_xact_lock(5,hashtext($1))",
+                &[&node_id.as_str()],
             )
             .await?;
-
-            let existing_node = txn
+            let previous = txn
                 .query_opt(
-                    "SELECT payload_json FROM ctrl_nodes WHERE node_id = $1 FOR UPDATE",
+                    "SELECT payload_json FROM ctrl_nodes WHERE node_id=$1 FOR UPDATE",
                     &[&node_id.as_str()],
                 )
                 .await?;
-            let node_status = match existing_node {
-                Some(r) => {
-                    let mut prev: NodeStatusDto = serde_json::from_str(r.get::<_, &str>(0))?;
-                    if prev.role != role {
-                        return Err(StoreError::Conflict);
-                    }
-                    prev.last_seen_ms = now_ms;
-                    prev
-                }
-                None => NodeStatusDto {
-                    role,
-                    node_id: node_id.clone(),
-                    applied_rev: Revision::ZERO,
-                    uptime_secs: 0,
-                    active_conns: 0,
-                    last_seen_ms: now_ms,
-                    connected: false,
-                    cert_not_after_unix: None,
-                    capabilities: Vec::new(),
-                },
+            let previous = previous.as_ref().map(|row| row.get::<_, &str>(0));
+            let mut record = match previous {
+                Some(payload) => serde_json::from_str::<NodeRecord>(payload)?,
+                None => NodeRecord::new(node_id.clone()),
             };
-            let node_json = serde_json::to_string(&node_status)?;
-            txn.execute(
-                "INSERT INTO ctrl_nodes (node_id, payload_json) VALUES ($1, $2)
-                 ON CONFLICT (node_id) DO UPDATE SET payload_json = EXCLUDED.payload_json",
-                &[&node_id.as_str(), &node_json],
-            )
-            .await?;
-
-            txn.commit().await?;
-            Ok(JoinTokenInfo {
-                role,
-                token_id,
-                node_id: bound_node.map(NodeId::new),
-                created_at_ms,
-                expires_at_ms,
-                consumed: true,
-            })
-        })
-    }
-
-    fn upsert_node_status(&self, status: NodeStatusDto) -> StoreFuture<'_, ()> {
-        Box::pin(async move {
-            let payload_json = serde_json::to_string(&status)?;
-            let conn = self.pool.checkout().await?;
-            conn.client()?
-                .execute(
-                    "INSERT INTO ctrl_nodes (node_id, payload_json) VALUES ($1, $2)
-                     ON CONFLICT (node_id) DO UPDATE SET payload_json = EXCLUDED.payload_json",
-                    &[&status.node_id.as_str(), &payload_json],
+            let token = if let NodeUpdate::Enroll { token_sha256, .. } = &update {
+                txn.query_opt("SELECT token_id, node_id, created_at_ms, expires_at_ms, consumed, role FROM ctrl_join_tokens WHERE token_sha256=$1 FOR UPDATE", &[&token_sha256.as_slice()]).await?.as_ref().map(join_token_info).transpose()?
+            } else {
+                None
+            };
+            let receipt = record.apply(update, token.as_ref())?;
+            if let Some(token) = token
+                && !token.consumed
+            {
+                txn.execute(
+                    "UPDATE ctrl_join_tokens SET consumed=TRUE WHERE token_id=$1",
+                    &[&token.token_id],
                 )
                 .await?;
-            Ok(())
+            }
+            let payload = serde_json::to_string(&record)?;
+            if Some(payload.as_str()) != previous {
+                txn.execute("INSERT INTO ctrl_nodes (node_id, payload_json) VALUES ($1,$2) ON CONFLICT (node_id) DO UPDATE SET payload_json=EXCLUDED.payload_json", &[&node_id.as_str(),&payload]).await?;
+            }
+            txn.commit().await?;
+            Ok(receipt)
         })
     }
 

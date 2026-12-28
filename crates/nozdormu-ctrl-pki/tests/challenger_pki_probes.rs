@@ -5,6 +5,7 @@
 //! - `ClusterCertAlgorithm` boundary parsing / `detect_cert_algorithm` / `parse_cert_not_after_unix`
 //! - `verify_edge_peer_san` negative boundary probes on `ML-DSA-65` / `ML-DSA-87` certificates
 
+mod support;
 use std::str::FromStr as _;
 use std::sync::Arc;
 
@@ -56,13 +57,13 @@ async fn legacy_ecdsa_ca_validates_existing_ecdsa_node_cert_and_enrolls_new_ml_d
         )
         .await
         .unwrap();
-    let enrolled_legacy = legacy_ca
-        .enroll_node(
-            &NodeId::new("edge-legacy-ecdsa"),
-            jt_legacy.raw_token.expose_secret(),
-        )
-        .await
-        .unwrap();
+    let (request, enrolled_legacy_key) = support::prepare(
+        &legacy_ca,
+        &NodeId::new("edge-legacy-ecdsa"),
+        nozdormu_proto::NodeRole::Edge,
+        jt_legacy.raw_token.expose_secret(),
+    );
+    let enrolled_legacy = legacy_ca.enroll_node(request).await.unwrap();
     let legacy_node_der =
         CertificateDer::from_pem_slice(enrolled_legacy.node_cert_pem.as_bytes()).unwrap();
     assert_eq!(
@@ -92,13 +93,13 @@ async fn legacy_ecdsa_ca_validates_existing_ecdsa_node_cert_and_enrolls_new_ml_d
         )
         .await
         .unwrap();
-    let enrolled_pqc = reloaded
-        .enroll_node(
-            &NodeId::new("edge-new-mldsa"),
-            jt_pqc.raw_token.expose_secret(),
-        )
-        .await
-        .unwrap();
+    let (request, enrolled_pqc_key) = support::prepare(
+        &reloaded,
+        &NodeId::new("edge-new-mldsa"),
+        nozdormu_proto::NodeRole::Edge,
+        jt_pqc.raw_token.expose_secret(),
+    );
+    let enrolled_pqc = reloaded.enroll_node(request).await.unwrap();
     let pqc_node_der =
         CertificateDer::from_pem_slice(enrolled_pqc.node_cert_pem.as_bytes()).unwrap();
     assert_eq!(
@@ -156,8 +157,8 @@ async fn legacy_ecdsa_ca_validates_existing_ecdsa_node_cert_and_enrolls_new_ml_d
     });
 
     for (chain, key_pem) in [
-        (enrolled_legacy.node_cert_pem, enrolled_legacy.node_key_pem),
-        (enrolled_pqc.node_cert_pem, enrolled_pqc.node_key_pem),
+        (enrolled_legacy.node_cert_pem, enrolled_legacy_key),
+        (enrolled_pqc.node_cert_pem, enrolled_pqc_key),
     ] {
         let client_cfg = ClientConfig::builder_with_provider(Arc::clone(&pqc_provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -347,7 +348,17 @@ async fn cluster_cert_algorithm_and_x509_boundary_probes() {
             Err(PkiError::InvalidNodeId(_))
         ));
         assert!(matches!(
-            ca.enroll_node(&NodeId::new(bad_nid), "tok").await,
+            ca.enroll_node({
+                let (mut req, _) = support::prepare(
+                    &ca,
+                    &NodeId::new("valid"),
+                    nozdormu_proto::NodeRole::Edge,
+                    "tok",
+                );
+                req.request.node_id = NodeId::new(bad_nid);
+                req
+            })
+            .await,
             Err(PkiError::InvalidNodeId(_))
         ));
     }

@@ -395,10 +395,30 @@ async fn verify_join_tokens_and_leases(store: &PgCtrlStore) -> Result<(), StoreE
     for i in 0..8u32 {
         let s = store.clone();
         race_handles.push(tokio::spawn(async move {
-            s.consume_join_token_and_enroll(
-                "pg-race-secret",
-                &NodeId::new(format!("pg-node-{i}")),
-                2_000,
+            use nozdormu_ctrl_store::{NodeRequest, NodeUpdate};
+            let node_id = NodeId::new(format!("pg-node-{i}"));
+            let identity = zilliax::Identity::new(zilliax::Profile::Client)
+                .with_uri(node_id.identity_uri())
+                .unwrap();
+            let csr = zilliax::SigningRequest::new(&identity).unwrap();
+            let request = NodeRequest::new(
+                nozdormu_proto::NodeRole::Dns,
+                format!("op{i}"),
+                csr.csr,
+                move |csr| {
+                    let now = time::OffsetDateTime::now_utc();
+                    zilliax::Authority::generate("test", zilliax::Algorithm::P256, now)?
+                        .issuer
+                        .sign(&identity, csr, now)
+                },
+            );
+            s.update_node(
+                &node_id,
+                NodeUpdate::Enroll {
+                    token_sha256: sha256_bytes(b"pg-race-secret"),
+                    request,
+                    now_ms: 2_000,
+                },
             )
             .await
         }));

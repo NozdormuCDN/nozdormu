@@ -6,6 +6,9 @@
 //! - `CleanupReaper` orphan `TXT` lease cleanup verification on quorum `ACK` timeout, explicit node
 //!   rejection, and zero-node failures
 
+#[path = "../../nozdormu-ctrl-pki/tests/support/mod.rs"]
+mod support;
+
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -612,15 +615,18 @@ async fn self_hosted_dns01_quorum_timeout_rejection_and_no_nodes_trigger_cleanup
             .issue_join_token(Some(silent_id.clone()), nozdormu_proto::NodeRole::Dns, 300)
             .await
             .unwrap();
-        let enrolled = ca
-            .enroll_node(&silent_id, jt.raw_token.expose_secret())
-            .await
-            .unwrap();
+        let (request, enrolled_key) = support::prepare(
+            &ca,
+            &silent_id,
+            nozdormu_proto::NodeRole::Dns,
+            jt.raw_token.expose_secret(),
+        );
+        let enrolled = ca.enroll_node(request).await.unwrap();
         let (_tx, mut dns_rx) = connect_dns_node(
             handle.mtls_addr(),
             &enrolled.cluster_ca_pem,
             &enrolled.node_cert_pem,
-            enrolled.node_key_pem.expose_secret(),
+            enrolled_key.expose_secret(),
             "dns-silent-1",
         )
         .await;
@@ -710,15 +716,18 @@ async fn self_hosted_dns01_quorum_timeout_rejection_and_no_nodes_trigger_cleanup
             .issue_join_token(Some(reject_id.clone()), nozdormu_proto::NodeRole::Dns, 300)
             .await
             .unwrap();
-        let enrolled = ca
-            .enroll_node(&reject_id, jt.raw_token.expose_secret())
-            .await
-            .unwrap();
+        let (request, enrolled_key) = support::prepare(
+            &ca,
+            &reject_id,
+            nozdormu_proto::NodeRole::Dns,
+            jt.raw_token.expose_secret(),
+        );
+        let enrolled = ca.enroll_node(request).await.unwrap();
         let (dns_tx, mut dns_rx) = connect_dns_node(
             handle.mtls_addr(),
             &enrolled.cluster_ca_pem,
             &enrolled.node_cert_pem,
-            enrolled.node_key_pem.expose_secret(),
+            enrolled_key.expose_secret(),
             "dns-reject-1",
         )
         .await;

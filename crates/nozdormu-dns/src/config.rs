@@ -911,8 +911,7 @@ impl DnsProberConfig {
 pub struct DnsClusterConfig {
     /// Unique `DNS` node identifier matching the enrolled certificate `SAN`.
     pub node_id: String,
-    /// Persistent state directory storing `cluster_ca.pem`, `node_cert.pem`, `node_key.pem`,
-    /// `dns_snapshot.key`, and `dns_snapshot.enc`.
+    #[doc = "Private directory for credential generations and encrypted snapshots."]
     pub state_dir: PathBuf,
     /// Control-plane enrollment endpoint `URL` (e.g. `"https://127.0.0.1:9443"`).
     pub enroll_url: String,

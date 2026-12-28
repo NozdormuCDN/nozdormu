@@ -923,10 +923,10 @@ async fn renew_node_cert(
     let auth = AuthContext::authenticate(&headers, state.hub.store().as_ref()).await?;
     auth.require_admin()?;
     let node_id = NodeId::new(id);
-    let renewed = state.hub.renew_node_cert(&node_id).await?;
+    state.hub.renew_node_cert(&node_id).await?;
     Ok(Json(RenewNodeCertResponse {
         node_id,
-        not_after_unix: renewed.not_after_unix,
+        renewal_requested: true,
     }))
 }
 

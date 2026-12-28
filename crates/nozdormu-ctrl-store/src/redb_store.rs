@@ -5,6 +5,7 @@
 //! changelog event inside a single `redb::WriteTransaction`.
 
 mod certificates;
+use crate::nodes::{NodeCertificate, NodeRecord, NodeUpdate};
 
 use crate::certificates::{CertificateLifecycle, Change};
 use std::path::Path;
@@ -1021,91 +1022,53 @@ impl CtrlStore for RedbCtrlStore {
         })
     }
 
-    fn consume_join_token_and_enroll(
+    fn update_node(
         &self,
-        raw_join_token: &str,
         node_id: &NodeId,
-        now_ms: u64,
-    ) -> StoreFuture<'_, JoinTokenInfo> {
-        let digest = sha256_bytes(raw_join_token.as_bytes());
+        update: NodeUpdate,
+    ) -> StoreFuture<'_, Option<NodeCertificate>> {
         let node_id = node_id.clone();
         Box::pin(async move {
             self.write_task(move |txn| {
-                let token_id = {
-                    let hashes = txn.open_table(JOIN_TOKEN_HASHES)?;
-                    let Some(guard) = hashes.get(digest)? else {
-                        return Err(StoreError::InvalidJoinToken);
-                    };
-                    guard.value().to_owned()
-                };
-
-                let mut tokens = txn.open_table(JOIN_TOKENS)?;
-                let Some(tok_guard) = tokens.get(token_id.as_str())? else {
-                    return Err(StoreError::InvalidJoinToken);
-                };
-                let mut rec: StoredJoinToken = serde_json::from_slice(tok_guard.value())?;
-                drop(tok_guard);
-
-                if rec.info.consumed {
-                    return Err(StoreError::JoinTokenAlreadyUsed);
-                }
-                if now_ms > rec.info.expires_at_ms {
-                    return Err(StoreError::JoinTokenExpired);
-                }
-                if let Some(ref expected) = rec.info.node_id
-                    && expected != &node_id
-                {
-                    return Err(StoreError::JoinTokenNodeMismatch {
-                        expected: expected.to_string(),
-                        actual: node_id.to_string(),
-                    });
-                }
-
-                rec.info.consumed = true;
-                let tok_bytes = serde_json::to_vec(&rec)?;
-                tokens.insert(token_id.as_str(), tok_bytes.as_slice())?;
-
                 let mut nodes = txn.open_table(NODES)?;
-                let existing = nodes
-                    .get(node_id.as_str())?
-                    .map(|g| serde_json::from_slice::<NodeStatusDto>(g.value()))
-                    .transpose()?;
-                let node_status = match existing {
-                    Some(mut prev) => {
-                        if prev.role != rec.info.role {
-                            return Err(StoreError::Conflict);
-                        }
-                        prev.last_seen_ms = now_ms;
-                        prev
-                    }
-                    None => NodeStatusDto {
-                        role: rec.info.role,
-                        node_id: node_id.clone(),
-                        applied_rev: Revision::ZERO,
-                        uptime_secs: 0,
-                        active_conns: 0,
-                        last_seen_ms: now_ms,
-                        connected: false,
-                        cert_not_after_unix: None,
-                        capabilities: Vec::new(),
-                    },
+                let previous = nodes.get(node_id.as_str())?;
+                let mut record = match &previous {
+                    Some(bytes) => serde_json::from_slice::<NodeRecord>(bytes.value())?,
+                    None => NodeRecord::new(node_id.clone()),
                 };
-                let node_bytes = serde_json::to_vec(&node_status)?;
-                nodes.insert(node_id.as_str(), node_bytes.as_slice())?;
-
-                Ok(rec.info)
-            })
-            .await
-        })
-    }
-
-    fn upsert_node_status(&self, status: NodeStatusDto) -> StoreFuture<'_, ()> {
-        Box::pin(async move {
-            self.write_task(move |txn| {
-                let bytes = serde_json::to_vec(&status)?;
-                let mut tbl = txn.open_table(NODES)?;
-                tbl.insert(status.node_id.as_str(), bytes.as_slice())?;
-                Ok(())
+                let token = if let NodeUpdate::Enroll { token_sha256, .. } = &update {
+                    let hashes = txn.open_table(JOIN_TOKEN_HASHES)?;
+                    let id = hashes
+                        .get(*token_sha256)?
+                        .ok_or(StoreError::InvalidJoinToken)?;
+                    let tokens = txn.open_table(JOIN_TOKENS)?;
+                    let bytes = tokens
+                        .get(id.value())?
+                        .ok_or(StoreError::InvalidJoinToken)?;
+                    Some(serde_json::from_slice::<StoredJoinToken>(bytes.value())?)
+                } else {
+                    None
+                };
+                let receipt = record.apply(update, token.as_ref().map(|t| &t.info))?;
+                if let Some(mut token) = token
+                    && !token.info.consumed
+                {
+                    token.info.consumed = true;
+                    let mut tokens = txn.open_table(JOIN_TOKENS)?;
+                    tokens.insert(
+                        token.info.token_id.as_str(),
+                        serde_json::to_vec(&token)?.as_slice(),
+                    )?;
+                }
+                let bytes = serde_json::to_vec(&record)?;
+                if previous
+                    .as_ref()
+                    .is_none_or(|p| p.value() != bytes.as_slice())
+                {
+                    drop(previous);
+                    nodes.insert(node_id.as_str(), bytes.as_slice())?;
+                }
+                Ok(receipt)
             })
             .await
         })

@@ -69,6 +69,15 @@ string_id!(TenantId, "Unique identifier for a control-plane tenant.");
 string_id!(SiteId, "Unique identifier for a CDN site.");
 string_id!(NodeId, "Unique identifier for an enrolled edge node.");
 impl NodeId {
+    #[doc = "Prefix of the unique client URI in an agent certificate."]
+    pub const URI_PREFIX: &'static str = "urn:nozdormu:node:";
+
+    #[doc = "Canonical client certificate URI for this node."]
+    #[must_use]
+    pub fn identity_uri(&self) -> String {
+        format!("{}{self}", Self::URI_PREFIX)
+    }
+
     #[doc = "Check the enrollment and certificate recipient identifier grammar."]
     #[must_use]
     pub fn is_valid(&self) -> bool {

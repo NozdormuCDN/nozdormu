@@ -2,6 +2,7 @@
 //! Integration tests for `ClusterCa`, single-use join token enrollment, certificate renewal,
 //! `verify_edge_peer_san`, and end-to-end `rustls` (`aws_lc_rs`) mTLS verification.
 
+mod support;
 use std::str::FromStr as _;
 use std::sync::Arc;
 
@@ -64,83 +65,70 @@ async fn enrollment_single_use_expiry_mismatch_and_renewal() {
     .await
     .unwrap();
 
-    // Unbound join token enrolls edge-hk-01 once, then rejects replay.
     let issued = ca
         .issue_join_token(None, nozdormu_proto::NodeRole::Edge, 300)
         .await
         .unwrap();
-    let raw_tok = issued.raw_token.expose_secret().to_owned();
-    let identity = ca
-        .enroll_node(&NodeId::new("edge-hk-01"), &raw_tok)
-        .await
-        .unwrap();
+    let raw_tok = issued.raw_token.expose_secret();
+    let id = NodeId::new("edge-hk-01");
+    let prepare = |id: &NodeId, token: &str| {
+        support::prepare(&ca, id, nozdormu_proto::NodeRole::Edge, token).0
+    };
+    let req = prepare(&id, raw_tok);
+    let mut wrong = req.clone();
+    wrong.request.node_id = NodeId::new("edge-other");
+    assert!(ca.enroll_node(wrong).await.is_err());
+    let mut role_mismatch = req.clone();
+    role_mismatch.request.role = nozdormu_proto::NodeRole::Dns;
+    assert!(ca.enroll_node(role_mismatch).await.is_err());
+    let identity = ca.enroll_node(req.clone()).await.unwrap();
     assert_eq!(identity.cluster_ca_pem, ca.ca_cert_pem());
-    assert!(format!("{identity:?}").contains("[REDACTED]"));
-
+    assert_eq!(ca.enroll_node(req.clone()).await.unwrap(), identity);
     let leaf_der = CertificateDer::from_pem_slice(identity.node_cert_pem.as_bytes()).unwrap();
-    assert_eq!(
-        verify_edge_peer_san(leaf_der.as_ref()).unwrap(),
-        NodeId::new("edge-hk-01")
-    );
-
-    // Replay fails
-    let replay = ca.enroll_node(&NodeId::new("edge-hk-01"), &raw_tok).await;
+    assert_eq!(verify_edge_peer_san(leaf_der.as_ref()).unwrap(), id);
     assert!(matches!(
-        replay,
+        ca.enroll_node(prepare(&id, raw_tok)).await,
         Err(PkiError::Store(StoreError::JoinTokenAlreadyUsed))
     ));
-
-    // Expired join token fails
     store
         .create_join_token(CreateJoinToken {
             role: nozdormu_proto::NodeRole::Edge,
-            token_id: "jt-old".to_owned(),
+            token_id: "jt-old".into(),
             token_sha256: sha256_bytes(b"expired-secret"),
             node_id: None,
-            created_at_ms: 1_000,
-            expires_at_ms: 2_000,
+            created_at_ms: 1000,
+            expires_at_ms: 2000,
         })
         .await
         .unwrap();
-    let expired = ca
-        .enroll_node_at(&NodeId::new("edge-sg-01"), "expired-secret", 2_001)
-        .await;
     assert!(matches!(
-        expired,
+        ca.enroll_node(prepare(&id, "expired-secret")).await,
         Err(PkiError::Store(StoreError::JoinTokenExpired))
     ));
-
-    // Bound join token rejects wrong node_id
+    let long = NodeId::new("d".repeat(253));
     let bound = ca
-        .issue_join_token(
-            Some(NodeId::new("edge-tokyo-01")),
-            nozdormu_proto::NodeRole::Edge,
-            300,
-        )
+        .issue_join_token(Some(long.clone()), nozdormu_proto::NodeRole::Edge, 300)
         .await
         .unwrap();
-    let wrong_node = ca
-        .enroll_node(&NodeId::new("edge-other"), bound.raw_token.expose_secret())
-        .await;
     assert!(matches!(
-        wrong_node,
+        ca.enroll_node(prepare(&id, bound.raw_token.expose_secret()))
+            .await,
         Err(PkiError::Store(StoreError::JoinTokenNodeMismatch { .. }))
     ));
-
-    // Renewal fails for unknown node, succeeds for enrolled node
-    let unknown_renew = ca.renew_node_cert(&NodeId::new("unknown-node")).await;
-    assert!(matches!(unknown_renew, Err(PkiError::NodeNotEnrolled(_))));
-
-    let renewed = ca
-        .renew_node_cert(&NodeId::new("edge-hk-01"))
+    let issued = ca
+        .enroll_node(prepare(&long, bound.raw_token.expose_secret()))
         .await
         .unwrap();
-    assert_ne!(renewed.chain_pem, identity.node_cert_pem);
-    let renewed_der = CertificateDer::from_pem_slice(renewed.chain_pem.as_bytes()).unwrap();
-    assert_eq!(
-        verify_edge_peer_san(renewed_der.as_ref()).unwrap(),
-        NodeId::new("edge-hk-01")
-    );
+    let long_der = CertificateDer::from_pem_slice(issued.node_cert_pem.as_bytes()).unwrap();
+    assert_eq!(verify_edge_peer_san(&long_der).unwrap(), long);
+    let next = prepare(&id, raw_tok).request;
+    assert!(ca.rotate_node(&id, "stale", next.clone()).await.is_err());
+    let current = zilliax::fingerprint(&leaf_der);
+    let renewed = ca.rotate_node(&id, &current, next.clone()).await.unwrap();
+    assert_eq!(ca.rotate_node(&id, &current, next).await.unwrap(), renewed);
+    assert_ne!(renewed.node_cert_pem, identity.node_cert_pem);
+    let renewed_der = CertificateDer::from_pem_slice(renewed.node_cert_pem.as_bytes()).unwrap();
+    assert_eq!(verify_edge_peer_san(&renewed_der).unwrap(), id);
 }
 
 #[tokio::test]
@@ -158,13 +146,13 @@ async fn rustls_mtls_handshake_verifies_enrolled_node_and_rejects_rogue_cert() {
         )
         .await
         .unwrap();
-    let identity = ca
-        .enroll_node(
-            &NodeId::new("edge-fra-01"),
-            issued.raw_token.expose_secret(),
-        )
-        .await
-        .unwrap();
+    let (request, identity_key) = support::prepare(
+        &ca,
+        &NodeId::new("edge-fra-01"),
+        nozdormu_proto::NodeRole::Edge,
+        issued.raw_token.expose_secret(),
+    );
+    let identity = ca.enroll_node(request).await.unwrap();
 
     // Generate a server certificate for "hub.internal" (test server cert)
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -214,7 +202,7 @@ async fn rustls_mtls_handshake_verifies_enrolled_node_and_rejects_rogue_cert() {
     let client_chain = CertificateDer::pem_slice_iter(identity.node_cert_pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
-    let client_key = PrivateKeyDer::from_pem_slice(identity.node_key_pem.as_bytes()).unwrap();
+    let client_key = PrivateKeyDer::from_pem_slice(identity_key.as_bytes()).unwrap();
     let client_cfg = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -338,10 +326,13 @@ async fn default_ca_is_ml_dsa_87_and_hub_node_certs_are_ml_dsa_65() {
         )
         .await
         .unwrap();
-    let enrolled = ca
-        .enroll_node(&NodeId::new("edge-pqc-01"), jt.raw_token.expose_secret())
-        .await
-        .unwrap();
+    let (request, enrolled_key) = support::prepare(
+        &ca,
+        &NodeId::new("edge-pqc-01"),
+        nozdormu_proto::NodeRole::Edge,
+        jt.raw_token.expose_secret(),
+    );
+    let enrolled = ca.enroll_node(request).await.unwrap();
     let node_der = CertificateDer::from_pem_slice(enrolled.node_cert_pem.as_bytes()).unwrap();
     assert_eq!(
         detect_cert_algorithm(node_der.as_ref()).unwrap(),
@@ -395,7 +386,7 @@ async fn default_ca_is_ml_dsa_87_and_hub_node_certs_are_ml_dsa_65() {
         tls.write_all(b"ok").await.unwrap();
     });
 
-    let client_key = PrivateKeyDer::from_pem_slice(enrolled.node_key_pem.as_bytes()).unwrap();
+    let client_key = PrivateKeyDer::from_pem_slice(enrolled_key.as_bytes()).unwrap();
     let client_cfg = ClientConfig::builder_with_provider(pqc_provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
@@ -449,10 +440,13 @@ async fn configurable_ml_dsa_87_leaf_and_hub_certs_with_online_renewal() {
         )
         .await
         .unwrap();
-    let enrolled = ca
-        .enroll_node(&NodeId::new("edge-87"), jt.raw_token.expose_secret())
-        .await
-        .unwrap();
+    let (request, _enrolled_key) = support::prepare(
+        &ca,
+        &NodeId::new("edge-87"),
+        nozdormu_proto::NodeRole::Edge,
+        jt.raw_token.expose_secret(),
+    );
+    let enrolled = ca.enroll_node(request).await.unwrap();
     let node_der = CertificateDer::from_pem_slice(enrolled.node_cert_pem.as_bytes()).unwrap();
     assert_eq!(
         detect_cert_algorithm(node_der.as_ref()).unwrap(),
@@ -464,11 +458,13 @@ async fn configurable_ml_dsa_87_leaf_and_hub_certs_with_online_renewal() {
         node_cert_algorithm: ClusterCertAlgorithm::MlDsa65,
         ..ClusterCaConfig::default()
     });
+    let id = NodeId::new("edge-87");
+    let (request, _) = support::prepare(&ca_65, &id, nozdormu_proto::NodeRole::Edge, "");
     let renewed = ca_65
-        .renew_node_cert(&NodeId::new("edge-87"))
+        .rotate_node(&id, &zilliax::fingerprint(&node_der), request.request)
         .await
         .unwrap();
-    let renewed_der = CertificateDer::from_pem_slice(renewed.chain_pem.as_bytes()).unwrap();
+    let renewed_der = CertificateDer::from_pem_slice(renewed.node_cert_pem.as_bytes()).unwrap();
     assert_eq!(
         detect_cert_algorithm(renewed_der.as_ref()).unwrap(),
         ClusterCertAlgorithm::MlDsa65
@@ -515,10 +511,13 @@ async fn legacy_ecdsa_p256_cluster_ca_reloads_compatibly_under_default_config() 
         )
         .await
         .unwrap();
-    let enrolled = reloaded
-        .enroll_node(&NodeId::new("edge-legacy-ca"), jt.raw_token.expose_secret())
-        .await
-        .unwrap();
+    let (request, enrolled_key) = support::prepare(
+        &reloaded,
+        &NodeId::new("edge-legacy-ca"),
+        nozdormu_proto::NodeRole::Edge,
+        jt.raw_token.expose_secret(),
+    );
+    let enrolled = reloaded.enroll_node(request).await.unwrap();
     let node_der = CertificateDer::from_pem_slice(enrolled.node_cert_pem.as_bytes()).unwrap();
     assert_eq!(
         detect_cert_algorithm(node_der.as_ref()).unwrap(),
@@ -564,7 +563,7 @@ async fn legacy_ecdsa_p256_cluster_ca_reloads_compatibly_under_default_config() 
             CertificateDer::pem_slice_iter(enrolled.node_cert_pem.as_bytes())
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap(),
-            PrivateKeyDer::from_pem_slice(enrolled.node_key_pem.as_bytes()).unwrap(),
+            PrivateKeyDer::from_pem_slice(enrolled_key.as_bytes()).unwrap(),
         )
         .unwrap();
     let connector = TlsConnector::from(Arc::new(client_cfg));

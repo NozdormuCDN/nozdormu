@@ -9,15 +9,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use nozdormu_ctrl_pki::{ClusterCa, RenewedNodeCert};
-use nozdormu_ctrl_store::{CtrlStore, DnsDeltaResult, EnvelopeCipher, now_unix_ms};
+use nozdormu_ctrl_pki::ClusterCa;
+use nozdormu_ctrl_store::{CtrlStore, DnsDeltaResult, EnvelopeCipher, NodeUpdate, now_unix_ms};
 use nozdormu_proto::{
     CAP_GATEWAY_V3, CAP_MESH_GSLB_V1, CAP_MESH_ROUTE_V1, ChallengeOp, CtrlToDnsFrame,
     CtrlToEdgeFrame, Dns01ChallengeOp, DnsClusterSnapshot, DnsRevisionEvent, DnsToCtrlFrame,
     EdgeToCtrlFrame, EnrollRequest, EnrollResponse, GslbEndpointHealth, GslbHealthSnapshot,
     GslbPoolId, MeshExecutionMode, MeshGslbHealthSnapshotV1, MeshGslbNodeHealthDto,
-    MeshNodeTelemetryDto, MeshPeerEndpointDto, MeshRosterPayloadV1, NodeId, NodeStatusDto,
-    ObservationSessionRegistry, Revision, SecretBytes, SiteId, SiteMetricsSummary,
+    MeshNodeTelemetryDto, MeshPeerEndpointDto, MeshRosterPayloadV1, NodeId, NodeRole,
+    NodeStatusDto, ObservationSessionRegistry, Revision, SecretBytes, SiteId, SiteMetricsSummary,
     check_delta_batch_wire_limit, current_open_fds,
 };
 use tokio::net::TcpStream;
@@ -597,11 +597,7 @@ impl WatchHub {
     /// Returns [`HubError::Pki`] if the join token is invalid, expired, already used, or bound to
     /// another node, or if `node_id` is invalid.
     pub async fn handle_enroll(&self, req: EnrollRequest) -> Result<EnrollResponse, HubError> {
-        let identity = self
-            .cluster_ca
-            .enroll_node(&req.node_id, &req.join_token)
-            .await?;
-        Ok(identity.into_enroll_response())
+        Ok(self.cluster_ca.enroll_node(req).await?)
     }
 
     /// Looks up an active HTTP-01 challenge key authorization for `GET /.well-known/acme-challenge/<token>`.
@@ -1589,6 +1585,8 @@ impl WatchHub {
                 prev
             }
             None => NodeStatusDto {
+                certificate_fingerprint: None,
+                renewal_requested: false,
                 role: nozdormu_proto::NodeRole::Dns,
                 node_id: node_id.clone(),
                 applied_rev: Revision::ZERO,
@@ -1675,6 +1673,7 @@ impl WatchHub {
                 current: sync_rev,
             });
         }
+        let renew = status.renewal_requested;
         self.store.upsert_node_status(status).await?;
         if rev_guard.is_none() {
             *rev_guard = Some(sync_rev);
@@ -1683,6 +1682,11 @@ impl WatchHub {
         tx.send(initial_frame)
             .await
             .map_err(|_| HubError::ChannelClosed)?;
+        if renew {
+            tx.send(CtrlToDnsFrame::RenewNodeCert)
+                .await
+                .map_err(|_| HubError::ChannelClosed)?;
+        }
         if send_separate_health && let Some(h) = health_snap {
             tx.send(CtrlToDnsFrame::HealthSnapshot(h))
                 .await
@@ -1873,42 +1877,60 @@ impl WatchHub {
         }
     }
 
-    /// Rotates the mTLS leaf certificate for an enrolled node (edge or DNS) via
-    /// [`ClusterCa::renew_node_cert`] and pushes [`CtrlToEdgeFrame::RenewNodeCert`] and/or
-    /// [`CtrlToDnsFrame::RenewNodeCert`] if the node is currently connected.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HubError::Pki`] if the node is not enrolled or certificate signing fails.
-    pub async fn renew_node_cert(&self, node_id: &NodeId) -> Result<RenewedNodeCert, HubError> {
-        let renewed = self.cluster_ca.renew_node_cert(node_id).await?;
-        let edge_tx = {
-            let guard = self.sessions.read().await;
-            guard.get(node_id).map(|s| s.tx.clone())
-        };
-        if let Some(tx) = edge_tx {
-            let frame = CtrlToEdgeFrame::RenewNodeCert {
-                chain_pem: renewed.chain_pem.clone(),
-                key_pem: renewed.key_pem.clone(),
-            };
-            if tx.send(frame).await.is_err() {
-                warn!(%node_id, "failed to deliver RenewNodeCert: edge stream closed");
+    #[doc = "Schedule an agent-owned CSR and wake the active role's stream."]
+    #[doc = "# Errors"]
+    #[doc = "Fails if the node is unknown or the rotation request could not be committed."]
+    pub async fn renew_node_cert(&self, node_id: &NodeId) -> Result<(), HubError> {
+        let node = self
+            .store
+            .get_node(node_id)
+            .await?
+            .ok_or_else(|| nozdormu_ctrl_pki::PkiError::NodeNotEnrolled(node_id.clone()))?;
+        self.store
+            .update_node(node_id, NodeUpdate::RequestRotation)
+            .await?;
+        match node.role {
+            NodeRole::Edge => {
+                let sender = self
+                    .sessions
+                    .read()
+                    .await
+                    .get(node_id)
+                    .map(|s| s.tx.clone());
+                if let Some(tx) = sender {
+                    let _ = tx.send(CtrlToEdgeFrame::RenewNodeCert).await;
+                }
+            }
+            NodeRole::Dns => {
+                let sender = self
+                    .dns_sessions
+                    .read()
+                    .await
+                    .get(node_id)
+                    .map(|s| s.tx.clone());
+                if let Some(tx) = sender {
+                    let _ = tx.send(CtrlToDnsFrame::RenewNodeCert).await;
+                }
             }
         }
-        let dns_tx = {
-            let guard = self.dns_sessions.read().await;
-            guard.get(node_id).map(|s| s.tx.clone())
-        };
-        if let Some(tx) = dns_tx {
-            let frame = CtrlToDnsFrame::RenewNodeCert {
-                chain_pem: renewed.chain_pem.clone(),
-                key_pem: renewed.key_pem.clone(),
-            };
-            if tx.send(frame).await.is_err() {
-                warn!(%node_id, "failed to deliver RenewNodeCert: dns stream closed");
-            }
+        Ok(())
+    }
+
+    pub(crate) async fn current_session(&self, node: &NodeId, role: NodeRole, id: u64) -> bool {
+        match role {
+            NodeRole::Edge => self
+                .sessions
+                .read()
+                .await
+                .get(node)
+                .is_some_and(|s| s.session_id == id),
+            NodeRole::Dns => self
+                .dns_sessions
+                .read()
+                .await
+                .get(node)
+                .is_some_and(|s| s.session_id == id),
         }
-        Ok(renewed)
     }
 
     /// Returns a sorted list of currently connected edge node identifiers.
@@ -2162,6 +2184,8 @@ impl WatchHub {
                 prev
             }
             None => NodeStatusDto {
+                certificate_fingerprint: None,
+                renewal_requested: false,
                 role: nozdormu_proto::NodeRole::Edge,
                 node_id: node_id.clone(),
                 applied_rev: last_seen_rev,
@@ -2188,6 +2212,7 @@ impl WatchHub {
                 current: sync_rev,
             });
         }
+        let renew = status.renewal_requested;
         self.store.upsert_node_status(status).await?;
         if rev_guard.is_none() {
             *rev_guard = Some(sync_rev);
@@ -2196,6 +2221,11 @@ impl WatchHub {
         tx.send(initial_frame)
             .await
             .map_err(|_| HubError::ChannelClosed)?;
+        if renew {
+            tx.send(CtrlToEdgeFrame::RenewNodeCert)
+                .await
+                .map_err(|_| HubError::ChannelClosed)?;
+        }
 
         if capabilities.iter().any(|c| c == CAP_GATEWAY_V3)
             && let Some((generation, revision, payload_json)) =

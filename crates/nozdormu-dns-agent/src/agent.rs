@@ -1,57 +1,22 @@
 //! Outbound post-quantum `mTLS` `HTTP/2` `WatchHub` `/hub/v1/dns-stream` client, node enrollment,
 //! certificate rotation, and offline `NOZDNSS1` cold-boot autonomy.
 
-use std::convert::Infallible;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use bytes::{Bytes, BytesMut};
-use http::header::{CONTENT_TYPE, HOST};
-use http::{Method, Request, StatusCode};
-use hyper::body::{Body, Frame, Incoming};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use bytes::Bytes;
 use nozdormu_dns_gslb::AuthoritativeEngine;
-use nozdormu_proto::{
-    CtrlToDnsFrame, DEFAULT_MAX_FRAME_BYTES, DnsToCtrlFrame, Revision, encode_frame,
-    try_decode_frame,
-};
-use tokio::net::TcpStream;
+use nozdormu_node::send_frame;
+use nozdormu_proto::{CtrlToDnsFrame, DnsToCtrlFrame, Revision};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
-use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
 
 use crate::applier::DnsStateApplier;
 use crate::config::DnsAgentConfig;
 use crate::error::AgentError;
-use crate::identity::{
-    NodeIdentityStore, ParsedEndpoint, build_mtls_h2_client_config, ensure_node_identity,
-    resolve_ctrl_ca_pem,
-};
 use crate::snapshot::DnsSnapshotCipher;
-
-struct ChannelBody {
-    rx: mpsc::Receiver<Bytes>,
-}
-
-impl Body for ChannelBody {
-    type Data = Bytes;
-    type Error = Infallible;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        match self.rx.poll_recv(cx) {
-            Poll::Ready(Some(bytes)) => Poll::Ready(Some(Ok(Frame::data(bytes)))),
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
 
 /// Shared cluster synchronization status for [`DnsAgent`].
 #[derive(Debug, Default)]
@@ -124,13 +89,6 @@ impl DnsAgent {
         config: DnsAgentConfig,
         engine: Arc<AuthoritativeEngine>,
     ) -> Result<DnsAgentHandle, AgentError> {
-        let watch_endpoint = ParsedEndpoint::parse(&config.watch_url, true)?;
-        if !watch_endpoint.is_tls {
-            return Err(AgentError::Config(
-                "watch_url must use https:// for mTLS WatchHub stream".to_owned(),
-            ));
-        }
-
         let snapshot_cipher = Arc::new(DnsSnapshotCipher::load_or_generate(
             &config.resolved_snapshot_key_path(),
         )?);
@@ -156,28 +114,16 @@ impl DnsAgent {
             );
         }
 
-        let identity_store = NodeIdentityStore::new(config.state_dir.clone());
-        if !identity_store.exists() {
-            match ensure_node_identity(&config).await {
-                Ok(_) => {
-                    info!(node_id = %config.node_id, "enrolled DNS node identity via POST /hub/v1/enroll");
-                }
-                Err(err) if recovered_rev.is_some() => {
-                    warn!(
-                        error = %err,
-                        "enrollment failed on startup, continuing autonomously from dns_snapshot.enc"
-                    );
-                }
-                Err(err) => return Err(err),
+        if let Err(error) = config.node_client().ensure().await {
+            if recovered_rev.is_none() {
+                return Err(error.into());
             }
+            warn!(%error,"node identity unavailable, serving encrypted snapshot while retrying enrollment");
         }
-
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let status_clone = Arc::clone(&status);
         let task = tokio::spawn(run_agent_loop(
             config,
-            watch_endpoint,
-            identity_store,
             applier,
             engine,
             status_clone,
@@ -194,8 +140,7 @@ impl DnsAgent {
 
 async fn run_agent_loop(
     config: DnsAgentConfig,
-    watch_endpoint: ParsedEndpoint,
-    identity_store: NodeIdentityStore,
+
     applier: Arc<DnsStateApplier>,
     engine: Arc<AuthoritativeEngine>,
     status: Arc<DnsAgentStatus>,
@@ -211,21 +156,8 @@ async fn run_agent_loop(
             break;
         }
 
-        if !identity_store.exists()
-            && let Err(err) = ensure_node_identity(&config).await
-        {
-            warn!(error = %err, "deferred DNS node enrollment failed; retrying");
-            if sleep_or_shutdown(backoff, &mut shutdown_rx).await {
-                break;
-            }
-            backoff = (backoff * 2).min(max_backoff);
-            continue;
-        }
-
         let conn_outcome = run_single_session(
             &config,
-            &watch_endpoint,
-            &identity_store,
             &applier,
             &engine,
             &status,
@@ -240,10 +172,6 @@ async fn run_agent_loop(
 
         match conn_outcome {
             SessionExit::Shutdown => break,
-            SessionExit::RotatedCredentials => {
-                info!(node_id = %config.node_id, "reconnecting immediately with rotated mTLS credentials");
-                backoff = config.reconnect_base_delay.max(Duration::from_millis(50));
-            }
             SessionExit::ResyncFullSnapshot(reason) => {
                 warn!(node_id = %config.node_id, error = %reason, "triggering immediate full snapshot resync");
                 force_full_resync = true;
@@ -262,7 +190,7 @@ async fn run_agent_loop(
 
 enum SessionExit {
     Shutdown,
-    RotatedCredentials,
+
     ResyncFullSnapshot(String),
     Disconnected(String),
 }
@@ -270,8 +198,7 @@ enum SessionExit {
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn run_single_session(
     config: &DnsAgentConfig,
-    watch_endpoint: &ParsedEndpoint,
-    identity_store: &NodeIdentityStore,
+
     applier: &Arc<DnsStateApplier>,
     engine: &Arc<AuthoritativeEngine>,
     status: &Arc<DnsAgentStatus>,
@@ -279,120 +206,25 @@ async fn run_single_session(
     shutdown_rx: &mut watch::Receiver<bool>,
     started_at: Instant,
 ) -> SessionExit {
-    let identity = match identity_store.load() {
-        Ok(Some(id)) => id,
-        Ok(None) => return SessionExit::Disconnected("node identity files missing".to_owned()),
-        Err(err) => return SessionExit::Disconnected(format!("failed to load identity: {err}")),
-    };
-
-    let extra_ca = resolve_ctrl_ca_pem(config).ok().flatten();
-    let tls_cfg = match build_mtls_h2_client_config(
-        &identity.cluster_ca_pem,
-        extra_ca.as_deref(),
-        &identity.node_cert_pem,
-        &identity.node_key_pem,
-    ) {
-        Ok(cfg) => cfg,
-        Err(err) => return SessionExit::Disconnected(format!("mTLS client config error: {err}")),
-    };
-
-    let tcp = match TcpStream::connect(watch_endpoint.socket_target()).await {
-        Ok(s) => s,
-        Err(err) => return SessionExit::Disconnected(format!("TCP connect error: {err}")),
-    };
-    let _ = tcp.set_nodelay(true);
-
-    let server_name = match watch_endpoint.server_name() {
-        Ok(sn) => sn,
-        Err(err) => return SessionExit::Disconnected(format!("invalid server name: {err}")),
-    };
-
-    let connector = TlsConnector::from(tls_cfg);
-    let tls_stream = match connector.connect(server_name, tcp).await {
-        Ok(s) => s,
-        Err(err) => return SessionExit::Disconnected(format!("mTLS handshake error: {err}")),
-    };
-
-    let (mut sender, h2_conn) =
-        match hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls_stream))
-            .await
-        {
-            Ok(pair) => pair,
-            Err(err) => return SessionExit::Disconnected(format!("HTTP/2 handshake error: {err}")),
-        };
-    let h2_task = tokio::spawn(async move {
-        if let Err(err) = h2_conn.await {
-            debug!(error = %err, "DNS WatchHub H2 connection ended");
-        }
-    });
-
-    let (raw_tx, raw_rx) = mpsc::channel::<Bytes>(128);
-    let req = match Request::builder()
-        .method(Method::POST)
-        .uri("/hub/v1/dns-stream")
-        .header(HOST, &watch_endpoint.host_header)
-        .header(CONTENT_TYPE, nozdormu_proto::framing::WATCH_CONTENT_TYPE)
-        .body(ChannelBody { rx: raw_rx })
-    {
-        Ok(r) => r,
-        Err(err) => {
-            h2_task.abort();
-            return SessionExit::Disconnected(format!("failed to build stream request: {err}"));
-        }
-    };
-
-    let resp = match sender.send_request(req).await {
-        Ok(r) => r,
-        Err(err) => {
-            h2_task.abort();
-            return SessionExit::Disconnected(format!("stream request error: {err}"));
-        }
-    };
-    if resp.status() == StatusCode::OK
-        && resp
-            .headers()
-            .get(CONTENT_TYPE)
-            .is_none_or(|v| v != nozdormu_proto::framing::WATCH_CONTENT_TYPE)
-    {
-        h2_task.abort();
-        return SessionExit::Disconnected("incompatible WatchHub stream schema".to_owned());
-    }
-    if resp.status() != StatusCode::OK {
-        h2_task.abort();
-        return SessionExit::Disconnected(format!(
-            "WatchHub returned unexpected HTTP {}",
-            resp.status()
-        ));
-    }
-
+    let client = config.node_client();
     let last_seen_rev = if force_full_resync {
         Revision::ZERO
     } else {
         applier.current_revision().await
     };
-    if let Err(err) = send_dns_frame(
-        &raw_tx,
-        &DnsToCtrlFrame::Hello {
-            node_id: config.node_id.clone(),
-            last_seen_rev,
-            capabilities: config.capabilities.clone(),
-        },
-    )
-    .await
+    let mut stream = match client
+        .watch::<CtrlToDnsFrame>(last_seen_rev, &config.capabilities)
+        .await
     {
-        h2_task.abort();
-        return SessionExit::Disconnected(format!("failed to send Hello: {err}"));
-    }
-
+        Ok(stream) => stream,
+        Err(error) => return SessionExit::Disconnected(error.to_string()),
+    };
     status.connected.store(true, Ordering::Relaxed);
-    let mut in_body: Incoming = resp.into_body();
-    let mut decode_buf = BytesMut::with_capacity(8192);
-
     let hb_interval = config.heartbeat_interval.max(Duration::from_millis(100));
     let mut hb_tick = tokio::time::interval(hb_interval);
     hb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    let exit = loop {
+    loop {
         tokio::select! {
             biased;
             changed = shutdown_rx.changed() => {
@@ -400,55 +232,38 @@ async fn run_single_session(
                     break SessionExit::Shutdown;
                 }
             }
-            maybe_frame = http_body_util::BodyExt::frame(&mut in_body) => {
-                match maybe_frame {
-                    Some(Ok(frame)) => {
-                        if let Ok(data) = frame.into_data() {
-                            if decode_buf.len().saturating_add(data.len()) > DEFAULT_MAX_FRAME_BYTES * 2 {
-                                break SessionExit::Disconnected("inbound frame buffer overflow".to_owned());
-                            }
-                            decode_buf.extend_from_slice(&data);
-                            loop {
-                                match try_decode_frame::<CtrlToDnsFrame>(&mut decode_buf, DEFAULT_MAX_FRAME_BYTES) {
-                                    Ok(Some(ctrl_frame)) => {
-                                        if let Err(control) = handle_ctrl_frame(
-                                            ctrl_frame,
-                                            &config.node_id,
-                                            applier,
-                                            identity_store,
-                                            status,
-                                            &raw_tx,
-                                        ).await {
-                                            h2_task.abort();
-                                            return match control {
-                                                FrameControl::Rotate => SessionExit::RotatedCredentials,
-                                                FrameControl::ResyncFull(msg) => SessionExit::ResyncFullSnapshot(msg),
-                                                FrameControl::Disconnect(msg) => SessionExit::Disconnected(msg),
-                                            };
-                                        }
-                                    }
-                                    Ok(None) => break,
-                                    Err(err) => {
-                                        h2_task.abort();
-                                        return SessionExit::Disconnected(format!("frame decode error: {err}"));
-                                    }
-                                }
-                            }
-                        }
+            () = tokio::time::sleep_until(stream.renew_at()) => {
+                let revision = applier.current_revision().await;
+                match stream.rotate(&client, revision, &config.capabilities).await {
+                    Ok(()) => {
+                        info!(node_id = %config.node_id, "rotated WatchHub client certificate");
                     }
-                    Some(Err(err)) => {
-                        break SessionExit::Disconnected(format!("stream read error: {err}"));
-                    }
-                    None => {
-                        break SessionExit::Disconnected("WatchHub closed H2 stream".to_owned());
-                    }
+                    Err(error) => warn!(%error, "node certificate rotation deferred"),
+                }
+            }
+            frame = stream.receive() => {
+                let frame = match frame {
+                    Ok(frame) => frame,
+                    Err(error) => break SessionExit::Disconnected(error.to_string()),
+                };
+                match handle_ctrl_frame(
+                    frame,
+                    &config.node_id,
+                    applier,
+                    status,
+                    stream.sender(),
+                ).await {
+                    Ok(()) => {}
+                    Err(FrameControl::Rotate) => stream.request_rotation(),
+                    Err(FrameControl::Disconnect(message)) => break SessionExit::Disconnected(message),
+                    Err(FrameControl::ResyncFull(message)) => break SessionExit::ResyncFullSnapshot(message),
                 }
             }
             _ = hb_tick.tick() => {
                 let applied_rev = Revision::new(status.applied_rev.load(Ordering::Relaxed));
                 let queries_total = engine.metrics().queries_total.load(Ordering::Relaxed);
-                if let Err(err) = send_dns_frame(
-                    &raw_tx,
+                if let Err(err) = send_frame(
+                    stream.sender(),
                     &DnsToCtrlFrame::Heartbeat {
                         node_id: config.node_id.clone(),
                         applied_rev,
@@ -460,11 +275,7 @@ async fn run_single_session(
                 }
             }
         }
-    };
-
-    drop(raw_tx);
-    h2_task.abort();
-    exit
+    }
 }
 
 enum FrameControl {
@@ -478,7 +289,7 @@ async fn handle_ctrl_frame(
     frame: CtrlToDnsFrame,
     node_id: &nozdormu_proto::NodeId,
     applier: &Arc<DnsStateApplier>,
-    identity_store: &NodeIdentityStore,
+
     status: &Arc<DnsAgentStatus>,
     raw_tx: &mpsc::Sender<Bytes>,
 ) -> Result<(), FrameControl> {
@@ -515,7 +326,7 @@ async fn handle_ctrl_frame(
                     applier
                         .confirm_published_before_ack()
                         .map_err(|err| FrameControl::Disconnect(err.to_string()))?;
-                    let _ = send_dns_frame(
+                    let _ = send_frame(
                         raw_tx,
                         &DnsToCtrlFrame::CacheEpochAck {
                             node_id: node_id.clone(),
@@ -587,7 +398,7 @@ async fn handle_ctrl_frame(
                     applier
                         .confirm_published_before_ack()
                         .map_err(|err| FrameControl::Disconnect(err.to_string()))?;
-                    let _ = send_dns_frame(
+                    let _ = send_frame(
                         raw_tx,
                         &DnsToCtrlFrame::CacheEpochAck {
                             node_id: node_id.clone(),
@@ -619,7 +430,7 @@ async fn handle_ctrl_frame(
                 applier.set_compat_mode(false);
                 status.cache_epoch.store(cache_epoch, Ordering::Relaxed);
                 let applied_rev = Revision::new(status.applied_rev.load(Ordering::Relaxed));
-                let _ = send_dns_frame(
+                let _ = send_frame(
                     raw_tx,
                     &DnsToCtrlFrame::CacheEpochAck {
                         node_id: node_id.clone(),
@@ -645,7 +456,7 @@ async fn handle_ctrl_frame(
                 Ok(()) => (true, None),
                 Err(err) => (false, Some(err.to_string())),
             };
-            send_dns_frame(
+            send_frame(
                 raw_tx,
                 &DnsToCtrlFrame::Dns01ChallengeAck {
                     challenge_id,
@@ -657,27 +468,9 @@ async fn handle_ctrl_frame(
             .map_err(|e| FrameControl::Disconnect(format!("Dns01ChallengeAck send error: {e}")))?;
             Ok(())
         }
-        CtrlToDnsFrame::RenewNodeCert { chain_pem, key_pem } => {
-            identity_store
-                .save_rotated_cert(&chain_pem, &key_pem)
-                .map_err(|e| {
-                    FrameControl::Disconnect(format!("failed to persist rotated node cert: {e}"))
-                })?;
-            Err(FrameControl::Rotate)
-        }
+        CtrlToDnsFrame::RenewNodeCert => Err(FrameControl::Rotate),
         CtrlToDnsFrame::Pong(_) => Ok(()),
     }
-}
-
-async fn send_dns_frame(
-    raw_tx: &mpsc::Sender<Bytes>,
-    frame: &DnsToCtrlFrame,
-) -> Result<(), AgentError> {
-    let encoded = encode_frame(frame)?;
-    raw_tx
-        .send(Bytes::from(encoded))
-        .await
-        .map_err(|_| AgentError::Http("outbound WatchHub H2 body channel closed".to_owned()))
 }
 
 async fn sleep_or_shutdown(duration: Duration, shutdown_rx: &mut watch::Receiver<bool>) -> bool {
@@ -728,7 +521,6 @@ mod tests {
     async fn frame_status_tracks_only_committed_revisions_across_resync() -> Result<(), AgentError>
     {
         let dir = tempfile::tempdir()?;
-        let store = NodeIdentityStore::new(dir.path().to_path_buf());
         let status = Arc::new(DnsAgentStatus::default());
         let engine = Arc::new(AuthoritativeEngine::new(Arc::new(GeoEngine::new())));
         let cipher = Arc::new(DnsSnapshotCipher::load_or_generate(
@@ -742,7 +534,7 @@ mod tests {
         ));
         let (tx, mut rx) = mpsc::channel(1);
         let test_node = nozdormu_proto::NodeId::new("dns-test");
-        let handle = |frame| handle_ctrl_frame(frame, &test_node, &applier, &store, &status, &tx);
+        let handle = |frame| handle_ctrl_frame(frame, &test_node, &applier, &status, &tx);
         assert!(handle(full(5)).await.is_ok());
         let confirmed = fs::read(&path)?;
         assert!(handle(batch(5, 5, &[])).await.is_ok());

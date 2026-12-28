@@ -1,23 +1,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 //! Unit and subsystem integration tests for `nozdormu-edge-agent`.
 
-use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
-use http::header::CONTENT_TYPE;
-use http::{Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt as _, Full};
-use hyper::body::{Body, Frame, Incoming};
-use hyper::server::conn::{http1, http2};
-use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use http::{Method, StatusCode};
 use nozdormu_edge_agent::{
     AccessLogConfig, AccessLogEntry, AccessLogWriter, AdminServerConfig, AgentConfig, AgentError,
     AgentStatus, ClusterStateApplier, EdgeAgent, EdgeTelemetrySink, MetricsRegistry,
-    NodeIdentityStore, SnapshotCipher, enroll_via_https, spawn_admin_server,
+    SnapshotCipher, spawn_admin_server,
 };
 use nozdormu_edge_cache::{CacheConfig, CacheEngine, CacheStatus};
 use nozdormu_edge_proxy::{
@@ -26,26 +18,21 @@ use nozdormu_edge_proxy::{
 use nozdormu_edge_tls::{SniCertRouter, TlsIngressState};
 use nozdormu_edge_upstream::UpstreamPoolManager;
 use nozdormu_edge_waf::WafProfilePool;
-use nozdormu_proto::tls::cluster_mtls_provider;
 use nozdormu_proto::{
-    CachePolicyConfig, CertId, CertSource, CompressionConfig, CtrlToEdgeFrame,
-    DEFAULT_MAX_FRAME_BYTES, EdgeCertificateBundle, EdgeClusterSnapshot, EdgeConfigDeltaOp,
-    EdgeRevisionEvent, EdgeSiteConfig, EdgeToCtrlFrame, EdgeUpstreamPoolConfig, EnrollRequest,
-    EnrollResponse, HealthCheckConfig, IpAclConfig, LbPolicy, NodeId, PurgeKind, PurgeMode,
-    PurgeRequest, Revision, SecretText, SiteId, SiteWafBinding, TenantId, UpstreamEndpoint,
-    UpstreamPoolId, encode_frame, try_decode_frame,
+    CachePolicyConfig, CertId, CertSource, CompressionConfig, EdgeCertificateBundle,
+    EdgeClusterSnapshot, EdgeConfigDeltaOp, EdgeRevisionEvent, EdgeSiteConfig,
+    EdgeUpstreamPoolConfig, EnrollRequest, HealthCheckConfig, IpAclConfig, LbPolicy, NodeId,
+    PurgeKind, PurgeMode, PurgeRequest, Revision, SecretText, SiteId, SiteWafBinding, TenantId,
+    UpstreamEndpoint, UpstreamPoolId,
 };
 use rcgen::{
-    BasicConstraints, CertificateParams, CertifiedKey as RcgenCertifiedKey, DistinguishedName,
-    DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose,
-    PKCS_ECDSA_P256_SHA256, PKCS_ML_DSA_65, PKCS_ML_DSA_87, SanType, generate_simple_self_signed,
-    string::Ia5String,
+    CertificateParams, CertifiedKey as RcgenCertifiedKey, KeyPair, PKCS_ECDSA_P256_SHA256, SanType,
+    generate_simple_self_signed,
 };
+use rustls::ServerConfig;
 use rustls::crypto::aws_lc_rs as rustls_aws_lc_rs;
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::server::WebPkiClientVerifier;
-use rustls::{RootCertStore, ServerConfig};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -248,42 +235,6 @@ fn snapshot_cipher_lossless_migration_from_legacy_32b_and_64hex_nozsnap1() {
     let upgraded_now = std::fs::read(&hex_key_path).unwrap();
     assert_eq!(upgraded_now.len(), 4744);
     assert_eq!(&upgraded_now[..8], b"NOZKEMK1");
-}
-
-#[test]
-fn node_identity_store_writes_0600_private_key() {
-    let dir = TempDir::new().unwrap();
-    let store = NodeIdentityStore::new(dir.path().to_path_buf());
-    assert!(!store.exists());
-    assert!(store.load().unwrap().is_none());
-
-    let resp = EnrollResponse {
-        cluster_ca_pem: "-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n".to_owned(),
-        node_cert_pem: "-----BEGIN CERTIFICATE-----\nLEAF\n-----END CERTIFICATE-----\n".to_owned(),
-        node_key_pem: "-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----\n".to_owned(),
-    };
-    let loaded = store.save_enrolled(&resp).unwrap();
-    assert!(store.exists());
-    assert_eq!(loaded.cluster_ca_pem, resp.cluster_ca_pem);
-    assert_eq!(loaded.node_key_pem.expose_secret(), resp.node_key_pem);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let key_mode = std::fs::metadata(store.node_key_path())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(key_mode, 0o600);
-    }
-
-    store
-        .save_rotated_cert("NEW-CERT", &SecretText::new("NEW-KEY"))
-        .unwrap();
-    let reloaded = store.load().unwrap().unwrap();
-    assert_eq!(reloaded.node_cert_pem, "NEW-CERT");
-    assert_eq!(reloaded.node_key_pem.expose_secret(), "NEW-KEY");
 }
 
 #[tokio::test]
@@ -497,267 +448,140 @@ async fn metrics_prometheus_endpoint_and_applier_roundtrip() {
     tls_state.shutdown();
 }
 
-struct TestStreamBody {
-    rx: mpsc::Receiver<Bytes>,
-}
-
-impl Body for TestStreamBody {
-    type Data = Bytes;
-    type Error = Infallible;
-
-    fn poll_frame(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        match self.rx.poll_recv(cx) {
-            std::task::Poll::Ready(Some(bytes)) => {
-                std::task::Poll::Ready(Some(Ok(Frame::data(bytes))))
-            }
-            std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
-            std::task::Poll::Pending => std::task::Poll::Pending,
-        }
-    }
-}
-
-struct PqcClusterFixtures {
-    ca_pem: String,
-    hub_certs: Vec<CertificateDer<'static>>,
-    hub_key: PrivateKeyDer<'static>,
-    node_initial_cert_pem: String,
-    node_initial_key_pem: String,
-    node_rotated_cert_pem: String,
-    node_rotated_key_pem: String,
-}
-
-fn build_pqc_cluster_fixtures(node_id: &str) -> PqcClusterFixtures {
-    let ca_key = KeyPair::generate_for(&PKCS_ML_DSA_87).unwrap();
-    let mut ca_params = CertificateParams::default();
-    ca_params.distinguished_name = DistinguishedName::new();
-    ca_params
-        .distinguished_name
-        .push(DnType::CommonName, "Nozdormu PQC Cluster Root CA");
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-    let ca_pem = ca_cert.pem();
-    let issuer = Issuer::new(ca_params, ca_key);
-
-    let hub_key = KeyPair::generate_for(&PKCS_ML_DSA_65).unwrap();
-    let mut hub_params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
-    hub_params
-        .subject_alt_names
-        .push(SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)));
-    hub_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let hub_cert = hub_params.signed_by(&hub_key, &issuer).unwrap();
-    let hub_certs = CertificateDer::pem_slice_iter(hub_cert.pem().as_bytes())
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
-    let hub_key_der = PrivateKeyDer::from_pem_slice(hub_key.serialize_pem().as_bytes()).unwrap();
-
-    let uri_san = format!("urn:nozdormu:node:{node_id}");
-
-    let node1_key = KeyPair::generate_for(&PKCS_ML_DSA_65).unwrap();
-    let mut node1_params = CertificateParams::default();
-    node1_params.subject_alt_names =
-        vec![SanType::URI(Ia5String::try_from(uri_san.as_str()).unwrap())];
-    node1_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-    let node1_cert = node1_params.signed_by(&node1_key, &issuer).unwrap();
-
-    let node2_key = KeyPair::generate_for(&PKCS_ML_DSA_87).unwrap();
-    let mut node2_params = CertificateParams::default();
-    node2_params.subject_alt_names = vec![SanType::URI(Ia5String::try_from(uri_san).unwrap())];
-    node2_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-    let node2_cert = node2_params.signed_by(&node2_key, &issuer).unwrap();
-
-    PqcClusterFixtures {
-        ca_pem,
-        hub_certs,
-        hub_key: hub_key_der,
-        node_initial_cert_pem: node1_cert.pem(),
-        node_initial_key_pem: node1_key.serialize_pem(),
-        node_rotated_cert_pem: node2_cert.pem(),
-        node_rotated_key_pem: node2_key.serialize_pem(),
-    }
-}
-
 #[tokio::test]
 async fn cluster_pqc_enroll_watch_snapshot_v2_and_cert_rotation_e2e() {
+    use nozdormu_ctrl_hub::{HubServer, HubServerConfig, HubTlsIdentity, WatchHub, WatchHubConfig};
+    use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig};
+    use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore};
+    use nozdormu_proto::{NodeCsr, NodeRole};
+    use zilliax::{Credentials, Enrollment, Identity, Profile};
     let node_id = NodeId::new("edge-pqc-1");
-    let fixtures = build_pqc_cluster_fixtures(node_id.as_str());
-
-    // Verify aws_lc_rs::sign::any_supported_type accepts both ML-DSA-65 and ML-DSA-87 node keys.
-    let k65 = PrivateKeyDer::from_pem_slice(fixtures.node_initial_key_pem.as_bytes()).unwrap();
-    let k87 = PrivateKeyDer::from_pem_slice(fixtures.node_rotated_key_pem.as_bytes()).unwrap();
-    assert!(rustls_aws_lc_rs::sign::any_supported_type(&k65).is_ok());
-    assert!(rustls_aws_lc_rs::sign::any_supported_type(&k87).is_ok());
-
-    // 1. Mock PQC Hub enroll HTTPS server (TLS 1.3 + cluster_mtls_provider + ML-DSA-65 server cert).
-    let mut enroll_srv_cfg = ServerConfig::builder_with_provider(cluster_mtls_provider())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(fixtures.hub_certs.clone(), fixtures.hub_key.clone_key())
-        .unwrap();
-    enroll_srv_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let enroll_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let enroll_addr = enroll_listener.local_addr().unwrap();
-    let enroll_acceptor = TlsAcceptor::from(Arc::new(enroll_srv_cfg));
-
-    let enroll_resp_dto = EnrollResponse {
-        cluster_ca_pem: fixtures.ca_pem.clone(),
-        node_cert_pem: fixtures.node_initial_cert_pem.clone(),
-        node_key_pem: fixtures.node_initial_key_pem.clone(),
-    };
-    let enroll_task = tokio::spawn(async move {
-        let (tcp, _) = enroll_listener.accept().await.unwrap();
-        let tls = enroll_acceptor.accept(tcp).await.unwrap();
-        let svc = service_fn(move |req: Request<Incoming>| {
-            let dto = enroll_resp_dto.clone();
-            async move {
-                assert_eq!(req.method(), Method::POST);
-                assert_eq!(req.uri().path(), "/hub/v1/enroll");
-                let body = req.into_body().collect().await.unwrap().to_bytes();
-                let parsed: EnrollRequest = serde_json::from_slice(&body).unwrap();
-                assert_eq!(parsed.node_id, NodeId::new("edge-pqc-1"));
-                assert_eq!(parsed.join_token, "tok-pqc-123");
-                let payload = serde_json::to_vec(&dto).unwrap();
-                let mut resp = Response::new(Full::new(Bytes::from(payload)));
-                *resp.status_mut() = StatusCode::OK;
-                resp.headers_mut().insert(
-                    CONTENT_TYPE,
-                    http::HeaderValue::from_static("application/json"),
-                );
-                Ok::<_, Infallible>(resp)
-            }
-        });
-        let _ = http1::Builder::new()
-            .serve_connection(TokioIo::new(tls), svc)
-            .await;
-    });
-
-    // 2. Mock PQC WatchHub H2 mTLS server (TLS 1.3 + cluster_mtls_provider + WebPkiClientVerifier).
-    let mut roots = RootCertStore::empty();
-    for cert in CertificateDer::pem_slice_iter(fixtures.ca_pem.as_bytes()) {
-        roots.add(cert.unwrap()).unwrap();
-    }
-    let verifier =
-        WebPkiClientVerifier::builder_with_provider(Arc::new(roots), cluster_mtls_provider())
-            .build()
-            .unwrap();
-    let mut watch_srv_cfg = ServerConfig::builder_with_provider(cluster_mtls_provider())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_client_cert_verifier(verifier)
-        .with_single_cert(fixtures.hub_certs, fixtures.hub_key.clone_key())
-        .unwrap();
-    watch_srv_cfg.alpn_protocols = vec![b"h2".to_vec()];
-    let watch_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let watch_addr = watch_listener.local_addr().unwrap();
-    let watch_acceptor = TlsAcceptor::from(Arc::new(watch_srv_cfg));
-
-    let rotated_cert = fixtures.node_rotated_cert_pem.clone();
-    let rotated_key = fixtures.node_rotated_key_pem.clone();
-    let (hello_tx, mut hello_rx) = mpsc::channel::<(usize, Revision)>(4);
-
-    let watch_task = tokio::spawn(async move {
-        for session_idx in 0..2usize {
-            let (tcp, _) = watch_listener.accept().await.unwrap();
-            let tls = watch_acceptor.accept(tcp).await.unwrap();
-            let (_, server_conn) = tls.get_ref();
-            assert!(
-                server_conn.peer_certificates().is_some(),
-                "mTLS client certificate must be present on session {session_idx}"
-            );
-
-            let hello_tx = hello_tx.clone();
-            let rotated_cert = rotated_cert.clone();
-            let rotated_key = rotated_key.clone();
-
-            let svc = service_fn(move |req: Request<Incoming>| {
-                let hello_tx = hello_tx.clone();
-                let rotated_cert = rotated_cert.clone();
-                let rotated_key = rotated_key.clone();
-                async move {
-                    let mut in_body = req.into_body();
-                    let (out_tx, out_rx) = mpsc::channel::<Bytes>(16);
-
-                    tokio::spawn(async move {
-                        let mut buf = BytesMut::new();
-                        let mut seen_rev = None;
-                        while let Some(Ok(frame)) = in_body.frame().await {
-                            if let Ok(data) = frame.into_data() {
-                                buf.extend_from_slice(&data);
-                                if let Ok(Some(EdgeToCtrlFrame::Hello { last_seen_rev, .. })) =
-                                    try_decode_frame::<EdgeToCtrlFrame>(
-                                        &mut buf,
-                                        DEFAULT_MAX_FRAME_BYTES,
-                                    )
-                                {
-                                    seen_rev = Some(last_seen_rev);
-                                    break;
-                                }
-                            }
-                        }
-                        if let Some(rev) = seen_rev {
-                            let _ = hello_tx.send((session_idx, rev)).await;
-                        }
-
-                        if session_idx == 0 {
-                            let snap = EdgeClusterSnapshot {
-                                revision: Revision::new(42),
-                                sites: Vec::new(),
-                                upstreams: Vec::new(),
-                                waf_profiles: Vec::new(),
-                                certificates: Vec::new(),
-                                purge_watermarks: Vec::new(),
-                                node_auth_epoch: 1,
-                            };
-                            let frame1 =
-                                encode_frame(&CtrlToEdgeFrame::FullSnapshot(snap)).unwrap();
-                            let _ = out_tx.send(Bytes::from(frame1)).await;
-
-                            tokio::time::sleep(Duration::from_millis(50)).await;
-
-                            let frame2 = encode_frame(&CtrlToEdgeFrame::RenewNodeCert {
-                                chain_pem: rotated_cert,
-                                key_pem: SecretText::new(rotated_key),
-                            })
-                            .unwrap();
-                            let _ = out_tx.send(Bytes::from(frame2)).await;
-                        } else {
-                            tokio::time::sleep(Duration::from_millis(200)).await;
-                        }
-                    });
-
-                    Ok::<_, Infallible>(
-                        Response::builder()
-                            .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
-                            .body(TestStreamBody { rx: out_rx })
-                            .unwrap(),
-                    )
-                }
-            });
-
-            tokio::spawn(async move {
-                let _ = http2::Builder::new(TokioExecutor::new())
-                    .serve_connection(TokioIo::new(tls), svc)
-                    .await;
-            });
-        }
-    });
-
-    // 3. Start EdgeAgent against the mock PQC Hub.
     let dir = TempDir::new().unwrap();
-    let mut cfg = AgentConfig::new(
-        node_id,
-        dir.path().to_path_buf(),
-        format!("https://{enroll_addr}"),
-        format!("https://{watch_addr}"),
+    let store: Arc<dyn CtrlStore> = Arc::new(
+        RedbCtrlStore::open(dir.path().join("ctrl.redb"))
+            .await
+            .unwrap(),
     );
-    cfg.join_token = Some("tok-pqc-123".to_owned());
-    cfg.ctrl_ca_pem = Some(fixtures.ca_pem.clone());
-    cfg.reconnect_base_delay = Duration::from_millis(50);
-
+    let cipher = Arc::new(EnvelopeCipher::new(1, [0x3B; 32]).unwrap());
+    let ca = Arc::new(
+        ClusterCa::load_or_init(
+            Arc::clone(&store),
+            Arc::clone(&cipher),
+            ClusterCaConfig::default(),
+        )
+        .await
+        .unwrap(),
+    );
+    let hub = WatchHub::new(
+        Arc::clone(&store),
+        cipher,
+        Arc::clone(&ca),
+        WatchHubConfig::default(),
+    );
+    let tls = ca
+        .sign_server_cert("localhost", &["localhost".into(), "127.0.0.1".into()], 2)
+        .unwrap();
+    let server = HubServer::new(
+        hub.clone(),
+        HubServerConfig {
+            enroll_addr: "127.0.0.1:0".parse().unwrap(),
+            mtls_addr: "127.0.0.1:0".parse().unwrap(),
+            http01_addr: None,
+            tls_identity: HubTlsIdentity::from_pem(tls.chain_pem, tls.key_pem),
+            mtls_tls_identity: None,
+            provider: None,
+        },
+    )
+    .serve()
+    .await
+    .unwrap();
+    let token = ca
+        .issue_join_token(Some(node_id.clone()), NodeRole::Edge, 300)
+        .await
+        .unwrap();
+    let mut cfg = AgentConfig::new(
+        node_id.clone(),
+        dir.path().join("edge"),
+        format!("https://{}", server.enroll_addr()),
+        format!("https://{}", server.mtls_addr()),
+    );
+    cfg.join_token = Some(token.raw_token.expose_secret().to_owned());
+    cfg.ctrl_ca_pem = Some(ca.ca_cert_pem().to_owned());
+    let identity_dir = cfg.state_dir.join("identity");
+    let mut identity = Identity::new(Profile::Client)
+        .with_uri(node_id.identity_uri())
+        .unwrap();
+    identity.algorithm = ca.node_algorithm();
+    let pending = Enrollment::prepare(&identity_dir, &identity).unwrap();
+    let issued = ca
+        .enroll_node(EnrollRequest {
+            join_token: token.raw_token,
+            request: NodeCsr {
+                node_id: node_id.clone(),
+                role: NodeRole::Edge,
+                operation: pending.operation().to_owned(),
+                csr_pem: pending.csr().to_owned(),
+            },
+        })
+        .await
+        .unwrap();
+    assert!(
+        !serde_json::to_string(&issued)
+            .unwrap()
+            .contains("PRIVATE KEY")
+    );
+    drop(pending);
+    cfg.node_client().ensure().await.unwrap();
+    let initial = Credentials::current(&identity_dir).unwrap().unwrap();
+    assert_eq!(initial.bundle.chain.pem(), issued.node_cert_pem);
+    assert_eq!(initial.identity, identity);
+    cfg.join_token = None;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(identity_dir.join("current/key.pem"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    let mut previous = cfg
+        .node_client()
+        .watch::<nozdormu_proto::CtrlToEdgeFrame>(Revision::ZERO, &[])
+        .await
+        .unwrap();
+    previous.receive().await.unwrap();
+    let mut broken = cfg.clone();
+    broken.watch_url = format!("https://{}", server.enroll_addr());
+    assert!(
+        previous
+            .rotate(&broken.node_client(), Revision::ZERO, &[])
+            .await
+            .is_err()
+    );
+    let after_failure = Credentials::current(&identity_dir).unwrap().unwrap();
+    assert_eq!(after_failure.bundle.chain.pem(), initial.bundle.chain.pem());
+    assert!(hub.is_node_connected(&node_id).await);
+    drop(previous);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while hub.is_node_connected(&node_id).await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    hub.renew_node_cert(&node_id).await.unwrap();
+    assert!(
+        store
+            .get_node(&node_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .renewal_requested
+    );
     let tls_state = Arc::new(TlsIngressState::new(Arc::new(SniCertRouter::new())).unwrap());
     let upstreams = Arc::new(UpstreamPoolManager::new());
     let waf_pool = Arc::new(WafProfilePool::new());
@@ -783,35 +607,32 @@ async fn cluster_pqc_enroll_watch_snapshot_v2_and_cert_rotation_e2e() {
     .await
     .unwrap();
 
-    let (s0, rev0) = tokio::time::timeout(Duration::from_secs(5), hello_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(s0, 0);
-    assert_eq!(rev0, Revision::ZERO);
-
-    let (s1, rev1) = tokio::time::timeout(Duration::from_secs(5), hello_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(s1, 1);
-    assert_eq!(rev1, Revision::new(42));
-    assert_eq!(handle.applied_rev(), Revision::new(42));
-
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let current = Credentials::current(&identity_dir).unwrap().unwrap();
+            if current.bundle.key_pem() != initial.bundle.key_pem()
+                && handle.is_connected()
+                && cfg.snapshot_enc_path().is_file()
+            {
+                let status = store.get_node(&node_id).await.unwrap().unwrap();
+                assert_eq!(current.identity, identity);
+                assert!(!status.renewal_requested);
+                assert_eq!(
+                    status.certificate_fingerprint,
+                    Some(current.bundle.chain.info().unwrap().fingerprint)
+                );
+                assert!(Enrollment::resume(&identity_dir).unwrap().is_none());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let rev = handle.applied_rev();
     handle.shutdown().await;
-    let _ = enroll_task.await;
-    let _ = watch_task.await;
+    server.shutdown().await;
     tls_state.shutdown();
-
-    // Verify rotated ML-DSA-87 cert/key persisted and NOZKEMK1 + NOZSNAP2 are intact across restart.
-    let id_store = NodeIdentityStore::new(dir.path().to_path_buf());
-    let persisted_id = id_store.load().unwrap().unwrap();
-    assert_eq!(persisted_id.node_cert_pem, fixtures.node_rotated_cert_pem);
-    assert_eq!(
-        persisted_id.node_key_pem.expose_secret(),
-        fixtures.node_rotated_key_pem
-    );
-
     let key_raw = std::fs::read(cfg.resolved_snapshot_key_path()).unwrap();
     assert_eq!(key_raw.len(), 4744);
     assert_eq!(&key_raw[..8], b"NOZKEMK1");
@@ -827,7 +648,7 @@ async fn cluster_pqc_enroll_watch_snapshot_v2_and_cert_rotation_e2e() {
         .load_snapshot(&cfg.snapshot_enc_path())
         .unwrap()
         .unwrap();
-    assert_eq!(restored_snap.revision, Revision::new(42));
+    assert_eq!(restored_snap.revision, rev);
 }
 
 #[tokio::test]
@@ -868,17 +689,17 @@ async fn cluster_enroll_client_rejects_classical_only_and_tls12_hub_server() {
     });
 
     let dir = TempDir::new().unwrap();
-    let cfg1 = AgentConfig::new(
+    let mut cfg1 = AgentConfig::new(
         NodeId::new("edge-reject-1"),
         dir.path().to_path_buf(),
         format!("https://{addr1}"),
         format!("https://{addr1}"),
     );
-    let err1 = enroll_via_https(&cfg1, "tok", Some(&ca_pem))
-        .await
-        .unwrap_err();
+    cfg1.join_token = Some("tok".into());
+    cfg1.ctrl_ca_pem = Some(ca_pem.clone());
+    let err1 = cfg1.node_client().ensure().await.unwrap_err();
     assert!(
-        matches!(err1, AgentError::Tls(_)),
+        matches!(err1, nozdormu_node::Error::Tls(_)),
         "expected TLS error against classical-only Hub, got {err1:?}"
     );
 
@@ -900,17 +721,17 @@ async fn cluster_enroll_client_rejects_classical_only_and_tls12_hub_server() {
         }
     });
 
-    let cfg2 = AgentConfig::new(
+    let mut cfg2 = AgentConfig::new(
         NodeId::new("edge-reject-2"),
         dir.path().to_path_buf(),
         format!("https://{addr2}"),
         format!("https://{addr2}"),
     );
-    let err2 = enroll_via_https(&cfg2, "tok", Some(&ca_pem))
-        .await
-        .unwrap_err();
+    cfg2.join_token = Some("tok".into());
+    cfg2.ctrl_ca_pem = Some(ca_pem.clone());
+    let err2 = cfg2.node_client().ensure().await.unwrap_err();
     assert!(
-        matches!(err2, AgentError::Tls(_)),
+        matches!(err2, nozdormu_node::Error::Tls(_)),
         "expected TLS error against TLS 1.2-only Hub, got {err2:?}"
     );
 }

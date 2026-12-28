@@ -623,6 +623,12 @@ pub struct NodeStatusDto {
     pub connected: bool,
     /// Optional leaf mTLS certificate expiration in Unix seconds.
     pub cert_not_after_unix: Option<i64>,
+    #[doc = "SHA-256 of the active node certificate after authenticated registration."]
+    #[serde(default)]
+    pub certificate_fingerprint: Option<String>,
+    #[doc = "Whether a manual rotation still needs a verified replacement stream."]
+    #[serde(default)]
+    pub renewal_requested: bool,
     /// Capabilities advertised by the edge node in `Hello`.
     pub capabilities: Vec<String>,
 }

@@ -207,17 +207,22 @@ pub trait CtrlStore: Send + Sync {
     /// Lists all join tokens (metadata only; never exposes raw secrets or hashes).
     fn list_join_tokens(&self) -> StoreFuture<'_, Vec<JoinTokenInfo>>;
 
-    /// Atomically validates and consumes a single-use unexpired join token, enrolling `node_id`
-    /// in the node registry inside the same transaction.
-    fn consume_join_token_and_enroll(
+    #[doc = "Serialize enrollment, rotation, stream authorization and telemetry for a node."]
+    fn update_node(
         &self,
-        raw_join_token: &str,
         node_id: &NodeId,
-        now_ms: u64,
-    ) -> StoreFuture<'_, JoinTokenInfo>;
+        update: crate::NodeUpdate,
+    ) -> StoreFuture<'_, Option<crate::NodeCertificate>>;
 
-    /// Inserts or updates a node's runtime status and certificate expiry metadata.
-    fn upsert_node_status(&self, status: NodeStatusDto) -> StoreFuture<'_, ()>;
+    #[doc = "Merge runtime status with the current certificate and role."]
+    fn upsert_node_status(&self, status: NodeStatusDto) -> StoreFuture<'_, ()> {
+        let node_id = status.node_id.clone();
+        Box::pin(async move {
+            self.update_node(&node_id, crate::NodeUpdate::Status(status))
+                .await
+                .map(|_| ())
+        })
+    }
 
     /// Fetches an enrolled node's status by `node_id`.
     fn get_node(&self, node_id: &NodeId) -> StoreFuture<'_, Option<NodeStatusDto>>;
