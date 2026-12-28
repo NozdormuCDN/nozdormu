@@ -796,12 +796,21 @@ async fn service_keys_are_isolated_durable_and_bound_to_the_current_signer() {
         first.service(Service::WatchHub, names).await,
         Err(PkiError::Store(StoreError::Conflict))
     ));
-    let active = load()
-        .await
-        .unwrap()
-        .service(Service::WatchHub, names)
+    let id = NodeId::new("edge-trust");
+    let role = nozdormu_proto::NodeRole::Edge;
+    let token = first
+        .issue_join_token(Some(id.clone()), role, 60)
         .await
         .unwrap();
+    let (enrollment, _) = support::prepare(&first, &id, role, token.raw_token.expose_secret());
+    assert!(matches!(
+        first.enroll_node(enrollment.clone()).await,
+        Err(PkiError::Store(StoreError::Conflict))
+    ));
+    let current = load().await.unwrap();
+    let enrolled = current.enroll_node(enrollment).await.unwrap();
+    assert_eq!(enrolled.cluster_ca_pem, roots);
+    let active = current.service(Service::WatchHub, names).await.unwrap();
     assert_ne!(active, replacement);
     change_cluster_trust(
         store.as_ref(),

@@ -391,9 +391,23 @@ async fn verify_join_tokens_and_leases(store: &PgCtrlStore) -> Result<(), StoreE
             expires_at_ms: 60_000,
         })
         .await?;
+    let ca = zilliax::Authority::generate(
+        "test",
+        zilliax::Algorithm::P256,
+        time::OffsetDateTime::now_utc(),
+    )
+    .unwrap();
+    let scope = nozdormu_ctrl_store::AuthorityScope::Cluster;
+    let state = nozdormu_ctrl_store::AuthorityState {
+        current: scope.seal_authority(&ca, &EnvelopeCipher::new(1, [1; 32])?)?,
+        overlap: None,
+    };
+    store.exchange_authority(scope, None, state).await?;
+    let issuer = Arc::new(ca.issuer);
     let mut race_handles = Vec::new();
     for i in 0..8u32 {
         let s = store.clone();
+        let issuer = issuer.clone();
         race_handles.push(tokio::spawn(async move {
             use nozdormu_ctrl_store::{NodeRequest, NodeUpdate};
             let node_id = NodeId::new(format!("pg-node-{i}"));
@@ -405,12 +419,8 @@ async fn verify_join_tokens_and_leases(store: &PgCtrlStore) -> Result<(), StoreE
                 nozdormu_proto::NodeRole::Dns,
                 format!("op{i}"),
                 csr.csr,
-                move |csr| {
-                    let now = time::OffsetDateTime::now_utc();
-                    zilliax::Authority::generate("test", zilliax::Algorithm::P256, now)?
-                        .issuer
-                        .sign(&identity, csr, now)
-                },
+                issuer,
+                move |signer, csr| signer.sign(&identity, csr, time::OffsetDateTime::now_utc()),
             );
             s.update_node(
                 &node_id,

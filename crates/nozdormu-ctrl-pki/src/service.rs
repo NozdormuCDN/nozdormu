@@ -91,14 +91,7 @@ impl ClusterCa {
                 .await?
                 .ok_or(StoreError::Conflict)?;
             let active = &state.current;
-            if active.ca_cert_pem != self.issuer.root_pem()
-                || active
-                    .issuer
-                    .as_ref()
-                    .is_none_or(|i| i.certificate_pem != self.issuer.certificate_pem())
-            {
-                return Err(StoreError::Conflict.into());
-            }
+            active.check_issuer(&self.issuer)?;
             let now = OffsetDateTime::now_utc();
             if let Some(saved) = active
                 .services

@@ -1,6 +1,8 @@
 use crate::{StoreError, sha256_bytes};
 use nozdormu_proto::{JoinTokenInfo, NodeId, NodeRole, NodeStatusDto, Revision};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use zilliax::Issuer;
 
 #[doc = "A public certificate receipt bound to an exact enrollment operation."]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,12 +18,15 @@ pub struct NodeCertificate {
     pub not_after_unix: i64,
 }
 
+type NodeSigner = dyn FnOnce(&Issuer) -> zilliax::Result<zilliax::Chain> + Send;
+
 #[doc = "A local signing operation invoked only after the store authorizes the node and CSR."]
 pub struct NodeRequest {
     role: NodeRole,
     operation: String,
     csr_sha256: [u8; 32],
-    sign: Box<dyn FnOnce() -> zilliax::Result<zilliax::Chain> + Send>,
+    issuer: Arc<Issuer>,
+    sign: Box<NodeSigner>,
 }
 
 impl NodeRequest {
@@ -30,13 +35,15 @@ impl NodeRequest {
         role: NodeRole,
         operation: String,
         csr: String,
-        sign: impl FnOnce(&str) -> zilliax::Result<zilliax::Chain> + Send + 'static,
+        issuer: Arc<Issuer>,
+        sign: impl FnOnce(&Issuer, &str) -> zilliax::Result<zilliax::Chain> + Send + 'static,
     ) -> Self {
         Self {
             role,
             operation,
             csr_sha256: sha256_bytes(csr.as_bytes()),
-            sign: Box::new(move || sign(&csr)),
+            issuer,
+            sign: Box::new(move |authority| sign(authority, &csr)),
         }
     }
 
@@ -54,7 +61,8 @@ impl NodeRequest {
         {
             return Err(StoreError::InvalidInput("invalid node operation".into()));
         }
-        let chain = (self.sign)().map_err(|e| StoreError::InvalidInput(e.to_string()))?;
+        let chain =
+            (self.sign)(&self.issuer).map_err(|e| StoreError::InvalidInput(e.to_string()))?;
         let info = chain
             .info()
             .map_err(|e| StoreError::InvalidInput(e.to_string()))?;
@@ -104,6 +112,15 @@ pub enum NodeUpdate {
     },
     #[doc = "Merge telemetry without replacing enrollment data."]
     Status(NodeStatusDto),
+}
+
+impl NodeUpdate {
+    pub(crate) fn issuer(&self) -> Option<&Issuer> {
+        match self {
+            Self::Enroll { request, .. } | Self::Rotate { request, .. } => Some(&request.issuer),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]

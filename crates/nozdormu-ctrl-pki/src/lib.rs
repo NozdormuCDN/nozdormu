@@ -363,10 +363,13 @@ impl ClusterCa {
         let mut identity = Identity::new(Profile::Client).with_uri(csr.node_id.identity_uri())?;
         identity.algorithm = self.node_algorithm();
         identity.lifetime_seconds = self.config.leaf_validity_days.max(1).saturating_mul(86400);
-        let issuer = Arc::clone(&self.issuer);
-        let request = NodeRequest::new(csr.role, csr.operation, csr.csr_pem, move |pem| {
-            issuer.sign(&identity, pem, OffsetDateTime::now_utc())
-        });
+        let request = NodeRequest::new(
+            csr.role,
+            csr.operation,
+            csr.csr_pem,
+            Arc::clone(&self.issuer),
+            move |issuer, pem| issuer.sign(&identity, pem, OffsetDateTime::now_utc()),
+        );
         let receipt = self
             .store
             .update_node(&csr.node_id, authorize(request))

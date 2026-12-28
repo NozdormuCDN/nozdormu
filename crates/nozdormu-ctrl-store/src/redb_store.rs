@@ -1037,6 +1037,14 @@ impl CtrlStore for RedbCtrlStore {
         Box::pin(async move {
             let (receipt, changed) = self
                 .write_task(move |txn| {
+                    if let Some(issuer) = update.issuer() {
+                        let table = txn.open_table(CLUSTER_META)?;
+                        let stored = table
+                            .get(crate::AuthorityScope::Cluster.key().as_str())?
+                            .ok_or(StoreError::Conflict)?;
+                        serde_json::from_slice::<crate::ClusterCaState>(stored.value())?
+                            .check_issuer(issuer)?;
+                    }
                     let mut nodes = txn.open_table(NODES)?;
                     let previous = nodes.get(node_id.as_str())?;
                     let mut record = match &previous {

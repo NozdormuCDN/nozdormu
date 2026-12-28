@@ -16,19 +16,34 @@ async fn exercise(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let id = NodeId::new("edge-1");
     let now = OffsetDateTime::now_utc();
-    let ca = Arc::new(Authority::generate("control", Algorithm::P256, now)?);
+    let ca = Authority::generate("control", Algorithm::P256, now)?;
+    let scope = nozdormu_ctrl_store::AuthorityScope::Cluster;
+    let cipher = nozdormu_ctrl_store::EnvelopeCipher::new(1, [1; 32])?;
+    let state = nozdormu_ctrl_store::AuthorityState {
+        current: scope.seal_authority(&ca, &cipher)?,
+        overlap: None,
+    };
+    store
+        .exchange_authority(scope.clone(), None, state.clone())
+        .await?;
+    let issuer = Arc::new(ca.issuer);
     let identity = Identity::new(Profile::Client).with_uri("urn:nozdormu:node:edge-1")?;
     let first = SigningRequest::new(&identity)?;
     let replacement = SigningRequest::new(&identity)?;
     let calls = Arc::new(AtomicUsize::new(0));
     let request = |role, op: &str, csr: &str| {
-        let ca = ca.clone();
         let identity = identity.clone();
         let count = calls.clone();
-        NodeRequest::new(role, op.to_owned(), csr.to_owned(), move |pem| {
-            count.fetch_add(1, Ordering::SeqCst);
-            ca.issuer.sign(&identity, pem, now)
-        })
+        NodeRequest::new(
+            role,
+            op.to_owned(),
+            csr.to_owned(),
+            issuer.clone(),
+            move |signer, pem| {
+                count.fetch_add(1, Ordering::SeqCst);
+                signer.sign(&identity, pem, now)
+            },
+        )
     };
     let token_sha256 = sha256_bytes(b"one-use");
     store
@@ -72,6 +87,24 @@ async fn exercise(
     );
     assert!(!store.list_join_tokens().await?[0].consumed);
     assert!(store.get_node(&id).await?.is_none());
+    let changed = nozdormu_ctrl_store::AuthorityState {
+        current: scope.seal_authority(
+            &Authority::generate("other", Algorithm::P256, now)?,
+            &cipher,
+        )?,
+        overlap: None,
+    };
+    second
+        .exchange_authority(scope.clone(), Some(state.clone()), changed.clone())
+        .await?;
+    assert!(matches!(
+        store.update_node(&id, original()).await,
+        Err(StoreError::Conflict)
+    ));
+    assert!(!store.list_join_tokens().await?[0].consumed);
+    second
+        .exchange_authority(scope, Some(changed), state)
+        .await?;
     let (a, b) = tokio::join!(
         store.update_node(&id, original()),
         second.update_node(&id, original())

@@ -1708,6 +1708,16 @@ impl CtrlStore for PgCtrlStore {
                 &[&node_id.as_str()],
             )
             .await?;
+            if let Some(issuer) = update.issuer() {
+                let row = txn
+                    .query_opt(
+                        "SELECT payload_json FROM ctrl_authorities WHERE id=$1 FOR SHARE",
+                        &[&crate::AuthorityScope::Cluster.key()],
+                    )
+                    .await?
+                    .ok_or(StoreError::Conflict)?;
+                serde_json::from_str::<crate::ClusterCaState>(row.get(0))?.check_issuer(issuer)?;
+            }
             let previous = txn
                 .query_opt(
                     "SELECT payload_json FROM ctrl_nodes WHERE node_id=$1 FOR UPDATE",

@@ -1,37 +1,12 @@
 use nozdormu_ctrl_store::{
-    AuthorityScope, AuthorityState, ClusterCaState, CtrlStore, EnvelopeCipher, SealedIdentity,
-    SecretAad, StoreError, TrustOverlap, now_unix_ms,
+    AuthorityScope, AuthorityState, ClusterCaState, CtrlStore, EnvelopeCipher, StoreError,
+    TrustOverlap,
 };
 use nozdormu_proto::TenantId;
 use time::{Duration, OffsetDateTime};
 use zilliax::{Algorithm, Authority, Issuer, Trust, fingerprint};
 
 use super::{ClusterCa, ClusterCaConfig, PkiError};
-
-fn root_aad(scope: &AuthorityScope) -> SecretAad<'_> {
-    match scope {
-        AuthorityScope::Cluster => SecretAad::cluster_ca(),
-        AuthorityScope::Sites(tenant) => SecretAad::new(tenant.as_str(), "sites_ca", "root"),
-    }
-}
-
-fn seal_issuer(
-    issuer: &Issuer,
-    cipher: &EnvelopeCipher,
-    scope: &AuthorityScope,
-) -> Result<SealedIdentity, PkiError> {
-    Ok(SealedIdentity {
-        certificate_pem: issuer.certificate_pem().to_owned(),
-        key: cipher.seal(
-            SecretAad::new(
-                &scope.key(),
-                "issuer",
-                &fingerprint(issuer.root_pem().as_bytes()),
-            ),
-            issuer.key_pem().as_bytes(),
-        )?,
-    })
-}
 
 fn generate(
     scope: &AuthorityScope,
@@ -48,13 +23,7 @@ fn generate(
         OffsetDateTime::now_utc(),
         Duration::days(i64::from(cfg.ca_validity_days)),
     )?;
-    Ok(ClusterCaState {
-        ca_cert_pem: authority.root_pem().to_owned(),
-        encrypted_ca_key: cipher.seal(root_aad(scope), authority.root_key_pem().as_bytes())?,
-        created_at_ms: now_unix_ms(),
-        services: std::collections::BTreeMap::new(),
-        issuer: Some(seal_issuer(&authority.issuer, cipher, scope)?),
-    })
+    Ok(scope.seal_authority(&authority, cipher)?)
 }
 
 fn bundle(state: &AuthorityState) -> String {
@@ -105,7 +74,7 @@ pub(super) async fn load(
             .info()?
             .not_after;
         if deadline < now.unix_timestamp() + 30 * 86400 && deadline < root_deadline {
-            let root = cipher.open_text(root_aad(scope), &ca.encrypted_ca_key)?;
+            let root = cipher.open_text(scope.root_aad(), &ca.encrypted_ca_key)?;
             let algorithm = match scope {
                 AuthorityScope::Cluster => cfg.ca_algorithm.into(),
                 AuthorityScope::Sites(_) => Algorithm::P256,
@@ -118,7 +87,7 @@ pub(super) async fn load(
                 now,
             )?;
             let prior = state.clone();
-            state.current.issuer = Some(seal_issuer(&next, cipher, scope)?);
+            state.current.issuer = Some(scope.seal_issuer(&next, cipher)?);
             match store
                 .exchange_authority(scope.clone(), Some(prior), state)
                 .await
@@ -128,14 +97,7 @@ pub(super) async fn load(
                 Err(err) => return Err(err.into()),
             }
         }
-        let key = cipher.open_text(
-            SecretAad::new(
-                &scope.key(),
-                "issuer",
-                &fingerprint(ca.ca_cert_pem.as_bytes()),
-            ),
-            &issuer.key,
-        )?;
+        let key = scope.open_issuer(ca, cipher)?;
         return Ok((
             Issuer::load_pem(
                 &ca.ca_cert_pem,
@@ -202,7 +164,7 @@ pub async fn change_cluster_trust(
             Some(TrustOverlap::Next(_)) => return Ok(roots),
             Some(TrustOverlap::Previous(_)) => return Err(StoreError::Conflict.into()),
             None => {
-                cipher.open(root_aad(&scope), &state.current.encrypted_ca_key)?;
+                cipher.open(scope.root_aad(), &state.current.encrypted_ca_key)?;
                 state.overlap = Some(TrustOverlap::Next(generate(&scope, cipher, cfg)?));
             }
         },
@@ -222,7 +184,7 @@ pub async fn change_cluster_trust(
                 (TrustAction::Retire(_), Some(TrustOverlap::Previous(_))) => None,
                 _ => return Err(StoreError::Conflict.into()),
             };
-            cipher.open(root_aad(&scope), &state.current.encrypted_ca_key)?;
+            cipher.open(scope.root_aad(), &state.current.encrypted_ca_key)?;
         }
     }
     let result = bundle(&state);
