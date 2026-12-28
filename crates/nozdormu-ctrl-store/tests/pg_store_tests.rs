@@ -338,6 +338,7 @@ async fn verify_revisions_and_listen_notify(
                 )
                 .ok()?;
             let site = SiteConfig {
+                automatic_https: std::collections::BTreeMap::new(),
                 id: SiteId::new(&site_id),
                 tenant_id: TenantId::new("pg-t1"),
                 hosts: vec![format!("{site_id}.example.com")],

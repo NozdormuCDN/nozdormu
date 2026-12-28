@@ -36,6 +36,7 @@ fn sample_edge_snap(rev: u64, host: &str) -> EdgeClusterSnapshot {
     EdgeClusterSnapshot {
         revision: Revision::new(rev),
         sites: vec![EdgeSiteConfig {
+            automatic_https: std::collections::BTreeMap::new(),
             id: SiteId::new("site-d2"),
             tenant_id: TenantId::new("t-d2"),
             hosts: vec![host.to_owned()],

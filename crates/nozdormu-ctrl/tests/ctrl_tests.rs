@@ -354,6 +354,7 @@ async fn legacy_32b_kek_compatibility_and_kem_upgrade() {
         .unwrap();
     store
         .upsert_certificate(CertificateBundleDto {
+            delivery: None,
             id: CertId::new("cert-legacy"),
             tenant_id: TenantId::new("t-legacy"),
             subjects: vec!["legacy.example.com".to_owned()],

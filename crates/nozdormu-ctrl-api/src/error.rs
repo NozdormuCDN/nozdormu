@@ -76,6 +76,7 @@ impl IntoResponse for ApiError {
             Self::BadRequest(_) => (StatusCode::BAD_REQUEST, "bad_request"),
             Self::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
             Self::Store(err) => match err {
+                StoreError::Conflict => (StatusCode::CONFLICT, "revision_conflict"),
                 StoreError::InvalidInput(_) => (StatusCode::BAD_REQUEST, "invalid_input"),
                 StoreError::CapacityLimit(_) => {
                     (StatusCode::PAYLOAD_TOO_LARGE, "capacity_limit_exceeded")

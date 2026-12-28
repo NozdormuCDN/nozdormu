@@ -817,6 +817,7 @@ mod tests {
 
         let bundles = vec![
             EdgeCertificateBundle {
+                delivery: None,
                 id: nozdormu_proto::CertId::new("c-pq"),
                 tenant_id: nozdormu_proto::TenantId::new("t1"),
                 subjects: vec!["dual.example.com".to_owned()],
@@ -826,6 +827,7 @@ mod tests {
                 source: nozdormu_proto::CertSource::Custom,
             },
             EdgeCertificateBundle {
+                delivery: None,
                 id: nozdormu_proto::CertId::new("c-ec"),
                 tenant_id: nozdormu_proto::TenantId::new("t1"),
                 subjects: vec!["dual.example.com".to_owned()],

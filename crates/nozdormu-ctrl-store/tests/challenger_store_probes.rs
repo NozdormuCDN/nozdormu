@@ -14,6 +14,7 @@ use tempfile::TempDir;
 
 fn make_site(id: &str) -> SiteConfig {
     SiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new(id),
         tenant_id: TenantId::new("t1"),
         hosts: vec![format!("{id}.example.com")],

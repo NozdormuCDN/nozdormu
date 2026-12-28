@@ -22,3 +22,7 @@ Use the tenant, domain, name and state from the check with the Zilliax CLI. For 
 zilliax --state .zilliax --tenant standalone --domain sites status localhost
 zilliax --state .zilliax --tenant standalone --domain sites renew localhost --request rotate-1
 ```
+
+## Control plane
+
+Back up the complete Ctrl store and the matching envelope key together. Treat managed bindings, deployment cursors and the Edge changelog as one recovery unit. [Binding ownership](../crates/nozdormu-ctrl-store/src/certificates.rs) · [redb transactions](../crates/nozdormu-ctrl-store/src/redb_store/certificates.rs) · [PostgreSQL transactions](../crates/nozdormu-ctrl-store/src/pg_store/certificates.rs)

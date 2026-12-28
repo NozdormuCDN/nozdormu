@@ -2,6 +2,8 @@
 //! Encrypted control-plane persistence, monotonic revision changelog, leader leases, and
 //! `lers-storage` adapters for NozdormuCDN.
 
+mod certificates;
+pub use certificates::CertificateLifecycle;
 pub mod cipher;
 pub mod error;
 pub mod lers_adapter;

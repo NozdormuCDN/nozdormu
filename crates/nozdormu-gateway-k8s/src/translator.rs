@@ -2672,6 +2672,7 @@ fn decode_and_validate_tls_secret(
         _ => vec!["*".to_owned()],
     };
     Some(EdgeCertificateBundle {
+        delivery: None,
         id: CertId::new(cert_id.to_owned()),
         tenant_id: TenantId::new(
             secret

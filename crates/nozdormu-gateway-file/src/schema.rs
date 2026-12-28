@@ -373,6 +373,7 @@ impl GatewayFileConfig {
                 &format!("certificate `{}` key", cert.id),
             )?;
             certificates.push(EdgeCertificateBundle {
+                delivery: None,
                 id: CertId::new(cert.id.clone()),
                 tenant_id: TenantId::new(
                     cert.tenant_id

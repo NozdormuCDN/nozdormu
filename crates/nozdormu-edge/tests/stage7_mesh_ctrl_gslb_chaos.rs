@@ -344,6 +344,7 @@ async fn stage7_mesh_roster_convergence_ctrl_kill_self_heal_and_gslb_loop() {
         .unwrap();
     store
         .upsert_site(SiteConfig {
+            automatic_https: std::collections::BTreeMap::new(),
             id: SiteId::new("site-cdn"),
             tenant_id: tenant_id.clone(),
             hosts: vec!["cdn.example.com".to_owned()],

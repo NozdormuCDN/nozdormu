@@ -5,6 +5,9 @@ use thiserror::Error;
 /// Errors raised by [`EnvelopeCipher`](crate::EnvelopeCipher) and [`CtrlStore`](crate::CtrlStore) backends.
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[doc = "The durable owner, operation or expected version changed."]
+    #[error("conflicting certificate or enrollment revision")]
+    Conflict,
     /// Failed to initialize or apply an AEAD cipher operation.
     #[error("AEAD cryptographic operation failed: {0}")]
     Crypto(String),

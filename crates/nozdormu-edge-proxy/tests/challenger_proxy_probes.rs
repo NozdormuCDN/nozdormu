@@ -290,6 +290,7 @@ fn build_pipeline(origin_addr: SocketAddr) -> Arc<ProxyPipeline> {
     let pipeline =
         Arc::new(ProxyPipeline::new(upstreams, Http01Responder::new()).with_cache(cache));
     pipeline.reload_sites(SiteTable::from_sites(&[EdgeSiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("site-1"),
         tenant_id: TenantId::new("t1"),
         hosts: vec!["cdn.example.com".to_owned()],

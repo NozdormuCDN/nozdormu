@@ -325,6 +325,7 @@ fn sample_site(id: &str, cipher: &EnvelopeCipher) -> SiteConfig {
         .seal_text(aad, &SecretText::new("super-secret-hmac"))
         .unwrap();
     SiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new(id),
         tenant_id: TenantId::new("t1"),
         hosts: vec![format!("{id}.example.com")],

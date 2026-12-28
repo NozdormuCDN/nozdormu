@@ -591,6 +591,7 @@ async fn cluster_enroll_sync_purge_prefetch_cert_rotation_offline_autonomy_and_t
 
     ctrl.store
         .upsert_site(SiteConfig {
+            automatic_https: std::collections::BTreeMap::new(),
             id: SiteId::new("site-1"),
             tenant_id: TenantId::new("t1"),
             hosts: vec!["cdn.example.com".to_owned()],
@@ -761,6 +762,7 @@ async fn cluster_enroll_sync_purge_prefetch_cert_rotation_offline_autonomy_and_t
     // Verify rotated connection still receives live DeltaBatch updates
     ctrl.store
         .upsert_site(SiteConfig {
+            automatic_https: std::collections::BTreeMap::new(),
             id: SiteId::new("site-2"),
             tenant_id: TenantId::new("t1"),
             hosts: vec!["live-delta.example.com".to_owned()],
@@ -1862,6 +1864,7 @@ async fn pqc_cluster_mtls_nozkemk1_acme_mldsa_and_dual_cert_h2_negotiation() {
         .unwrap();
     ctrl.store
         .upsert_site(SiteConfig {
+            automatic_https: std::collections::BTreeMap::new(),
             id: SiteId::new("site-dual"),
             tenant_id: TenantId::new("t-pqc"),
             hosts: vec!["dual.example.com".to_owned()],

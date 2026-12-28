@@ -91,6 +91,7 @@ fn make_pipeline_with_shield(
     let pipeline =
         Arc::new(ProxyPipeline::new(upstreams, Http01Responder::new()).with_cache(cache));
     let site = EdgeSiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("site-1"),
         tenant_id: TenantId::new("t-1"),
         hosts,

@@ -28,6 +28,7 @@ fn sample_snapshot(rev: u64) -> EdgeClusterSnapshot {
     EdgeClusterSnapshot {
         revision: Revision::new(rev),
         sites: vec![EdgeSiteConfig {
+            automatic_https: std::collections::BTreeMap::new(),
             id: SiteId::new("site-offline"),
             tenant_id: TenantId::new("t1"),
             hosts: vec!["offline.example.com".to_owned()],
@@ -193,6 +194,7 @@ async fn mixed_delta_publishes_only_after_save_and_can_retry() {
     let cert = rcgen::generate_simple_self_signed(vec![host.to_owned()]).unwrap();
     let cert_id = CertId::new("test-cert");
     snapshot.certificates.push(EdgeCertificateBundle {
+        delivery: None,
         id: cert_id.clone(),
         tenant_id: TenantId::new("t1"),
         subjects: vec![host.to_owned()],

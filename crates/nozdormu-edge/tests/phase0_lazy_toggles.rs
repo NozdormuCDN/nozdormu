@@ -258,6 +258,7 @@ async fn runtime_hot_toggle_cache_l1_l2_and_detach_protocol() {
     assert!(cache_sub.is_l2_attached());
 
     let cached_site = EdgeSiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("plain"),
         tenant_id: TenantId::new("standalone"),
         hosts: vec!["plain.local".to_owned()],
@@ -382,6 +383,7 @@ async fn runtime_hot_toggle_waf_dormant_active_dormant() {
     handle
         .pipeline()
         .reload_sites(SiteTable::from_sites(&[EdgeSiteConfig {
+            automatic_https: std::collections::BTreeMap::new(),
             id: SiteId::new("plain"),
             tenant_id: TenantId::new("standalone"),
             hosts: vec!["plain.local".to_owned()],

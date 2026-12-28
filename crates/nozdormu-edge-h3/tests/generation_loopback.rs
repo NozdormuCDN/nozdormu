@@ -101,6 +101,7 @@ fn pipeline(tls_state: &TlsIngressState, origin_addr: SocketAddr) -> Arc<ProxyPi
             .with_hooks(Arc::new(ObservedPeer)),
     );
     pipeline.reload_sites(SiteTable::from_sites(&[EdgeSiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("s1"),
         tenant_id: TenantId::new("t1"),
         hosts: vec!["h3.example.com".to_owned()],

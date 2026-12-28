@@ -504,6 +504,7 @@ async fn upsert_site(
     };
 
     let site = SiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: req.id,
         tenant_id,
         hosts: req.hosts,

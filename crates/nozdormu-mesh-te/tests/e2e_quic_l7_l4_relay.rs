@@ -196,6 +196,7 @@ fn peer_dto(id: &str, relay_addr: SocketAddr) -> MeshPeerEndpointDto {
 
 fn make_cached_site(pool_id: &str) -> EdgeSiteConfig {
     EdgeSiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("site-mesh"),
         tenant_id: TenantId::new("tenant-mesh"),
         hosts: vec!["cdn.example.com".to_owned()],

@@ -1,0 +1,196 @@
+#![doc = "Lifecycle and projection contracts for both control stores."]
+use nozdormu_ctrl_store::{
+    CtrlStore, DeltaResult, EnvelopeCipher, RedbCtrlStore, SecretAad, StoreError,
+};
+use nozdormu_proto::{CertId, EdgeConfigDeltaOp, Revision, SiteConfig};
+use time::OffsetDateTime;
+use zilliax::{
+    Algorithm, Authority, Challenge, Identity, Plan, Slot, Source, Trust,
+    hosted::{Intent, Observation},
+};
+
+fn site(id: &str) -> SiteConfig {
+    SiteConfig {
+        id: id.into(),
+        tenant_id: "tenant".into(),
+        hosts: vec!["app.example.com".into()],
+        automatic_https: std::collections::BTreeMap::new(),
+        upstream_pool: "pool".into(),
+        origin_shield: None,
+        cache_policy: nozdormu_proto::CachePolicyConfig::default(),
+        rules: vec![],
+        acl: nozdormu_proto::IpAclConfig::default(),
+        rate_limit: None,
+        url_auth: None,
+        compression: nozdormu_proto::CompressionConfig::default(),
+        waf: nozdormu_proto::SiteWafBinding::default(),
+        h3_alt_svc: false,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn exercise(
+    store: &dyn CtrlStore,
+    second: &dyn CtrlStore,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cipher = EnvelopeCipher::generate_random(1)?;
+    let clock = OffsetDateTime::now_utc();
+    let now = clock.unix_timestamp();
+    let id = CertId::new("app");
+    let intent = Intent::new(
+        Plan::new(
+            Slot::new("tenant", "public", "app")?,
+            Identity::server(["app.example.com"])?,
+            Source::Acme {
+                directory: "https://ca.example.org/dir".into(),
+            },
+            ["pop-a", "pop-b"],
+        )?,
+        Challenge::Http01,
+        Algorithm::P256,
+    )?;
+    let (first, other) = tokio::join!(
+        store.upsert_site_with_intents(site("a"), vec![intent.clone()]),
+        second.upsert_site_with_intents(site("b"), vec![intent.clone()])
+    );
+    let site_rev = first?.max(other?);
+    let mut record = store
+        .get_certificate_lifecycle(&id)
+        .await?
+        .ok_or("missing intent")?;
+    assert_eq!(record.owners.len(), 2);
+    assert_eq!(
+        store
+            .get_site(&"a".into())
+            .await?
+            .ok_or("missing site")?
+            .automatic_https["app.example.com"],
+        id
+    );
+    let mut bad_site = site("c");
+    bad_site.tenant_id = "attacker".into();
+    assert!(
+        store
+            .upsert_site_with_intents(bad_site, vec![intent.clone()])
+            .await
+            .is_err()
+    );
+    assert!(store.get_site(&"c".into()).await?.is_none());
+    let authority = Authority::generate("ctrl-test", Algorithm::P256, clock)?;
+    let bundle = authority.issuer.issue(&intent.plan.identity, clock)?;
+    let key = cipher.seal(
+        SecretAad::certificate_key("tenant", "app"),
+        bundle.key_pem().as_bytes(),
+    )?;
+    let mut competing = record.clone();
+    let epoch = record.state.claim("first", now - 10, 5)?;
+    record.state.prepare(epoch, key, now - 10)?;
+    let mut acquired = store.commit_certificate_lifecycle(record).await?;
+    competing.state.claim("second", now, 20)?;
+    assert!(matches!(
+        second.commit_certificate_lifecycle(competing).await,
+        Err(StoreError::Conflict)
+    ));
+    let stale = acquired.clone();
+    let current = acquired.state.claim("second", now, 30)?;
+    let mut record = second.commit_certificate_lifecycle(acquired).await?;
+    assert_eq!(store.current_revision().await?, site_rev);
+    assert!(store.get_certificate(&id).await?.is_none());
+    record.state.stage(
+        current,
+        &bundle,
+        &Trust::from_pem(authority.root_pem())?,
+        now + 300,
+        None,
+        now,
+    )?;
+    let mut record = store.commit_certificate_lifecycle(record).await?;
+    assert!(matches!(
+        second.commit_certificate_lifecycle(stale).await,
+        Err(StoreError::Conflict)
+    ));
+    let published = site_rev.next();
+    assert_eq!(record.revision, published);
+    let snap = second.build_edge_snapshot(&cipher).await?;
+    assert_eq!(snap.revision, published);
+    assert_eq!(snap.certificates.len(), 1);
+    assert_eq!(
+        snap.certificates[0].key_pem.expose_secret(),
+        bundle.key_pem()
+    );
+    let delivery = snap.certificates[0]
+        .delivery
+        .as_ref()
+        .ok_or("missing receipt request")?;
+    assert_eq!(delivery.targets.len(), 2);
+    let DeltaResult::Deltas(events) = second.list_events_since(site_rev, &cipher).await? else {
+        return Err("expected delta".into());
+    };
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].op,
+        EdgeConfigDeltaOp::UpsertCert(Box::new(snap.certificates[0].clone()))
+    );
+    let mut ack = Observation {
+        target: "pop-a".into(),
+        operation: delivery.operation.clone(),
+        deployment: delivery.deployment,
+        fingerprint: bundle.chain.info()?.fingerprint,
+        protocol: "h2".into(),
+        listener: "127.0.0.1:443".into(),
+    };
+    record.state.observe(ack.clone(), now)?;
+    let mut record = store.commit_certificate_lifecycle(record).await?;
+    assert_eq!(store.current_revision().await?, published);
+    let mut changed = intent;
+    changed.plan.targets.remove("pop-b");
+    record.state.reconcile(changed)?;
+    let mut record = store.commit_certificate_lifecycle(record).await?;
+    assert_eq!(record.revision, published.next());
+    assert_eq!(record.state.generation, 1);
+    ack.target = "pop-b".into();
+    assert!(record.state.observe(ack, now).is_err());
+    assert!(record.state.active.is_some());
+    let mut custom = store
+        .get_certificate(&id)
+        .await?
+        .ok_or("missing published certificate")?;
+    custom.delivery = None;
+    assert!(store.upsert_certificate(custom).await.is_err());
+    assert!(store.delete_certificate(&id).await.is_err());
+    store.delete_site(&"a".into()).await?;
+    assert!(store.get_certificate(&id).await?.is_some());
+    store.delete_site(&"b".into()).await?;
+    assert!(store.get_certificate(&id).await?.is_none());
+    assert!(
+        store
+            .get_certificate_lifecycle(&id)
+            .await?
+            .ok_or("missing tombstone")?
+            .state
+            .withdrawn
+    );
+    assert!(store.commit_certificate_lifecycle(record).await.is_err());
+    assert!(store.current_revision().await? > Revision::ZERO);
+    Ok(())
+}
+
+#[tokio::test]
+async fn redb_site_ownership_and_atomic_publication() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let store = RedbCtrlStore::open(dir.path().join("state.redb")).await?;
+    exercise(&store, &store).await
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[allow(clippy::disallowed_methods)]
+async fn pg_site_ownership_and_atomic_publication() -> Result<(), Box<dyn std::error::Error>> {
+    use nozdormu_ctrl_store::{PgCtrlStore, PgStoreConfig, PgTlsMode};
+    let Ok(url) = std::env::var("NOZDORMU_TEST_PG_URL") else {
+        return Ok(());
+    };
+    let first = PgCtrlStore::connect(PgStoreConfig::new(url.clone(), PgTlsMode::Disable)).await?;
+    let second = PgCtrlStore::connect(PgStoreConfig::new(url, PgTlsMode::Disable)).await?;
+    exercise(&first, &second).await
+}

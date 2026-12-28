@@ -212,6 +212,7 @@ mod tests {
     fn arcswap_table_reloads_atomically() {
         let table = SiteGovernanceTable::new();
         let site = EdgeSiteConfig {
+            automatic_https: std::collections::BTreeMap::new(),
             id: SiteId::new("s1"),
             tenant_id: TenantId::new("t1"),
             hosts: vec!["example.com".to_owned()],

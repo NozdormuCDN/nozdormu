@@ -44,6 +44,7 @@ fn row(rev: u64) -> (&'static str, u64) {
 fn site(run: &str, rev: u64) -> SiteConfig {
     let (id, version) = row(rev);
     SiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new(id),
         tenant_id: TenantId::new(run),
         hosts: vec![format!("v{version}.invalid")],

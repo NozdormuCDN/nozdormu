@@ -498,6 +498,7 @@ async fn cli_pqc_strict_certs_issue_ml_dsa_upload_and_upstream_manifest() {
                     .cipher()
                     .seal_text(aad, &SecretText::new(kp.serialize_pem()))?;
                 let dto = CertificateBundleDto {
+                    delivery: None,
                     id: cid,
                     tenant_id,
                     subjects: subject_strs,

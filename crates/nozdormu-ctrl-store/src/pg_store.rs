@@ -11,9 +11,13 @@
 //! - Dedicated `LISTEN nozdormu_ctrl_events` background task broadcasting committed revisions.
 //! - Atomic `ctrl_leases` leader election via `INSERT ... ON CONFLICT ... WHERE`.
 
+mod certificates;
+
+use crate::certificates::{CertificateLifecycle, Change};
 use std::fmt;
 use std::future::poll_fn;
 use std::sync::Arc;
+use zilliax::hosted::Intent;
 
 use nozdormu_proto::{
     ApiTokenDto, ApiTokenRole, CertId, CertificateBundleDto, DnsClusterSnapshot,
@@ -91,6 +95,12 @@ pub const MIGRATION_STATEMENTS: &[&str] = &[
         tenant_id TEXT,
         payload_json TEXT NOT NULL
     )",
+    "CREATE TABLE IF NOT EXISTS ctrl_certificate_lifecycles (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_ctrl_lifecycles_tenant ON ctrl_certificate_lifecycles (tenant_id)",
     "CREATE TABLE IF NOT EXISTS ctrl_certs (
         id TEXT PRIMARY KEY,
         tenant_id TEXT NOT NULL,
@@ -1167,30 +1177,15 @@ impl CtrlStore for PgCtrlStore {
         })
     }
 
-    fn upsert_site(&self, site: SiteConfig) -> StoreFuture<'_, Revision> {
+    fn upsert_site_with_intents(
+        &self,
+        site: SiteConfig,
+        intents: Vec<Intent>,
+    ) -> StoreFuture<'_, Revision> {
         Box::pin(async move {
-            let _commit_guard = self.edge_commit_lock.lock().await;
-            let payload_json = serde_json::to_string(&site)?;
-            let site_id = site.id.as_str().to_owned();
-            let tenant_id = site.tenant_id.as_str().to_owned();
-            let rev = {
-                let mut conn = self.pool.checkout().await?;
-                let txn = conn.client_mut()?.transaction().await?;
-                txn.execute(
-                    "INSERT INTO ctrl_sites (id, tenant_id, payload_json) VALUES ($1, $2, $3)
-                     ON CONFLICT (id) DO UPDATE
-                     SET tenant_id = EXCLUDED.tenant_id, payload_json = EXCLUDED.payload_json",
-                    &[&site_id, &tenant_id, &payload_json],
-                )
-                .await?;
-                let event =
-                    append_pg_changelog(&txn, CtrlDeltaOp::UpsertSite(Box::new(site))).await?;
-                validate_pg_edge_commit(&txn, &event).await?;
-                txn.commit().await?;
-                event.revision
-            };
-            self.notify_local(rev);
-            Ok(rev)
+            self.change_site(site.id.clone(), Some(site), intents)
+                .await?
+                .ok_or(StoreError::Conflict)
         })
     }
 
@@ -1236,27 +1231,7 @@ impl CtrlStore for PgCtrlStore {
     }
 
     fn delete_site(&self, id: &SiteId) -> StoreFuture<'_, Option<Revision>> {
-        let id = id.clone();
-        Box::pin(async move {
-            let _commit_guard = self.edge_commit_lock.lock().await;
-            let rev = {
-                let mut conn = self.pool.checkout().await?;
-                let txn = conn.client_mut()?.transaction().await?;
-                let deleted = txn
-                    .execute("DELETE FROM ctrl_sites WHERE id = $1", &[&id.as_str()])
-                    .await?;
-                if deleted == 0 {
-                    txn.commit().await?;
-                    return Ok(None);
-                }
-                let event = append_pg_changelog(&txn, CtrlDeltaOp::DeleteSite(id)).await?;
-                validate_pg_edge_commit(&txn, &event).await?;
-                txn.commit().await?;
-                event.revision
-            };
-            self.notify_local(rev);
-            Ok(Some(rev))
-        })
+        Box::pin(self.change_site(id.clone(), None, Vec::new()))
     }
 
     fn upsert_upstream_pool(&self, pool_cfg: UpstreamPoolConfig) -> StoreFuture<'_, Revision> {
@@ -1462,30 +1437,71 @@ impl CtrlStore for PgCtrlStore {
         })
     }
 
-    fn upsert_certificate(&self, cert: CertificateBundleDto) -> StoreFuture<'_, Revision> {
+    fn get_certificate_lifecycle(
+        &self,
+        id: &CertId,
+    ) -> StoreFuture<'_, Option<CertificateLifecycle>> {
+        let id = id.clone();
         Box::pin(async move {
-            let _commit_guard = self.edge_commit_lock.lock().await;
-            let payload_json = serde_json::to_string(&cert)?;
-            let cert_id = cert.id.as_str().to_owned();
-            let tenant_id = cert.tenant_id.as_str().to_owned();
-            let rev = {
-                let mut conn = self.pool.checkout().await?;
-                let txn = conn.client_mut()?.transaction().await?;
-                txn.execute(
-                    "INSERT INTO ctrl_certs (id, tenant_id, payload_json) VALUES ($1, $2, $3)
-                     ON CONFLICT (id) DO UPDATE
-                     SET tenant_id = EXCLUDED.tenant_id, payload_json = EXCLUDED.payload_json",
-                    &[&cert_id, &tenant_id, &payload_json],
+            let conn = self.pool.checkout().await?;
+            let row = conn
+                .client()?
+                .query_opt(
+                    "SELECT payload_json FROM ctrl_certificate_lifecycles WHERE id = $1",
+                    &[&id.as_str()],
                 )
                 .await?;
-                let event =
-                    append_pg_changelog(&txn, CtrlDeltaOp::UpsertCert(Box::new(cert))).await?;
-                validate_pg_edge_commit(&txn, &event).await?;
-                txn.commit().await?;
-                event.revision
+            row.map(|r| serde_json::from_str(r.get::<_, &str>(0)))
+                .transpose()
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_certificate_lifecycles(
+        &self,
+        tenant_id: Option<&TenantId>,
+    ) -> StoreFuture<'_, Vec<CertificateLifecycle>> {
+        let tenant_id = tenant_id.map(|t| t.as_str().to_owned());
+        Box::pin(async move {
+            let conn = self.pool.checkout().await?;
+            let rows = match tenant_id {
+                Some(ref tid) => conn
+                    .client()?
+                    .query(
+                        "SELECT payload_json FROM ctrl_certificate_lifecycles WHERE tenant_id = $1 ORDER BY id ASC",
+                        &[tid],
+                    )
+                    .await?,
+                None => {
+                    conn.client()?
+                        .query("SELECT payload_json FROM ctrl_certificate_lifecycles ORDER BY id ASC", &[])
+                        .await?
+                }
             };
-            self.notify_local(rev);
-            Ok(rev)
+            rows.into_iter()
+                .map(|r| serde_json::from_str(r.get::<_, &str>(0)).map_err(StoreError::from))
+                .collect()
+        })
+    }
+
+    fn commit_certificate_lifecycle(
+        &self,
+        record: CertificateLifecycle,
+    ) -> StoreFuture<'_, CertificateLifecycle> {
+        Box::pin(async move {
+            self.change_certificate(record.id(), Change::Save(Box::new(record)))
+                .await?
+                .0
+                .ok_or(StoreError::Conflict)
+        })
+    }
+
+    fn upsert_certificate(&self, cert: CertificateBundleDto) -> StoreFuture<'_, Revision> {
+        Box::pin(async move {
+            self.change_certificate(cert.id.clone(), Change::External(Some(Box::new(cert))))
+                .await?
+                .1
+                .ok_or(StoreError::Conflict)
         })
     }
 
@@ -1535,26 +1551,7 @@ impl CtrlStore for PgCtrlStore {
 
     fn delete_certificate(&self, id: &CertId) -> StoreFuture<'_, Option<Revision>> {
         let id = id.clone();
-        Box::pin(async move {
-            let _commit_guard = self.edge_commit_lock.lock().await;
-            let rev = {
-                let mut conn = self.pool.checkout().await?;
-                let txn = conn.client_mut()?.transaction().await?;
-                let deleted = txn
-                    .execute("DELETE FROM ctrl_certs WHERE id = $1", &[&id.as_str()])
-                    .await?;
-                if deleted == 0 {
-                    txn.commit().await?;
-                    return Ok(None);
-                }
-                let event = append_pg_changelog(&txn, CtrlDeltaOp::DeleteCert(id)).await?;
-                validate_pg_edge_commit(&txn, &event).await?;
-                txn.commit().await?;
-                event.revision
-            };
-            self.notify_local(rev);
-            Ok(Some(rev))
-        })
+        Box::pin(async move { Ok(self.change_certificate(id, Change::External(None)).await?.1) })
     }
 
     fn record_purge(&self, purge: PurgeRequest) -> StoreFuture<'_, Revision> {

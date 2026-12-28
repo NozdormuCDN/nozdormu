@@ -448,6 +448,7 @@ fn wildcard_and_bundle_reload_same_family_replacement_keeps_sibling_families() {
     // Also test SniCertRouter::reload_from_bundles same-family replacement
     let router = SniCertRouter::new();
     let make_bundle = |id: &str, pem: &str, key: &str| EdgeCertificateBundle {
+        delivery: None,
         id: CertId::new(id),
         tenant_id: TenantId::new("t1"),
         subjects: vec!["*.example.com".to_owned()],

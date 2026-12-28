@@ -80,7 +80,34 @@ pub trait CtrlStore: Send + Sync {
     // ── Sites ────────────────────────────────────────────────────────────────
 
     /// Atomically upserts a site and appends an `UpsertSite` changelog entry.
-    fn upsert_site(&self, site: SiteConfig) -> StoreFuture<'_, Revision>;
+    fn upsert_site(&self, site: SiteConfig) -> StoreFuture<'_, Revision> {
+        self.upsert_site_with_intents(site, Vec::new())
+    }
+
+    #[doc = "Commit approved site bindings and their lifecycle references with the site."]
+    fn upsert_site_with_intents(
+        &self,
+        site: SiteConfig,
+        intents: Vec<zilliax::hosted::Intent>,
+    ) -> StoreFuture<'_, Revision>;
+
+    #[doc = "Read the durable lifecycle including pending and withdrawn operations."]
+    fn get_certificate_lifecycle(
+        &self,
+        id: &CertId,
+    ) -> StoreFuture<'_, Option<crate::CertificateLifecycle>>;
+
+    #[doc = "Enumerate managed bindings in tenant scope."]
+    fn list_certificate_lifecycles(
+        &self,
+        tenant: Option<&TenantId>,
+    ) -> StoreFuture<'_, Vec<crate::CertificateLifecycle>>;
+
+    #[doc = "Conditionally persist a lifecycle and publish serving changes atomically."]
+    fn commit_certificate_lifecycle(
+        &self,
+        record: crate::CertificateLifecycle,
+    ) -> StoreFuture<'_, crate::CertificateLifecycle>;
 
     /// Fetches a site configuration by identifier.
     fn get_site(&self, id: &SiteId) -> StoreFuture<'_, Option<SiteConfig>>;
@@ -478,6 +505,7 @@ pub fn project_site(
         compression: site.compression.clone(),
         waf: site.waf.clone(),
         h3_alt_svc: site.h3_alt_svc,
+        automatic_https: site.automatic_https.clone(),
     })
 }
 
@@ -534,6 +562,7 @@ pub fn project_certificate(
         key_pem,
         not_after_unix: cert.not_after_unix,
         source: cert.source,
+        delivery: cert.delivery.clone(),
     })
 }
 
@@ -653,6 +682,7 @@ pub(crate) fn project_site_for_limit(site: &SiteConfig) -> EdgeSiteConfig {
         compression: site.compression.clone(),
         waf: site.waf.clone(),
         h3_alt_svc: site.h3_alt_svc,
+        automatic_https: site.automatic_https.clone(),
     }
 }
 
@@ -696,6 +726,7 @@ pub(crate) fn project_certificate_for_limit(cert: &CertificateBundleDto) -> Edge
         key_pem: SecretText::new("x".repeat(key_len)),
         not_after_unix: cert.not_after_unix,
         source: cert.source,
+        delivery: cert.delivery.clone(),
     }
 }
 

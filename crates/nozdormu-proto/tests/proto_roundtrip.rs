@@ -24,6 +24,7 @@ use nozdormu_proto::{
 
 fn sample_edge_site() -> EdgeSiteConfig {
     EdgeSiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("site-1"),
         tenant_id: TenantId::new("tenant-a"),
         hosts: vec![
@@ -132,6 +133,7 @@ fn sample_snapshot() -> EdgeClusterSnapshot {
     };
 
     let cert = EdgeCertificateBundle {
+        delivery: None,
         id: CertId::new("cert-1"),
         tenant_id: TenantId::new("tenant-a"),
         subjects: vec!["cdn.example.com".to_owned()],
@@ -327,6 +329,7 @@ fn tenant_and_rbac_models_json_roundtrip() {
 #[test]
 fn site_pool_and_cert_models_json_roundtrip() {
     let site = SiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("site-1"),
         tenant_id: TenantId::new("tenant-a"),
         hosts: vec!["cdn.example.com".to_owned()],
@@ -380,6 +383,7 @@ fn site_pool_and_cert_models_json_roundtrip() {
         pqc_strict: false,
     };
     let cert = CertificateBundleDto {
+        delivery: None,
         id: CertId::new("cert-1"),
         tenant_id: TenantId::new("tenant-a"),
         subjects: vec!["cdn.example.com".to_owned()],

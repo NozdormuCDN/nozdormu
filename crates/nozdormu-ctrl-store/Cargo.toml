@@ -37,6 +37,7 @@ tokio-postgres-rustls = { workspace = true, optional = true }
 tracing.workspace = true
 url.workspace = true
 zeroize.workspace = true
+zilliax = { workspace = true, features = ["hosted"] }
 
 [dev-dependencies]
 rcgen.workspace = true

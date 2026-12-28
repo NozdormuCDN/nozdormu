@@ -205,6 +205,7 @@ async fn h3_post_body_cert_hot_reload_and_graceful_drain() {
         tls_state.http01_responder().clone(),
     ));
     pipeline.reload_sites(SiteTable::from_sites(&[EdgeSiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("s1"),
         tenant_id: TenantId::new("t1"),
         hosts: vec!["h3.example.com".to_owned()],
@@ -485,6 +486,7 @@ async fn h3_pqc_kx_dual_cert_mldsa_and_pqc_strict() {
         tls_state.http01_responder().clone(),
     ));
     pipeline.reload_sites(SiteTable::from_sites(&[EdgeSiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("s1"),
         tenant_id: TenantId::new("t1"),
         hosts: vec!["h3-dual.example.com".to_owned()],

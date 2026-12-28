@@ -174,6 +174,7 @@ async fn h3_handles_unknown_host_hop_by_hop_stripping_large_body_and_abrupt_rese
         tls_state.http01_responder().clone(),
     ));
     pipeline.reload_sites(SiteTable::from_sites(&[EdgeSiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("s1"),
         tenant_id: TenantId::new("t1"),
         hosts: vec!["h3-probe.example.com".to_owned()],
@@ -538,6 +539,7 @@ async fn h3_concurrent_dual_cert_pqc_vs_classical_and_strict_enforcement() {
         tls_state.http01_responder().clone(),
     ));
     pipeline.reload_sites(SiteTable::from_sites(&[EdgeSiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("s-conc"),
         tenant_id: TenantId::new("t1"),
         hosts: vec!["h3-conc.example.com".to_owned(), "127.0.0.1".to_owned()],

@@ -384,6 +384,7 @@ async fn d2_64mib_three_length_limits_boundary_negatives_and_recovery() {
         .map(|i| format!("host-{i:07}.very-long-cdn-domain-exceeding-limit.example.com"))
         .collect();
     let big_site = SiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("s-oversize"),
         tenant_id: TenantId::new("t1"),
         hosts: big_hosts,
@@ -713,6 +714,7 @@ async fn d4_ctrl_observation_session_id_tracks_high_water_without_zeroing() {
         .unwrap();
     h.store
         .upsert_site(SiteConfig {
+            automatic_https: std::collections::BTreeMap::new(),
             id: SiteId::new("obs-site"),
             tenant_id: TenantId::new("obs-t"),
             hosts: vec!["obs.example.test".to_owned()],

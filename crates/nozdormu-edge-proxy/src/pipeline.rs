@@ -2281,6 +2281,7 @@ mod tests {
 
     fn test_site(h3_alt_svc: bool) -> EdgeSiteConfig {
         EdgeSiteConfig {
+            automatic_https: std::collections::BTreeMap::new(),
             id: SiteId::new("test-site"),
             tenant_id: TenantId::new("t1"),
             hosts: vec!["h3.example.com".to_owned()],

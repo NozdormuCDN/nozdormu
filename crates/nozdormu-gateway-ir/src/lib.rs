@@ -33,6 +33,7 @@ mod tests {
 
     fn sample_cdn_snapshot() -> EdgeClusterSnapshot {
         let plain_site = EdgeSiteConfig {
+            automatic_https: std::collections::BTreeMap::new(),
             id: SiteId::new("plain"),
             tenant_id: TenantId::new("t1"),
             hosts: vec!["plain.example.com".to_owned()],
@@ -56,6 +57,7 @@ mod tests {
             h3_alt_svc: false,
         };
         let full_site = EdgeSiteConfig {
+            automatic_https: std::collections::BTreeMap::new(),
             id: SiteId::new("full"),
             tenant_id: TenantId::new("t1"),
             hosts: vec!["full.example.com".to_owned()],

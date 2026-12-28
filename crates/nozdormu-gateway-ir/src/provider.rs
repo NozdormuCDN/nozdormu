@@ -223,6 +223,7 @@ impl LegacyCdnAdapter {
                     .flatten();
 
                 Some(EdgeSiteConfig {
+                    automatic_https: std::collections::BTreeMap::new(),
                     id: route.site_id.clone(),
                     tenant_id: TenantId::new(if route.namespace.is_empty() {
                         "default".to_owned()

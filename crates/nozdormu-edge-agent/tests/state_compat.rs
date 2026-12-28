@@ -57,6 +57,7 @@ fn snapshot(n: u8, port: u16) -> EdgeClusterSnapshot {
     EdgeClusterSnapshot {
         revision: Revision::new(10 + 2 * u64::from(n)),
         sites: vec![EdgeSiteConfig {
+            automatic_https: std::collections::BTreeMap::new(),
             id: SiteId::new("fixture"),
             tenant_id: TenantId::new("test"),
             hosts: vec![HOSTNAME.into()],

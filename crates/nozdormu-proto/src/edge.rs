@@ -89,6 +89,9 @@ pub struct EdgeSiteConfig {
     pub waf: SiteWafBinding,
     /// Whether to inject HTTP/3 `Alt-Svc` headers.
     pub h3_alt_svc: bool,
+    #[doc = "Accepted automatic HTTPS host bindings."]
+    #[serde(default)]
+    pub automatic_https: std::collections::BTreeMap<String, CertId>,
 }
 
 /// Edge-ready TLS certificate bundle with plaintext PEM private key.
@@ -108,6 +111,9 @@ pub struct EdgeCertificateBundle {
     pub not_after_unix: i64,
     /// Certificate provenance.
     pub source: CertSource,
+    #[doc = "Managed deployment scope and activation identity."]
+    #[serde(default)]
+    pub delivery: Option<crate::CertificateDelivery>,
 }
 
 /// Complete consistent cluster configuration snapshot projected for edge nodes.

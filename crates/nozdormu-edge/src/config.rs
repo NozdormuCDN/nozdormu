@@ -1409,6 +1409,7 @@ fn compile_sites(
         });
 
         site_configs.push(EdgeSiteConfig {
+            automatic_https: std::collections::BTreeMap::new(),
             id: SiteId::new(site.id.clone()),
             tenant_id: TenantId::new("standalone"),
             hosts: site.hosts.clone(),

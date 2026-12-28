@@ -374,6 +374,7 @@ async fn metrics_prometheus_endpoint_and_applier_roundtrip() {
     let snap = EdgeClusterSnapshot {
         revision: Revision::new(1),
         sites: vec![EdgeSiteConfig {
+            automatic_https: std::collections::BTreeMap::new(),
             id: SiteId::new("site-a"),
             tenant_id: TenantId::new("t1"),
             hosts: vec!["app.example.com".to_owned()],
@@ -403,6 +404,7 @@ async fn metrics_prometheus_endpoint_and_applier_roundtrip() {
         }],
         waf_profiles: Vec::new(),
         certificates: vec![EdgeCertificateBundle {
+            delivery: None,
             id: CertId::new("cert-a"),
             tenant_id: TenantId::new("t1"),
             subjects: vec!["app.example.com".to_owned()],

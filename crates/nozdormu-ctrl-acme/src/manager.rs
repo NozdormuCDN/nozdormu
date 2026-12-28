@@ -510,6 +510,7 @@ impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
         let encrypted_key = self.hub.cipher().seal_text(aad, &key_pem)?;
 
         let dto = CertificateBundleDto {
+            delivery: None,
             id: cert_id,
             tenant_id,
             subjects: resolved_subjects,
@@ -933,6 +934,7 @@ async fn persist_bundle_to_ctrl_store(
     let not_after_unix = bundle.metadata().not_after.unix_timestamp();
 
     let dto = CertificateBundleDto {
+        delivery: None,
         id: cert_id.clone(),
         tenant_id: tenant_id.clone(),
         subjects: subjects.to_vec(),

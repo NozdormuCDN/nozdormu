@@ -57,6 +57,7 @@ impl Domain {
             Self::Edge => hub
                 .store()
                 .upsert_site(SiteConfig {
+                    automatic_https: std::collections::BTreeMap::new(),
                     id: SiteId::new("site"),
                     tenant_id,
                     hosts: vec![format!("v{version}.example.test")],

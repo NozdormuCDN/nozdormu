@@ -92,6 +92,7 @@ async fn spawn_gateway(origin: SocketAddr) -> (SocketAddr, watch::Sender<bool>) 
     let upstreams = Arc::new(UpstreamPoolManager::from_configs(&pools).unwrap());
 
     let site = EdgeSiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("s1"),
         tenant_id: TenantId::new("t1"),
         hosts: vec!["*".to_owned()],

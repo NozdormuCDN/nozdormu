@@ -1360,6 +1360,7 @@ async fn api_pqc_cert_algorithms_upstream_pqc_strict_and_tls_pqc_strict() {
                     .cipher()
                     .seal_text(aad, &SecretText::new(kp.serialize_pem()))?;
                 let dto = CertificateBundleDto {
+                    delivery: None,
                     id: cid,
                     tenant_id,
                     subjects: subject_strs,

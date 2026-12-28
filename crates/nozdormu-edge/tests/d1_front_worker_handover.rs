@@ -943,6 +943,7 @@ async fn d1_cluster_mode_l2_handover_and_readonly_sync_abort() {
             .unwrap();
         store
             .upsert_site(SiteConfig {
+                automatic_https: std::collections::BTreeMap::new(),
                 id: SiteId::new("s-d1"),
                 tenant_id: TenantId::new("t-d1"),
                 hosts: vec![HOST.to_owned()],

@@ -173,6 +173,7 @@ async fn ce05_proxy_pipeline_range_sharing_epoch_isolation() {
             .with_waf_pool(Arc::new(WafProfilePool::new())),
     );
     pipeline.reload_sites(SiteTable::from_sites(&[EdgeSiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("s-range"),
         tenant_id: TenantId::new("t-range"),
         hosts: vec!["range.example.test".to_owned()],
@@ -481,6 +482,7 @@ async fn ce11_post_restart_http_body_sha256_and_origin_delta_idempotency() {
         .unwrap();
     store
         .upsert_site(SiteConfig {
+            automatic_https: std::collections::BTreeMap::new(),
             id: SiteId::new("s-ce11"),
             tenant_id: TenantId::new("t-ce11"),
             hosts: vec!["ce11.example.test".to_owned()],

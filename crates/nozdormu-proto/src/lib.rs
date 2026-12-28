@@ -22,11 +22,11 @@ pub use dns::{
 };
 pub use domain::{
     ApiTokenDto, ApiTokenRole, CachePolicyConfig, CertSource, CertificateBundleDto,
-    CompressionConfig, EdgeRuleAction, EdgeRuleConfig, EncryptedOriginMtls, HealthCheckConfig,
-    IpAclConfig, JoinTokenInfo, LbPolicy, NodeStatusDto, PrefetchRequest, PurgeKind, PurgeMode,
-    PurgeRequest, PurgeRule, RateLimitConfig, RateLimitKey, SiteConfig, SiteMetricsSummary,
-    SiteWafBinding, TenantConfig, UpstreamEndpoint, UpstreamPoolConfig, UrlAuthConfig, UrlAuthMode,
-    WafMode, WafProfileConfig,
+    CertificateDelivery, CompressionConfig, EdgeRuleAction, EdgeRuleConfig, EncryptedOriginMtls,
+    HealthCheckConfig, IpAclConfig, JoinTokenInfo, LbPolicy, NodeStatusDto, PrefetchRequest,
+    PurgeKind, PurgeMode, PurgeRequest, PurgeRule, RateLimitConfig, RateLimitKey, SiteConfig,
+    SiteMetricsSummary, SiteWafBinding, TenantConfig, UpstreamEndpoint, UpstreamPoolConfig,
+    UrlAuthConfig, UrlAuthMode, WafMode, WafProfileConfig,
 };
 pub use edge::{
     EdgeCertificateBundle, EdgeClusterSnapshot, EdgeClusterSnapshotV2, EdgeConfigDeltaOp,

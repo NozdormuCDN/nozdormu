@@ -175,6 +175,7 @@ fn build_waf_pipeline(origin: SocketAddr, spool_cfg: WafSpoolConfig) -> Arc<Prox
             .with_waf_spool_config(spool_cfg),
     );
     let site = EdgeSiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("site-v3"),
         tenant_id: TenantId::new("t-1"),
         hosts: vec!["example.test".to_owned()],

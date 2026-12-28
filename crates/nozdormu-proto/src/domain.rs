@@ -91,6 +91,9 @@ pub struct SiteConfig {
     pub waf: SiteWafBinding,
     /// Whether to advertise HTTP/3 via `Alt-Svc` response headers.
     pub h3_alt_svc: bool,
+    #[doc = "Accepted automatic HTTPS host bindings."]
+    #[serde(default)]
+    pub automatic_https: std::collections::BTreeMap<String, CertId>,
 }
 
 /// Control-plane representation of an upstream pool.
@@ -412,6 +415,8 @@ pub enum CertSource {
     Acme,
     /// Explicitly uploaded by an operator or tenant.
     Custom,
+    #[doc = "A privately issued certificate."]
+    Private,
 }
 
 /// Control-plane TLS certificate bundle with sealed private key.
@@ -431,6 +436,20 @@ pub struct CertificateBundleDto {
     pub not_after_unix: i64,
     /// Origin of this certificate bundle.
     pub source: CertSource,
+    #[doc = "Managed deployment scope and activation identity."]
+    #[serde(default)]
+    pub delivery: Option<CertificateDelivery>,
+}
+
+#[doc = "Identifies a single rollout and its authorized recipients."]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CertificateDelivery {
+    #[doc = "Issuance operation identifier."]
+    pub operation: String,
+    #[doc = "Monotonic deployment within a binding."]
+    pub deployment: u64,
+    #[doc = "Authorized node identifiers."]
+    pub targets: std::collections::BTreeSet<String>,
 }
 
 /// Target selector for an O(1) edge cache invalidation watermark.

@@ -73,6 +73,7 @@ async fn spawn_origin(hits: Arc<AtomicUsize>) -> SocketAddr {
 
 fn make_site(profile_id: &str) -> EdgeSiteConfig {
     EdgeSiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("site_waf"),
         tenant_id: TenantId::new("t1"),
         hosts: vec!["*".to_owned()],
@@ -364,6 +365,7 @@ async fn direct_h1_inbound_waf_keepalive_bodies_and_fallbacks() {
 
 fn make_pure_site() -> EdgeSiteConfig {
     EdgeSiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("site_pure"),
         tenant_id: TenantId::new("t1"),
         hosts: vec!["*".to_owned()],

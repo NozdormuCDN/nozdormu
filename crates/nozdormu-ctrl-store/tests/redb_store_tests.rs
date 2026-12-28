@@ -41,6 +41,7 @@ fn sample_site(
         &SecretText::new("super-hmac-secret"),
     )?;
     Ok(SiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new(site),
         tenant_id: TenantId::new(tenant),
         hosts: vec![format!("{site}.example.com")],
@@ -307,6 +308,7 @@ async fn redb_atomic_revisions_and_snapshot_projection() {
     );
 
     let cert = CertificateBundleDto {
+        delivery: None,
         id: CertId::new("cert-1"),
         tenant_id: TenantId::new("t1"),
         subjects: vec!["site-1.example.com".to_owned()],
