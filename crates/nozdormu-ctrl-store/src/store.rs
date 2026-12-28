@@ -109,6 +109,13 @@ pub trait CtrlStore: Send + Sync {
         record: crate::CertificateLifecycle,
     ) -> StoreFuture<'_, crate::CertificateLifecycle>;
 
+    #[doc = "Take over an existing ACME projection only while the verified copy still matches."]
+    fn adopt_certificate(
+        &self,
+        record: crate::CertificateLifecycle,
+        prior: CertificateBundleDto,
+    ) -> StoreFuture<'_, crate::CertificateLifecycle>;
+
     /// Fetches a site configuration by identifier.
     fn get_site(&self, id: &SiteId) -> StoreFuture<'_, Option<SiteConfig>>;
 

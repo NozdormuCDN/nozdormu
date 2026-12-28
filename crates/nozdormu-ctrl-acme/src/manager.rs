@@ -17,6 +17,7 @@ use lers::crypto::{CryptoError, KeyAlgorithm};
 use lers::proto::{ChallengeType, SubjectId};
 use lers::solver::{CleanupReaper, Dns01Solver, ReaperOptions};
 use nozdormu_ctrl_hub::WatchHub;
+pub use nozdormu_ctrl_store::detect_cert_key_algorithm_from_pem;
 use nozdormu_ctrl_store::{SecretAad, bytes_to_hex, random_bytes};
 use nozdormu_proto::{CertId, CertSource, CertificateBundleDto, Revision, SecretText, TenantId};
 use rustls::crypto::aws_lc_rs;
@@ -27,7 +28,6 @@ use time::OffsetDateTime;
 use tokio::sync::{Notify, RwLock, watch};
 use tokio::task::JoinHandle;
 use url::Url;
-use x509_parser::public_key::PublicKey;
 use zilliax::{Challenge, Identity, Source};
 
 use crate::error::AcmeError;
@@ -447,52 +447,5 @@ pub fn parse_key_algorithm(raw: &str) -> Result<KeyAlgorithm, AcmeError> {
             "unsupported key algorithm `{raw}`; expected one of ec-p256, ec-p384, ed25519, \
              rsa2048, rsa3072, rsa4096, ml-dsa-44, ml-dsa-65, ml-dsa-87"
         ))),
-    }
-}
-
-/// Detects a canonical key algorithm label (`"ml-dsa-44"`, `"ml-dsa-65"`, `"ml-dsa-87"`,
-/// `"ec-p256"`, `"ec-p384"`, `"ed25519"`, `"rsa2048"`, etc.) from the leaf certificate's SPKI OID
-/// in `chain_pem`. Returns `None` if parsing fails or the OID is unrecognized.
-#[must_use]
-pub fn detect_cert_key_algorithm_from_pem(chain_pem: &str) -> Option<String> {
-    let leaf_der = CertificateDer::pem_slice_iter(chain_pem.as_bytes())
-        .next()?
-        .ok()?;
-    let (_, x509) = x509_parser::parse_x509_certificate(leaf_der.as_ref()).ok()?;
-    let spki = x509.public_key();
-    let oid = spki.algorithm.algorithm.to_id_string();
-    match oid.as_str() {
-        "2.16.840.1.101.3.4.3.17" => Some("ml-dsa-44".to_owned()),
-        "2.16.840.1.101.3.4.3.18" => Some("ml-dsa-65".to_owned()),
-        "2.16.840.1.101.3.4.3.19" => Some("ml-dsa-87".to_owned()),
-        "1.3.101.112" => Some("ed25519".to_owned()),
-        "1.2.840.10045.2.1" => {
-            let curve_oid = spki
-                .algorithm
-                .parameters
-                .as_ref()
-                .and_then(|any| any.as_oid().ok())
-                .map(|o| o.to_id_string());
-            match curve_oid.as_deref() {
-                Some("1.2.840.10045.3.1.7") => Some("ec-p256".to_owned()),
-                Some("1.3.132.0.34") => Some("ec-p384".to_owned()),
-                Some("1.3.132.0.35") => Some("ec-p521".to_owned()),
-                _ => Some("ecdsa".to_owned()),
-            }
-        }
-        "1.2.840.113549.1.1.1" => match spki.parsed() {
-            Ok(PublicKey::RSA(rsa)) => {
-                let bits = rsa.key_size();
-                match bits {
-                    2048 => Some("rsa2048".to_owned()),
-                    3072 => Some("rsa3072".to_owned()),
-                    4096 => Some("rsa4096".to_owned()),
-                    other if other > 0 => Some(format!("rsa{other}")),
-                    _ => Some("rsa".to_owned()),
-                }
-            }
-            _ => Some("rsa".to_owned()),
-        },
-        _ => None,
     }
 }

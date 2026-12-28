@@ -1,7 +1,7 @@
 use super::{
-    CERTS, CertId, CertificateLifecycle, Change, CtrlDeltaOp, Intent, LIFECYCLES, ReadableTable,
-    RedbCtrlStore, Revision, SITES, SiteConfig, SiteId, StoreError, WriteTransaction,
-    append_changelog_in_txn, validate_edge_commit_in_txn,
+    ACME_CERTS, ACME_RENEWAL, CERTS, CertId, CertificateLifecycle, Change, CtrlDeltaOp, Intent,
+    LIFECYCLES, ReadableTable, RedbCtrlStore, Revision, SITES, SiteConfig, SiteId, StoreError,
+    TENANTS, WriteTransaction, append_changelog_in_txn, validate_edge_commit_in_txn,
 };
 use crate::certificates::{Publication, site_changes};
 
@@ -11,16 +11,38 @@ fn change_in_txn(
     change: Change,
 ) -> Result<(Option<CertificateLifecycle>, Option<Revision>), StoreError> {
     let mut table = txn.open_table(LIFECYCLES)?;
-    let prior = table
+    let prior: Option<CertificateLifecycle> = table
         .get(id.as_str())?
         .map(|v| serde_json::from_slice(v.value()))
         .transpose()?;
-    let current = txn
+    let current: Option<super::CertificateBundleDto> = txn
         .open_table(CERTS)?
         .get(id.as_str())?
         .map(|v| serde_json::from_slice(v.value()))
         .transpose()?;
-    let Publication { mut record, event } = change.prepare(id, prior.as_ref(), current)?;
+    let adopting = matches!(change, Change::Adopt(..));
+    let publication = change.prepare(id, prior.as_ref(), current)?;
+    if let Some(record) = publication.record.as_ref().filter(|r| !r.state.withdrawn) {
+        let tenant = txn
+            .open_table(TENANTS)?
+            .get(record.tenant().as_str())?
+            .map(|v| serde_json::from_slice(v.value()))
+            .transpose()?;
+        record.validate_grant(tenant.as_ref())?;
+    }
+    if let Some(reservation) = publication.reservation(prior.as_ref()) {
+        for entry in table.iter()? {
+            reservation.check_managed(entry?.1.value())?;
+        }
+        for entry in txn.open_table(CERTS)?.iter()? {
+            reservation.check_external(entry?.1.value())?;
+        }
+    }
+    if adopting {
+        txn.open_table(ACME_CERTS)?.remove(id.as_str())?;
+        txn.open_table(ACME_RENEWAL)?.remove(id.as_str())?;
+    }
+    let Publication { mut record, event } = publication;
     let mut revision = None;
     if let Some(op) = event {
         match &op {
@@ -79,7 +101,11 @@ impl RedbCtrlStore {
                 if site.is_none() && old.is_none() {
                     return Ok(None);
                 }
-                for (cert, change) in site_changes(old.as_ref(), site.as_mut(), intents)? {
+                let mut changes: Vec<_> = site_changes(old.as_ref(), site.as_mut(), intents)?
+                    .into_iter()
+                    .collect();
+                changes.sort_by_key(|(_, change)| !matches!(change, Change::Site(_, None)));
+                for (cert, change) in changes {
                     change_in_txn(txn, &cert, change)?;
                 }
                 let op = if let Some(site) = site {

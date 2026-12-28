@@ -19,7 +19,7 @@ async fn change_in_txn(
     id: &CertId,
     change: Change,
 ) -> Result<(Option<CertificateLifecycle>, Option<Revision>), StoreError> {
-    let prior = txn
+    let prior: Option<CertificateLifecycle> = txn
         .query_opt(
             "SELECT payload_json FROM ctrl_certificate_lifecycles WHERE id=$1",
             &[&id.as_str()],
@@ -27,7 +27,7 @@ async fn change_in_txn(
         .await?
         .map(|r| serde_json::from_str(r.get(0)))
         .transpose()?;
-    let current = txn
+    let current: Option<super::CertificateBundleDto> = txn
         .query_opt(
             "SELECT payload_json FROM ctrl_certs WHERE id=$1",
             &[&id.as_str()],
@@ -35,7 +35,44 @@ async fn change_in_txn(
         .await?
         .map(|r| serde_json::from_str(r.get(0)))
         .transpose()?;
-    let Publication { mut record, event } = change.prepare(id, prior.as_ref(), current)?;
+    let adopting = matches!(change, Change::Adopt(..));
+    let publication = change.prepare(id, prior.as_ref(), current)?;
+    if let Some(record) = publication.record.as_ref().filter(|r| !r.state.withdrawn) {
+        let tenant = txn
+            .query_opt(
+                "SELECT payload_json FROM ctrl_tenants WHERE id=$1 FOR SHARE",
+                &[&record.tenant().as_str()],
+            )
+            .await?
+            .map(|r| serde_json::from_str(r.get(0)))
+            .transpose()?;
+        record.validate_grant(tenant.as_ref())?;
+    }
+    if let Some(reservation) = publication.reservation(prior.as_ref()) {
+        txn.query_one("SELECT pg_advisory_xact_lock(3,0)", &[])
+            .await?;
+        for row in txn
+            .query("SELECT payload_json FROM ctrl_certificate_lifecycles", &[])
+            .await?
+        {
+            reservation.check_managed(row.get::<_, &str>(0).as_bytes())?;
+        }
+        for row in txn
+            .query("SELECT payload_json FROM ctrl_certs", &[])
+            .await?
+        {
+            reservation.check_external(row.get::<_, &str>(0).as_bytes())?;
+        }
+    }
+    if adopting {
+        txn.execute(
+            "WITH removed AS (DELETE FROM ctrl_acme_certs WHERE cert_name=$1)
+             DELETE FROM ctrl_acme_renewal_state WHERE cert_name=$1",
+            &[&id.as_str()],
+        )
+        .await?;
+    }
+    let Publication { mut record, event } = publication;
     let mut revision = None;
     if let Some(op) = event {
         match &op {
@@ -126,6 +163,12 @@ impl PgCtrlStore {
         for cert in changes.keys() {
             lock_slot(&txn, cert).await?;
         }
+        if changes.len() > 1 {
+            txn.query_one("SELECT pg_advisory_xact_lock(3,0)", &[])
+                .await?;
+        }
+        let mut changes: Vec<_> = changes.into_iter().collect();
+        changes.sort_by_key(|(_, change)| !matches!(change, Change::Site(_, None)));
         for (cert, change) in changes {
             change_in_txn(&txn, &cert, change).await?;
         }

@@ -1916,6 +1916,7 @@ dependencies = [
  "tokio-postgres",
  "tokio-postgres-rustls",
  "tracing",
+ "x509-parser",
  "zeroize",
  "zilliax",
 ]
@@ -4450,7 +4451,7 @@ dependencies = [
 [[package]]
 name = "zilliax"
 version = "0.1.0"
-source = "git+ssh://git@github.com/NozdormuCDN/zilliax.git?rev=b659931a0c8ea24cdc7b97ab8172318b4e98b1b4#b659931a0c8ea24cdc7b97ab8172318b4e98b1b4"
+source = "git+ssh://git@github.com/NozdormuCDN/zilliax.git?rev=ea062f3fb9ab893ac453427db1f1ad6e645ec734#ea062f3fb9ab893ac453427db1f1ad6e645ec734"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",

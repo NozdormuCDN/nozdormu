@@ -1498,6 +1498,22 @@ impl CtrlStore for PgCtrlStore {
         })
     }
 
+    fn adopt_certificate(
+        &self,
+        record: CertificateLifecycle,
+        prior: CertificateBundleDto,
+    ) -> StoreFuture<'_, CertificateLifecycle> {
+        Box::pin(async move {
+            self.change_certificate(
+                record.id(),
+                Change::Adopt(Box::new(record), Box::new(prior)),
+            )
+            .await?
+            .0
+            .ok_or(StoreError::Conflict)
+        })
+    }
+
     fn upsert_certificate(&self, cert: CertificateBundleDto) -> StoreFuture<'_, Revision> {
         Box::pin(async move {
             self.change_certificate(cert.id.clone(), Change::External(Some(Box::new(cert))))

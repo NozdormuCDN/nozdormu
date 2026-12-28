@@ -33,6 +33,7 @@ tokio.workspace = true
 tokio-postgres = { workspace = true, optional = true }
 tokio-postgres-rustls = { workspace = true, optional = true }
 tracing.workspace = true
+x509-parser.workspace = true
 zeroize.workspace = true
 zilliax = { workspace = true, features = ["hosted"] }
 

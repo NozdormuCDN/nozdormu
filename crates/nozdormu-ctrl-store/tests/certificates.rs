@@ -68,6 +68,17 @@ async fn exercise(
         Challenge::Http01,
         Algorithm::P256,
     )?;
+    let mut tenant = nozdormu_proto::TenantConfig {
+        id: "tenant".into(),
+        name: "Tenant".into(),
+        enabled: true,
+        created_at_ms: 0,
+        certificates: Some(nozdormu_proto::CertificatePolicy {
+            domains: ["example.com".to_owned()].into(),
+            targets: None,
+        }),
+    };
+    store.upsert_tenant(tenant.clone()).await?;
     let (first, other) = tokio::join!(
         store.upsert_site_with_intents(site("a"), vec![intent.clone()]),
         second.upsert_site_with_intents(site("b"), vec![intent.clone()])
@@ -86,6 +97,15 @@ async fn exercise(
             .automatic_https["app.example.com"],
         id
     );
+    let mut other = intent.clone();
+    other.plan.slot.name = "second".into();
+    assert!(matches!(
+        second
+            .upsert_site_with_intents(site("duplicate"), vec![other])
+            .await,
+        Err(StoreError::Conflict)
+    ));
+    assert!(store.get_site(&"duplicate".into()).await?.is_none());
     let mut bad_site = site("c");
     bad_site.tenant_id = "attacker".into();
     assert!(
@@ -123,6 +143,15 @@ async fn exercise(
         None,
         now,
     )?;
+    tenant.enabled = false;
+    second.upsert_tenant(tenant.clone()).await?;
+    assert!(matches!(
+        store.commit_certificate_lifecycle(record.clone()).await,
+        Err(StoreError::Conflict)
+    ));
+    assert!(second.get_certificate(&id).await?.is_none());
+    tenant.enabled = true;
+    second.upsert_tenant(tenant).await?;
     let mut record = store.commit_certificate_lifecycle(record).await?;
     assert!(matches!(
         second.commit_certificate_lifecycle(stale).await,
@@ -191,6 +220,50 @@ async fn exercise(
     );
     assert!(store.commit_certificate_lifecycle(record).await.is_err());
     assert!(store.current_revision().await? > Revision::ZERO);
+    let mut adopted = store
+        .get_certificate_lifecycle(&id)
+        .await?
+        .ok_or("missing previous record")?
+        .state
+        .intent;
+    adopted.plan.slot.name = "legacy".into();
+    let mut adopted = nozdormu_ctrl_store::CertificateLifecycle::new(adopted);
+    let epoch = adopted.state.claim("adoption", now, 90)?;
+    adopted.state.prepare(
+        epoch,
+        cipher.seal(
+            SecretAad::certificate_key("tenant", "legacy"),
+            bundle.key_pem().as_bytes(),
+        )?,
+        now,
+    )?;
+    adopted.state.stage(
+        epoch,
+        &bundle,
+        &Trust::from_pem(authority.root_pem())?,
+        now + 300,
+        None,
+        now,
+    )?;
+    let mut legacy = adopted.projection().ok_or("missing adopted material")?;
+    legacy.delivery = None;
+    let before = store.upsert_certificate(legacy.clone()).await?;
+    let mut wrong = legacy.clone();
+    wrong.not_after_unix += 1;
+    assert!(matches!(
+        second.adopt_certificate(adopted.clone(), wrong).await,
+        Err(StoreError::Conflict)
+    ));
+    assert_eq!(store.current_revision().await?, before);
+    let committed = store.adopt_certificate(adopted, legacy.clone()).await?;
+    assert_eq!(committed.revision, before.next());
+    assert_eq!(
+        committed
+            .projection()
+            .ok_or("missing projection")?
+            .chain_pem,
+        legacy.chain_pem
+    );
     Ok(())
 }
 

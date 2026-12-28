@@ -2,7 +2,7 @@
 #![doc = "Encrypted control-plane persistence, revision streams and leadership."]
 
 mod certificates;
-pub use certificates::CertificateLifecycle;
+pub use certificates::{CertificateLifecycle, detect_cert_key_algorithm_from_pem};
 pub mod cipher;
 pub mod error;
 #[cfg(feature = "postgres")]
