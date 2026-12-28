@@ -1625,6 +1625,7 @@ dependencies = [
  "lers-acme",
  "nozdormu-gateway-ir",
  "nozdormu-k8s-client",
+ "nozdormu-node",
  "nozdormu-proto",
  "rustls-pki-types",
  "secrecy",
@@ -1684,6 +1685,17 @@ dependencies = [
  "url",
  "webpki-roots",
  "zeroize",
+]
+
+[[package]]
+name = "nozdormu-node"
+version = "0.9.0"
+dependencies = [
+ "aws-lc-rs",
+ "nozdormu-proto",
+ "serde",
+ "time",
+ "zilliax",
 ]
 
 [[package]]

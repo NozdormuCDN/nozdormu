@@ -9,6 +9,12 @@ image:
   tag: "0.9.0"
   pullPolicy: IfNotPresent
 
+watchHub:
+  enabled: false
+  replicaCount: 2
+  image: ghcr.io/nozdormucdn/nozdormu-k8s-ctrl
+  lifetimeSeconds: 86400
+
 gatewayClass:
   create: true
   name: nozdormu

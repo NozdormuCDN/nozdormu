@@ -16,6 +16,9 @@ spec:
         app.kubernetes.io/name: nozdormu-gateway
     spec:
       serviceAccountName: {{ include "nozdormu-gateway.fullname" . }}
+      {{- if .Values.watchHub.enabled }}
+      automountServiceAccountToken: false
+      {{- end }}
       {{- with .Values.priorityClassName }}
       priorityClassName: {{ . }}
       {{- end }}
@@ -43,7 +46,9 @@ spec:
             - "--mode"
             - "kubernetes"
             - "--pod-name=$(POD_NAME)"
+            {{- if not .Values.watchHub.enabled }}
             - "--pod-ip=$(POD_IP)"
+            {{- end }}
           env:
             - name: POD_NAME
               valueFrom:
@@ -77,6 +82,11 @@ spec:
             - name: config
               mountPath: /etc/nozdormu
               readOnly: true
+            {{- if .Values.watchHub.enabled }}
+            - name: watch
+              mountPath: /var/run/nozdormu
+              readOnly: true
+            {{- end }}
             - name: tmp
               mountPath: /tmp
           livenessProbe:
@@ -101,5 +111,22 @@ spec:
         - name: config
           configMap:
             name: {{ include "nozdormu-gateway.fullname" . }}
+            items:
+              - key: edge.toml
+                path: edge.toml
+        {{- if .Values.watchHub.enabled }}
+        - name: watch
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: {{ include "nozdormu-gateway.audience" . | quote }}
+                  expirationSeconds: 3600
+              - secret:
+                  name: {{ include "nozdormu-gateway.hub" . }}-trust
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+        {{- end }}
         - name: tmp
           emptyDir: {}

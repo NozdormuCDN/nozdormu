@@ -1,0 +1,6 @@
+FROM debian:13-slim
+COPY ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --chmod=0755 nozdormu-k8s-ctrl /usr/local/bin/nozdormu-k8s-ctrl
+USER 65532
+EXPOSE 9444
+ENTRYPOINT ["/usr/local/bin/nozdormu-k8s-ctrl"]

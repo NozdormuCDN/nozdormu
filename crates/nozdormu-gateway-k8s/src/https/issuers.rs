@@ -15,10 +15,25 @@ use super::controller::Writer;
 use super::secrets::{Key, host_error};
 
 #[derive(Deserialize, Serialize)]
-struct Delegation {
+pub(super) struct Delegation {
     root: String,
     issuer: String,
     key: SecretText,
+}
+
+impl Delegation {
+    pub(super) fn generate(name: &str, algorithm: Algorithm, now: OffsetDateTime) -> Result<Self> {
+        let authority = Authority::generate(name, algorithm, now)?;
+        Ok(Self {
+            root: authority.root_pem().into(),
+            issuer: authority.issuer.certificate_pem().into(),
+            key: SecretText::new(authority.issuer.key_pem().to_string()),
+        })
+    }
+
+    pub(super) fn issuer(&self, now: OffsetDateTime) -> Result<Issuer> {
+        Issuer::load_pem(&self.root, &self.issuer, self.key.expose_secret(), now)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -38,24 +53,13 @@ impl Writer<'_> {
         let saved = match key.read(&ctrl.client).await? {
             Some(saved) => saved,
             None if create => {
-                let authority = Authority::generate(tenant, Algorithm::P256, now)?;
-                let record = Delegation {
-                    root: authority.root_pem().into(),
-                    issuer: authority.issuer.certificate_pem().into(),
-                    key: SecretText::new(authority.issuer.key_pem().to_string()),
-                };
+                let record = Delegation::generate(tenant, Algorithm::P256, now)?;
                 self.check().await?;
                 key.put(&ctrl.client, None, key.encode(&record)?).await?
             }
             None => return Err(Error::Missing("private Gateway authority")),
         };
-        let record: Delegation = key.decode(&saved)?;
-        Issuer::load_pem(
-            &record.root,
-            &record.issuer,
-            record.key.expose_secret(),
-            now,
-        )
+        key.decode::<Delegation>(&saved)?.issuer(now)
     }
 
     pub(super) async fn public_issuer(

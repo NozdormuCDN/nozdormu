@@ -3,6 +3,11 @@ kind: ClusterRole
 metadata:
   name: {{ include "nozdormu-gateway.fullname" . }}
 rules:
+  {{- if .Values.watchHub.enabled }}
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+  {{- end }}
   - apiGroups: [""]
     resources: ["services", "configmaps", "namespaces"]
     verbs: ["get", "list", "watch"]
@@ -64,7 +69,7 @@ roleRef:
   name: {{ include "nozdormu-gateway.fullname" . }}
 subjects:
   - kind: ServiceAccount
-    name: {{ include "nozdormu-gateway.fullname" . }}
+    name: {{ include "nozdormu-gateway.controller" . }}
     namespace: {{ .Release.Namespace }}
 {{- range $ns := prepend .Values.extraSecretNamespaces .Release.Namespace | uniq }}
 ---
@@ -81,10 +86,15 @@ rules:
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     verbs: ["get", "create", "update"]
-  {{- if include "nozdormu-gateway.automaticHttps" $ }}
+  {{- if $.Values.watchHub.enabled }}
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get"]
+  {{- end }}
+  {{- if or $.Values.watchHub.enabled (include "nozdormu-gateway.automaticHttps" $) }}
   - apiGroups: [""]
     resources: ["secrets"]
-    verbs: ["create", "update", "delete"]
+    verbs: ["create", "update"{{ if include "nozdormu-gateway.automaticHttps" $ }}, "delete"{{ end }}]
   {{- end }}
   {{- end }}
 ---
@@ -99,6 +109,6 @@ roleRef:
   name: {{ include "nozdormu-gateway.fullname" $ }}
 subjects:
   - kind: ServiceAccount
-    name: {{ include "nozdormu-gateway.fullname" $ }}
+    name: {{ include "nozdormu-gateway.controller" $ }}
     namespace: {{ $.Release.Namespace }}
 {{- end }}

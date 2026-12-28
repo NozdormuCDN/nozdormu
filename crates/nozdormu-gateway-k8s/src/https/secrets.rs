@@ -64,19 +64,36 @@ pub(super) fn host_error(error: impl std::fmt::Display) -> Error {
 
 impl Key {
     fn new(policy: &HttpsPolicy, namespace: &str, name: String, kind: &'static str) -> Self {
+        let mut key = Self::managed(namespace, name, kind);
+        key.annotations.insert(
+            SCOPE.into(),
+            format!("{}/{}", policy.namespace, policy.gateway),
+        );
+        key
+    }
+
+    fn managed(namespace: &str, name: String, kind: &'static str) -> Self {
         Self {
             name,
             namespace: namespace.to_owned(),
             kind,
-            annotations: BTreeMap::from([
-                (MANAGER.into(), "zilliax".into()),
-                (
-                    SCOPE.into(),
-                    format!("{}/{}", policy.namespace, policy.gateway),
-                ),
-            ]),
+            annotations: BTreeMap::from([(MANAGER.into(), "zilliax".into())]),
             owners: Vec::new(),
         }
+    }
+
+    pub(super) fn watch(
+        namespace: &str,
+        hub: &str,
+        name: String,
+        kind: &'static str,
+        owner: Option<OwnerReference>,
+    ) -> Self {
+        let mut key = Self::managed(namespace, name, kind);
+        key.annotations
+            .insert("gateway.nozdormu.io/watch-hub".into(), hub.into());
+        key.owners.extend(owner);
+        key
     }
 
     pub(super) fn state(policy: &HttpsPolicy, namespace: &str, id: &str, uid: &str) -> Self {
@@ -155,6 +172,7 @@ impl Key {
     pub(super) fn check(&self, secret: &Secret) -> Result<()> {
         let meta = &secret.metadata;
         if meta.name != self.name
+            || meta.deletion_timestamp.is_some()
             || meta.namespace.as_ref() != Some(&self.namespace)
             || secret.secret_type.as_deref() != Some(self.kind)
             || self
@@ -180,7 +198,7 @@ impl Key {
         self.kind == STATE
     }
 
-    fn secret(&self, data: BTreeMap<String, String>) -> Secret {
+    pub(super) fn secret(&self, data: BTreeMap<String, String>) -> Secret {
         Secret {
             api_version: Some("v1".into()),
             kind: Some("Secret".into()),
@@ -239,6 +257,17 @@ impl Key {
         }
     }
 
+    pub(super) async fn create_or_read(
+        &self,
+        client: &KubeClient,
+        desired: Secret,
+    ) -> Result<Secret> {
+        match self.put(client, None, desired).await {
+            Err(Error::Conflict) => self.read(client).await?.ok_or(Error::Conflict),
+            other => other,
+        }
+    }
+
     pub(super) async fn put(
         &self,
         client: &KubeClient,
@@ -256,7 +285,13 @@ impl Key {
             let collection = format!("/api/v1/namespaces/{}/secrets", self.namespace);
             client.create_json(&collection, &desired).await
         }
-        .map_err(host_error)?;
+        .map_err(|error| {
+            if error.is_conflict() {
+                Error::Conflict
+            } else {
+                host_error(error)
+            }
+        })?;
         self.check(&result)?;
         if desired.data != result.data
             || prior.is_some_and(|old| old.metadata.uid != result.metadata.uid)

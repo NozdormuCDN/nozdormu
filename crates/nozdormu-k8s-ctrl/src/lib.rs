@@ -5,31 +5,23 @@
 //! (`POST /hub/v1/stream`) with zero `PostgreSQL` and zero `redb` dependencies.
 
 mod stream;
+mod tls;
 
-use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use hyper::server::conn::http2;
-use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
 use nozdormu_gateway_k8s::{KubeEmbeddedProvider, KubeProviderConfig, KubeProviderHandle};
 use nozdormu_k8s_client::KubeClient;
-use nozdormu_proto::tls::cluster_mtls_provider;
-use rustls::RootCertStore;
-use rustls::server::WebPkiClientVerifier;
-use thiserror::Error;
-use time::OffsetDateTime;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::timeout;
-use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
-use zilliax::{CertificateInfo, Chain};
 
 use stream::Distribution;
+use thiserror::Error;
+use tls::Serving;
+pub use tls::{PemFiles, Source};
 
 /// Errors produced by [`K8sCtrlServer`].
 #[derive(Debug, Error)]
@@ -69,30 +61,6 @@ pub struct K8sCtrlConfig {
     pub server_key_pem: String,
     /// Embedded Kubernetes Gateway API provider configuration.
     pub provider: KubeProviderConfig,
-}
-
-fn server_tls(roots: &str, cert: &str, key: &str) -> Result<TlsAcceptor, K8sCtrlError> {
-    let provider = cluster_mtls_provider();
-    let mut trust = RootCertStore::empty();
-    for root in Chain::from_pem(roots)?.der()? {
-        trust
-            .add(root)
-            .map_err(|error| K8sCtrlError::Tls(error.to_string()))?;
-    }
-    let verifier =
-        WebPkiClientVerifier::builder_with_provider(Arc::new(trust), Arc::clone(&provider))
-            .build()
-            .map_err(|error| K8sCtrlError::Tls(error.to_string()))?;
-    let chain = Chain::from_pem(cert)?;
-    chain.server_names(OffsetDateTime::now_utc())?;
-    let identity = chain.certified_key(key, &provider)?;
-    let mut server = rustls::ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|error| K8sCtrlError::Tls(error.to_string()))?
-        .with_client_cert_verifier(verifier)
-        .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(identity)));
-    server.alpn_protocols = vec![b"h2".to_vec()];
-    Ok(TlsAcceptor::from(Arc::new(server)))
 }
 
 /// Running handle for [`K8sCtrlServer`].
@@ -146,17 +114,48 @@ impl K8sCtrlServer {
         kube_client: KubeClient,
     ) -> Result<K8sCtrlHandle, K8sCtrlError> {
         config.provider.validate()?;
-        let acceptor = server_tls(
+        let serving = Serving::new(
             &config.cluster_ca_pem,
             &config.server_cert_pem,
             &config.server_key_pem,
+            false,
         )?;
-        let listener = TcpListener::bind(config.listen_addr).await?;
+        Self::launch(
+            config.listen_addr,
+            config.provider,
+            kube_client,
+            serving,
+            None,
+        )
+        .await
+    }
+
+    #[doc = "Serve WatchHub with a reloadable identity and the deployment's Kubernetes provider."]
+    #[doc = "# Errors"]
+    #[doc = "Returns validation, certificate, API or network binding errors."]
+    pub async fn bind(
+        listen: SocketAddr,
+        provider: KubeProviderConfig,
+        kube_client: KubeClient,
+        source: Source,
+    ) -> Result<K8sCtrlHandle, K8sCtrlError> {
+        provider.validate()?;
+        let serving = source.load().await?;
+        Self::launch(listen, provider, kube_client, serving, Some(source)).await
+    }
+
+    async fn launch(
+        listen: SocketAddr,
+        config: KubeProviderConfig,
+        kube_client: KubeClient,
+        serving: Serving,
+        source: Option<Source>,
+    ) -> Result<K8sCtrlHandle, K8sCtrlError> {
+        let listener = TcpListener::bind(listen).await?;
         let listen_addr = listener.local_addr()?;
         let (shutdown_tx, mut shutdown) = watch::channel(false);
         let (tx, mut events) = mpsc::channel(64);
-        let provider =
-            KubeEmbeddedProvider::spawn(kube_client, config.provider, tx, shutdown.clone());
+        let provider = KubeEmbeddedProvider::spawn(kube_client, config, tx, shutdown.clone());
         let state = Arc::new(Mutex::new(Distribution::new()));
         let publish = Arc::clone(&state);
         let mut stop = shutdown.clone();
@@ -176,6 +175,15 @@ impl K8sCtrlServer {
             }
         });
         let hub = Arc::clone(&state);
+        let (identities, current) = watch::channel(Arc::new(serving));
+        let authority = match &source {
+            Some(Source::Managed(authority)) => Some(Arc::clone(authority)),
+            _ => None,
+        };
+        let mut tasks = vec![publisher];
+        if let Some(source) = source {
+            tasks.push(tokio::spawn(source.refresh(identities, shutdown.clone())));
+        }
         let server = tokio::spawn(async move {
             let mut connections = JoinSet::new();
             loop {
@@ -195,10 +203,11 @@ impl K8sCtrlServer {
                                 continue;
                             }
                         };
-                        let acceptor = acceptor.clone();
+                        let identity = Arc::clone(&current.borrow());
+                        let issuer = authority.clone();
                         let state = Arc::clone(&hub);
                         connections.spawn(async move {
-                            if let Err(error) = serve(tcp, acceptor, state).await {
+                            if let Err(error) = tls::serve(tcp, identity, issuer, state).await {
                                 debug!(%error, %peer, "Kubernetes WatchHub connection ended");
                             }
                         });
@@ -207,51 +216,14 @@ impl K8sCtrlServer {
             }
             connections.shutdown().await;
         });
+        tasks.push(server);
         info!(%listen_addr, "Kubernetes WatchHub started");
         Ok(K8sCtrlHandle {
             listen_addr,
             state,
             provider,
             shutdown_tx,
-            tasks: vec![publisher, server],
+            tasks,
         })
     }
-}
-
-async fn serve(
-    tcp: TcpStream,
-    acceptor: TlsAcceptor,
-    state: Arc<Mutex<Distribution>>,
-) -> Result<(), K8sCtrlError> {
-    tcp.set_nodelay(true)?;
-    let tls = timeout(Duration::from_secs(10), acceptor.accept(tcp))
-        .await
-        .map_err(|_| K8sCtrlError::Tls("WatchHub handshake timed out".into()))??;
-    let session = &tls.get_ref().1;
-    let leaf = session
-        .peer_certificates()
-        .and_then(|chain| chain.first())
-        .ok_or_else(|| K8sCtrlError::Tls("missing Edge certificate".into()))?;
-    let node = nozdormu_node::authenticated_node(leaf)?;
-    let info = CertificateInfo::from_der(leaf)?;
-    let remaining = info
-        .not_after
-        .saturating_sub(OffsetDateTime::now_utc().unix_timestamp());
-    let service = service_fn(move |req| {
-        let state = Arc::clone(&state);
-        let node = node.clone();
-        async move { Ok::<_, Infallible>(stream::watch(req, node, state)) }
-    });
-    let connection = http2::Builder::new(TokioExecutor::new())
-        .max_concurrent_streams(1)
-        .serve_connection(TokioIo::new(tls), service);
-    if let Ok(result) = timeout(
-        Duration::from_secs(u64::try_from(remaining).unwrap_or_default()),
-        connection,
-    )
-    .await
-    {
-        result?;
-    }
-    Ok(())
 }

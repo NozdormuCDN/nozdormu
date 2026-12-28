@@ -268,3 +268,64 @@ fn serving_projection_binds_owner_uid_resource_version_and_live_observations() {
             .is_empty()
     );
 }
+
+#[test]
+fn watch_hub_accepts_only_live_edge_pods_with_a_bound_audience() {
+    use super::watch::{Pod, Review};
+    use nozdormu_proto::NodeId;
+    use serde_json::json;
+    let options = WatchConfig {
+        service: "hub".into(),
+        edge_account: "edge".into(),
+        lifetime_seconds: 600,
+    };
+    let node = NodeId::new("edge-1");
+    let mut pod = json!({
+        "metadata":{"name": "edge-1", "namespace":"ns", "uid":"uid-1"},
+        "spec":{"serviceAccountName":"edge"}
+    });
+    let live: Pod = serde_json::from_value(pod.clone()).unwrap();
+    let mut review = json!({"status":{
+        "authenticated": true, "audiences":["https://hub.ns.svc"],
+        "user":{"username":"system:serviceaccount:ns:edge","extra":{
+            "authentication.kubernetes.io/pod-name":["edge-1"],
+            "authentication.kubernetes.io/pod-uid":["uid-1"]
+        }}
+    }});
+    let check = |value: &serde_json::Value| {
+        serde_json::from_value::<Review>(value.clone())
+            .unwrap()
+            .authorizes(&options, "ns", &node, "uid-1")
+    };
+    assert!(check(&review));
+    assert_eq!(live.uid(&options, "ns", &node).unwrap(), "uid-1");
+    assert!(live.uid(&options, "ns", &NodeId::new("edge-2")).is_err());
+    pod["metadata"]["deletionTimestamp"] = json!("2026-12-28T00:00:00Z");
+    let terminating: Pod = serde_json::from_value(pod).unwrap();
+    assert!(terminating.uid(&options, "ns", &node).is_err());
+    for (pointer, rejected) in [
+        ("/status/authenticated", json!(false)),
+        (
+            "/status/audiences",
+            json!(["https://kubernetes.default.svc"]),
+        ),
+        (
+            "/status/user/username",
+            json!("system:serviceaccount:other:edge"),
+        ),
+        (
+            "/status/user/extra/authentication.kubernetes.io~1pod-name",
+            json!(["edge-2"]),
+        ),
+        (
+            "/status/user/extra/authentication.kubernetes.io~1pod-uid",
+            json!(["uid-2"]),
+        ),
+    ] {
+        let mut modified = review.clone();
+        *modified.pointer_mut(pointer).unwrap() = rejected;
+        assert!(!check(&modified));
+    }
+    review["status"]["user"]["extra"] = json!({});
+    assert!(!check(&review));
+}

@@ -11,18 +11,28 @@ data:
     [admin]
     listen_addr = "0.0.0.0:{{ .Values.service.adminPort }}"
 
-    [features]
-    waf = "{{ .Values.features.waf }}"
-    cache_l1 = "{{ .Values.features.cacheL1 }}"
-    cache_l2_nvme = "{{ .Values.features.cacheL2Nvme }}"
-    origin_shield = "{{ .Values.features.originShield }}"
-    auto_tls = "{{ if eq (printf "%v" .Values.features.autoTls) "false" }}off{{ else if eq (printf "%v" .Values.features.autoTls) "true" }}on{{ else }}{{ .Values.features.autoTls }}{{ end }}"
+    {{- include "nozdormu-gateway.features" . | nindent 4 }}
 
     [access_log]
     enabled = {{ .Values.accessLog.enabled }}
     sink = "stdout"
     format = "{{ .Values.accessLog.format }}"
 
+    {{- if .Values.watchHub.enabled }}
+    [cluster]
+    node_id = ""
+    state_dir = "/tmp/nozdormu"
+    watch_url = "{{ include "nozdormu-gateway.audience" . }}:9444"
+    enroll_url = "{{ include "nozdormu-gateway.audience" . }}:9444"
+    join_token_path = "/var/run/nozdormu/token"
+    ctrl_ca_path = "/var/run/nozdormu/ca.crt"
+  controller.toml: |
+    [watch_hub]
+    service = {{ include "nozdormu-gateway.hub" . | quote }}
+    edge_account = {{ include "nozdormu-gateway.fullname" . | quote }}
+    lifetime_seconds = {{ .Values.watchHub.lifetimeSeconds }}
+    {{- include "nozdormu-gateway.features" . | nindent 4 }}
+    {{- end }}
     [kubernetes]
     controller_name = "{{ .Values.gatewayClass.controllerName }}"
     namespaces = {{ prepend .Values.extraSecretNamespaces .Release.Namespace | uniq | toJson }}

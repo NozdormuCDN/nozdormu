@@ -428,7 +428,16 @@ impl KubeEmbeddedProvider {
                 "Secret",
                 Arc::clone(store),
                 false,
-                move |_| notify.notify_one(),
+                move |change| {
+                    if change
+                        .event_item
+                        .as_ref()
+                        .and_then(|item| item.secret_type.as_deref())
+                        != Some(crate::https::WATCH_NODE)
+                    {
+                        notify.notify_one();
+                    }
+                },
                 shutdown.clone(),
             ));
         }

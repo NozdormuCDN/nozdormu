@@ -15,12 +15,18 @@ use nozdormu_proto::{
 };
 use tokio::sync::{Mutex, broadcast};
 
-use crate::K8sCtrlError;
+use crate::{K8sCtrlError, tls::Peer};
+
+#[derive(Clone)]
+enum Publication {
+    Snapshot(Bytes),
+    Delta(Bytes),
+}
 
 pub(super) struct Distribution {
     snapshot: Option<Box<GatewaySnapshot>>,
     encoded: Option<Bytes>,
-    updates: broadcast::Sender<Bytes>,
+    updates: broadcast::Sender<Publication>,
 }
 
 impl Distribution {
@@ -57,7 +63,7 @@ impl Distribution {
             .snapshot
             .as_ref()
             .map_or(1, |s| s.revision.saturating_add(1));
-        let bytes = match event {
+        let publication = match event {
             ProviderEvent::FullSnapshot(mut new) => {
                 new.revision = next.max(new.revision);
                 self.snapshot = Some(new);
@@ -65,7 +71,7 @@ impl Distribution {
                 let Some(bytes) = self.full()? else {
                     return Ok(());
                 };
-                bytes
+                Publication::Snapshot(bytes)
             }
             ProviderEvent::EndpointDelta(delta) => {
                 let Some(snapshot) = &mut self.snapshot else {
@@ -98,21 +104,21 @@ impl Distribution {
                 }
                 snapshot.revision = next;
                 self.encoded = None;
-                bytes
+                Publication::Delta(bytes)
             }
             ProviderEvent::Purge(_) | ProviderEvent::Prefetch(_) => return Ok(()),
         };
-        let _ = self.updates.send(bytes);
+        let _ = self.updates.send(publication);
         Ok(())
     }
 }
 
 struct Session {
-    node: NodeId,
+    peer: Peer,
     state: Arc<Mutex<Distribution>>,
     input: Incoming,
     buffer: BytesMut,
-    updates: Option<broadcast::Receiver<Bytes>>,
+    updates: Option<broadcast::Receiver<Publication>>,
 }
 
 fn accepts_hello(peer: &NodeId, frame: EdgeToCtrlFrame) -> bool {
@@ -139,7 +145,11 @@ impl Session {
             )
             .await
             .ok()??;
-            if !accepts_hello(&self.node, hello) {
+            if !accepts_hello(&self.peer.node, hello) {
+                return None;
+            }
+            if let Err(error) = self.peer.authorize(true).await {
+                tracing::warn!(%error, node = %self.peer.node, "WatchHub peer rejected");
                 return None;
             }
             let mut state = self.state.lock().await;
@@ -150,7 +160,13 @@ impl Session {
         }
         let updates = self.updates.as_mut()?;
         tokio::select! {
-            data = updates.recv() => data.ok(),
+            data = updates.recv() => match data.ok()? {
+                Publication::Snapshot(bytes) => {
+                    self.peer.authorize(false).await.ok()?;
+                    Some(bytes)
+                }
+                Publication::Delta(bytes) => Some(bytes),
+            },
             frame = Self::read(&mut self.input, &mut self.buffer) => {
                 let EdgeToCtrlFrame::Ping(nonce) = frame? else { return None };
                 encode_frame(&CtrlToEdgeFrame::Pong(nonce)).ok().map(Bytes::from)
@@ -169,7 +185,7 @@ pub(super) fn empty(status: StatusCode) -> Response<Body> {
 
 pub(super) fn watch(
     req: Request<Incoming>,
-    node: NodeId,
+    peer: Peer,
     state: Arc<Mutex<Distribution>>,
 ) -> Response<Body> {
     if req.method() != Method::POST || req.uri().path() != "/hub/v1/stream" {
@@ -183,7 +199,7 @@ pub(super) fn watch(
         return empty(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
     let session = Session {
-        node,
+        peer,
         state,
         input: req.into_body(),
         buffer: BytesMut::new(),

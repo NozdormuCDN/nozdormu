@@ -8,7 +8,7 @@ mod provider;
 mod reference_grant;
 mod translator;
 
-pub use https::HttpsPolicy;
+pub use https::{HttpsPolicy, WatchAuthority, WatchConfig};
 pub use models::{
     AllowedRoutes, BackendObjectReference, BackendPolicyTargetRef, BackendTlsPolicy,
     BackendTlsPolicySpec, BackendTlsValidation, CONTROLLER_NAME, CachePolicySpec,

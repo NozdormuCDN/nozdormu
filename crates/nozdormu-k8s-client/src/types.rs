@@ -61,6 +61,9 @@ pub struct ObjectMeta {
     /// RFC 3339 creation timestamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creation_timestamp: Option<String>,
+    #[doc = "API deletion request time, including resources still draining or finalizing."]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletion_timestamp: Option<String>,
     /// Resource labels.
     #[serde(
         default,

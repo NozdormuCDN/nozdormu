@@ -14,6 +14,7 @@ futures-util.workspace = true
 lers = { workspace = true, features = ["core", "crypto", "http", "ml-dsa"] }
 nozdormu-gateway-ir.workspace = true
 nozdormu-k8s-client.workspace = true
+nozdormu-node.workspace = true
 nozdormu-proto = { workspace = true, features = ["tls"] }
 rustls-pki-types.workspace = true
 secrecy.workspace = true

@@ -4,7 +4,10 @@ mod job;
 mod policy;
 pub(crate) use controller::{Controller, Desired};
 mod secrets;
+mod watch;
 use secrets::{Journal, Key, Version};
+pub(crate) use watch::WATCH_NODE;
+pub use watch::{WatchAuthority, WatchConfig};
 
 pub use policy::HttpsPolicy;
 pub(crate) use policy::{AutomaticGateway, Binding};
