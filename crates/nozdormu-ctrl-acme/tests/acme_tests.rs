@@ -236,9 +236,13 @@ async fn setup_hub_env() -> (
         .await
         .unwrap(),
     );
-    let tls_identity =
-        HubTlsIdentity::generate_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
-            .unwrap();
+    let tls_identity = ca
+        .service(
+            nozdormu_ctrl_pki::Service::WatchHub,
+            ["localhost", "127.0.0.1"],
+        )
+        .await
+        .unwrap();
     let hub = WatchHub::new(
         Arc::clone(&store),
         Arc::clone(&cipher),

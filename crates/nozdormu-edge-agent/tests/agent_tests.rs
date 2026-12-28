@@ -450,7 +450,7 @@ async fn metrics_prometheus_endpoint_and_applier_roundtrip() {
 
 #[tokio::test]
 async fn cluster_pqc_enroll_watch_snapshot_v2_and_cert_rotation_e2e() {
-    use nozdormu_ctrl_hub::{HubServer, HubServerConfig, HubTlsIdentity, WatchHub, WatchHubConfig};
+    use nozdormu_ctrl_hub::{HubServer, HubServerConfig, WatchHub, WatchHubConfig};
     use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig};
     use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore};
     use nozdormu_proto::{NodeCsr, NodeRole};
@@ -479,7 +479,11 @@ async fn cluster_pqc_enroll_watch_snapshot_v2_and_cert_rotation_e2e() {
         WatchHubConfig::default(),
     );
     let tls = ca
-        .sign_server_cert("localhost", &["localhost".into(), "127.0.0.1".into()], 2)
+        .service(
+            nozdormu_ctrl_pki::Service::WatchHub,
+            ["localhost", "127.0.0.1"],
+        )
+        .await
         .unwrap();
     let server = HubServer::new(
         hub.clone(),
@@ -487,7 +491,7 @@ async fn cluster_pqc_enroll_watch_snapshot_v2_and_cert_rotation_e2e() {
             enroll_addr: "127.0.0.1:0".parse().unwrap(),
             mtls_addr: "127.0.0.1:0".parse().unwrap(),
             http01_addr: None,
-            tls_identity: HubTlsIdentity::from_pem(tls.chain_pem, tls.key_pem),
+            tls_identity: tls,
             mtls_tls_identity: None,
             provider: None,
         },

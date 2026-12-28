@@ -19,7 +19,7 @@ use hyper::body::{Body, Frame};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use nozdormu_ctrl_acme::{AcmeManager, AcmeManagerConfig};
 use nozdormu_ctrl_api::{CtrlApiConfig, CtrlApiServer, CtrlApiServerHandle};
-use nozdormu_ctrl_hub::{HubServer, HubServerConfig, HubTlsIdentity, WatchHub, WatchHubConfig};
+use nozdormu_ctrl_hub::{HubServer, HubServerConfig, WatchHub, WatchHubConfig};
 use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig};
 use nozdormu_ctrl_store::{
     CtrlStore, EnvelopeCipher, RedbCtrlStore, StoreError, bytes_to_hex, now_unix_ms, random_bytes,
@@ -37,11 +37,10 @@ use nozdormu_proto::{
     encode_frame_with_limit, snapshot_enc_len_upper_bound, wire_frame_total_len,
 };
 use reqwest::StatusCode;
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::ClientConfig;
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tempfile::TempDir;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -64,52 +63,6 @@ impl Body for ChannelBody {
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
         }
-    }
-}
-
-#[derive(Debug)]
-struct TrustSpecificCert {
-    expected_der: Vec<u8>,
-}
-
-impl ServerCertVerifier for TrustSpecificCert {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        if end_entity.as_ref() == self.expected_der.as_slice() {
-            Ok(ServerCertVerified::assertion())
-        } else {
-            Err(rustls::Error::General("server cert mismatch".to_owned()))
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        aws_lc_rs::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
     }
 }
 
@@ -544,15 +497,19 @@ async fn d4_ctrl_observation_session_id_tracks_high_water_without_zeroing() {
 
     // Spin up HubServer on loopback so we can exercise real mTLS WatchHub session connect/disconnect
     let tls_identity =
-        HubTlsIdentity::generate_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
-            .unwrap();
+        h.ca.service(
+            nozdormu_ctrl_pki::Service::WatchHub,
+            ["localhost", "127.0.0.1"],
+        )
+        .await
+        .unwrap();
     let hub_handle = HubServer::new(
         h.hub.clone(),
         HubServerConfig {
             enroll_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             mtls_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             http01_addr: None,
-            tls_identity: tls_identity.clone(),
+            tls_identity,
             mtls_tls_identity: None,
             provider: None,
         },
@@ -573,14 +530,11 @@ async fn d4_ctrl_observation_session_id_tracks_high_water_without_zeroing() {
         .unwrap();
 
     // Enroll edge node before opening observation window
-    let enroll_cert_der =
-        CertificateDer::from_pem_slice(tls_identity.cert_chain_pem.as_bytes()).unwrap();
-    let mut roots = RootCertStore::empty();
-    roots.add(enroll_cert_der.clone()).unwrap();
+    let roots = h.ca.root_cert_store().unwrap();
     let enroll_tls = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()
-        .with_root_certificates(roots)
+        .with_root_certificates(roots.clone())
         .with_no_client_auth();
     let enroll_conn = TlsConnector::from(Arc::new(enroll_tls))
         .connect(
@@ -648,10 +602,7 @@ async fn d4_ctrl_observation_session_id_tracks_high_water_without_zeroing() {
     let mut mtls_cfg = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(TrustSpecificCert {
-            expected_der: enroll_cert_der.as_ref().to_vec(),
-        }))
+        .with_root_certificates(roots)
         .with_client_auth_cert(node_certs, node_key)
         .unwrap();
     mtls_cfg.alpn_protocols = vec![b"h2".to_vec()];

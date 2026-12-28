@@ -52,7 +52,10 @@ pub(crate) struct StoredJoinToken {
 pub struct ClusterCaState {
     #[doc = "Delegation-capable roots carry a constrained issuing certificate."]
     #[serde(default)]
-    pub issuer: Option<SealedIssuer>,
+    pub issuer: Option<SealedIdentity>,
+    #[doc = "Renewable service keys belonging to this signer generation."]
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub services: std::collections::BTreeMap<String, ServiceCredential>,
     /// Root CA certificate in PEM format.
     pub ca_cert_pem: String,
     /// Root CA private key (PKCS#8 PEM) sealed with [`SecretAad::cluster_ca`](crate::SecretAad::cluster_ca).
@@ -61,10 +64,19 @@ pub struct ClusterCaState {
     pub created_at_ms: u64,
 }
 
-#[doc = "One constrained private signing key and its chain."]
+#[doc = "A service identity and the renewal instant selected at issuance."]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SealedIssuer {
-    #[doc = "Intermediate certificate."]
+pub struct ServiceCredential {
+    #[doc = "Public certificate chain and sealed service key."]
+    pub identity: SealedIdentity,
+    #[doc = "Unix time to issue the next generation."]
+    pub renew_at: i64,
+}
+
+#[doc = "A private key and the corresponding certificate chain."]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedIdentity {
+    #[doc = "PEM chain, starting with the certificate bound to the key."]
     pub certificate_pem: String,
     #[doc = "Private key sealed in the authority scope."]
     pub key: SealedBlob,

@@ -866,7 +866,7 @@ async fn api_mutations_push_watchhub_deltas_and_scope_telemetry_by_tenant() {
     use bytes::BytesMut;
     use http_body_util::BodyExt as _;
     use hyper_util::rt::{TokioExecutor, TokioIo};
-    use nozdormu_ctrl_hub::{HubServer, HubServerConfig, HubTlsIdentity};
+    use nozdormu_ctrl_hub::{HubServer, HubServerConfig};
     use nozdormu_proto::{
         CtrlToEdgeFrame, DEFAULT_MAX_FRAME_BYTES, EdgeConfigDeltaOp, EdgeToCtrlFrame, encode_frame,
         try_decode_frame,
@@ -878,9 +878,15 @@ async fn api_mutations_push_watchhub_deltas_and_scope_telemetry_by_tenant() {
     let h = setup_server(None).await;
 
     // Start HubServer sharing the same WatchHub
-    let hub_tls =
-        HubTlsIdentity::generate_self_signed(vec!["127.0.0.1".to_owned(), "localhost".to_owned()])
-            .unwrap();
+    let hub_tls = h
+        .hub
+        .cluster_ca()
+        .service(
+            nozdormu_ctrl_pki::Service::WatchHub,
+            ["localhost", "127.0.0.1"],
+        )
+        .await
+        .unwrap();
     let hub_handle = HubServer::new(
         h.hub.clone(),
         HubServerConfig {
@@ -983,7 +989,7 @@ async fn api_mutations_push_watchhub_deltas_and_scope_telemetry_by_tenant() {
     );
     let enrolled = h.hub.handle_enroll(request).await.unwrap();
     let hub_certs: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_slice_iter(hub_tls.cert_chain_pem.as_bytes())
+        CertificateDer::pem_slice_iter(h.hub.cluster_ca().ca_cert_pem().as_bytes())
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
     let mut roots = rustls::RootCertStore::empty();

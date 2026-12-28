@@ -244,14 +244,13 @@ async fn setup_hub_with_zones(
         store.upsert_dns_zone(z).await.unwrap();
     }
 
-    let signed_srv = ca
-        .sign_server_cert(
-            "nozdormu-ctrl-hub",
-            &["localhost".to_owned(), "127.0.0.1".to_owned()],
-            90,
+    let tls_identity = ca
+        .service(
+            nozdormu_ctrl_pki::Service::WatchHub,
+            ["localhost", "127.0.0.1"],
         )
+        .await
         .unwrap();
-    let tls_identity = HubTlsIdentity::from_pem(signed_srv.chain_pem, signed_srv.key_pem);
 
     let hub = WatchHub::new(
         Arc::clone(&store),

@@ -52,6 +52,8 @@ An automatic binding returns 503 with `Retry-After` until the worker verifies th
 
 ## Private trust
 
+Ctrl keeps independent, sealed server identities for enrollment and authenticated streams. Replicas sharing the same authority and names can reuse each identity through restart. [Service credentials](../crates/nozdormu-ctrl-pki/src/service.rs)
+
 Create a token for each node with `nozdormu-cli nodes token create --node-id pop-1 --role edge`. Use `--role dns` for a DNS agent. The assigned role limits the authenticated node to its [WatchHub stream](../crates/nozdormu-ctrl-hub/src/server.rs). Check the assignment with `nozdormu-cli nodes list`.
 
 On the first CSR-based deployment, give each existing node a fresh bound token and install the verified server trust bundle. Persist the agent state directory across restarts. The [agent](../crates/nozdormu-node/src/lib.rs) generates the private key locally. Preserve `identity/pending` after an interrupted registration. To trigger renewal use `nozdormu-cli nodes renew-cert pop-1` and inspect `nozdormu-cli --json nodes list` for the [confirmed fingerprint](../crates/nozdormu-node/src/watch.rs).

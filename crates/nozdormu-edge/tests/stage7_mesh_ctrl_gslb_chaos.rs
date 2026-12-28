@@ -28,11 +28,10 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use nozdormu_ctrl_hub::{
-    ChallengeQuorumPolicy, DnsSyncSink, HubServer, HubServerConfig, HubTlsIdentity, WatchHub,
-    WatchHubConfig,
+    ChallengeQuorumPolicy, DnsSyncSink, HubServer, HubServerConfig, WatchHub, WatchHubConfig,
 };
 use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig};
-use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore, SecretAad};
+use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore};
 use nozdormu_dns_geo::GeoEngine;
 use nozdormu_dns_gslb::{AuthoritativeEngine, QueryContext};
 use nozdormu_dns_wire::{DnsMessage, DnsName, DnsQuestion, RData, RecordType};
@@ -49,12 +48,11 @@ use nozdormu_proto::{
     UpstreamPoolConfig, UpstreamPoolId, WafMode,
 };
 use rcgen::{
-    BasicConstraints, CertificateParams, CertifiedIssuer, DistinguishedName, DnType,
-    ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, PKCS_ML_DSA_65,
+    BasicConstraints, CertificateParams, CertifiedIssuer, DistinguishedName,
+    ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
 };
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
-use zeroize::Zeroizing;
 
 struct TestDnsSink {
     engine: Arc<AuthoritativeEngine>,
@@ -91,32 +89,6 @@ impl DnsSyncSink for TestDnsSink {
     ) -> Result<(), String> {
         Ok(())
     }
-}
-
-async fn build_hub_tls_identity(store: &dyn CtrlStore, cipher: &EnvelopeCipher) -> HubTlsIdentity {
-    let ca_state = store.get_cluster_ca().await.unwrap().unwrap();
-    let ca_key_secret = cipher
-        .open_text(SecretAad::cluster_ca(), &ca_state.encrypted_ca_key)
-        .unwrap();
-    let ca_key = KeyPair::from_pem(ca_key_secret.expose_secret()).unwrap();
-    let issuer = Issuer::from_ca_cert_pem(&ca_state.ca_cert_pem, ca_key).unwrap();
-
-    let leaf_key = Zeroizing::new(KeyPair::generate_for(&PKCS_ML_DSA_65).unwrap());
-    let mut params =
-        CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()]).unwrap();
-    params.distinguished_name = DistinguishedName::new();
-    params
-        .distinguished_name
-        .push(DnType::CommonName, "nozdormu-ctrl-hub");
-    params.is_ca = IsCa::NoCa;
-    params.key_usages = vec![
-        KeyUsagePurpose::DigitalSignature,
-        KeyUsagePurpose::KeyEncipherment,
-    ];
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let leaf_cert = params.signed_by(&*leaf_key, &issuer).unwrap();
-    let chain_pem = format!("{}\n{}", leaf_cert.pem(), ca_state.ca_cert_pem);
-    HubTlsIdentity::from_pem(chain_pem, SecretText::new(leaf_key.serialize_pem()))
 }
 
 fn make_mesh_certs() -> (String, String, SecretText) {
@@ -447,7 +419,13 @@ async fn stage7_mesh_roster_convergence_ctrl_kill_self_heal_and_gslb_loop() {
         .unwrap();
     let _watcher = hub.spawn_revision_watcher();
 
-    let tls_id = build_hub_tls_identity(store.as_ref(), &cipher).await;
+    let tls_id = ca
+        .service(
+            nozdormu_ctrl_pki::Service::WatchHub,
+            ["localhost", "127.0.0.1"],
+        )
+        .await
+        .unwrap();
     let hub_handle = HubServer::new(
         hub.clone(),
         HubServerConfig {

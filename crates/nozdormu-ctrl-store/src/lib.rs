@@ -30,6 +30,6 @@ pub use store::{
 };
 pub use types::{
     AuthorityScope, AuthorityState, ClusterCaState, CreateJoinToken, DEFAULT_LEADER_LEASE_NAME,
-    DeltaResult, DnsDeltaResult, LeaseRecord, MigrationState, SealedIssuer,
+    DeltaResult, DnsDeltaResult, LeaseRecord, MigrationState, SealedIdentity, ServiceCredential,
     StoredAcmeAccountRecord, StoredAcmeCertRecord, StoredApiToken, TrustOverlap, now_unix_ms,
 };

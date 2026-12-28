@@ -1,5 +1,5 @@
 use nozdormu_ctrl_store::{
-    AuthorityScope, AuthorityState, ClusterCaState, CtrlStore, EnvelopeCipher, SealedIssuer,
+    AuthorityScope, AuthorityState, ClusterCaState, CtrlStore, EnvelopeCipher, SealedIdentity,
     SecretAad, StoreError, TrustOverlap, now_unix_ms,
 };
 use nozdormu_proto::TenantId;
@@ -19,8 +19,8 @@ fn seal_issuer(
     issuer: &Issuer,
     cipher: &EnvelopeCipher,
     scope: &AuthorityScope,
-) -> Result<SealedIssuer, PkiError> {
-    Ok(SealedIssuer {
+) -> Result<SealedIdentity, PkiError> {
+    Ok(SealedIdentity {
         certificate_pem: issuer.certificate_pem().to_owned(),
         key: cipher.seal(
             SecretAad::new(
@@ -52,6 +52,7 @@ fn generate(
         ca_cert_pem: authority.root_pem().to_owned(),
         encrypted_ca_key: cipher.seal(root_aad(scope), authority.root_key_pem().as_bytes())?,
         created_at_ms: now_unix_ms(),
+        services: std::collections::BTreeMap::new(),
         issuer: Some(seal_issuer(&authority.issuer, cipher, scope)?),
     })
 }
@@ -105,12 +106,17 @@ pub(super) async fn load(
             .not_after;
         if deadline < now.unix_timestamp() + 30 * 86400 && deadline < root_deadline {
             let root = cipher.open_text(root_aad(scope), &ca.encrypted_ca_key)?;
-            let key = rcgen::KeyPair::from_pem(root.expose_secret())?;
             let algorithm = match scope {
                 AuthorityScope::Cluster => cfg.ca_algorithm.into(),
                 AuthorityScope::Sites(_) => Algorithm::P256,
             };
-            let next = Issuer::delegate("Nozdormu", &ca.ca_cert_pem, &key, algorithm, now)?;
+            let next = Issuer::delegate_pem(
+                "Nozdormu",
+                &ca.ca_cert_pem,
+                root.expose_secret(),
+                algorithm,
+                now,
+            )?;
             let prior = state.clone();
             state.current.issuer = Some(seal_issuer(&next, cipher, scope)?);
             match store

@@ -13,7 +13,7 @@ use lers::http::TrustAnchors;
 use nozdormu_ctrl_acme::{AcmeManager, AcmeManagerConfig, RenewalLoopHandle, parse_key_algorithm};
 use nozdormu_ctrl_api::{ApiTlsIdentity, CtrlApiConfig, CtrlApiServer, CtrlApiServerHandle};
 use nozdormu_ctrl_hub::{HubServer, HubServerConfig, HubTlsIdentity, WatchHub, WatchHubConfig};
-use nozdormu_ctrl_pki::ClusterCa;
+use nozdormu_ctrl_pki::{ClusterCa, Service};
 use nozdormu_ctrl_store::{
     CtrlStore, EnvelopeCipher, RedbCtrlStore, bytes_to_hex, now_unix_ms, random_bytes, sha256_bytes,
 };
@@ -538,14 +538,12 @@ impl CtrlDaemon {
             hub_cfg,
         );
 
-        let hub_tls_identity = resolve_hub_tls_identity(
-            &cfg,
-            &cluster_ca,
-            cfg.hub.enroll_addr,
-            "nozdormu-enrollment",
-        )?;
+        let hub_tls_identity =
+            resolve_hub_tls_identity(&cfg, &cluster_ca, cfg.hub.enroll_addr, Service::Enrollment)
+                .await?;
         let stream_identity =
-            resolve_hub_tls_identity(&cfg, &cluster_ca, cfg.hub.mtls_addr, "nozdormu-watchhub")?;
+            resolve_hub_tls_identity(&cfg, &cluster_ca, cfg.hub.mtls_addr, Service::WatchHub)
+                .await?;
         let hub_server = HubServer::new(
             hub.clone(),
             HubServerConfig {
@@ -682,11 +680,11 @@ async fn apply_bootstrap_config(cfg: &CtrlConfig, store: &dyn CtrlStore) -> Resu
     Ok(())
 }
 
-fn resolve_hub_tls_identity(
+async fn resolve_hub_tls_identity(
     cfg: &CtrlConfig,
     ca: &ClusterCa,
     addr: SocketAddr,
-    service: &str,
+    service: Service,
 ) -> Result<HubTlsIdentity, CtrlError> {
     if let (Some(cert_path), Some(key_path)) = (&cfg.hub.tls_cert_path, &cfg.hub.tls_key_path) {
         let cert_pem = fs::read_to_string(cert_path)?;
@@ -708,8 +706,7 @@ fn resolve_hub_tls_identity(
         }
     }
 
-    let cert = ca.sign_server_cert(service, &sans.into_iter().collect::<Vec<_>>(), 365)?;
-    Ok(HubTlsIdentity::from_pem(cert.chain_pem, cert.key_pem))
+    Ok(ca.service(service, sans).await?)
 }
 
 fn build_acme_config(cfg: &CtrlConfig) -> Result<AcmeManagerConfig, CtrlError> {

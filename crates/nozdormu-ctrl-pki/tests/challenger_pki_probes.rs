@@ -111,10 +111,14 @@ async fn legacy_ecdsa_ca_validates_existing_ecdsa_node_cert_and_enrolls_new_ml_d
     // the pre-upgrade ECDSA node cert AND the new ML-DSA-65 node cert authenticate cleanly.
     let pqc_provider = cluster_mtls_provider();
     let server_cert = reloaded
-        .sign_server_cert("hub", &["hub.internal".to_owned()], 30)
+        .service(
+            nozdormu_ctrl_pki::Service::WatchHub,
+            &["hub.internal".to_owned()],
+        )
+        .await
         .unwrap();
     let server_chain: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_slice_iter(server_cert.chain_pem.as_bytes())
+        CertificateDer::pem_slice_iter(server_cert.cert_chain_pem.as_bytes())
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
     assert_eq!(
@@ -250,7 +254,7 @@ async fn cluster_cert_algorithm_and_x509_boundary_probes() {
     ));
 
     // 3. verify_edge_peer_san negative boundary probes on ML-DSA-65 / ML-DSA-87 certificates
-    let ca_key = KeyPair::generate_for(ClusterCertAlgorithm::MlDsa87.rcgen_algorithm()).unwrap();
+    let ca_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).unwrap();
     let mut ca_params = CertificateParams::default();
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
@@ -258,7 +262,7 @@ async fn cluster_cert_algorithm_and_x509_boundary_probes() {
 
     // Missing EKU
     {
-        let key = KeyPair::generate_for(ClusterCertAlgorithm::MlDsa65.rcgen_algorithm()).unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
         let mut params = CertificateParams::default();
         params.subject_alt_names = vec![SanType::URI(
             Ia5String::try_from("urn:nozdormu:node:edge-no-eku").unwrap(),
@@ -272,7 +276,7 @@ async fn cluster_cert_algorithm_and_x509_boundary_probes() {
 
     // ServerAuth-only EKU (no ClientAuth)
     {
-        let key = KeyPair::generate_for(ClusterCertAlgorithm::MlDsa65.rcgen_algorithm()).unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
         let mut params = CertificateParams::default();
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.subject_alt_names = vec![SanType::URI(
@@ -287,7 +291,7 @@ async fn cluster_cert_algorithm_and_x509_boundary_probes() {
 
     // Missing SAN extension
     {
-        let key = KeyPair::generate_for(ClusterCertAlgorithm::MlDsa65.rcgen_algorithm()).unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
         let mut params = CertificateParams::default();
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         let cert = params.signed_by(&key, &issuer).unwrap();
@@ -299,7 +303,7 @@ async fn cluster_cert_algorithm_and_x509_boundary_probes() {
 
     // Multiple node URI SANs
     {
-        let key = KeyPair::generate_for(ClusterCertAlgorithm::MlDsa65.rcgen_algorithm()).unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
         let mut params = CertificateParams::default();
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         params.subject_alt_names = vec![
@@ -315,7 +319,7 @@ async fn cluster_cert_algorithm_and_x509_boundary_probes() {
 
     // Invalid NodeId characters or empty NodeId inside URI SAN
     for bad_uri in ["urn:nozdormu:node:", "urn:nozdormu:node:bad/node"] {
-        let key = KeyPair::generate_for(ClusterCertAlgorithm::MlDsa65.rcgen_algorithm()).unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
         let mut params = CertificateParams::default();
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         params.subject_alt_names = vec![SanType::URI(Ia5String::try_from(bad_uri).unwrap())];

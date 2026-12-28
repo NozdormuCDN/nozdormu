@@ -59,11 +59,10 @@ use nozdormu_ctrl_api::dto::{
 };
 use nozdormu_ctrl_api::{CtrlApiConfig, CtrlApiServer, CtrlApiServerHandle};
 use nozdormu_ctrl_hub::{
-    ChallengeQuorumPolicy, HubServer, HubServerConfig, HubServerHandle, HubTlsIdentity, WatchHub,
-    WatchHubConfig,
+    ChallengeQuorumPolicy, HubServer, HubServerConfig, HubServerHandle, WatchHub, WatchHubConfig,
 };
 use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig};
-use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore, SecretAad, sha256_bytes};
+use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore, sha256_bytes};
 use nozdormu_dns::{
     DnsClusterConfig, DnsConfig, DnsListenersConfig, DnsMode, DnsProberConfig, DnsRrlConfig,
     DnsRuntime, DnsTlsConfig, DnsTlsIdentityEntry,
@@ -84,10 +83,9 @@ use nozdormu_proto::{
     SiteMetricsSummary, TenantId, encode_frame,
 };
 use rcgen::{
-    BasicConstraints, CertificateParams, CertificateSigningRequestParams, DistinguishedName,
-    DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose,
-    PKCS_ECDSA_P256_SHA256, PKCS_ML_DSA_44, PKCS_ML_DSA_65, PKCS_ML_DSA_87, PublicKeyData, SanType,
-    SignatureAlgorithm,
+    BasicConstraints, CertificateParams, CertificateSigningRequestParams, DnType,
+    ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, PKCS_ECDSA_P256_SHA256, PKCS_ML_DSA_44,
+    PKCS_ML_DSA_65, PKCS_ML_DSA_87, PublicKeyData, SanType, SignatureAlgorithm,
 };
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, CertificateSigningRequestDer, PrivateKeyDer, ServerName};
@@ -210,32 +208,6 @@ async fn wait_until(timeout: Duration, step: &str, mut cond: impl AsyncFnMut() -
     }
 }
 
-async fn build_hub_tls_identity(store: &dyn CtrlStore, cipher: &EnvelopeCipher) -> HubTlsIdentity {
-    let ca_state = store.get_cluster_ca().await.unwrap().unwrap();
-    let ca_key_secret = cipher
-        .open_text(SecretAad::cluster_ca(), &ca_state.encrypted_ca_key)
-        .unwrap();
-    let ca_key = KeyPair::from_pem(ca_key_secret.expose_secret()).unwrap();
-    let issuer = Issuer::from_ca_cert_pem(&ca_state.ca_cert_pem, ca_key).unwrap();
-
-    let leaf_key = Zeroizing::new(KeyPair::generate_for(&PKCS_ML_DSA_65).unwrap());
-    let mut params =
-        CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()]).unwrap();
-    params.distinguished_name = DistinguishedName::new();
-    params
-        .distinguished_name
-        .push(DnType::CommonName, "nozdormu-ctrl-hub");
-    params.is_ca = IsCa::NoCa;
-    params.key_usages = vec![
-        KeyUsagePurpose::DigitalSignature,
-        KeyUsagePurpose::KeyEncipherment,
-    ];
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let leaf_cert = params.signed_by(&*leaf_key, &issuer).unwrap();
-    let chain_pem = format!("{}\n{}", leaf_cert.pem(), ca_state.ca_cert_pem);
-    HubTlsIdentity::from_pem(chain_pem, SecretText::new(leaf_key.serialize_pem()))
-}
-
 struct CtrlHarness {
     _dir: TempDir,
     store: Arc<dyn CtrlStore>,
@@ -294,7 +266,13 @@ impl CtrlHarness {
                 ..WatchHubConfig::default()
             },
         );
-        let tls_identity = build_hub_tls_identity(store.as_ref(), &cipher).await;
+        let tls_identity = ca
+            .service(
+                nozdormu_ctrl_pki::Service::WatchHub,
+                ["localhost", "127.0.0.1"],
+            )
+            .await
+            .unwrap();
         let hub_handle = HubServer::new(
             hub.clone(),
             HubServerConfig {

@@ -24,7 +24,7 @@ use nozdormu_ctrl_acme::{
     AcmeError, AcmeManager, AcmeManagerConfig, PqcReqwestTransport,
     detect_cert_key_algorithm_from_pem, parse_key_algorithm,
 };
-use nozdormu_ctrl_hub::{HubServer, HubServerConfig, HubTlsIdentity, WatchHub, WatchHubConfig};
+use nozdormu_ctrl_hub::{HubServer, HubServerConfig, WatchHub, WatchHubConfig};
 use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig};
 use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore};
 use nozdormu_proto::{SecretText, TenantId};
@@ -63,9 +63,13 @@ async fn setup_manager() -> (
         .await
         .unwrap(),
     );
-    let tls_identity =
-        HubTlsIdentity::generate_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
-            .unwrap();
+    let tls_identity = ca
+        .service(
+            nozdormu_ctrl_pki::Service::WatchHub,
+            ["localhost", "127.0.0.1"],
+        )
+        .await
+        .unwrap();
     let hub = WatchHub::new(store, cipher, ca, WatchHubConfig::default());
     let handle = HubServer::new(
         hub.clone(),

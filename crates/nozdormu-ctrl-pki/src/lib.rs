@@ -4,7 +4,9 @@
 
 use std::fmt;
 mod authority;
+mod service;
 pub use authority::{TrustAction, change_cluster_trust};
+pub use service::{ServerIdentity, Service};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -13,7 +15,6 @@ use nozdormu_ctrl_store::{
     StoreError, bytes_to_hex, now_unix_ms, random_bytes, sha256_bytes,
 };
 use nozdormu_proto::{EnrollRequest, EnrollResponse, JoinTokenInfo, NodeCsr, NodeId, SecretText};
-use rcgen::{PKCS_ECDSA_P256_SHA256, PKCS_ML_DSA_65, PKCS_ML_DSA_87, SignatureAlgorithm};
 use rustls::RootCertStore;
 use rustls::server::WebPkiClientVerifier;
 use rustls::server::danger::ClientCertVerifier;
@@ -52,16 +53,6 @@ impl ClusterCertAlgorithm {
             Self::MlDsa87 => "ml-dsa-87",
             Self::MlDsa65 => "ml-dsa-65",
             Self::EcdsaP256 => "ecdsa-p256",
-        }
-    }
-
-    /// Returns the corresponding `rcgen` signature algorithm descriptor.
-    #[must_use]
-    pub const fn rcgen_algorithm(self) -> &'static SignatureAlgorithm {
-        match self {
-            Self::MlDsa87 => &PKCS_ML_DSA_87,
-            Self::MlDsa65 => &PKCS_ML_DSA_65,
-            Self::EcdsaP256 => &PKCS_ECDSA_P256_SHA256,
         }
     }
 }
@@ -104,10 +95,6 @@ pub enum PkiError {
     /// Control-plane store or AEAD cipher error.
     #[error(transparent)]
     Store(#[from] StoreError),
-
-    /// X.509 certificate or key generation error (`rcgen`).
-    #[error("certificate generation error: {0}")]
-    Rcgen(#[from] rcgen::Error),
 
     /// X.509 certificate parsing or verification error.
     #[error("invalid X.509 certificate: {0}")]
@@ -174,27 +161,6 @@ impl fmt::Debug for IssuedJoinToken {
         f.debug_struct("IssuedJoinToken")
             .field("info", &self.info)
             .field("raw_token", &"[REDACTED]")
-            .finish()
-    }
-}
-
-/// Hub TLS server certificate chain and private key signed by [`ClusterCa`].
-#[derive(Clone, PartialEq, Eq)]
-pub struct SignedServerCert {
-    /// Server leaf certificate followed by the Cluster Root CA certificate in PEM format.
-    pub chain_pem: String,
-    /// Server private key in PKCS#8 PEM format (redacted in `Debug`, zeroized on drop).
-    pub key_pem: SecretText,
-    /// Server leaf certificate `notAfter` timestamp in Unix seconds.
-    pub not_after_unix: i64,
-}
-
-impl fmt::Debug for SignedServerCert {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SignedServerCert")
-            .field("chain_pem_len", &self.chain_pem.len())
-            .field("key_pem", &"[REDACTED]")
-            .field("not_after_unix", &self.not_after_unix)
             .finish()
     }
 }
@@ -411,56 +377,6 @@ impl ClusterCa {
             cluster_ca_pem: self.ca_cert_pem.clone(),
             node_cert_pem: receipt.chain_pem,
             not_after_unix: receipt.not_after_unix,
-        })
-    }
-
-    /// Signs a Hub TLS server certificate (`ServerAuth` EKU) under this Cluster Root CA using
-    /// `config.hub_cert_algorithm` (default: `ML-DSA-65`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PkiError`] if key generation, SAN parsing, or signing fails.
-    pub fn sign_server_cert(
-        &self,
-        common_name: &str,
-        subject_alt_names: &[String],
-        validity_days: u32,
-    ) -> Result<SignedServerCert, PkiError> {
-        self.sign_server_cert_with_algorithm(
-            common_name,
-            subject_alt_names,
-            validity_days,
-            self.config.hub_cert_algorithm,
-        )
-    }
-
-    /// Signs a Hub TLS server certificate (`ServerAuth` EKU) under this Cluster Root CA using
-    /// an explicit [`ClusterCertAlgorithm`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PkiError`] if key generation, SAN parsing, or signing fails.
-    pub fn sign_server_cert_with_algorithm(
-        &self,
-        common_name: &str,
-        subject_alt_names: &[String],
-        validity_days: u32,
-        algorithm: ClusterCertAlgorithm,
-    ) -> Result<SignedServerCert, PkiError> {
-        let mut identity = Identity::server(
-            subject_alt_names
-                .iter()
-                .map(|v| v.trim())
-                .filter(|name| !name.is_empty()),
-        )?;
-        identity.common_name = Some(common_name.to_owned());
-        identity.algorithm = algorithm.into();
-        identity.lifetime_seconds = validity_days.max(1).saturating_mul(86400);
-        let bundle = self.issuer.issue(&identity, OffsetDateTime::now_utc())?;
-        Ok(SignedServerCert {
-            chain_pem: bundle.chain.pem().to_owned(),
-            key_pem: SecretText::new(bundle.key_pem()),
-            not_after_unix: bundle.chain.info()?.not_after,
         })
     }
 }

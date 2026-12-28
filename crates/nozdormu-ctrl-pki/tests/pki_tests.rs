@@ -294,14 +294,14 @@ async fn default_ca_is_ml_dsa_87_and_hub_node_certs_are_ml_dsa_65() {
     assert!(parse_cert_not_after_unix(ca.ca_cert_der().as_ref()).unwrap() > 0);
 
     let server_cert = ca
-        .sign_server_cert(
-            "nozdormu-ctrl-hub",
+        .service(
+            nozdormu_ctrl_pki::Service::WatchHub,
             &["hub.internal".to_owned(), "127.0.0.1".to_owned()],
-            365,
         )
+        .await
         .unwrap();
     let server_chain: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_slice_iter(server_cert.chain_pem.as_bytes())
+        CertificateDer::pem_slice_iter(server_cert.cert_chain_pem.as_bytes())
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
     assert_eq!(server_chain.len(), 2);
@@ -315,7 +315,11 @@ async fn default_ca_is_ml_dsa_87_and_hub_node_certs_are_ml_dsa_65() {
     );
     assert_eq!(
         parse_cert_not_after_unix(server_chain[0].as_ref()).unwrap(),
-        server_cert.not_after_unix
+        zilliax::Chain::from_pem(server_cert.cert_chain_pem.clone())
+            .unwrap()
+            .info()
+            .unwrap()
+            .not_after
     );
 
     let jt = ca
@@ -424,9 +428,13 @@ async fn configurable_ml_dsa_87_leaf_and_hub_certs_with_online_renewal() {
         .unwrap();
 
     let server_cert = ca
-        .sign_server_cert("nozdormu-ctrl-hub", &["hub.internal".to_owned()], 90)
+        .service(
+            nozdormu_ctrl_pki::Service::WatchHub,
+            &["hub.internal".to_owned()],
+        )
+        .await
         .unwrap();
-    let server_der = CertificateDer::from_pem_slice(server_cert.chain_pem.as_bytes()).unwrap();
+    let server_der = CertificateDer::from_pem_slice(server_cert.cert_chain_pem.as_bytes()).unwrap();
     assert_eq!(
         detect_cert_algorithm(server_der.as_ref()).unwrap(),
         ClusterCertAlgorithm::MlDsa87
@@ -526,10 +534,14 @@ async fn legacy_ecdsa_p256_cluster_ca_reloads_compatibly_under_default_config() 
 
     let pqc_provider = cluster_mtls_provider();
     let server_cert = reloaded
-        .sign_server_cert("hub", &["hub.internal".to_owned()], 30)
+        .service(
+            nozdormu_ctrl_pki::Service::WatchHub,
+            &["hub.internal".to_owned()],
+        )
+        .await
         .unwrap();
     let server_chain: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_slice_iter(server_cert.chain_pem.as_bytes())
+        CertificateDer::pem_slice_iter(server_cert.cert_chain_pem.as_bytes())
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
     let server_cfg = ServerConfig::builder_with_provider(Arc::clone(&pqc_provider))
@@ -584,10 +596,14 @@ async fn rogue_ml_dsa_65_client_cert_with_valid_san_is_rejected() {
         .unwrap();
 
     let server_cert = ca
-        .sign_server_cert("hub", &["hub.internal".to_owned()], 30)
+        .service(
+            nozdormu_ctrl_pki::Service::WatchHub,
+            &["hub.internal".to_owned()],
+        )
+        .await
         .unwrap();
     let server_chain: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_slice_iter(server_cert.chain_pem.as_bytes())
+        CertificateDer::pem_slice_iter(server_cert.cert_chain_pem.as_bytes())
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
     let pqc_provider = cluster_mtls_provider();
@@ -610,7 +626,7 @@ async fn rogue_ml_dsa_65_client_cert_with_valid_san_is_rejected() {
     });
 
     // Self-signed ML-DSA-65 cert with valid URI SAN, not signed by ClusterCa
-    let rogue_key = KeyPair::generate_for(ClusterCertAlgorithm::MlDsa65.rcgen_algorithm()).unwrap();
+    let rogue_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
     let mut rogue_params = CertificateParams::default();
     rogue_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
     rogue_params.subject_alt_names = vec![rcgen::SanType::URI(
@@ -717,4 +733,91 @@ async fn delegated_authority_overlap_and_tenant_separation() {
     let final_ca = ClusterCa::load_or_init(store, cipher, cfg).await.unwrap();
     assert_eq!(new.ca_cert_der(), final_ca.ca_cert_der());
     assert_eq!(final_ca.root_cert_store().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn service_keys_are_isolated_durable_and_bound_to_the_current_signer() {
+    use nozdormu_ctrl_pki::{Service, TrustAction, change_cluster_trust};
+    use nozdormu_ctrl_store::AuthorityScope;
+    let (_dir, store, cipher) = setup_store_and_cipher().await.unwrap();
+    let cfg = ClusterCaConfig::default();
+    let load = || ClusterCa::load_or_init(store.clone(), cipher.clone(), cfg.clone());
+    let first = load().await.unwrap();
+    let second = load().await.unwrap();
+    let names = ["127.0.0.1", "localhost"];
+    let (one, two) = tokio::join!(
+        first.service(Service::WatchHub, names),
+        second.service(Service::WatchHub, ["LOCALHOST.", "127.0.0.1"])
+    );
+    let hub = one.unwrap();
+    assert_eq!(hub, two.unwrap());
+    for service in [Service::Enrollment, Service::Api, Service::Resolver] {
+        let identity = first.service(service, names).await.unwrap();
+        assert_ne!(identity.key_pem, hub.key_pem);
+        assert_eq!(
+            load().await.unwrap().service(service, names).await.unwrap(),
+            identity
+        );
+    }
+    let state = store
+        .get_authority(AuthorityScope::Cluster)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.current.services.len(), 4);
+    assert!(
+        !serde_json::to_string(&state)
+            .unwrap()
+            .contains("PRIVATE KEY")
+    );
+    let mut due = state.clone();
+    for entry in due.current.services.values_mut() {
+        entry.renew_at = 0;
+    }
+    store
+        .exchange_authority(AuthorityScope::Cluster, Some(state), due)
+        .await
+        .unwrap();
+    let replacement = second.service(Service::WatchHub, names).await.unwrap();
+    assert_ne!(hub, replacement);
+    let roots = change_cluster_trust(store.as_ref(), &cipher, &cfg, TrustAction::Prepare)
+        .await
+        .unwrap();
+    let digest = zilliax::fingerprint(roots.as_bytes());
+    change_cluster_trust(
+        store.as_ref(),
+        &cipher,
+        &cfg,
+        TrustAction::Activate(&digest),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        first.service(Service::WatchHub, names).await,
+        Err(PkiError::Store(StoreError::Conflict))
+    ));
+    let active = load()
+        .await
+        .unwrap()
+        .service(Service::WatchHub, names)
+        .await
+        .unwrap();
+    assert_ne!(active, replacement);
+    change_cluster_trust(
+        store.as_ref(),
+        &cipher,
+        &cfg,
+        TrustAction::Rollback(&digest),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        load()
+            .await
+            .unwrap()
+            .service(Service::WatchHub, names)
+            .await
+            .unwrap(),
+        replacement
+    );
 }

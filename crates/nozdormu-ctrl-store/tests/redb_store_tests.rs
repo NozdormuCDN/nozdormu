@@ -448,6 +448,7 @@ async fn redb_cluster_ca_and_leader_leases() {
 
     let ca1 = ClusterCaState {
         issuer: None,
+        services: Default::default(),
         ca_cert_pem: "CA-1".to_owned(),
         encrypted_ca_key: cipher
             .seal_text(SecretAad::cluster_ca(), &SecretText::new("KEY-1"))
@@ -456,6 +457,7 @@ async fn redb_cluster_ca_and_leader_leases() {
     };
     let ca2 = ClusterCaState {
         issuer: None,
+        services: Default::default(),
         ca_cert_pem: "CA-2".to_owned(),
         encrypted_ca_key: cipher
             .seal_text(SecretAad::cluster_ca(), &SecretText::new("KEY-2"))

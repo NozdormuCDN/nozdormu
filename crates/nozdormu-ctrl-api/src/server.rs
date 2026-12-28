@@ -23,8 +23,6 @@ use nozdormu_ctrl_store::now_unix_ms;
 use nozdormu_proto::tls::{pqc_priority_provider, provider_for_pqc_strict};
 use nozdormu_proto::{CertId, ObservationSessionRegistry, SecretText, SiteConfig, TenantId};
 use rustls::ServerConfig;
-use rustls_pki_types::pem::PemObject as _;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -134,50 +132,7 @@ impl<T: HttpTransport + Clone + 'static> AcmeOps for AcmeManager<T> {
     }
 }
 
-/// Server TLS certificate chain and private key for [`CtrlApiServer`].
-#[derive(Clone)]
-pub struct ApiTlsIdentity {
-    /// Server certificate chain in PEM format (leaf first).
-    pub cert_chain_pem: String,
-    /// Server private key in PEM format (redacted in `Debug`, zeroized on drop).
-    pub key_pem: SecretText,
-}
-
-impl std::fmt::Debug for ApiTlsIdentity {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ApiTlsIdentity")
-            .field("cert_chain_pem_len", &self.cert_chain_pem.len())
-            .field("key_pem", &"[REDACTED]")
-            .finish()
-    }
-}
-
-impl ApiTlsIdentity {
-    /// Creates an [`ApiTlsIdentity`] from PEM strings.
-    #[must_use]
-    pub fn from_pem(cert_chain_pem: impl Into<String>, key_pem: SecretText) -> Self {
-        Self {
-            cert_chain_pem: cert_chain_pem.into(),
-            key_pem,
-        }
-    }
-
-    fn parse_rustls_parts(
-        &self,
-    ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), ApiError> {
-        let certs = CertificateDer::pem_slice_iter(self.cert_chain_pem.as_bytes())
-            .collect::<Result<Vec<CertificateDer<'static>>, _>>()
-            .map_err(|e| ApiError::Tls(format!("invalid API TLS certificate PEM: {e}")))?;
-        if certs.is_empty() {
-            return Err(ApiError::Tls(
-                "API TLS certificate chain PEM is empty".to_owned(),
-            ));
-        }
-        let key = PrivateKeyDer::from_pem_slice(self.key_pem.as_bytes())
-            .map_err(|e| ApiError::Tls(format!("invalid API TLS private key PEM: {e}")))?;
-        Ok((certs, key))
-    }
-}
+pub use nozdormu_ctrl_pki::ServerIdentity as ApiTlsIdentity;
 
 /// Configuration for [`CtrlApiServer`].
 #[derive(Debug, Clone)]
@@ -388,13 +343,12 @@ fn build_tls_acceptor(
     identity: &ApiTlsIdentity,
     provider: Arc<rustls::crypto::CryptoProvider>,
 ) -> Result<TlsAcceptor, ApiError> {
-    let (certs, key) = identity.parse_rustls_parts()?;
+    let key = identity.certified_key(&provider)?;
     let mut cfg = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| ApiError::Tls(format!("TLS protocol version setup failed: {e}")))?
         .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| ApiError::Tls(format!("API server cert setup failed: {e}")))?;
+        .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(key)));
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(TlsAcceptor::from(Arc::new(cfg)))
 }

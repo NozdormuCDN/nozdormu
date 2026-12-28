@@ -39,8 +39,7 @@ use nozdormu_ctrl_acme::{AcmeManager, AcmeManagerConfig, detect_cert_key_algorit
 use nozdormu_ctrl_api::dto::{MetricsSummaryResponse, WafAuditEventDto};
 use nozdormu_ctrl_api::{CtrlApiConfig, CtrlApiServer, CtrlApiServerHandle};
 use nozdormu_ctrl_hub::{
-    ChallengeQuorumPolicy, HubServer, HubServerConfig, HubServerHandle, HubTlsIdentity, WatchHub,
-    WatchHubConfig,
+    ChallengeQuorumPolicy, HubServer, HubServerConfig, HubServerHandle, WatchHub, WatchHubConfig,
 };
 use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig};
 use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore, sha256_bytes};
@@ -391,10 +390,13 @@ impl CtrlHarness {
                 ..WatchHubConfig::default()
             },
         );
-        let tls = ca
-            .sign_server_cert("localhost", &["localhost".into(), "127.0.0.1".into()], 5)
+        let tls_identity = ca
+            .service(
+                nozdormu_ctrl_pki::Service::WatchHub,
+                ["localhost", "127.0.0.1"],
+            )
+            .await
             .unwrap();
-        let tls_identity = HubTlsIdentity::from_pem(tls.chain_pem, tls.key_pem);
         let hub_handle = HubServer::new(
             hub.clone(),
             HubServerConfig {

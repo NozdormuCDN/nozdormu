@@ -38,19 +38,15 @@ use hyper_util::server::conn::auto;
 use nozdormu_ctrl_acme::{AcmeManager, AcmeManagerConfig};
 use nozdormu_ctrl_api::{CtrlApiConfig, CtrlApiServer};
 use nozdormu_ctrl_hub::{
-    ChallengeQuorumPolicy, HubServer, HubServerConfig, HubTlsIdentity, WatchHub, WatchHubConfig,
+    ChallengeQuorumPolicy, HubServer, HubServerConfig, WatchHub, WatchHubConfig,
 };
 use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig};
-use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore, SecretAad, sha256_bytes};
+use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore, sha256_bytes};
 use nozdormu_edge::ipc::{FrontToWorkerMsg, HandoverLogEntry, HandoverStage, WorkerToFrontMsg};
 use nozdormu_proto::{
     ApiTokenDto, ApiTokenRole, CachePolicyConfig, CompressionConfig, HealthCheckConfig,
-    IpAclConfig, LbPolicy, NodeId, ObservationSessionSnapshot, SecretText, SiteConfig, SiteId,
-    SiteWafBinding, TenantConfig, TenantId, UpstreamEndpoint, UpstreamPoolConfig, UpstreamPoolId,
-};
-use rcgen::{
-    CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose, PKCS_ML_DSA_65,
+    IpAclConfig, LbPolicy, NodeId, ObservationSessionSnapshot, SiteConfig, SiteId, SiteWafBinding,
+    TenantConfig, TenantId, UpstreamEndpoint, UpstreamPoolConfig, UpstreamPoolId,
 };
 use rustls::ClientConfig;
 use rustls::crypto::aws_lc_rs;
@@ -60,7 +56,6 @@ use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_rustls::TlsConnector;
-use zeroize::Zeroizing;
 
 const HOST: &str = "front-worker.example.test";
 const TEST_LIMIT: Duration = Duration::from_secs(45);
@@ -855,30 +850,13 @@ async fn d1_cluster_mode_l2_handover_and_readonly_sync_abort() {
                 ..WatchHubConfig::default()
             },
         );
-        let ca_state = store.get_cluster_ca().await.unwrap().unwrap();
-        let ca_key_secret = cipher
-            .open_text(SecretAad::cluster_ca(), &ca_state.encrypted_ca_key)
+        let tls_identity = ca
+            .service(
+                nozdormu_ctrl_pki::Service::WatchHub,
+                ["localhost", "127.0.0.1"],
+            )
+            .await
             .unwrap();
-        let ca_key = KeyPair::from_pem(ca_key_secret.expose_secret()).unwrap();
-        let issuer = Issuer::from_ca_cert_pem(&ca_state.ca_cert_pem, ca_key).unwrap();
-        let leaf_key = Zeroizing::new(KeyPair::generate_for(&PKCS_ML_DSA_65).unwrap());
-        let mut params =
-            CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()]).unwrap();
-        params.distinguished_name = DistinguishedName::new();
-        params
-            .distinguished_name
-            .push(DnType::CommonName, "nozdormu-ctrl-hub");
-        params.is_ca = IsCa::NoCa;
-        params.key_usages = vec![
-            KeyUsagePurpose::DigitalSignature,
-            KeyUsagePurpose::KeyEncipherment,
-        ];
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        let leaf_cert = params.signed_by(&*leaf_key, &issuer).unwrap();
-        let tls_identity = HubTlsIdentity::from_pem(
-            format!("{}\n{}", leaf_cert.pem(), ca_state.ca_cert_pem),
-            SecretText::new(leaf_key.serialize_pem()),
-        );
         let hub_handle = HubServer::new(
             hub.clone(),
             HubServerConfig {
@@ -993,7 +971,7 @@ async fn d1_cluster_mode_l2_handover_and_readonly_sync_abort() {
         let ipc_dir = dir.path().join("ipc");
         let l2_dir = dir.path().join("shared_l2");
         let ca_path = dir.path().join("ctrl_ca.pem");
-        fs::write(&ca_path, &ca_state.ca_cert_pem).unwrap();
+        fs::write(&ca_path, ca.ca_cert_pem()).unwrap();
 
         let http_addr = free_tcp_addr();
         let https_addr = free_tcp_addr();

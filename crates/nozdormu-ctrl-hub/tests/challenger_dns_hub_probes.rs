@@ -24,7 +24,7 @@ use http::{Method, Request, StatusCode};
 use http_body_util::BodyExt as _;
 use hyper::body::{Body, Frame};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use nozdormu_ctrl_hub::{HubServer, HubServerConfig, HubTlsIdentity, WatchHub, WatchHubConfig};
+use nozdormu_ctrl_hub::{HubServer, HubServerConfig, WatchHub, WatchHubConfig};
 use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig};
 use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore};
 use nozdormu_proto::tls::{PQC_KX_GROUPS, cluster_mtls_provider};
@@ -85,14 +85,13 @@ async fn setup_pqc_hub() -> (
         .await
         .unwrap(),
     );
-    let signed_srv = ca
-        .sign_server_cert(
-            "nozdormu-ctrl-hub",
-            &["localhost".to_owned(), "127.0.0.1".to_owned()],
-            90,
+    let tls_identity = ca
+        .service(
+            nozdormu_ctrl_pki::Service::WatchHub,
+            ["localhost", "127.0.0.1"],
         )
+        .await
         .unwrap();
-    let tls_identity = HubTlsIdentity::from_pem(signed_srv.chain_pem, signed_srv.key_pem);
     let hub = WatchHub::new(
         Arc::clone(&store),
         cipher,

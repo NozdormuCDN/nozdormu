@@ -37,9 +37,9 @@ use http_body_util::{BodyExt as _, Full};
 use hyper::body::{Body, Frame};
 use hyper::client::conn::http2;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use nozdormu_ctrl_hub::{HubServer, HubServerConfig, HubTlsIdentity, WatchHub, WatchHubConfig};
+use nozdormu_ctrl_hub::{HubServer, HubServerConfig, WatchHub, WatchHubConfig};
 use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig};
-use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore, SecretAad};
+use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore};
 use nozdormu_dns::{
     DnsClusterConfig, DnsConfig, DnsGeoConfig, DnsLimitsConfig, DnsListenersConfig, DnsMode,
     DnsProberConfig, DnsRrlConfig, DnsRuntime, DnsTlsConfig, DnsTlsIdentityEntry,
@@ -55,13 +55,10 @@ use nozdormu_dns_wire::{
 use nozdormu_proto::tls::{cluster_mtls_provider, pqc_strict_provider};
 use nozdormu_proto::{
     DnsRecordConfig, DnsRecordData, DnsRecordId, DnsZoneConfig, DnsZoneId, EdgeToCtrlFrame,
-    GslbEndpoint, GslbPoolConfig, GslbPoolId, HealthCheckConfig, NodeId, Revision, SecretText,
-    SiteId, SiteMetricsSummary, TenantConfig, TenantId, encode_frame,
+    GslbEndpoint, GslbPoolConfig, GslbPoolId, HealthCheckConfig, NodeId, Revision, SiteId,
+    SiteMetricsSummary, TenantConfig, TenantId, encode_frame,
 };
-use rcgen::{
-    CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PKCS_ML_DSA_65,
-};
+use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
@@ -70,7 +67,6 @@ use tempfile::TempDir;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
-use zeroize::Zeroizing;
 
 type BenchResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -869,30 +865,12 @@ async fn measure_gslb_failover_convergence() -> BenchResult<ConvergenceReport> {
         },
     );
 
-    let ca_state = store
-        .get_cluster_ca()
-        .await?
-        .ok_or("missing cluster CA state")?;
-    let ca_key_sec = cipher.open_text(SecretAad::cluster_ca(), &ca_state.encrypted_ca_key)?;
-    let ca_key = KeyPair::from_pem(ca_key_sec.expose_secret())?;
-    let issuer = Issuer::from_ca_cert_pem(&ca_state.ca_cert_pem, ca_key)?;
-    let leaf_key = Zeroizing::new(KeyPair::generate_for(&PKCS_ML_DSA_65)?);
-    let mut params = CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])?;
-    params.distinguished_name = DistinguishedName::new();
-    params
-        .distinguished_name
-        .push(DnType::CommonName, "bench-hub");
-    params.is_ca = IsCa::NoCa;
-    params.key_usages = vec![
-        KeyUsagePurpose::DigitalSignature,
-        KeyUsagePurpose::KeyEncipherment,
-    ];
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let leaf_cert = params.signed_by(&*leaf_key, &issuer)?;
-    let chain_pem = format!("{}\n{}", leaf_cert.pem(), ca_state.ca_cert_pem);
-    let tls_identity =
-        HubTlsIdentity::from_pem(chain_pem, SecretText::new(leaf_key.serialize_pem()));
-
+    let tls_identity = ca
+        .service(
+            nozdormu_ctrl_pki::Service::WatchHub,
+            ["localhost", "127.0.0.1"],
+        )
+        .await?;
     let hub_handle = HubServer::new(
         hub.clone(),
         HubServerConfig {

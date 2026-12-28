@@ -2327,6 +2327,7 @@ mod revision_write_tests {
                 db: Arc::new(Database::builder().create_with_backend(backend)?),
                 rev_tx,
                 dns_rev_tx,
+                node_tx: broadcast::channel(1).0,
                 edge_commit_lock: Arc::new(Mutex::new(())),
             };
             armed.store(true, Ordering::Relaxed);

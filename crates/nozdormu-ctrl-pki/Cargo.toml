@@ -11,16 +11,18 @@ publish.workspace = true
 aws-lc-rs.workspace = true
 nozdormu-ctrl-store.workspace = true
 nozdormu-proto = { workspace = true, features = ["tls"] }
-rcgen.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
 thiserror.workspace = true
 time.workspace = true
 x509-parser.workspace = true
-zilliax.workspace = true
+zilliax = { workspace = true, features = ["listener"] }
 
 [dev-dependencies]
+rcgen.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util"] }
 tokio-rustls.workspace = true

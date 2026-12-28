@@ -187,20 +187,15 @@ fn build_server_tls_config(
     client_verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
     alpn_protocols: Vec<Vec<u8>>,
 ) -> Result<Arc<ServerConfig>, HubError> {
-    let (certs, key) = identity.parse_rustls_parts()?;
+    let key = identity.certified_key(&provider)?;
     let builder = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| HubError::Tls(format!("TLS 1.3 protocol version setup failed: {e}")))?;
-    let mut cfg = match client_verifier {
-        Some(verifier) => builder
-            .with_client_cert_verifier(verifier)
-            .with_single_cert(certs, key)
-            .map_err(|e| HubError::Tls(format!("mTLS server cert setup failed: {e}")))?,
-        None => builder
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .map_err(|e| HubError::Tls(format!("TLS server cert setup failed: {e}")))?,
+    let builder = match client_verifier {
+        Some(verifier) => builder.with_client_cert_verifier(verifier),
+        None => builder.with_no_client_auth(),
     };
+    let mut cfg = builder.with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(key)));
     cfg.alpn_protocols = alpn_protocols;
     Ok(Arc::new(cfg))
 }
