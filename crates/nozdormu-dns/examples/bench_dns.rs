@@ -939,7 +939,7 @@ async fn measure_gslb_failover_convergence() -> BenchResult<ConvergenceReport> {
         .method(Method::POST)
         .uri("/hub/v1/stream")
         .header("host", "localhost")
-        .header(CONTENT_TYPE, "application/octet-stream")
+        .header(CONTENT_TYPE, nozdormu_proto::framing::WATCH_CONTENT_TYPE)
         .body(ChannelBody { rx: edge_rx })?;
     let edge_resp = edge_sender.send_request(edge_req).await?;
     let mut edge_in = edge_resp.into_body();

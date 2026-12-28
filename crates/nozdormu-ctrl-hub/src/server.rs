@@ -377,42 +377,40 @@ async fn serve_mtls_connection(
 }
 
 async fn handle_enroll_or_challenge(hub: WatchHub, req: Request<Incoming>) -> Response<BoxBody> {
-    if req.method() == Method::GET
-        && let Some(token) = req
-            .uri()
-            .path()
-            .strip_prefix("/.well-known/acme-challenge/")
-    {
-        return serve_http01_token(&hub, token).await;
-    }
-
     if req.method() == Method::POST && req.uri().path() == "/hub/v1/enroll" {
         return serve_enroll(&hub, req).await;
     }
-
-    text_response(StatusCode::NOT_FOUND, "not found")
+    handle_http01_only(hub, req).await
 }
 
 async fn handle_http01_only(hub: WatchHub, req: Request<Incoming>) -> Response<BoxBody> {
+    let host = req
+        .uri()
+        .authority()
+        .map(|a| a.host().to_owned())
+        .or_else(|| {
+            let authority = req
+                .headers()
+                .get(http::header::HOST)?
+                .to_str()
+                .ok()?
+                .parse::<http::uri::Authority>()
+                .ok()?;
+            Some(authority.host().to_owned())
+        });
     if req.method() == Method::GET
+        && let Some(host) = host
         && let Some(token) = req
             .uri()
             .path()
             .strip_prefix("/.well-known/acme-challenge/")
+        && !token.is_empty()
+        && !token.contains('/')
+        && let Some(key_auth) = hub.lookup_http01_challenge(&host, token).await
     {
-        return serve_http01_token(&hub, token).await;
+        return text_response(StatusCode::OK, key_auth);
     }
-    text_response(StatusCode::NOT_FOUND, "not found")
-}
-
-async fn serve_http01_token(hub: &WatchHub, token: &str) -> Response<BoxBody> {
-    if token.is_empty() || token.contains('/') {
-        return text_response(StatusCode::NOT_FOUND, "not found");
-    }
-    match hub.lookup_http01_challenge(token).await {
-        Some(key_auth) => text_response(StatusCode::OK, key_auth),
-        None => text_response(StatusCode::NOT_FOUND, "challenge token not found"),
-    }
+    text_response(StatusCode::NOT_FOUND, "challenge token not found")
 }
 
 async fn serve_enroll(hub: &WatchHub, req: Request<Incoming>) -> Response<BoxBody> {
@@ -456,6 +454,16 @@ fn handle_mtls_stream_request(
 ) -> Response<BoxBody> {
     if req.method() != Method::POST {
         return text_response(StatusCode::NOT_FOUND, "not found");
+    }
+    if req
+        .headers()
+        .get(CONTENT_TYPE)
+        .is_none_or(|v| v != nozdormu_proto::framing::WATCH_CONTENT_TYPE)
+    {
+        return text_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            nozdormu_proto::framing::WATCH_CONTENT_TYPE,
+        );
     }
     match req.uri().path() {
         "/hub/v1/stream" => handle_edge_mtls_stream_request(hub, authenticated_node, req),
@@ -546,7 +554,7 @@ fn handle_edge_mtls_stream_request(
     *resp.status_mut() = StatusCode::OK;
     resp.headers_mut().insert(
         CONTENT_TYPE,
-        http::HeaderValue::from_static("application/octet-stream"),
+        http::HeaderValue::from_static(nozdormu_proto::framing::WATCH_CONTENT_TYPE),
     );
     resp
 }
@@ -663,7 +671,7 @@ fn handle_dns_mtls_stream_request(
     *resp.status_mut() = StatusCode::OK;
     resp.headers_mut().insert(
         CONTENT_TYPE,
-        http::HeaderValue::from_static("application/octet-stream"),
+        http::HeaderValue::from_static(nozdormu_proto::framing::WATCH_CONTENT_TYPE),
     );
     resp
 }

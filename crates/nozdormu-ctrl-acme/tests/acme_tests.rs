@@ -350,14 +350,14 @@ async fn distributed_solver_lease_release_and_drop_cleanup() {
     // 1. Explicit release removes fallback token.
     let lease = http_solver.present(&ctx).await.unwrap();
     assert_eq!(
-        hub.lookup_http01_challenge(ctx.token().as_str())
+        hub.lookup_http01_challenge("lease.example.com", ctx.token().as_str())
             .await
             .as_deref(),
         Some(ctx.key_authorization().as_str())
     );
     lease.release().await.unwrap();
     assert!(
-        hub.lookup_http01_challenge(ctx.token().as_str())
+        hub.lookup_http01_challenge("lease.example.com", ctx.token().as_str())
             .await
             .is_none()
     );
@@ -371,14 +371,14 @@ async fn distributed_solver_lease_release_and_drop_cleanup() {
     );
     let lease2 = http_solver.present(&ctx2).await.unwrap();
     assert!(
-        hub.lookup_http01_challenge(ctx2.token().as_str())
+        hub.lookup_http01_challenge("drop.example.com", ctx2.token().as_str())
             .await
             .is_some()
     );
     drop(lease2);
     reaper.flush().await;
     assert!(
-        hub.lookup_http01_challenge(ctx2.token().as_str())
+        hub.lookup_http01_challenge("drop.example.com", ctx2.token().as_str())
             .await
             .is_none()
     );
@@ -1130,6 +1130,7 @@ async fn e2e_acme_issuance_http01_and_tls_alpn01_with_watchhub_edge() {
         .method(Method::POST)
         .uri("/hub/v1/stream")
         .header("host", "localhost")
+        .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
         .body(ChannelBody { rx: raw_rx })
         .unwrap();
     let resp = h2_sender.send_request(req).await.unwrap();

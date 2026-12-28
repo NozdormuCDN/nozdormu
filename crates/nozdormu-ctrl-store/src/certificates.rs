@@ -435,3 +435,12 @@ impl Publication {
         None
     }
 }
+
+pub(crate) fn access_changed(
+    prior: Option<&nozdormu_proto::TenantConfig>,
+    next: Option<&nozdormu_proto::TenantConfig>,
+) -> bool {
+    let scope =
+        |tenant: &nozdormu_proto::TenantConfig| (tenant.enabled, tenant.certificates.clone());
+    prior.map(scope) != next.map(scope)
+}

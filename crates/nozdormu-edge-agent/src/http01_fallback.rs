@@ -57,12 +57,19 @@ impl HubHttp01FallbackClient {
         })
     }
 
-    async fn fetch_inner(&self, token: &str) -> Option<String> {
+    async fn fetch_inner(&self, host: &str, token: &str) -> Option<String> {
         let path = format!("/.well-known/acme-challenge/{token}");
         let req = Request::builder()
             .method(Method::GET)
             .uri(&path)
-            .header(HOST, &self.endpoint.host_header)
+            .header(
+                HOST,
+                if host.contains(':') {
+                    format!("[{host}]")
+                } else {
+                    host.to_owned()
+                },
+            )
             .body(Empty::<Bytes>::new())
             .ok()?;
 
@@ -120,7 +127,11 @@ impl HubHttp01FallbackClient {
 }
 
 impl Http01FallbackClient for HubHttp01FallbackClient {
-    fn fetch_key_authorization<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Option<String>> {
-        Box::pin(async move { self.fetch_inner(token).await })
+    fn fetch_key_authorization<'a>(
+        &'a self,
+        host: &'a str,
+        token: &'a str,
+    ) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move { self.fetch_inner(host, token).await })
     }
 }

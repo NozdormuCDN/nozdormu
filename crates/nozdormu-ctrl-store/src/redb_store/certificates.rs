@@ -69,6 +69,48 @@ fn change_in_txn(
 }
 
 impl RedbCtrlStore {
+    pub(super) async fn change_tenant(
+        &self,
+        id: super::TenantId,
+        tenant: Option<super::TenantConfig>,
+    ) -> Result<bool, StoreError> {
+        let (existed, revision) = self
+            .write_task(move |txn| {
+                let mut table = txn.open_table(TENANTS)?;
+                let old = table
+                    .get(id.as_str())?
+                    .map(|v| serde_json::from_slice(v.value()))
+                    .transpose()?;
+                if let Some(value) = &tenant {
+                    table.insert(id.as_str(), serde_json::to_vec(value)?.as_slice())?;
+                } else {
+                    table.remove(id.as_str())?;
+                }
+                let mut revision = None;
+                if crate::certificates::access_changed(old.as_ref(), tenant.as_ref()) {
+                    for entry in txn.open_table(CERTS)?.iter()? {
+                        let cert: super::CertificateBundleDto =
+                            serde_json::from_slice(entry?.1.value())?;
+                        if cert.tenant_id == id {
+                            revision = Some(
+                                append_changelog_in_txn(
+                                    txn,
+                                    CtrlDeltaOp::UpsertCert(Box::new(cert)),
+                                )?
+                                .revision,
+                            );
+                        }
+                    }
+                }
+                Ok((old.is_some(), revision))
+            })
+            .await?;
+        if let Some(rev) = revision {
+            self.notify_revision(rev);
+        }
+        Ok(existed)
+    }
+
     pub(super) async fn change_certificate(
         &self,
         id: CertId,

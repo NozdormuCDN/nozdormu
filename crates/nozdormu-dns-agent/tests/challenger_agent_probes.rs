@@ -826,6 +826,7 @@ async fn dns_agent_recovers_via_full_resync_when_hub_sends_gapped_delta_batch() 
                         });
                         let resp = Response::builder()
                             .status(StatusCode::OK)
+                            .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
                             .body(StubOutboundBody { rx })
                             .unwrap();
                         Ok::<_, Infallible>(resp)

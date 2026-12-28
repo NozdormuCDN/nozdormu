@@ -1884,7 +1884,9 @@ impl ProxyPipeline {
         let key_auth = if let Some(ka) = self.http01_responder.respond(path) {
             Some(ka.as_str().to_owned())
         } else if let Some(fallback) = &self.ctrl_http01_fallback {
-            fallback.fetch_key_authorization(token).await
+            fallback
+                .fetch_key_authorization(&extract_request_host(req)?, token)
+                .await
         } else {
             None
         }?;

@@ -260,5 +260,9 @@ impl ProxyHooks for NoopProxyHooks {}
 /// Optional control-plane HTTP-01 fallback lookup for distributed ACME issuance (Stage 4).
 pub trait Http01FallbackClient: Send + Sync {
     /// Queries the control plane for a key authorization matching `token`.
-    fn fetch_key_authorization<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Option<String>>;
+    fn fetch_key_authorization<'a>(
+        &'a self,
+        host: &'a str,
+        token: &'a str,
+    ) -> BoxFuture<'a, Option<String>>;
 }

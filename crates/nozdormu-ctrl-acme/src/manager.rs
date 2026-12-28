@@ -27,7 +27,7 @@ use rustls::sign::CertifiedKey;
 use rustls_pki_types::pem::PemObject as _;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use time::OffsetDateTime;
-use tokio::sync::{Notify, RwLock, watch};
+use tokio::sync::{RwLock, watch};
 use tokio::task::JoinHandle;
 use url::Url;
 use zilliax::{Challenge, Identity, Source};
@@ -168,7 +168,6 @@ pub struct AcmeManager<T: HttpTransport = PqcReqwestTransport> {
     dns01_solver: Option<Dns01Solver>,
     self_hosted_dns01_locator: Option<Arc<ZoneLocator>>,
     clients: ClientCache<T>,
-    wake: Arc<Notify>,
 }
 
 impl<T: HttpTransport> std::fmt::Debug for AcmeManager<T> {
@@ -222,7 +221,6 @@ impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
             dns01_solver: None,
             self_hosted_dns01_locator: None,
             clients: Arc::new(RwLock::new(HashMap::new())),
-            wake: Arc::new(Notify::new()),
         }
     }
 

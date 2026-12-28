@@ -165,6 +165,7 @@ async fn open_dns_h2_stream(
     let req = Request::builder()
         .method(Method::POST)
         .uri("/hub/v1/dns-stream")
+        .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
         .body(ChannelBody { rx })
         .unwrap();
     let resp = sender.send_request(req).await.unwrap();
@@ -205,6 +206,7 @@ async fn open_edge_h2_stream(
     let req = Request::builder()
         .method(Method::POST)
         .uri("/hub/v1/stream")
+        .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
         .body(ChannelBody { rx: raw_rx })
         .unwrap();
     let mut resp = sender.send_request(req).await.unwrap();
@@ -325,6 +327,7 @@ async fn dns_stream_rejects_classical_x25519_secp_and_tls12_clients_and_accepts_
         let req = Request::builder()
             .method(Method::POST)
             .uri("/hub/v1/dns-stream")
+            .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
             .body(ChannelBody { rx })
             .unwrap();
         let mut resp = sender.send_request(req).await.unwrap();

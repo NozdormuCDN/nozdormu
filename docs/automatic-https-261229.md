@@ -46,6 +46,8 @@ nozdormu-cli certs trust --tenant shop --crl > revoked.pem
 
 For handoff, freeze the old writer and verify the original directory, account, contact and observed SHA-256 fingerprint. Use `certs adopt` with that fingerprint. Recover an uncertain order with `certs resolve` and the original operation and order URL. [Lifecycle commands](../crates/nozdormu-cli/src/lib.rs) · [HTTP endpoints](../crates/nozdormu-ctrl-api/src/routes/certificates.rs)
 
+Deploy matching [WatchHub stream schemas](../crates/nozdormu-proto/src/framing.rs) on Ctrl and agents together. Keep a recovery copy of each agent's identity and the previous offline snapshot. [Recipient filtering and acknowledgements](../crates/nozdormu-ctrl-hub/src/hub/delivery.rs)
+
 ## Private trust
 
 Keep the enrollment CA separate from tenant site roots. For a cluster using a direct-signing root, take an offline backup with the envelope keys and stop writers. Prepare the verification bundle, distribute it to agents and verify the SHA-256 digest of the installed PEM on each node. Activate the delegated signer with that digest. [Trust operations](../crates/nozdormu-ctrl-pki/src/authority.rs) · [CLI](../crates/nozdormu-ctrl/src/main.rs)

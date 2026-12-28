@@ -1,6 +1,8 @@
 //! [`WatchHub`] core state, session registry, delta broadcaster, telemetry retention, and
 //! distributed ACME challenge coordination.
 
+#[path = "hub/delivery.rs"]
+mod delivery;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -8,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use nozdormu_ctrl_pki::{ClusterCa, RenewedNodeCert};
-use nozdormu_ctrl_store::{CtrlStore, DeltaResult, DnsDeltaResult, EnvelopeCipher, now_unix_ms};
+use nozdormu_ctrl_store::{CtrlStore, DnsDeltaResult, EnvelopeCipher, now_unix_ms};
 use nozdormu_proto::{
     CAP_GATEWAY_V3, CAP_MESH_GSLB_V1, CAP_MESH_ROUTE_V1, ChallengeOp, CtrlToDnsFrame,
     CtrlToEdgeFrame, Dns01ChallengeOp, DnsClusterSnapshot, DnsRevisionEvent, DnsToCtrlFrame,
@@ -298,7 +300,7 @@ pub struct WatchHub {
     ack_waiters: Arc<Mutex<HashMap<String, PendingAckWaiter>>>,
     dns_sessions: Arc<RwLock<HashMap<NodeId, DnsNodeSession>>>,
     dns_ack_waiters: Arc<Mutex<HashMap<String, PendingDnsAckWaiter>>>,
-    http01_challenges: Arc<RwLock<HashMap<String, Http01ChallengeEntry>>>,
+    http01_challenges: Arc<RwLock<HashMap<(String, String), Http01ChallengeEntry>>>,
     metrics: Arc<RwLock<MetricsBuffer>>,
     waf_audit_events: Arc<RwLock<VecDeque<StoredWafAuditEvent>>>,
     last_pushed_rev: Arc<Mutex<Option<Revision>>>,
@@ -309,6 +311,7 @@ pub struct WatchHub {
     dns_watcher_started: Arc<AtomicBool>,
     rev_notify: Arc<Notify>,
     dns_rev_notify: Arc<Notify>,
+    certificate_notify: Arc<Notify>,
     gslb_probe_results: Arc<RwLock<HashMap<(GslbPoolId, String), GslbProbeState>>>,
     dns_sinks: Arc<RwLock<Vec<Arc<dyn DnsSyncSink>>>>,
     dns_frame_tx: broadcast::Sender<CtrlToDnsFrame>,
@@ -354,6 +357,7 @@ impl WatchHub {
             dns_watcher_started: Arc::new(AtomicBool::new(false)),
             rev_notify: Arc::new(Notify::new()),
             dns_rev_notify: Arc::new(Notify::new()),
+            certificate_notify: Arc::new(Notify::new()),
             gslb_probe_results: Arc::new(RwLock::new(HashMap::new())),
             dns_sinks: Arc::new(RwLock::new(Vec::new())),
             dns_frame_tx,
@@ -603,20 +607,22 @@ impl WatchHub {
     /// Looks up an active HTTP-01 challenge key authorization for `GET /.well-known/acme-challenge/<token>`.
     ///
     /// Returns `None` if the token is missing or has expired.
-    pub async fn lookup_http01_challenge(&self, token: &str) -> Option<String> {
+    pub async fn lookup_http01_challenge(&self, host: &str, token: &str) -> Option<String> {
+        let key = (
+            zilliax::normalize_name(host.trim_matches(['[', ']'])).ok()?,
+            token.to_owned(),
+        );
         let now = Instant::now();
         {
             let guard = self.http01_challenges.read().await;
-            let entry = guard.get(token)?;
+            let entry = guard.get(&key)?;
             if entry.expires_at > now {
                 return Some(entry.key_authorization.clone());
             }
         }
         let mut guard = self.http01_challenges.write().await;
         guard.retain(|_, entry| entry.expires_at > now);
-        guard
-            .get(token)
-            .map(|entry| entry.key_authorization.clone())
+        guard.get(&key).map(|entry| entry.key_authorization.clone())
     }
 
     /// Prunes any expired entries from the in-memory HTTP-01 fallback challenge map and returns
@@ -739,16 +745,19 @@ impl WatchHub {
         let now = Instant::now();
         match op {
             ChallengeOp::UpsertHttp01 {
+                subject,
                 token,
                 key_authorization,
                 ttl_secs,
-                ..
             } => {
-                let ttl = Duration::from_secs((*ttl_secs).max(1));
+                let Ok(host) = zilliax::normalize_name(subject) else {
+                    return;
+                };
+                let ttl = Duration::from_secs((*ttl_secs).min(600));
                 let mut map = self.http01_challenges.write().await;
                 map.retain(|_, entry| entry.expires_at > now);
                 map.insert(
-                    token.clone(),
+                    (host, token.clone()),
                     Http01ChallengeEntry {
                         challenge_id: challenge_id.to_owned(),
                         key_authorization: key_authorization.clone(),
@@ -1996,7 +2005,6 @@ impl WatchHub {
     /// # Errors
     ///
     /// Returns [`HubError::Store`] if querying the store or projecting secrets fails.
-    #[allow(clippy::too_many_lines)]
     pub async fn push_pending_revisions(&self) -> Result<(), HubError> {
         let mut last_guard = self.last_pushed_rev.lock().await;
         let current = self.store.current_revision().await?;
@@ -2018,81 +2026,16 @@ impl WatchHub {
             return Ok(());
         }
 
-        let mig = self.store.get_migration_state().await?;
-        let (to_rev, frame) = match self.store.list_events_since(since, &self.cipher).await? {
-            DeltaResult::Deltas(events) => {
-                let Some(to_rev) = events.last().map(|ev| ev.revision) else {
-                    return Ok(());
-                };
-                let candidate = if mig.migration_committed {
-                    CtrlToEdgeFrame::DeltaBatchV2 {
-                        from_rev: since,
-                        to_rev,
-                        events,
-                        cache_epoch: mig.cache_epoch,
-                        earliest_valid_cache_epoch: mig.earliest_valid_cache_epoch,
-                    }
-                } else {
-                    CtrlToEdgeFrame::DeltaBatch {
-                        from_rev: since,
-                        to_rev,
-                        events,
-                    }
-                };
-                if check_delta_batch_wire_limit(&candidate).is_ok() {
-                    (to_rev, candidate)
-                } else if mig.migration_committed {
-                    let snap_v2 = self.store.build_edge_snapshot_v2(&self.cipher).await?;
-                    (
-                        snap_v2.snapshot.revision,
-                        CtrlToEdgeFrame::FullSnapshotV2(snap_v2),
-                    )
-                } else {
-                    let snapshot = self.store.build_edge_snapshot(&self.cipher).await?;
-                    (snapshot.revision, CtrlToEdgeFrame::FullSnapshot(snapshot))
-                }
-            }
-            DeltaResult::SnapshotRequired => {
-                if mig.migration_committed {
-                    let snap_v2 = self.store.build_edge_snapshot_v2(&self.cipher).await?;
-                    (
-                        snap_v2.snapshot.revision,
-                        CtrlToEdgeFrame::FullSnapshotV2(snap_v2),
-                    )
-                } else {
-                    let snapshot = self.store.build_edge_snapshot(&self.cipher).await?;
-                    (snapshot.revision, CtrlToEdgeFrame::FullSnapshot(snapshot))
-                }
-            }
-        };
-        let after = |cursor: Revision| match &frame {
-            CtrlToEdgeFrame::DeltaBatch { events, .. } => CtrlToEdgeFrame::DeltaBatch {
-                from_rev: cursor,
-                to_rev,
-                events: events[events.partition_point(|ev| ev.revision <= cursor)..].to_vec(),
-            },
-            CtrlToEdgeFrame::DeltaBatchV2 {
-                events,
-                cache_epoch,
-                earliest_valid_cache_epoch,
-                ..
-            } => CtrlToEdgeFrame::DeltaBatchV2 {
-                from_rev: cursor,
-                to_rev,
-                events: events[events.partition_point(|ev| ev.revision <= cursor)..].to_vec(),
-                cache_epoch: *cache_epoch,
-                earliest_valid_cache_epoch: *earliest_valid_cache_epoch,
-            },
-            _ => frame.clone(),
-        };
+        let delivery = self.distribution(Some(since)).await?;
+        let to_rev = delivery.revision;
         let session_count = {
             let mut sessions = self.sessions.write().await;
-            for session in sessions.values_mut() {
+            for (node, session) in sessions.iter_mut() {
                 // A queue that became writable during the read may need an earlier base.
                 if (since..to_rev).contains(&session.queued_rev)
                     && let Ok(permit) = session.tx.try_reserve()
                 {
-                    permit.send(after(session.queued_rev));
+                    permit.send(delivery.for_session(node, session.queued_rev));
                     session.queued_rev = to_rev;
                 }
             }
@@ -2189,11 +2132,16 @@ impl WatchHub {
         }
     }
 
+    #[doc = "Signal pending certificate work when the eligible Edge population changes."]
+    #[must_use]
+    pub fn certificate_notify(&self) -> &Notify {
+        &self.certificate_notify
+    }
+
     pub(crate) fn allocate_session_id(&self) -> u64 {
         self.next_session_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    #[allow(clippy::too_many_lines)]
     pub(crate) async fn register_session(
         &self,
         node_id: NodeId,
@@ -2226,67 +2174,12 @@ impl WatchHub {
 
         // Serialize initial sync computation and FIFO queueing with `push_pending_revisions()`
         // and register the session only after `initial_frame` is queued on `tx`.
-        let mig = self.store.get_migration_state().await?;
         let mut rev_guard = self.last_pushed_rev.lock().await;
-        let (initial_frame, sync_rev) = if last_seen_rev == Revision::ZERO {
-            if mig.migration_committed {
-                let snap_v2 = self.store.build_edge_snapshot_v2(&self.cipher).await?;
-                let rev = snap_v2.snapshot.revision;
-                (CtrlToEdgeFrame::FullSnapshotV2(snap_v2), rev)
-            } else {
-                let snapshot = self.store.build_edge_snapshot(&self.cipher).await?;
-                let rev = snapshot.revision;
-                (CtrlToEdgeFrame::FullSnapshot(snapshot), rev)
-            }
-        } else {
-            match self
-                .store
-                .list_events_since(last_seen_rev, &self.cipher)
-                .await?
-            {
-                DeltaResult::Deltas(events) => {
-                    let to_rev = events.last().map_or(last_seen_rev, |ev| ev.revision);
-                    let candidate = if mig.migration_committed {
-                        CtrlToEdgeFrame::DeltaBatchV2 {
-                            from_rev: last_seen_rev,
-                            to_rev,
-                            events,
-                            cache_epoch: mig.cache_epoch,
-                            earliest_valid_cache_epoch: mig.earliest_valid_cache_epoch,
-                        }
-                    } else {
-                        CtrlToEdgeFrame::DeltaBatch {
-                            from_rev: last_seen_rev,
-                            to_rev,
-                            events,
-                        }
-                    };
-                    if check_delta_batch_wire_limit(&candidate).is_ok() {
-                        (candidate, to_rev)
-                    } else if mig.migration_committed {
-                        let snap_v2 = self.store.build_edge_snapshot_v2(&self.cipher).await?;
-                        let rev = snap_v2.snapshot.revision;
-                        (CtrlToEdgeFrame::FullSnapshotV2(snap_v2), rev)
-                    } else {
-                        let snapshot = self.store.build_edge_snapshot(&self.cipher).await?;
-                        let rev = snapshot.revision;
-                        (CtrlToEdgeFrame::FullSnapshot(snapshot), rev)
-                    }
-                }
-                DeltaResult::SnapshotRequired => {
-                    if mig.migration_committed {
-                        let snap_v2 = self.store.build_edge_snapshot_v2(&self.cipher).await?;
-                        let rev = snap_v2.snapshot.revision;
-                        (CtrlToEdgeFrame::FullSnapshotV2(snap_v2), rev)
-                    } else {
-                        let snapshot = self.store.build_edge_snapshot(&self.cipher).await?;
-                        let rev = snapshot.revision;
-                        (CtrlToEdgeFrame::FullSnapshot(snapshot), rev)
-                    }
-                }
-            }
-        };
-
+        let delivery = self
+            .distribution((last_seen_rev != Revision::ZERO).then_some(last_seen_rev))
+            .await?;
+        let sync_rev = delivery.revision;
+        let initial_frame = delivery.for_session(&node_id, last_seen_rev);
         if sync_rev < last_seen_rev {
             return Err(HubError::RevisionAhead {
                 last_seen_rev,
@@ -2337,6 +2230,7 @@ impl WatchHub {
             guard.len()
         };
         drop(rev_guard);
+        self.certificate_notify.notify_one();
         self.observe_session_gauges(connected_count, Some(sync_rev.as_u64()));
         if self.has_dns_consumers().await {
             let _ = self.broadcast_gslb_health_snapshot().await;
@@ -2391,6 +2285,10 @@ impl WatchHub {
                     return Err(HubError::InvalidNode(node_id));
                 }
                 self.register_session(node_id, session_id, tx.clone(), last_seen_rev, capabilities)
+                    .await?;
+            }
+            EdgeToCtrlFrame::CertificateReceiptV1(receipt) => {
+                self.record_receipt(authenticated_node, session_id, receipt)
                     .await?;
             }
             EdgeToCtrlFrame::ChallengeAck {
@@ -2816,7 +2714,9 @@ mod tests {
         .unwrap();
         assert_eq!(hub.active_http01_challenge_count().await, 1);
         assert_eq!(
-            hub.lookup_http01_challenge("tok-fresh").await.as_deref(),
+            hub.lookup_http01_challenge("b.example.com", "tok-fresh")
+                .await
+                .as_deref(),
             Some("tok-fresh.key")
         );
 

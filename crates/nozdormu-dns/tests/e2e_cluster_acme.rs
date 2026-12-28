@@ -474,7 +474,7 @@ async fn connect_mock_edge_stream(
         .method(Method::POST)
         .uri("/hub/v1/stream")
         .header("host", "localhost")
-        .header(CONTENT_TYPE, "application/octet-stream")
+        .header(CONTENT_TYPE, nozdormu_proto::framing::WATCH_CONTENT_TYPE)
         .body(ChannelBody { rx })
         .unwrap();
     let resp = sender.send_request(req).await.unwrap();

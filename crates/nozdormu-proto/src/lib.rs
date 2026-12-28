@@ -41,7 +41,8 @@ pub use framing::{
     wire_frame_total_len,
 };
 pub use hub::{
-    CAP_GATEWAY_V3, ChallengeOp, CtrlToEdgeFrame, EdgeToCtrlFrame, EnrollRequest, EnrollResponse,
+    CAP_GATEWAY_V3, CertificateReceiptV1, ChallengeOp, CtrlToEdgeFrame, EdgeToCtrlFrame,
+    EnrollRequest, EnrollResponse,
 };
 pub use ids::{
     CertId, DnsRecordId, DnsZoneId, GslbPoolId, NodeId, Revision, SiteId, TenantId, UpstreamPoolId,

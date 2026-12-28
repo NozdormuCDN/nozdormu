@@ -219,4 +219,25 @@ pub enum EdgeToCtrlFrame {
     },
     /// Periodic directional mesh egress telemetry emitted by nodes advertising `CAP_MESH_ROUTE_V1`.
     MeshTelemetryReportV1(MeshNodeTelemetryDto),
+    #[doc = "Verified certificate deployment on the authenticated Edge."]
+    CertificateReceiptV1(CertificateReceiptV1),
+}
+
+#[doc = "Evidence from a new TLS connection after the referenced revision was applied."]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CertificateReceiptV1 {
+    #[doc = "Serving certificate identifier."]
+    pub id: crate::CertId,
+    #[doc = "Applied Edge revision."]
+    pub revision: Revision,
+    #[doc = "Issuer operation being deployed."]
+    pub operation: String,
+    #[doc = "Target-set generation."]
+    pub deployment: u64,
+    #[doc = "SHA-256 of the peer leaf DER."]
+    pub fingerprint: String,
+    #[doc = "Address reached by the verification connection."]
+    pub listener: std::net::SocketAddr,
+    #[doc = "Negotiated application protocol."]
+    pub protocol: String,
 }

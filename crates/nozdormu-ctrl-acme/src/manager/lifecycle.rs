@@ -582,7 +582,7 @@ impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
 
     #[doc = "Wake the owner after committing desired state."]
     pub fn wake(&self) {
-        self.wake.notify_one();
+        self.hub.certificate_notify().notify_one();
     }
 
     #[doc = "Process durable deadlines and accepted site mutations on the host runtime."]
@@ -600,7 +600,7 @@ impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
                 tokio::select! {
                     biased;
                     _=shutdown.changed()=>break,
-                    ()=manager.wake.notified()=>{},
+                    ()=manager.hub.certificate_notify().notified()=>{},
                     ()=tokio::time::sleep(wait)=>{},
                 }
                 let reports = manager.check_renewals().await;

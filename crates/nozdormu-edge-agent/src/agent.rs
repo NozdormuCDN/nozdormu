@@ -346,7 +346,7 @@ async fn run_single_session(
         .method(Method::POST)
         .uri("/hub/v1/stream")
         .header(HOST, &watch_endpoint.host_header)
-        .header(CONTENT_TYPE, "application/octet-stream")
+        .header(CONTENT_TYPE, nozdormu_proto::framing::WATCH_CONTENT_TYPE)
         .body(ChannelBody { rx: raw_rx })
     {
         Ok(r) => r,
@@ -363,6 +363,15 @@ async fn run_single_session(
             return SessionExit::Disconnected(format!("stream request error: {err}"));
         }
     };
+    if resp.status() == StatusCode::OK
+        && resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .is_none_or(|v| v != nozdormu_proto::framing::WATCH_CONTENT_TYPE)
+    {
+        h2_task.abort();
+        return SessionExit::Disconnected("incompatible WatchHub stream schema".to_owned());
+    }
     if resp.status() != StatusCode::OK {
         h2_task.abort();
         return SessionExit::Disconnected(format!(

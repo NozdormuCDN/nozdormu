@@ -318,6 +318,15 @@ fn handle_stream_req(req: Request<Incoming>, state: Arc<HubState>) -> Response<R
             .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()).boxed()));
     }
 
+    if req
+        .headers()
+        .get(CONTENT_TYPE)
+        .is_none_or(|v| v != nozdormu_proto::framing::WATCH_CONTENT_TYPE)
+    {
+        let mut response = Response::new(Full::new(Bytes::new()).boxed());
+        *response.status_mut() = StatusCode::UNSUPPORTED_MEDIA_TYPE;
+        return response;
+    }
     let (out_tx, out_rx) = mpsc::channel::<Bytes>(64);
     let session_id = state.next_session_id.fetch_add(1, Ordering::Relaxed);
     let mut in_body = req.into_body();
@@ -373,7 +382,7 @@ fn handle_stream_req(req: Request<Incoming>, state: Arc<HubState>) -> Response<R
 
     Response::builder()
         .status(StatusCode::OK)
-        .header(CONTENT_TYPE, "application/octet-stream")
+        .header(CONTENT_TYPE, nozdormu_proto::framing::WATCH_CONTENT_TYPE)
         .body(OutStream(out_rx).boxed())
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()).boxed()))
 }

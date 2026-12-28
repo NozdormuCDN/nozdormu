@@ -521,3 +521,160 @@ async fn revision_fanout_redb() {
         eprintln!("redb max_completed_sessions_per_domain={size}");
     }
 }
+
+#[tokio::test]
+async fn recipient_scope_and_live_certificate_receipts_survive_resync() {
+    use nozdormu_ctrl_store::{CertificateLifecycle, SecretAad};
+    use nozdormu_proto::{CertificatePolicy, CertificateReceiptV1, TenantConfig};
+    use zilliax::{Algorithm, Authority, Challenge, Identity, Plan, Slot, Source, hosted::Intent};
+    let (_dir, hub) = fixture().await;
+    let store = hub.store();
+    let now = time::OffsetDateTime::now_utc();
+    let clock = now.unix_timestamp();
+    let mut tenant = TenantConfig {
+        id: "test".into(),
+        name: "test".into(),
+        enabled: true,
+        created_at_ms: 0,
+        certificates: Some(CertificatePolicy {
+            domains: ["example.org".into()].into(),
+            targets: None,
+        }),
+    };
+    store.upsert_tenant(tenant.clone()).await.unwrap();
+    let plan = Plan::new(
+        Slot::new("test", "private", "app").unwrap(),
+        Identity::server(["app.example.org"]).unwrap(),
+        Source::Private,
+        ["Edge-1"],
+    )
+    .unwrap();
+    let mut record =
+        CertificateLifecycle::new(Intent::new(plan, Challenge::Auto, Algorithm::P256).unwrap());
+    let id = record.id();
+    let ca = Authority::generate("scope", Algorithm::P256, now).unwrap();
+    let epoch = record.state.claim("leader", clock, 20).unwrap();
+    let key = Algorithm::P256.private_key_pem().unwrap();
+    record
+        .state
+        .prepare(
+            epoch,
+            hub.cipher()
+                .seal(SecretAad::certificate_key("test", "app"), key.as_bytes())
+                .unwrap(),
+            clock,
+        )
+        .unwrap();
+    record
+        .state
+        .issue_private(epoch, &ca.issuer, key, now)
+        .unwrap();
+    let mut saved = store.commit_certificate_lifecycle(record).await.unwrap();
+    let mut first = Domain::Edge.connect(&hub, 1, Revision::ZERO).await.unwrap();
+    let mut second = Domain::Edge.connect(&hub, 2, Revision::ZERO).await.unwrap();
+    for (session, count) in [(&mut first, 1), (&mut second, 0)] {
+        let Stream::Edge(rx) = &mut session.stream else {
+            unreachable!()
+        };
+        let Some(CtrlToEdgeFrame::FullSnapshot(snap)) = rx.recv().await else {
+            unreachable!()
+        };
+        assert_eq!(snap.certificates.len(), count);
+    }
+    let expected = &saved.state.staged.as_ref().unwrap().version;
+    let receipt = CertificateReceiptV1 {
+        id: id.clone(),
+        revision: saved.revision,
+        operation: expected.operation.clone(),
+        deployment: saved.state.deployment,
+        fingerprint: expected.info.fingerprint.clone(),
+        listener: "127.0.0.1:443".parse().unwrap(),
+        protocol: "h2".into(),
+    };
+    let send = async |s: &Session, r: CertificateReceiptV1| {
+        let (tx, _) = mpsc::channel(1);
+        hub.handle_authenticated_frame(
+            &s.node_id,
+            s.id,
+            &tx,
+            EdgeToCtrlFrame::CertificateReceiptV1(r),
+        )
+        .await
+        .unwrap();
+    };
+    send(&second, receipt.clone()).await;
+    send(
+        &first,
+        CertificateReceiptV1 {
+            fingerprint: "wrong".into(),
+            ..receipt.clone()
+        },
+    )
+    .await;
+    assert!(
+        store
+            .get_certificate_lifecycle(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+            .active
+            .is_none()
+    );
+    send(&first, receipt.clone()).await;
+    saved = store.get_certificate_lifecycle(&id).await.unwrap().unwrap();
+    assert!(saved.state.active.is_some());
+    let mut next = saved.state.intent.clone();
+    next.plan.targets = ["Edge-2".into()].into();
+    saved.state.reconcile(next).unwrap();
+    let changed = store.commit_certificate_lifecycle(saved).await.unwrap();
+    hub.push_pending_revisions().await.unwrap();
+    for (session, allow) in [(&mut first, false), (&mut second, true)] {
+        let Stream::Edge(rx) = &mut session.stream else {
+            unreachable!()
+        };
+        let Some(CtrlToEdgeFrame::DeltaBatch { events, to_rev, .. }) = rx.recv().await else {
+            unreachable!()
+        };
+        assert_eq!(to_rev, changed.revision);
+        assert_eq!(events.len(), 1);
+        if allow {
+            assert!(matches!(events[0].op, EdgeConfigDeltaOp::UpsertCert(_)));
+        } else {
+            assert_eq!(events[0].op, EdgeConfigDeltaOp::DeleteCert(id.clone()));
+        }
+    }
+    send(&first, receipt.clone()).await;
+    assert!(
+        store
+            .get_certificate_lifecycle(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+            .observations
+            .is_empty()
+    );
+    tenant.enabled = false;
+    store.upsert_tenant(tenant).await.unwrap();
+    hub.push_pending_revisions().await.unwrap();
+    let Stream::Edge(rx) = &mut second.stream else {
+        unreachable!()
+    };
+    let Ok(CtrlToEdgeFrame::DeltaBatch { events, .. }) = rx.try_recv() else {
+        panic!("missing grant withdrawal")
+    };
+    assert_eq!(events[0].op, EdgeConfigDeltaOp::DeleteCert(id.clone()));
+    second.disconnect(&hub).await;
+    let mut resumed = Domain::Edge
+        .connect(&hub, 2, receipt.revision)
+        .await
+        .unwrap();
+    let Stream::Edge(rx) = &mut resumed.stream else {
+        unreachable!()
+    };
+    let Some(CtrlToEdgeFrame::DeltaBatch { events, .. }) = rx.recv().await else {
+        unreachable!()
+    };
+    assert_eq!(events[0].op, EdgeConfigDeltaOp::DeleteCert(id));
+}

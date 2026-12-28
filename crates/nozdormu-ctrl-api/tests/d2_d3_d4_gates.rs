@@ -665,6 +665,7 @@ async fn d4_ctrl_observation_session_id_tracks_high_water_without_zeroing() {
         .method(Method::POST)
         .uri("/hub/v1/stream")
         .header("host", "localhost")
+        .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
         .body(ChannelBody { rx })
         .unwrap();
     let _stream_resp = h2_sender.send_request(stream_req).await.unwrap();

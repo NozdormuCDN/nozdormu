@@ -952,16 +952,9 @@ async fn append_pg_dns_changelog(
 impl CtrlStore for PgCtrlStore {
     fn upsert_tenant(&self, tenant: TenantConfig) -> StoreFuture<'_, ()> {
         Box::pin(async move {
-            let payload_json = serde_json::to_string(&tenant)?;
-            let conn = self.pool.checkout().await?;
-            conn.client()?
-                .execute(
-                    "INSERT INTO ctrl_tenants (id, payload_json) VALUES ($1, $2)
-                     ON CONFLICT (id) DO UPDATE SET payload_json = EXCLUDED.payload_json",
-                    &[&tenant.id.as_str(), &payload_json],
-                )
-                .await?;
-            Ok(())
+            self.change_tenant(tenant.id.clone(), Some(tenant))
+                .await
+                .map(|_| ())
         })
     }
 
@@ -996,15 +989,7 @@ impl CtrlStore for PgCtrlStore {
     }
 
     fn delete_tenant(&self, id: &TenantId) -> StoreFuture<'_, bool> {
-        let id = id.clone();
-        Box::pin(async move {
-            let conn = self.pool.checkout().await?;
-            let affected = conn
-                .client()?
-                .execute("DELETE FROM ctrl_tenants WHERE id = $1", &[&id.as_str()])
-                .await?;
-            Ok(affected > 0)
-        })
+        Box::pin(self.change_tenant(id.clone(), None))
     }
 
     fn create_token(

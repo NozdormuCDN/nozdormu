@@ -330,13 +330,9 @@ fn append_dns_changelog_in_txn(
 impl CtrlStore for RedbCtrlStore {
     fn upsert_tenant(&self, tenant: TenantConfig) -> StoreFuture<'_, ()> {
         Box::pin(async move {
-            self.write_task(move |txn| {
-                let bytes = serde_json::to_vec(&tenant)?;
-                let mut tbl = txn.open_table(TENANTS)?;
-                tbl.insert(tenant.id.as_str(), bytes.as_slice())?;
-                Ok(())
-            })
-            .await
+            self.change_tenant(tenant.id.clone(), Some(tenant))
+                .await
+                .map(|_| ())
         })
     }
 
@@ -370,15 +366,7 @@ impl CtrlStore for RedbCtrlStore {
     }
 
     fn delete_tenant(&self, id: &TenantId) -> StoreFuture<'_, bool> {
-        let id = id.clone();
-        Box::pin(async move {
-            self.write_task(move |txn| {
-                let mut tbl = txn.open_table(TENANTS)?;
-                let existed = tbl.remove(id.as_str())?.is_some();
-                Ok(existed)
-            })
-            .await
-        })
+        Box::pin(self.change_tenant(id.clone(), None))
     }
 
     fn create_token(

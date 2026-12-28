@@ -266,6 +266,16 @@ async fn connect_h2_stream(
         let _ = conn.await;
     });
 
+    let (wrong_tx, wrong_rx) = mpsc::channel::<Bytes>(1);
+    drop(wrong_tx);
+    let wrong = Request::builder()
+        .method(Method::POST)
+        .uri("/hub/v1/stream")
+        .header("content-type", "application/octet-stream")
+        .body(ChannelBody { rx: wrong_rx })
+        .unwrap();
+    let response = sender.send_request(wrong).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     let (raw_tx, raw_rx) = mpsc::channel::<Bytes>(64);
     let (frame_tx, mut frame_rx) = mpsc::channel::<EdgeToCtrlFrame>(64);
     tokio::spawn(async move {
@@ -281,6 +291,7 @@ async fn connect_h2_stream(
         .method(Method::POST)
         .uri("/hub/v1/stream")
         .header("host", "localhost")
+        .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
         .body(ChannelBody { rx: raw_rx })
         .unwrap();
     let resp = sender.send_request(req).await.unwrap();
@@ -591,6 +602,15 @@ async fn enroll_h2_stream_snapshot_delta_telemetry_renew_and_http01_fallback() {
         let _ = conn.await;
     });
 
+    let wrong_req = Request::builder()
+        .method(Method::GET)
+        .uri("/.well-known/acme-challenge/tok-abc")
+        .header("host", "other.example.com")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let wrong = http_sender.send_request(wrong_req).await.unwrap();
+    assert_eq!(wrong.status(), StatusCode::NOT_FOUND);
+    let _ = wrong.into_body().collect().await.unwrap();
     let get_req = Request::builder()
         .method(Method::GET)
         .uri("/.well-known/acme-challenge/tok-abc")
@@ -767,11 +787,18 @@ async fn zero_node_http01_fallback_vs_required_quorum_and_rejection() {
     .await
     .unwrap();
     assert_eq!(
-        hub.lookup_http01_challenge("tok-zero").await.as_deref(),
+        hub.lookup_http01_challenge("fallback.example.com", "tok-zero")
+            .await
+            .as_deref(),
         Some("tok-zero.key")
     );
 
     // 0 nodes connected: TLS-ALPN-01 requires edge nodes -> NoConnectedNodes.
+    assert!(
+        hub.lookup_http01_challenge("wrong.example.com", "tok-zero")
+            .await
+            .is_none()
+    );
     let alpn_err = hub
         .broadcast_challenge(
             "ch-alpn-0".to_owned(),
@@ -1120,6 +1147,7 @@ async fn connect_dns_h2_stream(
         .method(Method::POST)
         .uri("/hub/v1/dns-stream")
         .header("host", "localhost")
+        .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
         .body(ChannelBody { rx: raw_rx })
         .unwrap();
     let resp = sender.send_request(req).await.unwrap();

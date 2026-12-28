@@ -729,7 +729,12 @@ async fn cluster_pqc_enroll_watch_snapshot_v2_and_cert_rotation_e2e() {
                         }
                     });
 
-                    Ok::<_, Infallible>(Response::new(TestStreamBody { rx: out_rx }))
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
+                            .body(TestStreamBody { rx: out_rx })
+                            .unwrap(),
+                    )
                 }
             });
 

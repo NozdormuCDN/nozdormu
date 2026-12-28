@@ -363,6 +363,7 @@ async fn watchhub_h2_stream_rejects_oversized_truncated_corrupt_and_spoofed_fram
         let req = Request::builder()
             .method(Method::POST)
             .uri("/hub/v1/stream")
+            .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
             .body(ChannelBody { rx })
             .unwrap();
         let resp = sender.send_request(req).await.unwrap();
@@ -403,6 +404,7 @@ async fn watchhub_h2_stream_rejects_oversized_truncated_corrupt_and_spoofed_fram
         let req = Request::builder()
             .method(Method::POST)
             .uri("/hub/v1/stream")
+            .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
             .body(ChannelBody { rx })
             .unwrap();
         let resp = sender.send_request(req).await.unwrap();
@@ -471,6 +473,7 @@ async fn watchhub_h2_stream_rejects_oversized_truncated_corrupt_and_spoofed_fram
         let req = Request::builder()
             .method(Method::POST)
             .uri("/hub/v1/stream")
+            .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
             .body(ChannelBody { rx })
             .unwrap();
         let resp = sender.send_request(req).await.unwrap();
@@ -530,6 +533,7 @@ async fn watchhub_h2_stream_rejects_oversized_truncated_corrupt_and_spoofed_fram
             let req = Request::builder()
                 .method(Method::POST)
                 .uri("/hub/v1/stream")
+                .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
                 .body(Full::new(Bytes::new()))
                 .unwrap();
             let send_res = sender.send_request(req).await;
@@ -557,6 +561,7 @@ async fn watchhub_h2_stream_rejects_oversized_truncated_corrupt_and_spoofed_fram
         let req = Request::builder()
             .method(Method::POST)
             .uri("/hub/v1/stream")
+            .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
             .body(ChannelBody { rx })
             .unwrap();
         let mut resp = sender.send_request(req).await.unwrap();

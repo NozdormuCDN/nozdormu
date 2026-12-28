@@ -117,6 +117,56 @@ async fn change_in_txn(
 }
 
 impl PgCtrlStore {
+    pub(super) async fn change_tenant(
+        &self,
+        id: super::TenantId,
+        tenant: Option<super::TenantConfig>,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self.pool.checkout().await?;
+        let txn = conn.client_mut()?.transaction().await?;
+        let old = txn
+            .query_opt(
+                "SELECT payload_json FROM ctrl_tenants WHERE id=$1 FOR UPDATE",
+                &[&id.as_str()],
+            )
+            .await?
+            .map(|r| serde_json::from_str(r.get(0)))
+            .transpose()?;
+        if let Some(value) = &tenant {
+            txn.execute(
+                "INSERT INTO ctrl_tenants(id,payload_json) VALUES($1,$2)
+                         ON CONFLICT(id) DO UPDATE SET payload_json=EXCLUDED.payload_json",
+                &[&id.as_str(), &serde_json::to_string(value)?],
+            )
+            .await?;
+        } else {
+            txn.execute("DELETE FROM ctrl_tenants WHERE id=$1", &[&id.as_str()])
+                .await?;
+        }
+        let mut revision = None;
+        if crate::certificates::access_changed(old.as_ref(), tenant.as_ref()) {
+            for row in txn
+                .query(
+                    "SELECT payload_json FROM ctrl_certs WHERE tenant_id=$1 ORDER BY id",
+                    &[&id.as_str()],
+                )
+                .await?
+            {
+                let cert = serde_json::from_str(row.get(0))?;
+                revision = Some(
+                    append_pg_changelog(&txn, CtrlDeltaOp::UpsertCert(cert))
+                        .await?
+                        .revision,
+                );
+            }
+        }
+        txn.commit().await?;
+        if let Some(rev) = revision {
+            self.notify_local(rev);
+        }
+        Ok(old.is_some())
+    }
+
     pub(super) async fn change_certificate(
         &self,
         id: CertId,

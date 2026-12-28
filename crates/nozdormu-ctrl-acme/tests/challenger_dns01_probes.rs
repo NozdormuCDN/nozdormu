@@ -319,6 +319,7 @@ async fn connect_dns_node(
     let req = Request::builder()
         .method(Method::POST)
         .uri("/hub/v1/dns-stream")
+        .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
         .body(ChannelBody { rx: raw_rx })
         .unwrap();
     let mut resp = sender.send_request(req).await.unwrap();
