@@ -43,7 +43,7 @@ use zeroize::Zeroizing;
 
 use crate::applier::GatewayApplier;
 
-use crate::config::{EdgeConfig, EdgeMode, EdgeRole, MeshConfig};
+use crate::config::{EdgeConfig, EdgeMode, EdgeRole, KubernetesSource, MeshConfig};
 use crate::error::EdgeError;
 use crate::front::{FrontHandle, FrontRuntime};
 use crate::socket::{bind_std_tcp_listener, bind_tcp_listener, bind_udp_socket_with_buf};
@@ -598,19 +598,7 @@ impl EdgeRuntime {
 
     #[allow(clippy::too_many_lines)]
     async fn start_kubernetes(config: &EdgeConfig) -> Result<EdgeServerHandle, EdgeError> {
-        let kc = config.validate_kubernetes()?.clone();
-        let kube_cfg = if let Some(ref url) = kc.server_url {
-            nozdormu_k8s_client::KubeClientConfig::plain(url.clone())
-        } else if let Some(ref path) = kc.kubeconfig_path {
-            nozdormu_k8s_client::KubeClientConfig::from_kubeconfig_path(path)?
-        } else {
-            nozdormu_k8s_client::KubeClientConfig::from_in_cluster(
-                kc.in_cluster_host.as_deref(),
-                kc.in_cluster_port.as_deref(),
-            )
-        };
-        let kube_client = nozdormu_k8s_client::KubeClient::new(kube_cfg)?;
-
+        let source = config.validate_kubernetes()?;
         let upstreams = Arc::new(UpstreamPoolManager::new());
         upstreams.set_transport_tuning(config.ingress_transport_tuning());
         let fallback_certs = config.load_fallback_certs()?;
@@ -696,42 +684,25 @@ impl EdgeRuntime {
             .with_static_h3_listeners(build_static_h3_listeners(config)),
         );
 
-        let holder_identity = kc
-            .pod_name
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "nozdormu-edge-0".to_owned());
-        let pod_ip = kc.pod_ip.clone().filter(|s| !s.trim().is_empty());
-        let provider_cfg = nozdormu_gateway_k8s::KubeProviderConfig {
-            controller_name: kc.controller_name,
-            namespaces: kc.namespaces,
-            lease_namespace: kc.lease_namespace,
-            lease_name: kc.lease_name,
-            holder_identity,
-            pod_ip,
-            global_features: config.features.clone(),
-            auto_tls: kc.auto_tls,
-            shield_headless_service: kc.shield_headless_service,
-            gateway_addresses: kc.gateway_addresses,
-            auto_provision_service: kc.auto_provision_service,
-            service_type: kc.service_type,
-            service_selector: kc.service_selector,
-            enable_status_updates: kc.enable_status_updates,
-            debounce: Duration::from_millis(50),
-            lease_duration: Duration::from_secs(15),
-            lease_renew_interval: Duration::from_secs(5),
-        };
-
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (event_tx, mut event_rx) = mpsc::channel(64);
-        let kube_handle = nozdormu_gateway_k8s::KubeEmbeddedProvider::spawn(
-            kube_client,
-            provider_cfg,
-            event_tx,
-            shutdown_rx.clone(),
-        );
-
-        // Apply the initial snapshot emitted by the Initial-Sync Barrier before returning ready.
+        let mut tasks = Vec::new();
+        let kube_provider = match source {
+            KubernetesSource::Api(api) => Some(nozdormu_gateway_k8s::KubeEmbeddedProvider::spawn(
+                api.client()?,
+                *api,
+                event_tx,
+                shutdown_rx.clone(),
+            )),
+            KubernetesSource::Watch(agent) => {
+                tasks.push(crate::gateway_watch::spawn(
+                    *agent,
+                    event_tx,
+                    shutdown_rx.clone(),
+                ));
+                None
+            }
+        };
         if let Some(first_ev) = tokio::time::timeout(Duration::from_secs(30), event_rx.recv())
             .await
             .ok()
@@ -775,7 +746,7 @@ impl EdgeRuntime {
         });
 
         let prober_task = spawn_health_prober(Arc::clone(&upstreams), shutdown_rx.clone());
-        let tasks = vec![applier_task, prober_task];
+        tasks.extend([applier_task, prober_task]);
         let (http_addrs, tls) = listener_manager.http_endpoints().await;
         Ok(EdgeServerHandle {
             http_addrs,
@@ -788,7 +759,7 @@ impl EdgeRuntime {
             auto_tls: Some(auto_tls),
             listener_manager: Some(listener_manager),
             file_watch: None,
-            kube_provider: Some(kube_handle),
+            kube_provider,
             tls_state: Some(tls_state),
             upstreams: Some(upstreams),
             metrics,

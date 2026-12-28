@@ -6,6 +6,7 @@ pub mod applier;
 pub mod config;
 pub mod error;
 pub mod front;
+mod gateway_watch;
 pub mod ipc;
 pub mod runtime;
 pub mod socket;

@@ -30,6 +30,7 @@ nozdormu-gateway-k8s.workspace = true
 nozdormu-gateway-l4.workspace = true
 nozdormu-k8s-client.workspace = true
 nozdormu-mesh-te.workspace = true
+nozdormu-node = { workspace = true, features = ["client"] }
 nozdormu-proto = { workspace = true, features = ["tls"] }
 quinn.workspace = true
 rustls.workspace = true
@@ -44,7 +45,6 @@ tracing-subscriber.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-nozdormu-node = { workspace = true, features = ["client"] }
 zilliax = { workspace = true, features = ["credentials"] }
 base64.workspace = true
 brotli.workspace = true

@@ -2213,7 +2213,6 @@ dependencies = [
  "nozdormu-edge-tls",
  "nozdormu-edge-upstream",
  "nozdormu-edge-waf",
- "nozdormu-gateway-ir",
  "nozdormu-node",
  "nozdormu-proto",
  "parking_lot",
@@ -2509,6 +2508,7 @@ version = "0.9.0"
 dependencies = [
  "bytes",
  "clap",
+ "futures-util",
  "http",
  "http-body-util",
  "hyper",
@@ -2517,17 +2517,18 @@ dependencies = [
  "nozdormu-gateway-ir",
  "nozdormu-gateway-k8s",
  "nozdormu-k8s-client",
+ "nozdormu-node",
  "nozdormu-proto",
- "parking_lot",
  "rustls",
- "rustls-pki-types",
  "serde",
  "serde_json",
  "thiserror",
+ "time",
  "tokio",
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "zilliax",
 ]
 
 [[package]]
@@ -4482,7 +4483,7 @@ dependencies = [
 [[package]]
 name = "zilliax"
 version = "0.1.0"
-source = "git+ssh://git@github.com/NozdormuCDN/zilliax.git?rev=42151a43584363f8ba7e1a8a799f9c1509da8bf5#42151a43584363f8ba7e1a8a799f9c1509da8bf5"
+source = "git+ssh://git@github.com/NozdormuCDN/zilliax.git?rev=fc06683ed82a32a05ce8a4d78f4f8f1464103658#fc06683ed82a32a05ce8a4d78f4f8f1464103658"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",

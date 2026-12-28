@@ -1,8 +1,4 @@
-//! Phase 5a end-to-end tests:
-//! - Backward-compatible `postcard` framing for legacy V1/V2 + additive V3 frames (`O <-> A'`)
-//! - Stateless `nozdormu-k8s-ctrl` pushing `GatewaySnapshotV3` + fast `EndpointDeltaV3` over mTLS
-//!   HTTP/2 `WatchHub` to a live `nozdormu-edge` `EdgeAgent` + `GatewayApplier` data plane.
-
+#![doc = "Kubernetes WatchHub framing, authentication, live routing and reconnection."]
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::too_many_lines)]
 
 use std::collections::BTreeMap;
@@ -20,22 +16,14 @@ use hyper::client::conn::http1 as client_h1;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use nozdormu_edge::GatewayApplier;
-use nozdormu_edge_acme::AutoTlsSubsystem;
-use nozdormu_edge_agent::{AgentConfig, AgentStatus, EdgeAgent, MetricsRegistry};
-use nozdormu_edge_cache::{CacheConfig, CacheEngine, CacheSubsystem};
-use nozdormu_edge_proxy::ProxyPipeline;
-use nozdormu_edge_tls::{SniCertRouter, TlsIngressState};
-use nozdormu_edge_upstream::UpstreamPoolManager;
-use nozdormu_edge_waf::{WafProfilePool, WafSubsystem, noop_audit_sink};
-use nozdormu_gateway_ir::GlobalFeatureGates;
+use nozdormu_edge::{
+    ClusterConfig, EdgeConfig, EdgeMode, EdgeRuntime, GlobalFeatureGates, KubernetesConfig,
+};
 use nozdormu_gateway_k8s::KubeProviderConfig;
-use nozdormu_gateway_l4::ListenerManager;
 use nozdormu_k8s_client::{KubeClient, KubeClientConfig};
 use nozdormu_k8s_ctrl::{K8sCtrlConfig, K8sCtrlServer};
 use nozdormu_proto::{
-    CAP_GATEWAY_V3, CtrlToEdgeFrame, DEFAULT_MAX_FRAME_BYTES, NodeId, decode_frame_with_limit,
-    encode_frame,
+    CAP_GATEWAY_V3, CtrlToEdgeFrame, DEFAULT_MAX_FRAME_BYTES, decode_frame_with_limit, encode_frame,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -322,115 +310,39 @@ async fn stateless_k8s_ctrl_pushes_v3_snapshot_and_endpoint_delta_over_mtls() {
     ctrl.wait_initial_sync().await;
 
     // Prepare Edge node state dir with pre-enrolled mTLS identity.
-    let upstreams = Arc::new(UpstreamPoolManager::new());
-    let tls_state = Arc::new(TlsIngressState::new(Arc::new(SniCertRouter::new())).unwrap());
-    let cache_cfg = CacheConfig {
-        enabled: false,
-        ..CacheConfig::default()
+    let cluster = ClusterConfig {
+        node_id: "edge-k8s-01".into(),
+        state_dir: state_dir.path().to_owned(),
+        enroll_url: format!("https://{}", ctrl.listen_addr()),
+        watch_url: format!("https://{}", ctrl.listen_addr()),
+        ..ClusterConfig::default()
     };
-    let cache_engine = Arc::new(CacheEngine::open(cache_cfg.clone()).unwrap());
-    let cache_sub = Arc::new(CacheSubsystem::dormant(cache_cfg));
-    let waf_pool = Arc::new(WafProfilePool::new());
-    let waf_sub = Arc::new(WafSubsystem::dormant());
-    let auto_tls = Arc::new(AutoTlsSubsystem::dormant());
-    let metrics = Arc::new(MetricsRegistry::new());
-    let admin_status = Arc::new(AgentStatus::default());
-    let pipeline = Arc::new(
-        ProxyPipeline::new(Arc::clone(&upstreams), tls_state.challenges().clone())
-            .with_global_features(GlobalFeatureGates::on_demand())
-            .with_cache_subsystem(Arc::clone(&cache_sub))
-            .with_waf_subsystem(Arc::clone(&waf_sub))
-            .with_waf_audit_sink(noop_audit_sink()),
-    );
-    let lm = Arc::new(ListenerManager::new(
-        Arc::clone(&pipeline),
-        Arc::clone(&tls_state),
-        Arc::clone(&upstreams),
-        false,
-        1,
-        Duration::from_secs(2),
-    ));
-    let applier = Arc::new(GatewayApplier::new(
-        Arc::clone(&pipeline),
-        Arc::clone(&upstreams),
-        Arc::clone(&tls_state),
-        Arc::clone(&cache_sub),
-        Arc::clone(&waf_sub),
-        Arc::clone(&lm),
-        Arc::clone(&auto_tls),
-        Arc::clone(&admin_status),
-        Vec::new(),
-        None,
-    ));
-
-    let (ev_tx, mut ev_rx) = mpsc::channel(64);
-    let applier_bg = Arc::clone(&applier);
-    let apply_task = tokio::spawn(async move {
-        while let Some(ev) = ev_rx.recv().await {
-            let _ = applier_bg.apply_event(ev).await;
-        }
-    });
-
-    let mut agent_cfg = AgentConfig::new(
-        NodeId::new("edge-k8s-01"),
-        state_dir.path().to_path_buf(),
-        format!("https://{}", ctrl.listen_addr()),
-        format!("https://{}", ctrl.listen_addr()),
-    );
-    agent_cfg.gateway_event_tx = Some(ev_tx);
-    let (_audit_tx, audit_rx) = mpsc::channel(16);
-    let agent = EdgeAgent::start(
-        agent_cfg,
-        tls_state,
-        upstreams,
-        pipeline,
-        waf_pool,
-        cache_engine,
-        metrics,
-        audit_rx,
-    )
-    .await
-    .unwrap();
-
-    // 1. Wait for GatewaySnapshotV3 to bind :18301 and route to pod-a-v3.
-    let http_addr = SocketAddr::from(([127, 0, 0, 1], 18301));
-    let mut got_a = false;
-    for _ in 0..80 {
-        if let Ok(Ok((StatusCode::OK, body))) =
-            tokio::time::timeout(Duration::from_millis(200), async {
-                let tcp = TcpStream::connect(http_addr).await?;
-                let (mut s, c) = client_h1::handshake(TokioIo::new(tcp)).await?;
-                tokio::spawn(async move {
-                    let _ = c.await;
-                });
-                let r = s
-                    .send_request(
-                        Request::builder()
-                            .uri("/")
-                            .header("host", "v3.k8s.local")
-                            .body(Full::new(Bytes::new()))
-                            .unwrap(),
-                    )
-                    .await?;
-                let st = r.status();
-                let b = String::from_utf8_lossy(&r.into_body().collect().await.unwrap().to_bytes())
-                    .into_owned();
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((st, b))
-            })
-            .await
-            && body == "pod-a-v3"
-        {
-            got_a = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let cfg = EdgeConfig {
+        mode: EdgeMode::Kubernetes,
+        features: GlobalFeatureGates::on_demand(),
+        h3_max_window_bytes: 1_048_576,
+        reuse_port: false,
+        listeners_per_addr: 1,
+        drain_timeout_secs: 1,
+        cluster: Some(cluster.clone()),
+        ..EdgeConfig::default()
+    };
+    cfg.validate_check().unwrap();
     assert!(
-        got_a,
-        "EdgeAgent must apply GatewaySnapshotV3 from stateless k8s-ctrl"
+        EdgeConfig {
+            kubernetes: Some(KubernetesConfig::default()),
+            ..cfg.clone()
+        }
+        .validate_check()
+        .is_err()
     );
-
-    // 2. Mutate EndpointSlice to pod_b -> fast EndpointDeltaV3 shifts traffic to pod-b-v3!
+    let edge = EdgeRuntime::start_async(&cfg).await.unwrap();
+    let http_addr = SocketAddr::from(([127, 0, 0, 1], 18301));
+    assert_eq!(ctrl.connected_sessions().await, 1);
+    assert_eq!(
+        http_get_body(http_addr, "v3.k8s.local", "/").await,
+        (StatusCode::OK, "pod-a-v3".into())
+    );
     api.put_event(
         "MODIFIED",
         "/apis/discovery.k8s.io/v1/namespaces/app/endpointslices/svc-1",
@@ -452,8 +364,25 @@ async fn stateless_k8s_ctrl_pushes_v3_snapshot_and_endpoint_delta_over_mtls() {
     }
     assert!(got_b, "EndpointDeltaV3 must shift traffic to pod-b-v3");
 
-    agent.shutdown().await;
-    apply_task.abort();
-    lm.shutdown_all().await;
+    edge.shutdown().await;
+    let rejoined = EdgeRuntime::start_async(&cfg).await.unwrap();
+    assert_eq!(
+        http_get_body(http_addr, "v3.k8s.local", "/").await,
+        (StatusCode::OK, "pod-b-v3".into())
+    );
+    rejoined.shutdown().await;
+    let agent = cluster.to_agent_config(None).unwrap();
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            agent
+                .node_client()
+                .watch::<CtrlToEdgeFrame>(nozdormu_proto::Revision::ZERO, &[])
+        )
+        .await
+        .unwrap()
+        .is_err()
+    );
+    assert_eq!(ctrl.connected_sessions().await, 0);
     ctrl.shutdown().await;
 }

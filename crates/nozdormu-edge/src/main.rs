@@ -117,8 +117,14 @@ fn run_cli(cli: &Cli) -> Result<(), EdgeError> {
         kc.in_cluster_port = Some(port.clone());
     }
     if let Some(ref pod_name) = cli.pod_name {
-        let kc = cfg.kubernetes.get_or_insert_with(Default::default);
-        kc.pod_name = Some(pod_name.clone());
+        if let Some(cluster) = &mut cfg.cluster
+            && cfg.mode == EdgeMode::Kubernetes
+        {
+            cluster.node_id.clone_from(pod_name);
+        } else {
+            let kc = cfg.kubernetes.get_or_insert_with(Default::default);
+            kc.pod_name = Some(pod_name.clone());
+        }
     }
     if let Some(ref pod_ip) = cli.pod_ip {
         let kc = cfg.kubernetes.get_or_insert_with(Default::default);

@@ -256,101 +256,11 @@ const fn default_mesh_max_relay_hops() -> u8 {
     2
 }
 
-/// Embedded Kubernetes Gateway API controller configuration (`[kubernetes]`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KubernetesConfig {
-    /// Optional path to a YAML kubeconfig file (uses In-Cluster `ServiceAccount` when absent).
-    #[serde(default)]
-    pub kubeconfig_path: Option<PathBuf>,
-    /// Optional explicit `APIServer` base URL (primarily for tests / local proxies).
-    #[serde(default)]
-    pub server_url: Option<String>,
-    /// Optional In-Cluster `APIServer` host (defaults to `"kubernetes.default.svc"`).
-    #[serde(default)]
-    pub in_cluster_host: Option<String>,
-    /// Optional In-Cluster `APIServer` port (defaults to `"443"`).
-    #[serde(default)]
-    pub in_cluster_port: Option<String>,
-    /// Controller name matched against `GatewayClass.spec.controllerName`.
-    #[serde(default = "default_controller_name")]
-    pub controller_name: String,
-    #[doc = "Namespaces with readable Secret collections. An empty list uses a cluster-wide watch."]
-    #[serde(default)]
-    pub namespaces: Vec<String>,
-    /// Namespace containing the leader-election `Lease`.
-    #[serde(default = "default_lease_namespace")]
-    pub lease_namespace: String,
-    /// Name of the leader-election `Lease`.
-    #[serde(default = "default_lease_name")]
-    pub lease_name: String,
-    /// Unique holder identity (passed via `--pod-name`; defaults to `"nozdormu-edge-0"`).
-    #[serde(default)]
-    pub pod_name: Option<String>,
-    /// Local Pod IP injected into Peer-Ring `self_endpoints`.
-    #[serde(default)]
-    pub pod_ip: Option<String>,
-    /// Enable `Lease` leader election and deduplicated Gateway/Route `Status` writes.
-    #[serde(default = "default_true")]
-    pub enable_status_updates: bool,
-    #[doc = "Automatic HTTPS policy for the managed Gateway."]
-    #[serde(default)]
-    pub auto_tls: Option<nozdormu_gateway_k8s::HttpsPolicy>,
-    /// Optional Headless Shield `Service` `(namespace, name, port)` for Peer-Ring Origin Shield.
-    #[serde(default)]
-    pub shield_headless_service: Option<(String, String, u16)>,
-    /// Optional external `LoadBalancer` IP addresses reported in `Gateway.status.addresses`.
-    #[serde(default)]
-    pub gateway_addresses: Vec<String>,
-    /// Automatically create/reconcile one Kubernetes `Service` per owned `Gateway` with isolated
-    /// internal listener ports.
-    #[serde(default)]
-    pub auto_provision_service: bool,
-    /// Service type used when `auto_provision_service = true` (default `"ClusterIP"`).
-    #[serde(default = "default_service_type")]
-    pub service_type: String,
-    /// Pod selector labels written into auto-provisioned Gateway `Service`s.
-    #[serde(default)]
-    pub service_selector: std::collections::BTreeMap<String, String>,
-}
+pub use nozdormu_gateway_k8s::KubeProviderConfig as KubernetesConfig;
 
-impl Default for KubernetesConfig {
-    fn default() -> Self {
-        Self {
-            kubeconfig_path: None,
-            server_url: None,
-            in_cluster_host: None,
-            in_cluster_port: None,
-            controller_name: default_controller_name(),
-            namespaces: Vec::new(),
-            lease_namespace: default_lease_namespace(),
-            lease_name: default_lease_name(),
-            pod_name: None,
-            pod_ip: None,
-            enable_status_updates: true,
-            auto_tls: None,
-            shield_headless_service: None,
-            gateway_addresses: Vec::new(),
-            auto_provision_service: false,
-            service_type: default_service_type(),
-            service_selector: std::collections::BTreeMap::new(),
-        }
-    }
-}
-
-fn default_service_type() -> String {
-    "ClusterIP".to_owned()
-}
-
-fn default_controller_name() -> String {
-    nozdormu_gateway_k8s::CONTROLLER_NAME.to_owned()
-}
-
-fn default_lease_namespace() -> String {
-    "gateway-system".to_owned()
-}
-
-fn default_lease_name() -> String {
-    "nozdormu-gateway-leader".to_owned()
+pub(crate) enum KubernetesSource {
+    Api(Box<KubernetesConfig>),
+    Watch(Box<AgentConfig>),
 }
 
 const fn default_h3_max_window_bytes() -> u64 {
@@ -1210,27 +1120,28 @@ impl EdgeConfig {
         }
     }
 
-    pub(crate) fn validate_kubernetes(&self) -> Result<&KubernetesConfig, EdgeError> {
-        let kubernetes = self.kubernetes.as_ref().ok_or_else(|| {
-            EdgeError::Config("`kubernetes` mode requires a `[kubernetes]` section".into())
-        })?;
-        if self.features.auto_tls.allows_activation()
-            && let Some(policy) = &kubernetes.auto_tls
-        {
-            if !kubernetes.namespaces.is_empty()
-                && [&policy.namespace, &kubernetes.lease_namespace]
-                    .into_iter()
-                    .any(|ns| !kubernetes.namespaces.contains(ns))
-            {
-                return Err(EdgeError::Config(
-                    "Secret watches must include the Gateway and Lease namespaces".into(),
-                ));
+    pub(crate) fn validate_kubernetes(&self) -> Result<KubernetesSource, EdgeError> {
+        match (&self.kubernetes, &self.cluster) {
+            (Some(api), None) => {
+                let mut api = api.clone();
+                api.global_features.clone_from(&self.features);
+                api.validate()?;
+                Ok(KubernetesSource::Api(Box::new(api)))
             }
-            policy
-                .validate()
-                .map_err(|e| EdgeError::Config(e.to_string()))?;
+            (None, Some(cluster)) => {
+                let agent = cluster.to_agent_config(None)?;
+                if !agent.node_id.is_valid() {
+                    return Err(EdgeError::Config("invalid WatchHub node ID".into()));
+                }
+                for url in [&agent.watch_url, &agent.enroll_url] {
+                    nozdormu_node::ParsedEndpoint::secure(url)?.server_name()?;
+                }
+                Ok(KubernetesSource::Watch(Box::new(agent)))
+            }
+            _ => Err(EdgeError::Config(
+                "Kubernetes mode requires either [kubernetes] for the API or [cluster] for WatchHub".into(),
+            )),
         }
-        Ok(kubernetes)
     }
 
     /// Validates cluster-mode configuration (`[cluster]`, optional fallback TLS cert, `[access_log]`)

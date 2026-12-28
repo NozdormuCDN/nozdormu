@@ -12,9 +12,7 @@ use nozdormu_edge_tls::TlsIngressState;
 use nozdormu_edge_upstream::UpstreamPoolManager;
 use nozdormu_edge_waf::WafProfilePool;
 use nozdormu_node::send_frame;
-use nozdormu_proto::{
-    CAP_GATEWAY_V3, CAP_MESH_ROUTE_V1, CtrlToEdgeFrame, EdgeToCtrlFrame, Revision, SiteId,
-};
+use nozdormu_proto::{CAP_MESH_ROUTE_V1, CtrlToEdgeFrame, EdgeToCtrlFrame, Revision, SiteId};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -232,9 +230,6 @@ async fn run_single_session(
     let client = config.node_client();
     let last_seen_rev = applier.current_revision().await;
     let mut capabilities = config.capabilities.clone();
-    if config.gateway_event_tx.is_some() && !capabilities.iter().any(|c| c == CAP_GATEWAY_V3) {
-        capabilities.push(CAP_GATEWAY_V3.to_owned());
-    }
     if config.mesh_bridge.is_some() && !capabilities.iter().any(|c| c == CAP_MESH_ROUTE_V1) {
         capabilities.push(CAP_MESH_ROUTE_V1.to_owned());
     }
@@ -295,7 +290,6 @@ async fn run_single_session(
                     tls_state,
                     status,
                     stream.sender(),
-                    config.gateway_event_tx.as_ref(),
                     config.mesh_bridge.as_deref(),
                 ).await {
                     Ok(()) => {}
@@ -407,7 +401,7 @@ enum FrameControl {
     Disconnect(String),
 }
 
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 async fn handle_ctrl_frame(
     node_id: &str,
     frame: CtrlToEdgeFrame,
@@ -416,7 +410,6 @@ async fn handle_ctrl_frame(
 
     status: &Arc<AgentStatus>,
     raw_tx: &mpsc::Sender<Bytes>,
-    gateway_event_tx: Option<&mpsc::Sender<nozdormu_gateway_ir::ProviderEvent>>,
     mesh_bridge: Option<&dyn crate::config::EdgeMeshAgentBridge>,
 ) -> Result<(), FrameControl> {
     match frame {
@@ -589,49 +582,9 @@ async fn handle_ctrl_frame(
         }
         CtrlToEdgeFrame::RenewNodeCert => Err(FrameControl::Rotate),
         CtrlToEdgeFrame::Pong(_) => Ok(()),
-        CtrlToEdgeFrame::GatewaySnapshotV3 {
-            revision,
-            payload_json,
-            ..
-        } => {
-            if let Some(tx) = gateway_event_tx {
-                let snap: nozdormu_gateway_ir::GatewaySnapshot =
-                    serde_json::from_slice(&payload_json).map_err(|err| {
-                        FrameControl::Disconnect(format!("invalid GatewaySnapshotV3 JSON: {err}"))
-                    })?;
-                if tx
-                    .send(nozdormu_gateway_ir::ProviderEvent::FullSnapshot(Box::new(
-                        snap,
-                    )))
-                    .await
-                    .is_ok()
-                {
-                    status.applied_rev.store(revision, Ordering::Relaxed);
-                    status.initial_sync_complete.store(true, Ordering::Release);
-                    status.data_plane_ready.store(true, Ordering::Release);
-                }
-            }
-            Ok(())
-        }
-        CtrlToEdgeFrame::EndpointDeltaV3 {
-            revision,
-            payload_json,
-        } => {
-            if let Some(tx) = gateway_event_tx {
-                let delta: nozdormu_gateway_ir::EndpointDelta =
-                    serde_json::from_slice(&payload_json).map_err(|err| {
-                        FrameControl::Disconnect(format!("invalid EndpointDeltaV3 JSON: {err}"))
-                    })?;
-                if tx
-                    .send(nozdormu_gateway_ir::ProviderEvent::EndpointDelta(delta))
-                    .await
-                    .is_ok()
-                {
-                    status.applied_rev.store(revision, Ordering::Relaxed);
-                }
-            }
-            Ok(())
-        }
+        CtrlToEdgeFrame::GatewaySnapshotV3 { .. } | CtrlToEdgeFrame::EndpointDeltaV3 { .. } => Err(
+            FrameControl::Disconnect("unexpected gateway frame on a CDN stream".into()),
+        ),
         CtrlToEdgeFrame::MeshRosterV1(roster) => {
             if let Some(bridge) = mesh_bridge {
                 bridge.apply_roster(roster);

@@ -64,7 +64,11 @@ pub enum EdgeError {
     #[error("gateway file provider error: {0}")]
     FileProvider(#[from] nozdormu_gateway_file::FileProviderError),
 
-    /// Embedded Auto-TLS (`lers-core`) error.
+    #[doc = "WatchHub TLS or protocol failure."]
+    #[error(transparent)]
+    WatchHub(#[from] nozdormu_node::Error),
+
+    #[doc = "Embedded HTTPS automation error."]
     #[error("Auto-TLS error: {0}")]
     Acme(#[from] nozdormu_edge_acme::AcmeSubsystemError),
 

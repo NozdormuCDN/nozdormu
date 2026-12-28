@@ -4,7 +4,7 @@ use http::header::{CONTENT_TYPE, HOST};
 use http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
 use hyper::body::{Body, Frame, Incoming};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use nozdormu_proto::framing::WATCH_CONTENT_TYPE;
 use nozdormu_proto::{
     CtrlToDnsFrame, CtrlToEdgeFrame, DEFAULT_MAX_FRAME_BYTES, DnsToCtrlFrame, EdgeToCtrlFrame,
@@ -63,7 +63,6 @@ impl WatchFrame for CtrlToEdgeFrame {
                 | Self::FullSnapshotV2(_)
                 | Self::DeltaBatch { .. }
                 | Self::DeltaBatchV2 { .. }
-                | Self::GatewaySnapshotV3 { .. }
         )
     }
 }
@@ -182,8 +181,12 @@ impl<T: WatchFrame> Watch<T> {
         renew_at: i64,
     ) -> Result<Self, Error> {
         let stream = TokioIo::new(endpoint.connect(config).await?);
-        let (mut sender, driver) =
-            hyper::client::conn::http2::handshake(TokioExecutor::new(), stream).await?;
+        let (mut sender, driver) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .timer(TokioTimer::new())
+            .keep_alive_interval(Duration::from_secs(20))
+            .keep_alive_timeout(Duration::from_secs(10))
+            .handshake(stream)
+            .await?;
         let driver = Driver(tokio::spawn(driver));
         let (tx, rx) = mpsc::channel(128);
         let request = Request::post(path)

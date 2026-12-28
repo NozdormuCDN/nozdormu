@@ -232,6 +232,9 @@ impl GatewayApplier {
             .feature_auto_tls_active
             .store(snapshot.any_auto_tls_active(), Ordering::Release);
         self.admin_status
+            .applied_rev
+            .store(snapshot.revision, Ordering::Release);
+        self.admin_status
             .initial_sync_complete
             .store(true, Ordering::Release);
         self.admin_status
@@ -280,6 +283,9 @@ impl GatewayApplier {
                 self.pipeline.set_self_endpoints(eps.into_iter().collect());
             }
         }
+        self.admin_status
+            .applied_rev
+            .fetch_add(1, Ordering::Release);
         Ok(())
     }
 }

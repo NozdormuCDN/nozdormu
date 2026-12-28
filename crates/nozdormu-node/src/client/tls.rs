@@ -92,7 +92,10 @@ impl ParsedEndpoint {
 }
 
 impl ParsedEndpoint {
-    pub(super) fn secure(raw: &str) -> Result<Self, Error> {
+    #[doc = "Require HTTPS for a WatchHub or enrollment endpoint."]
+    #[doc = "# Errors"]
+    #[doc = "Rejects malformed or plaintext endpoints."]
+    pub fn secure(raw: &str) -> Result<Self, Error> {
         let endpoint = Self::parse(raw, true)?;
         if !endpoint.is_tls {
             return Err(Error::Config(

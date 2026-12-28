@@ -3,15 +3,17 @@
 //! deduplicated `Status` updates.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use nozdormu_gateway_ir::{GlobalFeatureGates, ProviderEvent};
 use nozdormu_k8s_client::{
-    KubeClient, LeaseConfig, LeaseElector, LeaseHandle, Reflector, ReflectorStore,
-    StatusDeduplicator,
+    KubeClient, KubeClientConfig, KubeError, LeaseConfig, LeaseElector, LeaseHandle, Reflector,
+    ReflectorStore, StatusDeduplicator,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -29,8 +31,17 @@ use crate::translator::{
 };
 
 /// Configuration for [`KubeEmbeddedProvider`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct KubeProviderConfig {
+    #[doc = "Path to kubeconfig for out-of-cluster operation."]
+    pub kubeconfig_path: Option<PathBuf>,
+    #[doc = "Explicit local API server for an unauthenticated fixture."]
+    pub server_url: Option<String>,
+    #[doc = "Kubernetes service address override."]
+    pub in_cluster_host: Option<String>,
+    #[doc = "Kubernetes service port override."]
+    pub in_cluster_port: Option<String>,
     /// Controller identity matched against `GatewayClass.spec.controllerName`.
     pub controller_name: String,
     #[doc = "Namespaces with readable Secret collections. An empty list uses a cluster-wide watch."]
@@ -40,10 +51,11 @@ pub struct KubeProviderConfig {
     /// Name of the `Lease` election object.
     pub lease_name: String,
     /// Unique holder identity (Pod name).
-    pub holder_identity: String,
+    pub pod_name: Option<String>,
     /// Local Pod IP injected into Peer-Ring `self_endpoints`.
     pub pod_ip: Option<String>,
     /// Global 3-tier feature gates.
+    #[serde(skip)]
     pub global_features: GlobalFeatureGates,
     #[doc = "Automatic HTTPS policy for one authorized Gateway."]
     pub auto_tls: Option<crate::HttpsPolicy>,
@@ -61,21 +73,76 @@ pub struct KubeProviderConfig {
     /// Enable `Lease` leader election and Gateway/Route Status writes.
     pub enable_status_updates: bool,
     /// Debounce window coalescing bursty Watch events.
+    #[serde(skip)]
     pub debounce: Duration,
     /// `Lease` duration.
+    #[serde(skip)]
     pub lease_duration: Duration,
     /// `Lease` renewal interval.
+    #[serde(skip)]
     pub lease_renew_interval: Duration,
+}
+
+impl KubeProviderConfig {
+    #[doc = "Validate the issuer and visibility of its Kubernetes state offline."]
+    #[doc = "# Errors"]
+    #[doc = "Rejects conflicting credentials, invalid grants and missing Secret watches."]
+    pub fn validate(&self) -> Result<(), KubeError> {
+        if self.server_url.is_some() && self.kubeconfig_path.is_some() {
+            return Err(KubeError::Config(
+                "choose a single Kubernetes API source".into(),
+            ));
+        }
+        if self.global_features.auto_tls.allows_activation()
+            && let Some(policy) = &self.auto_tls
+        {
+            if !self.namespaces.is_empty()
+                && [&policy.namespace, &self.lease_namespace]
+                    .into_iter()
+                    .any(|ns| !self.namespaces.contains(ns))
+            {
+                return Err(KubeError::Config(
+                    "Secret watches must include the Gateway and Lease namespaces".into(),
+                ));
+            }
+            policy
+                .validate()
+                .map_err(|err| KubeError::Config(err.to_string()))?;
+        }
+        Ok(())
+    }
+
+    #[doc = "Build the configured API client using deployment or local credentials."]
+    #[doc = "# Errors"]
+    #[doc = "Reports incomplete configuration and Kubernetes client errors."]
+    pub fn client(&self) -> Result<KubeClient, KubeError> {
+        self.validate()?;
+        let config = if let Some(url) = &self.server_url {
+            KubeClientConfig::plain(url.clone())
+        } else if let Some(path) = &self.kubeconfig_path {
+            KubeClientConfig::from_kubeconfig_path(path)?
+        } else {
+            KubeClientConfig::from_in_cluster(
+                self.in_cluster_host.as_deref(),
+                self.in_cluster_port.as_deref(),
+            )
+        };
+        KubeClient::new(config)
+    }
 }
 
 impl Default for KubeProviderConfig {
     fn default() -> Self {
         Self {
+            kubeconfig_path: None,
+            server_url: None,
+            in_cluster_host: None,
+            in_cluster_port: None,
             controller_name: CONTROLLER_NAME.to_owned(),
             namespaces: Vec::new(),
             lease_namespace: "gateway-system".to_owned(),
             lease_name: "nozdormu-gateway-leader".to_owned(),
-            holder_identity: "nozdormu-edge-0".to_owned(),
+            pod_name: None,
             pod_ip: None,
             global_features: GlobalFeatureGates::on_demand(),
             auto_tls: None,
@@ -434,7 +501,9 @@ impl KubeEmbeddedProvider {
             let mut lcfg = LeaseConfig::new(
                 cfg.lease_namespace.clone(),
                 cfg.lease_name.clone(),
-                cfg.holder_identity.clone(),
+                cfg.pod_name
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "nozdormu-edge-0".into()),
             );
             lcfg.lease_duration = cfg.lease_duration;
             lcfg.renew_interval = cfg.lease_renew_interval;

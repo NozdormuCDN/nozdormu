@@ -59,8 +59,6 @@ pub struct AgentConfig {
     pub capabilities: Vec<String>,
     /// Optional fallback TLS certificate preserved across cluster certificate reloads.
     pub fallback_cert: Option<Arc<CertifiedKey>>,
-    /// Optional channel receiving decoded V3 Gateway API IR snapshots and fast endpoint deltas.
-    pub gateway_event_tx: Option<tokio::sync::mpsc::Sender<nozdormu_gateway_ir::ProviderEvent>>,
     /// Optional bridge to `nozdormu-mesh-te` for `MeshRosterV1` and telemetry reporting.
     pub mesh_bridge: Option<Arc<dyn EdgeMeshAgentBridge>>,
 }
@@ -126,7 +124,6 @@ impl AgentConfig {
             reconnect_max_delay: Duration::from_secs(30),
             capabilities: vec!["waf".to_owned(), "l2-cache".to_owned()],
             fallback_cert: None,
-            gateway_event_tx: None,
             mesh_bridge: None,
         }
     }
