@@ -697,9 +697,9 @@ dependencies = [
 
 [[package]]
 name = "dredge-ng"
-version = "0.10.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e19b6417e085a975f3c9eafb0f2ce5b36e91b0728f07aa2f83191196aca43b06"
+checksum = "5fb626882b2a25eb535231e900b6e94d1eff0592c4dac11612934ebcf37b95e0"
 dependencies = [
  "bitflags",
  "bytemuck",
@@ -4033,9 +4033,9 @@ checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
 
 [[package]]
 name = "windlord"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1973f3e323f60a342c6653f0d70d1c1ce0f896962b084466d5643f598bcf3375"
+checksum = "9d6d089474b5418b4236f571b4e7a113890cdc2cf1c93abc1d0ee904a707b686"
 dependencies = [
  "quinn-proto",
  "serde",
@@ -4276,7 +4276,7 @@ dependencies = [
 [[package]]
 name = "zephrys"
 version = "0.4.0"
-source = "git+ssh://git@github.com/NozdormuCDN/zephrys.git?branch=main#b51bf150fb86f81da0bc65abe0e2960b0c0a850c"
+source = "git+ssh://git@github.com/NozdormuCDN/zephrys.git?branch=main#db2b1ea8d7369c7c955283e2d27c8900a5e5bd38"
 dependencies = [
  "aho-corasick",
  "arc-swap",

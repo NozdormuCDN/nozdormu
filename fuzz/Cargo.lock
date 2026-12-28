@@ -490,56 +490,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "dredge-chimera"
-version = "0.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d74597bdf5d6e5e20069945f86b419c6326931043603a735c09f2d781b184ec"
-dependencies = [
- "dredge-ng",
- "dredge-syntax",
- "fancy-regex",
- "regex-automata",
- "thiserror",
-]
-
-[[package]]
 name = "dredge-ng"
-version = "0.9.2"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50d875870d5797c4c9cf1647cd967d37b50ad219ed404474513584c859e37ffd"
+checksum = "5fb626882b2a25eb535231e900b6e94d1eff0592c4dac11612934ebcf37b95e0"
 dependencies = [
  "bitflags",
  "bytemuck",
  "crc32fast",
- "dredge-simd",
- "dredge-syntax",
+ "fancy-regex",
  "fixedbitset",
  "indexmap",
  "memchr",
+ "regex-automata",
  "regex-syntax",
  "rustc-hash",
- "smallvec",
- "thiserror",
-]
-
-[[package]]
-name = "dredge-simd"
-version = "0.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c09bf578743b912e91dc699895e2f3dfcad84c750093f1c44d1c04e4ec471414"
-dependencies = [
- "bytemuck",
- "memchr",
-]
-
-[[package]]
-name = "dredge-syntax"
-version = "0.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "596de1f54eabf1ebbb1bc111481520404b31fab6cf35b7bee800f007cb70116e"
-dependencies = [
- "bitflags",
- "regex-syntax",
  "smallvec",
  "thiserror",
  "winnow",
@@ -1230,12 +1195,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
-name = "lers-crypto"
-version = "0.1.0"
+name = "lers-acme"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "99bffe58cb96959eb9cb2cb83698635644313d9b62e5cb8745ee5a31e13e8f46"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
- "lers-proto",
+ "bytes",
+ "hickory-resolver",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "idna",
  "rcgen",
  "rustls",
  "rustls-pki-types",
@@ -1243,68 +1216,13 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
- "url",
- "zeroize",
-]
-
-[[package]]
-name = "lers-dns"
-version = "0.1.0"
-dependencies = [
- "hickory-resolver",
- "lers-proto",
- "secrecy",
- "serde",
- "thiserror",
- "tokio",
- "zeroize",
-]
-
-[[package]]
-name = "lers-proto"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "idna",
- "serde",
- "thiserror",
  "time",
- "url",
-]
-
-[[package]]
-name = "lers-solver"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "lers-crypto",
- "lers-dns",
- "lers-proto",
- "rustls",
- "thiserror",
  "tokio",
  "tokio-rustls",
  "tracing",
-]
-
-[[package]]
-name = "lers-storage"
-version = "0.1.0"
-dependencies = [
- "lers-proto",
- "rustls-pki-types",
- "secrecy",
- "serde",
- "serde_json",
- "thiserror",
- "time",
- "tokio",
  "url",
  "x509-parser",
+ "zeroize",
 ]
 
 [[package]]
@@ -1452,7 +1370,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-edge-cache"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
@@ -1489,7 +1407,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-edge-h3"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "h3",
@@ -1503,15 +1421,18 @@ dependencies = [
  "nozdormu-proto",
  "parking_lot",
  "quinn",
+ "quinn-proto",
  "rustls",
+ "serde",
  "thiserror",
  "tokio",
  "tracing",
+ "windlord",
 ]
 
 [[package]]
 name = "nozdormu-edge-proxy"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "brotli",
@@ -1523,7 +1444,7 @@ dependencies = [
  "httparse",
  "hyper",
  "hyper-util",
- "lers-solver",
+ "lers-acme",
  "memchr",
  "nozdormu-edge-cache",
  "nozdormu-edge-rules",
@@ -1543,12 +1464,11 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-edge-rules"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
  "base64 0.22.1",
- "dredge-chimera",
  "dredge-ng",
  "http",
  "memchr",
@@ -1561,12 +1481,10 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-edge-tls"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
- "lers-crypto",
- "lers-proto",
- "lers-solver",
+ "lers-acme",
  "nozdormu-gateway-ir",
  "nozdormu-proto",
  "rustls",
@@ -1580,11 +1498,13 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-edge-upstream"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
  "bytes",
+ "h3",
+ "h3-quinn",
  "http",
  "http-body-util",
  "httparse",
@@ -1593,20 +1513,24 @@ dependencies = [
  "nozdormu-gateway-ir",
  "nozdormu-proto",
  "parking_lot",
+ "quinn",
+ "quinn-proto",
  "rustc-hash",
  "rustls",
  "rustls-pki-types",
+ "socket2",
  "thiserror",
  "tokio",
  "tokio-rustls",
  "tracing",
  "webpki-roots",
+ "windlord",
  "zeroize",
 ]
 
 [[package]]
 name = "nozdormu-edge-waf"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
@@ -1622,7 +1546,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-gateway-ir"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nozdormu-proto",
  "serde",
@@ -1631,11 +1555,11 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-gateway-k8s"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
- "lers-storage",
+ "lers-acme",
  "nozdormu-gateway-ir",
  "nozdormu-k8s-client",
  "nozdormu-proto",
@@ -1653,11 +1577,11 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-gateway-l4"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "bytes",
- "lers-proto",
+ "lers-acme",
  "nozdormu-edge-h3",
  "nozdormu-edge-proxy",
  "nozdormu-edge-rules",
@@ -1674,7 +1598,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-k8s-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -1701,7 +1625,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "postcard",
@@ -2694,6 +2618,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
 
 [[package]]
+name = "windlord"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d6d089474b5418b4236f571b4e7a113890cdc2cf1c93abc1d0ee904a707b686"
+dependencies = [
+ "quinn-proto",
+ "serde",
+]
+
+[[package]]
 name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2899,17 +2833,14 @@ dependencies = [
 
 [[package]]
 name = "zephrys"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33b36f280fed7dcc039acae79fc21da87423e39b4282a9f2a1e94a40d1f8befc"
+version = "0.4.0"
+source = "git+ssh://git@github.com/NozdormuCDN/zephrys.git?branch=main#db2b1ea8d7369c7c955283e2d27c8900a5e5bd38"
 dependencies = [
  "aho-corasick",
  "arc-swap",
  "base64 0.22.1",
  "bitflags",
  "dredge-ng",
- "dredge-simd",
- "dredge-syntax",
  "fancy-regex",
  "indexmap",
  "md-5",
@@ -2923,28 +2854,6 @@ dependencies = [
  "sha1",
  "smallvec",
  "thiserror",
- "zephrys-injection",
- "zephrys-semantic",
-]
-
-[[package]]
-name = "zephrys-injection"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2dde4212782fcb0ac98b1b9f53958fce28132569587a624592a96d1666c2aabd"
-dependencies = [
- "memchr",
-]
-
-[[package]]
-name = "zephrys-semantic"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77c081b5aa8d75496f2b97f1ec381809db4308ff17618ed5dc957b04d75236b2"
-dependencies = [
- "base64 0.22.1",
- "memchr",
- "smallvec",
 ]
 
 [[package]]

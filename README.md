@@ -31,7 +31,7 @@
 - **闭源专有软件**：版权归 NozdormuCDN 所有，保留所有权利（见 [LICENSE](LICENSE)），全工作区强制 `publish = false`。
 - **零外部运维底座依赖**：不依赖 `bob`、`cho`、`hearthstone` 等外部组件；支持独立文件热更、Cluster WatchHub 集群模式及标准 Kubernetes Gateway API v1.2+。
 - **单一无环工作区**：合并了原 `nozdormu-edge`、`nozdormu-ctrl`、`nozdormu-dns` 三个仓库并保留完整 Git 历史，彻底消除跨仓三角路径依赖。
-- **依赖边界清晰**：闭源 WAF `zephrys` 通过私有 SSH Git 引用引入（并在 `.cargo/config.toml` 中开启 `git-fetch-with-cli = true`）；开源单包基础库 `windlord`（`0.1.1`）、`lers-acme`（`0.1.1`）以及 `dredge-ng`（`0.10.0`，含 `chimera` feature，均为 `MITNC-1.0`）统一由 Cargo（`crates.io`）管理，全仓零 `../` 跨目录路径依赖。
+- [Edge dependencies](docs/edge-dependencies-261228.md) use private SSH Git for Zephrys and crates.io for the MITNC-1.0 packages `windlord`, `dredge-ng` and `lers-acme`.
 
 ---
 

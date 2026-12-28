@@ -83,8 +83,8 @@ nozdormu-edge = { path = "crates/nozdormu-edge" }
 zephrys = { git = "ssh://git@github.com/NozdormuCDN/zephrys.git", branch = "main" }
 
 # Open-source ecosystem single-crate packages managed via crates.io
-windlord = { version = "0.1.1", default-features = false, features = ["quinn"] }
-dredge = { package = "dredge-ng", version = "0.10.0", features = ["chimera"] }
+windlord = { version = "0.2.0", default-features = false, features = ["quinn"] }
+dredge = { package = "dredge-ng", version = "0.11.0", default-features = false, features = ["chimera"] }
 lers = { package = "lers-acme", version = "0.1.1", default-features = false }
 
 # Pure-Rust compression & pattern helpers
