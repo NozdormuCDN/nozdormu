@@ -14,7 +14,6 @@ use http::header::{
 use http::{Method, Request, Response, StatusCode};
 use hyper::body::Body as _;
 use hyper_util::rt::TokioIo;
-use lers::solver::Http01Responder;
 use nozdormu_edge_cache::{
     CacheConfig, CacheEngine, CacheStatus, CacheSubsystem, PrefetchFetcher, X_CACHE_HEADER,
 };
@@ -28,6 +27,7 @@ use nozdormu_edge_upstream::{
 use nozdormu_edge_waf::{WafAuditSink, WafConnInfo, WafProfilePool, WafSubsystem, noop_audit_sink};
 use nozdormu_gateway_ir::{GlobalFeatureGates, L7RouteSpec, RouteFeatureFlags};
 use nozdormu_proto::{EdgeSiteConfig, SiteId, UpstreamPoolId, WafMode};
+use zilliax::listener::Challenges;
 
 use crate::body_spool::{WafSpoolConfig, WafSpoolGovernor};
 use crate::cache_fsm::{
@@ -118,7 +118,7 @@ pub struct ProxyPipeline {
     waf_audit_sink: Arc<dyn WafAuditSink>,
     waf_spool: Arc<WafSpoolGovernor>,
     upstreams: Arc<UpstreamPoolManager>,
-    http01_responder: Http01Responder,
+    challenges: Challenges,
     tls_router: Option<Arc<nozdormu_edge_tls::SniCertRouter>>,
     ctrl_http01_fallback: Option<Arc<dyn Http01FallbackClient>>,
     self_endpoints: ArcSwap<HashSet<String>>,
@@ -142,7 +142,7 @@ impl std::fmt::Debug for ProxyPipeline {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProxyPipeline")
             .field("upstreams", &self.upstreams)
-            .field("http01_responder", &self.http01_responder)
+            .field("challenges", &self.challenges)
             .finish_non_exhaustive()
     }
 }
@@ -157,7 +157,7 @@ impl ProxyPipeline {
 
     /// Creates a new [`ProxyPipeline`] with no-op Stage 1 hooks.
     #[must_use]
-    pub fn new(upstreams: Arc<UpstreamPoolManager>, http01_responder: Http01Responder) -> Self {
+    pub fn new(upstreams: Arc<UpstreamPoolManager>, challenges: Challenges) -> Self {
         Self {
             pipeline_id: NEXT_PIPELINE_ID.fetch_add(1, Ordering::Relaxed),
             sites_epoch: AtomicU64::new(0),
@@ -168,7 +168,7 @@ impl ProxyPipeline {
             waf_audit_sink: noop_audit_sink(),
             waf_spool: Arc::new(WafSpoolGovernor::new(WafSpoolConfig::default())),
             upstreams,
-            http01_responder,
+            challenges,
             ctrl_http01_fallback: None,
             tls_router: None,
             self_endpoints: ArcSwap::from_pointee(HashSet::new()),
@@ -1914,12 +1914,11 @@ impl ProxyPipeline {
             return None;
         }
 
-        let key_auth = if let Some(ka) = self.http01_responder.respond(path) {
-            Some(ka.as_str().to_owned())
+        let host = extract_request_host(req)?;
+        let key_auth = if let Some(ka) = self.challenges.http(&host, token) {
+            Some(ka)
         } else if let Some(fallback) = &self.ctrl_http01_fallback {
-            fallback
-                .fetch_key_authorization(&extract_request_host(req)?, token)
-                .await
+            fallback.fetch_key_authorization(&host, token).await
         } else {
             None
         }?;
@@ -2346,7 +2345,7 @@ mod tests {
     #[test]
     fn alt_svc_injected_only_on_h1_h2_https_and_preserves_existing() {
         let upstreams = Arc::new(UpstreamPoolManager::new());
-        let pipeline = ProxyPipeline::new(upstreams, Http01Responder::new());
+        let pipeline = ProxyPipeline::new(upstreams, Challenges::default());
         pipeline.set_h3_alt_svc_port(Some(8443));
         assert_eq!(pipeline.h3_alt_svc_port(), Some(8443));
 

@@ -121,6 +121,7 @@ impl LegacyCdnAdapter {
                     timeouts: None,
                     retry: None,
                     policy: RouteFeaturePolicy {
+                        automatic_https: site.automatic_https.clone(),
                         waf_override: FeatureOverride::Inherit,
                         waf: site.waf.clone(),
                         cache_l1_override,
@@ -180,6 +181,7 @@ impl LegacyCdnAdapter {
             .collect();
 
         let mut snap = GatewaySnapshot {
+            https: crate::HttpsProjection::default(),
             generation: revision,
             revision,
             features,
@@ -223,7 +225,7 @@ impl LegacyCdnAdapter {
                     .flatten();
 
                 Some(EdgeSiteConfig {
-                    automatic_https: std::collections::BTreeMap::new(),
+                    automatic_https: route.policy.automatic_https.clone(),
                     id: route.site_id.clone(),
                     tenant_id: TenantId::new(if route.namespace.is_empty() {
                         "default".to_owned()

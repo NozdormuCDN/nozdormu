@@ -97,7 +97,7 @@ fn pipeline(tls_state: &TlsIngressState, origin_addr: SocketAddr) -> Arc<ProxyPi
     );
 
     let pipeline = Arc::new(
-        ProxyPipeline::new(upstreams, tls_state.http01_responder().clone())
+        ProxyPipeline::new(upstreams, tls_state.challenges().clone())
             .with_hooks(Arc::new(ObservedPeer)),
     );
     pipeline.reload_sites(SiteTable::from_sites(&[EdgeSiteConfig {

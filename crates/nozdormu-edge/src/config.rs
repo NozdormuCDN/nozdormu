@@ -274,7 +274,7 @@ pub struct KubernetesConfig {
     /// Controller name matched against `GatewayClass.spec.controllerName`.
     #[serde(default = "default_controller_name")]
     pub controller_name: String,
-    /// Optional namespace allowlist (empty watches cluster-wide).
+    #[doc = "Namespaces with readable Secret collections. An empty list uses a cluster-wide watch."]
     #[serde(default)]
     pub namespaces: Vec<String>,
     /// Namespace containing the leader-election `Lease`.
@@ -292,9 +292,9 @@ pub struct KubernetesConfig {
     /// Enable `Lease` leader election and deduplicated Gateway/Route `Status` writes.
     #[serde(default = "default_true")]
     pub enable_status_updates: bool,
-    /// Optional opt-in embedded `lers-core` Auto-TLS using `KubeSecretLersStore`.
+    #[doc = "Automatic HTTPS policy for the managed Gateway."]
     #[serde(default)]
-    pub auto_tls: Option<nozdormu_gateway_ir::AutoTlsSpec>,
+    pub auto_tls: Option<nozdormu_gateway_k8s::HttpsPolicy>,
     /// Optional Headless Shield `Service` `(namespace, name, port)` for Peer-Ring Origin Shield.
     #[serde(default)]
     pub shield_headless_service: Option<(String, String, u16)>,
@@ -1205,14 +1205,33 @@ impl EdgeConfig {
                     .auto_tls)
             }
             EdgeMode::Kubernetes => {
-                if self.kubernetes.is_none() {
-                    return Err(EdgeError::Config(
-                        "`kubernetes` mode requires a `[kubernetes]` section".to_owned(),
-                    ));
-                }
+                self.validate_kubernetes()?;
                 Ok(None)
             }
         }
+    }
+
+    pub(crate) fn validate_kubernetes(&self) -> Result<&KubernetesConfig, EdgeError> {
+        let kubernetes = self.kubernetes.as_ref().ok_or_else(|| {
+            EdgeError::Config("`kubernetes` mode requires a `[kubernetes]` section".into())
+        })?;
+        if self.features.auto_tls.allows_activation()
+            && let Some(policy) = &kubernetes.auto_tls
+        {
+            if !kubernetes.namespaces.is_empty()
+                && [&policy.namespace, &kubernetes.lease_namespace]
+                    .into_iter()
+                    .any(|ns| !kubernetes.namespaces.contains(ns))
+            {
+                return Err(EdgeError::Config(
+                    "Secret watches must include the Gateway and Lease namespaces".into(),
+                ));
+            }
+            policy
+                .validate()
+                .map_err(|e| EdgeError::Config(e.to_string()))?;
+        }
+        Ok(kubernetes)
     }
 
     /// Validates cluster-mode configuration (`[cluster]`, optional fallback TLS cert, `[access_log]`)

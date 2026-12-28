@@ -80,7 +80,12 @@ impl std::fmt::Debug for ClusterStateApplier {
 
 impl ClusterStateApplier {
     #[doc = "Set the addresses actually bound by the current serving epoch."]
-    pub fn set_serving_listeners(&self, listeners: ServingListeners) {
+    pub fn set_serving_listeners(
+        &self,
+        http: &[std::net::SocketAddr],
+        listeners: ServingListeners,
+    ) {
+        self.tls_state.set_proof_listeners(http, &listeners.https);
         self.listeners.send_replace(Arc::new(listeners));
     }
 

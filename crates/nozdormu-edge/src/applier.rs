@@ -162,14 +162,15 @@ impl GatewayApplier {
                 .await?;
         }
 
-        // 4. Hot-reload static TLS certificates while preserving any live Auto-TLS overlay certs.
-        let mut cert_table =
-            nozdormu_edge_tls::CertRoutingTable::from_bundles(&snapshot.certificates, None)?;
+        let mut cert_table = nozdormu_edge_tls::CertRoutingTable::from_gateway(&snapshot)?;
         for fb in &self.fallback_certs {
             cert_table.insert_fallback(Arc::clone(fb));
         }
+        self.tls_state
+            .challenges()
+            .replace(&snapshot.https.proofs)
+            .map_err(nozdormu_edge_tls::TlsError::from)?;
         self.tls_state.reload_table(cert_table);
-        self.auto_tls.reapply_overlay(self.tls_state.sni_router());
 
         // 5. Publish global features, routes, and self-endpoints atomically.
         self.pipeline.set_global_features(snapshot.features.clone());
@@ -221,21 +222,15 @@ impl GatewayApplier {
 
         // 9. Update readiness & feature gauges.
         self.pipeline.refresh_feature_flags();
-        self.admin_status
-            .feature_waf_active
-            .store(self.waf_subsystem.is_active(), Ordering::Release);
-        self.admin_status
-            .feature_cache_l1_active
-            .store(self.cache_subsystem.is_active(), Ordering::Release);
-        self.admin_status
-            .feature_cache_l2_active
-            .store(self.cache_subsystem.is_l2_attached(), Ordering::Release);
-        self.admin_status
-            .feature_shield_active
-            .store(self.pipeline.is_shield_enabled(), Ordering::Release);
+        crate::runtime::sync_status_feature_flags(
+            &self.admin_status,
+            &self.pipeline,
+            &self.cache_subsystem,
+            &self.waf_subsystem,
+        );
         self.admin_status
             .feature_auto_tls_active
-            .store(self.auto_tls.is_active(), Ordering::Release);
+            .store(snapshot.any_auto_tls_active(), Ordering::Release);
         self.admin_status
             .initial_sync_complete
             .store(true, Ordering::Release);
@@ -309,7 +304,7 @@ mod tests {
         let waf_subsystem = Arc::new(WafSubsystem::dormant_with_grace(Duration::from_millis(30)));
         let auto_tls = Arc::new(AutoTlsSubsystem::dormant());
         let pipeline = Arc::new(
-            ProxyPipeline::new(Arc::clone(&upstreams), tls_state.http01_responder().clone())
+            ProxyPipeline::new(Arc::clone(&upstreams), tls_state.challenges().clone())
                 .with_cache_subsystem(Arc::clone(&cache_subsystem))
                 .with_waf_subsystem(Arc::clone(&waf_subsystem)),
         );

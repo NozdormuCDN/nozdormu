@@ -890,6 +890,9 @@ pub struct EndpointSlice {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KubeEndpoint {
+    #[doc = "Replica identity, including its UID when the endpoint is a Pod."]
+    #[serde(default)]
+    pub target_ref: Option<ObjectMeta>,
     /// IP addresses.
     #[serde(default, deserialize_with = "null_as_default")]
     pub addresses: Vec<String>,
@@ -938,7 +941,7 @@ impl KubeResource for EndpointSlice {
 }
 
 /// Core `v1` `Secret`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Secret {
     /// API version (`"v1"`).
@@ -960,6 +963,16 @@ pub struct Secret {
         deserialize_with = "null_as_default"
     )]
     pub data: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Secret")
+            .field("name", &self.metadata.name)
+            .field("namespace", &self.metadata.namespace)
+            .field("version", &self.metadata.resource_version)
+            .finish_non_exhaustive()
+    }
 }
 
 impl KubeResource for Secret {

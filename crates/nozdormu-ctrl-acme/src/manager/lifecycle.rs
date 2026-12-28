@@ -351,12 +351,7 @@ impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
         let epoch = record
             .state
             .claim(&bytes_to_hex(&random_bytes::<12>()?), instant, ttl)?;
-        let refresh = record.state.pending.is_none()
-            && record.state.serving().is_some_and(|m| {
-                m.version.ari_at.is_some_and(|at| at <= instant)
-                    && m.version.renew_at.is_some_and(|at| at > instant)
-                    && record.state.next_action == m.version.ari_at
-            });
+        let refresh = record.state.refresh_due(instant);
         let aad = SecretAad::certificate_key(tenant.as_str(), id.as_str());
         if !refresh && record.state.pending.is_none() {
             let algorithm = record.state.intent.plan.identity.algorithm;

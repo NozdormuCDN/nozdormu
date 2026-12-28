@@ -4,7 +4,6 @@
 //! - `EdgeRuntime::start_async` in `EdgeMode::Kubernetes`: `/readyz` barrier, `Gateway`/`HTTPRoute`,
 //!   `GRPCRoute` (`h2c` trailers), `cert-manager`-style `Secret` TLS, `ReferenceGrant` live
 //!   unlock, and `EndpointSlice` `terminating && serving -> Draining` fast `EndpointDelta`
-//! - `KubeSecretLersStore` CRUD + fail-closed protection of unmanaged (`cert-manager`) Secrets
 
 #![allow(
     clippy::expect_used,
@@ -32,14 +31,9 @@ use hyper::client::conn::{http1 as client_h1, http2 as client_h2};
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use lers::proto::SubjectId;
-use lers::storage::{
-    AccountId, AccountStore as _, CertName, CertStore as _, CertificateBundle, RenewalState,
-    RenewalStateStore as _, StoredAccount,
-};
 use nozdormu_edge::{EdgeConfig, EdgeMode, EdgeRuntime, KubernetesConfig};
 use nozdormu_gateway_ir::GlobalFeatureGates;
-use nozdormu_gateway_k8s::{KubeSecretLersStore, MANAGED_BY_ANNOTATION, MANAGED_BY_LERS, Service};
+use nozdormu_gateway_k8s::Service;
 use nozdormu_k8s_client::{
     KubeAuthMode, KubeCaSource, KubeClient, KubeClientConfig, LeaseConfig, LeaseElector, Reflector,
     ReflectorStore, StatusDeduplicator,
@@ -48,7 +42,6 @@ use parking_lot::Mutex;
 use rcgen::generate_simple_self_signed;
 use rustls::ClientConfig;
 use rustls::pki_types::{CertificateDer, ServerName};
-use secrecy::SecretString;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
@@ -1042,88 +1035,4 @@ async fn kube_embedded_provider_gateway_api_reference_grant_draining_and_readyz(
     );
 
     handle.shutdown().await;
-}
-
-#[tokio::test]
-async fn kube_secret_lers_store_crud_and_cert_manager_guard() {
-    let api = MockApiServer::start().await;
-    let client = KubeClient::new(KubeClientConfig::plain(api.base_url())).unwrap();
-    let store = KubeSecretLersStore::new(client, "gateway-system");
-
-    // 1. Account roundtrip
-    let acc_id = AccountId::try_new("prod-acme").unwrap();
-    let acc = StoredAccount {
-        directory: url::Url::parse("https://acme.invalid/dir").unwrap(),
-        account_url: url::Url::parse("https://acme.invalid/acct/1").unwrap(),
-        contact: vec![url::Url::parse("mailto:ops@example.com").unwrap()],
-        private_key_pem: SecretString::from("PEM-KEY"),
-        pending_private_key_pem: None,
-        created_at: time::OffsetDateTime::now_utc(),
-    };
-    store.save_account(&acc_id, &acc).await.unwrap();
-    let loaded_acc = store.load_account(&acc_id).await.unwrap().unwrap();
-    assert_eq!(loaded_acc.account_url, acc.account_url);
-
-    // 2. Cert save/load/list with `managed-by: lers` annotation
-    let rc = generate_simple_self_signed(vec!["lers.k8s.local".to_owned()]).unwrap();
-    let cn = CertName::from_subject(&SubjectId::try_new("lers.k8s.local").unwrap());
-    let bundle = CertificateBundle::try_new(
-        cn.clone(),
-        rc.cert.pem(),
-        SecretString::from(rc.signing_key.serialize_pem()),
-    )
-    .unwrap();
-    store.save_certificate(&bundle).await.unwrap();
-    let loaded_cert = store.load_certificate(&cn).await.unwrap().unwrap();
-    assert_eq!(loaded_cert.name(), &cn);
-    assert_eq!(store.list_certificates().await.unwrap(), vec![cn.clone()]);
-    let saved_obj = api
-        .state
-        .lock()
-        .objects
-        .get("/api/v1/namespaces/gateway-system/secrets/nozdormu-lers-cert-lers.k8s.local")
-        .unwrap()
-        .clone();
-    assert_eq!(
-        saved_obj["metadata"]["annotations"][MANAGED_BY_ANNOTATION].as_str(),
-        Some(MANAGED_BY_LERS)
-    );
-
-    // 3. Renewal state roundtrip
-    let rs = RenewalState::default();
-    store.save_renewal_state(&cn, &rs).await.unwrap();
-    assert!(store.load_renewal_state(&cn).await.unwrap().is_some());
-
-    // 4. Pre-existing unmanaged (cert-manager) Secret MUST NOT be overwritten!
-    let ext_cn = CertName::from_subject(&SubjectId::try_new("ext.k8s.local").unwrap());
-    api.seed(
-        "/api/v1/namespaces/gateway-system/secrets/nozdormu-lers-cert-ext.k8s.local",
-        json!({
-            "metadata": {
-                "name": "nozdormu-lers-cert-ext.k8s.local",
-                "namespace": "gateway-system",
-                "annotations": { "cert-manager.io/issuer-name": "letsencrypt" }
-            },
-            "type": "kubernetes.io/tls",
-            "data": { "tls.crt": "T0xE", "tls.key": "S0VZ" }
-        }),
-    );
-    let ext_rc = generate_simple_self_signed(vec!["ext.k8s.local".to_owned()]).unwrap();
-    let ext_bundle = CertificateBundle::try_new(
-        ext_cn,
-        ext_rc.cert.pem(),
-        SecretString::from(ext_rc.signing_key.serialize_pem()),
-    )
-    .unwrap();
-    assert!(store.save_certificate(&ext_bundle).await.is_err());
-    let still_old = api
-        .state
-        .lock()
-        .objects
-        .get("/api/v1/namespaces/gateway-system/secrets/nozdormu-lers-cert-ext.k8s.local")
-        .unwrap()["data"]["tls.crt"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert_eq!(still_old, "T0xE", "cert-manager Secret must stay untouched");
 }

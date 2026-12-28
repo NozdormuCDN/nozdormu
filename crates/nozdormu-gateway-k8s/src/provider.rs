@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use nozdormu_gateway_ir::{AutoTlsSpec, GlobalFeatureGates, ProviderEvent};
+use nozdormu_gateway_ir::{GlobalFeatureGates, ProviderEvent};
 use nozdormu_k8s_client::{
     KubeClient, LeaseConfig, LeaseElector, LeaseHandle, Reflector, ReflectorStore,
     StatusDeduplicator,
@@ -16,6 +16,7 @@ use serde_json::json;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 
+use crate::https::{Controller, Desired};
 use crate::models::{
     BackendTlsPolicy, CONTROLLER_NAME, ConfigMap, EndpointSlice, Gateway, GatewayClass, GrpcRoute,
     HttpRoute, KubeNamespace, NozdormuCachePolicy, NozdormuMeshPolicy, NozdormuShieldPolicy,
@@ -32,7 +33,7 @@ use crate::translator::{
 pub struct KubeProviderConfig {
     /// Controller identity matched against `GatewayClass.spec.controllerName`.
     pub controller_name: String,
-    /// Optional namespace filter (empty watches cluster-wide).
+    #[doc = "Namespaces with readable Secret collections. An empty list uses a cluster-wide watch."]
     pub namespaces: Vec<String>,
     /// Namespace for the `Lease` election object.
     pub lease_namespace: String,
@@ -44,8 +45,8 @@ pub struct KubeProviderConfig {
     pub pod_ip: Option<String>,
     /// Global 3-tier feature gates.
     pub global_features: GlobalFeatureGates,
-    /// Optional embedded `lers-core` Auto-TLS configuration.
-    pub auto_tls: Option<AutoTlsSpec>,
+    #[doc = "Automatic HTTPS policy for one authorized Gateway."]
+    pub auto_tls: Option<crate::HttpsPolicy>,
     /// Optional Headless Shield `Service` `(namespace, name, port)`.
     pub shield_headless_service: Option<(String, String, u16)>,
     /// Optional external `LoadBalancer` IP addresses reported in `Gateway.status.addresses`.
@@ -165,7 +166,7 @@ struct Stores {
     backend_tls_policies: Arc<ReflectorStore<BackendTlsPolicy>>,
     services: Arc<ReflectorStore<Service>>,
     endpoint_slices: Arc<ReflectorStore<EndpointSlice>>,
-    secrets: Arc<ReflectorStore<Secret>>,
+    secrets: BTreeMap<String, Arc<ReflectorStore<Secret>>>,
     config_maps: Arc<ReflectorStore<ConfigMap>>,
     namespaces: Arc<ReflectorStore<KubeNamespace>>,
     waf_policies: Arc<ReflectorStore<NozdormuWafPolicy>>,
@@ -176,7 +177,21 @@ struct Stores {
 }
 
 impl Stores {
-    fn new() -> Self {
+    fn new(namespaces: &[String]) -> Self {
+        let mut secrets = BTreeMap::new();
+        if namespaces.is_empty() {
+            secrets.insert(
+                "/api/v1/secrets".to_owned(),
+                Arc::new(ReflectorStore::new()),
+            );
+        } else {
+            for ns in namespaces {
+                secrets.insert(
+                    format!("/api/v1/namespaces/{ns}/secrets"),
+                    Arc::new(ReflectorStore::new()),
+                );
+            }
+        }
         Self {
             gateway_classes: Arc::new(ReflectorStore::new()),
             gateways: Arc::new(ReflectorStore::new()),
@@ -189,7 +204,7 @@ impl Stores {
             backend_tls_policies: Arc::new(ReflectorStore::new()),
             services: Arc::new(ReflectorStore::new()),
             endpoint_slices: Arc::new(ReflectorStore::new()),
-            secrets: Arc::new(ReflectorStore::new()),
+            secrets,
             config_maps: Arc::new(ReflectorStore::new()),
             namespaces: Arc::new(ReflectorStore::new()),
             waf_policies: Arc::new(ReflectorStore::new()),
@@ -212,7 +227,9 @@ impl Stores {
         self.backend_tls_policies.wait_synced().await;
         self.services.wait_synced().await;
         self.endpoint_slices.wait_synced().await;
-        self.secrets.wait_synced().await;
+        for store in self.secrets.values() {
+            store.wait_synced().await;
+        }
         self.config_maps.wait_synced().await;
         self.namespaces.wait_synced().await;
         self.waf_policies.wait_synced().await;
@@ -235,7 +252,7 @@ impl Stores {
             backend_tls_policies: self.backend_tls_policies.list(),
             services: self.services.list(),
             endpoint_slices: self.endpoint_slices.list(),
-            secrets: self.secrets.list(),
+            secrets: self.secrets.values().flat_map(|s| s.list()).collect(),
             config_maps: self.config_maps.list(),
             namespaces: self.namespaces.list(),
             waf_policies: self.waf_policies.list(),
@@ -258,7 +275,7 @@ impl KubeEmbeddedProvider {
         tx: mpsc::Sender<ProviderEvent>,
         mut shutdown: watch::Receiver<bool>,
     ) -> KubeProviderHandle {
-        let stores = Arc::new(Stores::new());
+        let stores = Arc::new(Stores::new(&cfg.namespaces));
         let full_dirty = Arc::new(Notify::new());
         let (delta_tx, mut delta_rx) = mpsc::channel::<EndpointSlice>(128);
         let synced = Arc::new(AtomicBool::new(false));
@@ -336,7 +353,18 @@ impl KubeEmbeddedProvider {
             true
         );
         watch_col!(services, "/api/v1/services", "Service", false);
-        watch_col!(secrets, "/api/v1/secrets", "Secret", false);
+        for (path, store) in &stores.secrets {
+            let notify = Arc::clone(&full_dirty);
+            tasks.push(Reflector::spawn(
+                client.clone(),
+                path.clone(),
+                "Secret",
+                Arc::clone(store),
+                false,
+                move |_| notify.notify_one(),
+                shutdown.clone(),
+            ));
+        }
         watch_col!(config_maps, "/api/v1/configmaps", "ConfigMap", true);
         watch_col!(namespaces, "/api/v1/namespaces", "Namespace", true);
         watch_col!(
@@ -373,6 +401,7 @@ impl KubeEmbeddedProvider {
         // EndpointSlice uses fast EndpointDelta path on watch updates.
         {
             let notify_es = Arc::clone(&full_dirty);
+            let service = cfg.auto_tls.as_ref().map(|p| p.service.clone());
             let dtx = delta_tx;
             tasks.push(Reflector::spawn(
                 client.clone(),
@@ -382,7 +411,12 @@ impl KubeEmbeddedProvider {
                 false,
                 move |chg| {
                     if let Some(item) = chg.event_item {
-                        let _ = dtx.try_send(item);
+                        let replicas_changed = service.is_some()
+                            && item.metadata.labels.get("kubernetes.io/service-name")
+                                == service.as_ref();
+                        if replicas_changed || dtx.try_send(item).is_err() {
+                            notify_es.notify_one();
+                        }
                     } else {
                         notify_es.notify_one();
                     }
@@ -391,8 +425,11 @@ impl KubeEmbeddedProvider {
             ));
         }
 
-        let need_lease =
-            cfg.enable_status_updates || cfg.auto_tls.as_ref().is_some_and(|a| a.enabled);
+        let policy = cfg
+            .auto_tls
+            .filter(|_| cfg.global_features.auto_tls.allows_activation());
+        let need_lease = cfg.enable_status_updates || policy.is_some();
+        let mut https_tx = None;
         let (lease_handle, leader_rx) = if need_lease {
             let mut lcfg = LeaseConfig::new(
                 cfg.lease_namespace.clone(),
@@ -401,8 +438,19 @@ impl KubeEmbeddedProvider {
             );
             lcfg.lease_duration = cfg.lease_duration;
             lcfg.renew_interval = cfg.lease_renew_interval;
-            let lh = LeaseElector::spawn(client.clone(), lcfg, shutdown.clone());
+            let lh = LeaseElector::spawn(client.clone(), lcfg.clone(), shutdown.clone());
             let rx = lh.subscribe();
+            if let Some(policy) = &policy {
+                let (tx, task) = Controller::spawn(
+                    client.clone(),
+                    lcfg,
+                    policy.clone(),
+                    rx.clone(),
+                    shutdown.clone(),
+                );
+                tasks.push(task);
+                https_tx = Some(tx);
+            }
             (Some(lh), rx)
         } else {
             let (_tx, rx) = watch::channel(false);
@@ -429,7 +477,7 @@ impl KubeEmbeddedProvider {
             controller_name: cfg.controller_name,
             global_features: cfg.global_features,
             pod_ip: cfg.pod_ip,
-            auto_tls: cfg.auto_tls,
+            auto_tls: policy,
             shield_headless_service: cfg.shield_headless_service,
             gateway_addresses: cfg.gateway_addresses,
             auto_provision_service,
@@ -456,6 +504,21 @@ impl KubeEmbeddedProvider {
                    -> bool {
                 let input = stores.snapshot_input();
                 let out = GatewayTranslator::translate(&input, &trans_cfg, gen_num, gen_num);
+                if let (Some(https), Some(policy)) = (&https_tx, &trans_cfg.auto_tls) {
+                    let desired = Arc::new(Desired::build(
+                        policy,
+                        &cfg.lease_namespace,
+                        out.bindings,
+                        &input.secrets,
+                    ));
+                    https.send_if_modified(|last| {
+                        if last.as_ref() == Some(&desired) {
+                            return false;
+                        }
+                        *last = Some(desired);
+                        true
+                    });
+                }
                 if auto_provision_service && leader {
                     reconcile_managed_services(
                         &client,
@@ -534,8 +597,9 @@ impl KubeEmbeddedProvider {
                             }
                         }
                     }
-                    changed = leader_watch.changed() => {
-                        if changed.is_ok() && *leader_watch.borrow() {
+                    changed = leader_watch.changed(), if need_lease => {
+                        if changed.is_err() { break; }
+                        if *leader_watch.borrow() {
                             // Newly elected leader: flush status updates.
                             dedup = StatusDeduplicator::new();
                             let g = gen_bg.fetch_add(1, Ordering::AcqRel) + 1;

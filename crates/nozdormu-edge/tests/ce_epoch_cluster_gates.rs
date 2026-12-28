@@ -168,7 +168,7 @@ async fn ce05_proxy_pipeline_range_sharing_epoch_isolation() {
     );
     assert!(cache.advance_cache_epoch(1, 1).unwrap());
     let pipeline = Arc::new(
-        ProxyPipeline::new(upstreams, tls_state.http01_responder().clone())
+        ProxyPipeline::new(upstreams, tls_state.challenges().clone())
             .with_cache(Arc::clone(&cache))
             .with_waf_pool(Arc::new(WafProfilePool::new())),
     );

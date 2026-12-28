@@ -131,6 +131,7 @@ pub struct CertRoutingTable {
     ip_certs: HashMap<IpAddr, CertSlot>,
     fallback: CertSlot,
     deployments: HashMap<CertId, Arc<Deployment>>,
+    gateway_ports: HashMap<CertId, (u16, i64)>,
 }
 
 #[doc = "One authorized delivery in an immutable routing table."]
@@ -176,6 +177,21 @@ impl Deployment {
 }
 
 impl CertRoutingTable {
+    #[doc = "Build the SNI table and redirect policy from one authenticated gateway revision."]
+    #[doc = "# Errors"]
+    #[doc = "Rejects incorrect key material before publishing the revision."]
+    pub fn from_gateway(snapshot: &nozdormu_gateway_ir::GatewaySnapshot) -> Result<Self, TlsError> {
+        let mut table = Self::from_bundles(&snapshot.certificates, None)?;
+        for bundle in &snapshot.certificates {
+            if let Some(port) = snapshot.https.verified.get(&bundle.id) {
+                table
+                    .gateway_ports
+                    .insert(bundle.id.clone(), (*port, bundle.not_after_unix));
+            }
+        }
+        Ok(table)
+    }
+
     #[doc = "Authorized projections installed with this revision."]
     pub fn deployments(&self) -> impl Iterator<Item = &Arc<Deployment>> {
         self.deployments.values()
@@ -184,11 +200,14 @@ impl CertRoutingTable {
     #[doc = "A live TCP port for an unexpired, verified automatic site binding."]
     #[must_use]
     pub fn verified_port(&self, id: &CertId) -> Option<u16> {
+        let now = i64::try_from(UnixTime::now().as_secs()).ok()?;
+        if let Some((port, expires)) = self.gateway_ports.get(id) {
+            return (now < *expires).then_some(*port);
+        }
         let deployment = self.deployments.get(id)?;
         let verified = deployment.observed.load();
         let (_, endpoint) = verified.as_deref()?;
         let info = deployment.probe.info();
-        let now = i64::try_from(UnixTime::now().as_secs()).ok()?;
         (endpoint.protocol != "h3" && (info.not_before..info.not_after).contains(&now))
             .then_some(endpoint.listener.port())
     }
@@ -231,6 +250,8 @@ impl CertRoutingTable {
     /// Merges entries from `other` into `self`, replacing matching signature families without
     /// wiping unrelated families or entries.
     pub fn merge_from(&mut self, other: &Self) {
+        self.gateway_ports.extend(other.gateway_ports.clone());
+        self.deployments.extend(other.deployments.clone());
         for (host, slot) in &other.exact {
             let dst = self.exact.entry(host.clone()).or_default();
             dst.merge_from(slot);
@@ -481,19 +502,6 @@ impl SniCertRouter {
     #[must_use]
     pub fn snapshot_table(&self) -> Arc<CertRoutingTable> {
         self.table.load_full()
-    }
-
-    /// Inserts `cert` for each subject in `subjects` into a cloned table and swaps it in
-    /// atomically without dropping unrelated certificates or sibling signature families.
-    pub fn upsert_subject_certs(&self, subjects: &[String], cert: &Arc<CertifiedKey>) {
-        if subjects.is_empty() {
-            return;
-        }
-        let mut next = (**self.table.load()).clone();
-        for subject in subjects {
-            next.insert_subject(subject, Arc::clone(cert));
-        }
-        self.table.store(Arc::new(next));
     }
 
     /// Rebuilds and atomically swaps the routing table from edge certificate bundles.

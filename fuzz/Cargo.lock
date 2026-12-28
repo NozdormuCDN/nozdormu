@@ -991,6 +991,7 @@ version = "0.1.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94af64f0498600fb68aac31ebe9a148489f3f12b989fc22072be2b82368e268a"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "futures-channel",
  "futures-util",
@@ -998,7 +999,9 @@ dependencies = [
  "http-body",
  "httparse",
  "hyper",
+ "ipnet",
  "libc",
+ "percent-encoding",
  "pin-project-lite",
  "socket2",
  "sync_wrapper",
@@ -1259,6 +1262,7 @@ dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
  "bytes",
+ "futures-util",
  "hickory-resolver",
  "http",
  "http-body-util",
@@ -1266,8 +1270,10 @@ dependencies = [
  "hyper-util",
  "idna",
  "rcgen",
+ "reqwest",
  "rustls",
  "rustls-pki-types",
+ "rustls-platform-verifier",
  "secrecy",
  "serde",
  "serde_json",
@@ -1500,7 +1506,6 @@ dependencies = [
  "httparse",
  "hyper",
  "hyper-util",
- "lers-acme",
  "memchr",
  "nozdormu-edge-cache",
  "nozdormu-edge-rules",
@@ -1541,12 +1546,10 @@ name = "nozdormu-edge-tls"
 version = "0.9.0"
 dependencies = [
  "arc-swap",
- "lers-acme",
  "nozdormu-gateway-ir",
  "nozdormu-proto",
  "rustls",
  "rustls-pki-types",
- "secrecy",
  "thiserror",
  "tokio",
  "tokio-rustls",
@@ -1609,6 +1612,7 @@ dependencies = [
  "nozdormu-proto",
  "serde",
  "thiserror",
+ "zilliax",
 ]
 
 [[package]]
@@ -1617,16 +1621,15 @@ version = "0.9.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
+ "futures-util",
  "lers-acme",
  "nozdormu-gateway-ir",
  "nozdormu-k8s-client",
  "nozdormu-proto",
- "parking_lot",
  "rustls-pki-types",
  "secrecy",
  "serde",
  "serde_json",
- "thiserror",
  "time",
  "tokio",
  "tracing",
@@ -2021,6 +2024,43 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
+name = "reqwest"
+version = "0.13.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "futures-core",
+ "h2",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "js-sys",
+ "log",
+ "percent-encoding",
+ "pin-project-lite",
+ "rustls",
+ "rustls-pki-types",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "sync_wrapper",
+ "tokio",
+ "tokio-rustls",
+ "tower",
+ "tower-http",
+ "tower-service",
+ "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
 name = "resolv-conf"
 version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2403,6 +2443,9 @@ name = "sync_wrapper"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
+dependencies = [
+ "futures-core",
+]
 
 [[package]]
 name = "synstructure"
@@ -2623,6 +2666,45 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
+name = "tower"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ebe5ef63511595f1344e2d5cfa636d973292adc0eec1f0ad45fae9f0851ab1d4"
+dependencies = [
+ "futures-core",
+ "futures-util",
+ "pin-project-lite",
+ "sync_wrapper",
+ "tokio",
+ "tower-layer",
+ "tower-service",
+]
+
+[[package]]
+name = "tower-http"
+version = "0.6.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4cfcf7e2740e6fc6d4d688b4ef00650406bb94adf4731e43c096c3a19fe40840"
+dependencies = [
+ "bitflags",
+ "bytes",
+ "futures-util",
+ "http",
+ "http-body",
+ "pin-project-lite",
+ "tower",
+ "tower-layer",
+ "tower-service",
+ "url",
+]
+
+[[package]]
+name = "tower-layer"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "121c2a6cda46980bb0fcd1647ffaf6cd3fc79a013de288782836f6df9c48780e"
+
+[[package]]
 name = "tower-service"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2765,6 +2847,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasm-bindgen-futures"
+version = "0.4.81"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "251b574f4957d9436b8af2536b4a26570593b4d752187881b07d9e231d5e608c"
+dependencies = [
+ "js-sys",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "wasm-bindgen-macro"
 version = "0.2.131"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2794,6 +2886,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dade1fafdb9d96e4fe7a4797eab844745770c213fed7782d44f9315167bc87b4"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "web-sys"
+version = "0.3.108"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c9d4be7b2cd23cc3846041f92aad9858065ac34a8c384770c82e5f6a5a2f937"
+dependencies = [
+ "js-sys",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -3146,7 +3248,7 @@ dependencies = [
 [[package]]
 name = "zilliax"
 version = "0.1.0"
-source = "git+ssh://git@github.com/NozdormuCDN/zilliax.git?rev=ac44656160c033845568e2b83310f3003d3a9ae4#ac44656160c033845568e2b83310f3003d3a9ae4"
+source = "git+ssh://git@github.com/NozdormuCDN/zilliax.git?rev=5ff264952e26291c0cb39f19da99e8e0cde30129#5ff264952e26291c0cb39f19da99e8e0cde30129"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
@@ -3159,6 +3261,7 @@ dependencies = [
  "hyper-util",
  "idna",
  "instant-acme",
+ "lers-acme",
  "quinn",
  "rcgen",
  "redb",
@@ -3173,6 +3276,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml",
+ "url",
  "webpki-roots",
  "x509-parser",
  "zeroize",

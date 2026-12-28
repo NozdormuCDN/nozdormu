@@ -87,7 +87,7 @@ fn make_applier(
     let waf_pool = Arc::new(WafProfilePool::new());
     let cache = Arc::new(CacheEngine::open(CacheConfig::default()).unwrap());
     let pipeline = Arc::new(
-        ProxyPipeline::new(Arc::clone(&upstreams), tls_state.http01_responder().clone())
+        ProxyPipeline::new(Arc::clone(&upstreams), tls_state.challenges().clone())
             .with_cache(Arc::clone(&cache))
             .with_waf_pool(Arc::clone(&waf_pool)),
     );

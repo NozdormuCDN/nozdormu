@@ -2176,19 +2176,10 @@ name = "nozdormu-edge-acme"
 version = "0.9.0"
 dependencies = [
  "arc-swap",
- "lers-acme",
  "nozdormu-edge-tls",
  "nozdormu-gateway-ir",
- "parking_lot",
- "rcgen",
- "rustls",
- "secrecy",
- "tempfile",
  "thiserror",
- "time",
  "tokio",
- "tracing",
- "url",
  "zilliax",
 ]
 
@@ -2290,7 +2281,6 @@ dependencies = [
  "httparse",
  "hyper",
  "hyper-util",
- "lers-acme",
  "memchr",
  "nozdormu-edge-cache",
  "nozdormu-edge-rules",
@@ -2335,13 +2325,11 @@ name = "nozdormu-edge-tls"
 version = "0.9.0"
 dependencies = [
  "arc-swap",
- "lers-acme",
  "nozdormu-gateway-ir",
  "nozdormu-proto",
  "rcgen",
  "rustls",
  "rustls-pki-types",
- "secrecy",
  "thiserror",
  "tokio",
  "tokio-rustls",
@@ -2433,17 +2421,15 @@ version = "0.9.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
+ "futures-util",
  "lers-acme",
  "nozdormu-gateway-ir",
  "nozdormu-k8s-client",
  "nozdormu-proto",
- "parking_lot",
- "rcgen",
  "rustls-pki-types",
  "secrecy",
  "serde",
  "serde_json",
- "thiserror",
  "time",
  "tokio",
  "tracing",
@@ -2542,7 +2528,6 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "lers-acme",
  "nozdormu-edge-cache",
  "nozdormu-edge-proxy",
  "nozdormu-edge-upstream",
@@ -4460,7 +4445,7 @@ dependencies = [
 [[package]]
 name = "zilliax"
 version = "0.1.0"
-source = "git+ssh://git@github.com/NozdormuCDN/zilliax.git?rev=ac44656160c033845568e2b83310f3003d3a9ae4#ac44656160c033845568e2b83310f3003d3a9ae4"
+source = "git+ssh://git@github.com/NozdormuCDN/zilliax.git?rev=5ff264952e26291c0cb39f19da99e8e0cde30129#5ff264952e26291c0cb39f19da99e8e0cde30129"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",

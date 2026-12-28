@@ -1504,7 +1504,7 @@ async fn distributed_acme_http01_ctrl_fallback_tls_alpn01_and_live_https_cert_pu
             nozdormu_proto::ChallengeOp::UpsertHttp01 {
                 subject: "fallback.example.com".to_owned(),
                 token: "fallback-tok-123".to_owned(),
-                key_authorization: "fallback-tok-123.thumbprint".to_owned(),
+                key_authorization: format!("fallback-tok-123.{}", "A".repeat(43)),
                 ttl_secs: 60,
             },
             ChallengeQuorumPolicy::AtLeast(0),
@@ -1529,7 +1529,10 @@ async fn distributed_acme_http01_ctrl_fallback_tls_alpn01_and_live_https_cert_pu
     )
     .await;
     assert_eq!(fb_status, StatusCode::OK);
-    assert_eq!(fb_body.as_ref(), b"fallback-tok-123.thumbprint");
+    assert_eq!(
+        fb_body.as_ref(),
+        format!("fallback-tok-123.{}", "A".repeat(43)).as_bytes()
+    );
     let (wrong, _, _) = send_h1(
         edge_http_addr,
         "wrong.example.com",

@@ -31,7 +31,6 @@ zeroize.workspace = true
 
 [dev-dependencies]
 hyper-util.workspace = true
-lers = { workspace = true, features = ["solver"] }
 nozdormu-edge-cache.workspace = true
 nozdormu-edge-proxy.workspace = true
 rcgen.workspace = true

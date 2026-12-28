@@ -64,4 +64,8 @@ Restart replicas to load the selected signer. Use `trust rollback --digest` duri
 
 ## Kubernetes Gateway
 
-Supply an existing `kubernetes.io/tls` Secret through `certificateRefs` to retain external ownership. Grant cross-namespace access at the target. A listener without a hostname uses the certificate's server SANs. [Reference authorization](../crates/nozdormu-gateway-k8s/src/reference_grant.rs) · [Secret validation](../crates/nozdormu-gateway-k8s/src/https.rs)
+Install the [Gateway API CRDs](https://gateway-api.sigs.k8s.io/guides/) and the [chart](../deploy/helm/nozdormu-gateway/values.yaml). Attach an HTTPRoute with an explicit hostname and a valid backend to the chart Gateway in the release namespace. Point the name at the Service. Set `automaticHttps.domains` to the delegated zones, `automaticHttps.privateDomains` for private trust and `automaticHttps.acme` for a custom directory or DNS hook. [Gateway scope](../deploy/helm/nozdormu-gateway/templates/default-gateway.yaml) · [Policy](../crates/nozdormu-gateway-k8s/src/https/policy.rs)
+
+Use `kubectl get secrets -n "$namespace"` to locate the serving `kubernetes.io/tls` Secret. Its Gateway owner UID identifies the deployment. For private sites, distribute the public `ca.crt` from that Secret. Limit access to the account, issuer and operation records to the controller. [RBAC](../deploy/helm/nozdormu-gateway/templates/rbac.yaml) · [Replica verification](../crates/nozdormu-gateway-k8s/src/https/job.rs)
+
+Supply an existing `kubernetes.io/tls` Secret through `certificateRefs` to retain external ownership. For a cross-namespace reference, add the target to `extraSecretNamespaces` and create a ReferenceGrant there. A listener without a hostname uses the certificate's server SANs. [Reference authorization](../crates/nozdormu-gateway-k8s/src/reference_grant.rs) · [Secret validation](../crates/nozdormu-gateway-k8s/src/https.rs)

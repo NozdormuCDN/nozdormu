@@ -1,18 +1,14 @@
 #![forbid(unsafe_code)]
-//! Kubernetes Gateway API v1.2+ translator, `ReferenceGrant` enforcer, `KubeSecretLersStore`, and
-//! embedded K8s configuration provider (`--mode kubernetes`) for `nozdormu-edge`.
+#![doc = "Gateway API configuration, reference authorization and elected certificate management."]
 
-mod error;
 mod https;
-mod kube_secret_store;
 mod models;
 mod policies;
 mod provider;
 mod reference_grant;
 mod translator;
 
-pub use error::K8sGatewayError;
-pub use kube_secret_store::{KubeSecretLersStore, MANAGED_BY_ANNOTATION, MANAGED_BY_LERS};
+pub use https::HttpsPolicy;
 pub use models::{
     AllowedRoutes, BackendObjectReference, BackendPolicyTargetRef, BackendTlsPolicy,
     BackendTlsPolicySpec, BackendTlsValidation, CONTROLLER_NAME, CachePolicySpec,

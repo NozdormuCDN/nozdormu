@@ -25,6 +25,7 @@ data:
 
     [kubernetes]
     controller_name = "{{ .Values.gatewayClass.controllerName }}"
+    namespaces = {{ prepend .Values.extraSecretNamespaces .Release.Namespace | uniq | toJson }}
     lease_namespace = "{{ .Release.Namespace }}"
     lease_name = "{{ .Values.lease.name }}"
     enable_status_updates = true
@@ -35,4 +36,19 @@ data:
     auto_provision_service = true
     service_type = "{{ .Values.autoProvisionService.type }}"
     service_selector = { "app.kubernetes.io/name" = "nozdormu-gateway" }
+    {{- end }}
+    {{- if include "nozdormu-gateway.automaticHttps" . }}
+
+    [kubernetes.auto_tls]
+    namespace = {{ .Release.Namespace | quote }}
+    gateway = {{ .Values.defaultGateway.name | quote }}
+    service = {{ include "nozdormu-gateway.fullname" . | quote }}
+    private_domains = {{ .Values.automaticHttps.privateDomains | toJson }}
+    algorithm = {{ .Values.automaticHttps.algorithm | quote }}
+    [kubernetes.auto_tls.grants]
+    {{ .Release.Namespace | quote }} = {{ .Values.automaticHttps.domains | toJson }}
+    {{- with .Values.automaticHttps.acme }}
+    [kubernetes.auto_tls.acme]
+    {{- toToml . | nindent 4 }}
+    {{- end }}
     {{- end }}

@@ -364,7 +364,7 @@ async fn stateless_k8s_ctrl_pushes_v3_snapshot_and_endpoint_delta_over_mtls() {
     let metrics = Arc::new(MetricsRegistry::new());
     let admin_status = Arc::new(AgentStatus::default());
     let pipeline = Arc::new(
-        ProxyPipeline::new(Arc::clone(&upstreams), tls_state.http01_responder().clone())
+        ProxyPipeline::new(Arc::clone(&upstreams), tls_state.challenges().clone())
             .with_global_features(GlobalFeatureGates::on_demand())
             .with_cache_subsystem(Arc::clone(&cache_sub))
             .with_waf_subsystem(Arc::clone(&waf_sub))

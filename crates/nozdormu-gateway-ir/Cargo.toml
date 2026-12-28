@@ -14,7 +14,7 @@ local-automation = ["zilliax/automation"]
 nozdormu-proto.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-zilliax = { workspace = true, optional = true }
+zilliax = { workspace = true, features = ["listener"] }
 
 [lints]
 workspace = true

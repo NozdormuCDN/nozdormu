@@ -236,7 +236,7 @@ async fn exact_and_wildcard_pq_only_slots_never_leak_to_ecdsa_wildcard_or_fallba
     );
 
     srv.await.unwrap();
-    state.shutdown().await;
+    state.shutdown();
 }
 
 #[tokio::test]
@@ -343,7 +343,7 @@ async fn no_sni_local_ip_dual_cert_selection_and_pqc_strict_matrix() {
     );
 
     perm_task.await.unwrap();
-    perm_state.shutdown().await;
+    perm_state.shutdown();
 
     // 2. Strict (pqc_strict = true): both Classical-KX+ECDSA AND Classical-KX+ML-DSA MUST fail
     let strict_state = Arc::new(TlsIngressState::new_with_pqc(router, true).unwrap());
@@ -409,7 +409,7 @@ async fn no_sni_local_ip_dual_cert_selection_and_pqc_strict_matrix() {
     );
 
     strict_task.await.unwrap();
-    strict_state.shutdown().await;
+    strict_state.shutdown();
 }
 
 #[test]

@@ -14,11 +14,12 @@ pub use provider::{IrError, LegacyCdnAdapter, ProviderEvent};
 pub use types::{
     AutoTlsSpec, ClientMtlsSpec, ClientMtlsVerifyMode, CorsPolicy, EndpointDelta, EndpointStatus,
     GatewayEndpointSpec, GatewayHealthCheckSpec, GatewayId, GatewayLbPolicy, GatewaySnapshot,
-    HeaderMatch, HeaderOp, HealthCheckProtocol, INVALID_BACKEND_POOL_ID, L4RouteKind, L4RouteSpec,
-    L7RouteSpec, ListenerId, ListenerProtocol, ListenerSpec, OutlierDetectionSpec, PathMatch,
-    PathRewrite, QueryParamMatch, RetryPolicy, RouteFeaturePolicy, RouteFilter, RouteId,
-    RouteMatch, SessionAffinityPolicy, ShieldMode, ShieldRingSpec, TimeoutPolicy, TlsMode,
-    UpstreamPoolSpec, UpstreamProtocol, WeightedBackendRef, hostname_precedence_rank,
+    HeaderMatch, HeaderOp, HealthCheckProtocol, HttpsProjection, INVALID_BACKEND_POOL_ID,
+    L4RouteKind, L4RouteSpec, L7RouteSpec, ListenerId, ListenerProtocol, ListenerSpec,
+    OutlierDetectionSpec, PathMatch, PathRewrite, QueryParamMatch, RetryPolicy, RouteFeaturePolicy,
+    RouteFilter, RouteId, RouteMatch, SessionAffinityPolicy, ShieldMode, ShieldRingSpec,
+    TimeoutPolicy, TlsMode, UpstreamPoolSpec, UpstreamProtocol, WeightedBackendRef,
+    hostname_precedence_rank,
 };
 
 #[cfg(test)]

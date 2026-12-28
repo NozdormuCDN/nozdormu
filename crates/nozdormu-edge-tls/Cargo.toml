@@ -9,12 +9,10 @@ publish.workspace = true
 
 [dependencies]
 arc-swap.workspace = true
-lers = { workspace = true, features = ["crypto", "solver"] }
 nozdormu-gateway-ir.workspace = true
 nozdormu-proto = { workspace = true, features = ["tls"] }
 rustls.workspace = true
 rustls-pki-types.workspace = true
-secrecy.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "sync", "time"] }
 tokio-rustls.workspace = true

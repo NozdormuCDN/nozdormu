@@ -15,7 +15,6 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
-use lers::solver::Http01Responder;
 use nozdormu_edge_proxy::{ProxyPipeline, ServerDrainConfig, SiteTable, serve_http_listener};
 use nozdormu_edge_upstream::UpstreamPoolManager;
 use nozdormu_proto::{
@@ -111,7 +110,7 @@ async fn spawn_gateway(origin: SocketAddr) -> (SocketAddr, watch::Sender<bool>) 
         url_auth: None,
         h3_alt_svc: false,
     };
-    let pipeline = Arc::new(ProxyPipeline::new(upstreams, Http01Responder::new()));
+    let pipeline = Arc::new(ProxyPipeline::new(upstreams, Default::default()));
     pipeline.reload_sites(SiteTable::from_sites(&[site]));
     assert!(
         pipeline.is_direct_h1_eligible(),

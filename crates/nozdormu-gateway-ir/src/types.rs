@@ -1,12 +1,12 @@
 //! Core immutable L4/L7 Gateway IR types (`GatewaySnapshot`, listeners, routes, upstreams, deltas).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use nozdormu_proto::{
-    CachePolicyConfig, CompressionConfig, EdgeCertificateBundle, EdgeOriginMtls, EdgeRuleConfig,
-    EdgeUrlAuthConfig, IpAclConfig, PurgeRequest, RateLimitConfig, SiteId, SiteWafBinding,
-    UpstreamPoolId, WafMode, WafProfileConfig,
+    CachePolicyConfig, CertId, CompressionConfig, EdgeCertificateBundle, EdgeOriginMtls,
+    EdgeRuleConfig, EdgeUrlAuthConfig, IpAclConfig, PurgeRequest, RateLimitConfig, SiteId,
+    SiteWafBinding, UpstreamPoolId, WafMode, WafProfileConfig,
 };
 use serde::{Deserialize, Serialize};
 
@@ -542,6 +542,9 @@ fn default_disabled_cache_policy() -> CachePolicyConfig {
 /// Per-route feature overrides and subsystem policy bindings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteFeaturePolicy {
+    #[doc = "Accepted hostnames and their automatic HTTPS certificate IDs."]
+    #[serde(default)]
+    pub automatic_https: BTreeMap<String, CertId>,
     /// Route-tier WAF override.
     #[serde(default)]
     pub waf_override: FeatureOverride,
@@ -595,6 +598,7 @@ fn default_disabled_compression() -> CompressionConfig {
 impl Default for RouteFeaturePolicy {
     fn default() -> Self {
         Self {
+            automatic_https: BTreeMap::new(),
             waf_override: FeatureOverride::default(),
             waf: SiteWafBinding::default(),
             cache_l1_override: FeatureOverride::default(),
@@ -747,9 +751,6 @@ pub struct AutoTlsSpec {
     #[doc = "Directory holding local certificate state."]
     #[serde(default)]
     pub storage_dir: Option<PathBuf>,
-    #[doc = "Namespace of the controller automation Secrets."]
-    #[serde(default)]
-    pub kube_secret_namespace: Option<String>,
     /// Request post-quantum `ML-DSA` certificates when supported by the ACME CA.
     #[serde(default)]
     pub use_ml_dsa: bool,
@@ -839,9 +840,23 @@ Rejects unauthorized names, ambiguous ownership, invalid challenges and missing 
     }
 }
 
+#[doc = "Public ACME proofs and HTTPS ports observed by the elected gateway controller."]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HttpsProjection {
+    #[doc = "Live listener proofs, bounded by their issuer deadlines."]
+    #[serde(default)]
+    pub proofs: Vec<zilliax::Proof>,
+    #[doc = "Verified serving identities and their advertised HTTPS ports."]
+    #[serde(default)]
+    pub verified: BTreeMap<CertId, u16>,
+}
+
 /// Immutable, versioned gateway snapshot pushed by any configuration provider into the data plane.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct GatewaySnapshot {
+    #[doc = "Controller-provided HTTPS activation data."]
+    #[serde(default)]
+    pub https: HttpsProjection,
     /// Monotonic IR generation number.
     pub generation: u64,
     /// Source configuration revision (e.g. K8s resource version hash or CDN revision).
@@ -1007,7 +1022,8 @@ impl GatewaySnapshot {
                     .any(|b| b.weight == 0 || b.pool_id.as_str() == INVALID_BACKEND_POOL_ID);
             let waf_blocks_direct = flags.contains(RouteFeatureFlags::WAF_ACTIVE)
                 && !flags.contains(RouteFeatureFlags::WAF_INBOUND_ONLY);
-            let direct_ok = !has_invalid_backend
+            let direct_ok = route.policy.automatic_https.is_empty()
+                && !has_invalid_backend
                 && !waf_blocks_direct
                 && !flags.contains(RouteFeatureFlags::CACHE_L1)
                 && !flags.contains(RouteFeatureFlags::ORIGIN_SHIELD)
@@ -1070,7 +1086,11 @@ impl GatewaySnapshot {
     #[must_use]
     pub fn any_auto_tls_active(&self) -> bool {
         self.features.auto_tls.allows_activation()
-            && self.auto_tls.as_ref().is_some_and(|cfg| cfg.enabled)
+            && (self.auto_tls.as_ref().is_some_and(|cfg| cfg.enabled)
+                || self
+                    .http_routes
+                    .iter()
+                    .any(|r| !r.policy.automatic_https.is_empty()))
     }
 
     /// Returns `true` when at least one route is eligible for `direct_ingress_h1`.

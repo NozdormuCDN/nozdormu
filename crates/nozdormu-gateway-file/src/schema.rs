@@ -463,6 +463,7 @@ impl GatewayFileConfig {
             .map_err(|err| FileProviderError::Validation(err.to_string()))?;
         }
         let mut snap = GatewaySnapshot {
+            https: nozdormu_gateway_ir::HttpsProjection::default(),
             generation,
             revision,
             features: self.features.clone(),

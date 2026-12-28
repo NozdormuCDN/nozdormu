@@ -352,7 +352,7 @@ async fn metrics_prometheus_endpoint_and_applier_roundtrip() {
     let waf_pool = Arc::new(WafProfilePool::new());
     let cache = Arc::new(CacheEngine::open(CacheConfig::default()).unwrap());
     let pipeline = Arc::new(
-        ProxyPipeline::new(Arc::clone(&upstreams), tls_state.http01_responder().clone())
+        ProxyPipeline::new(Arc::clone(&upstreams), tls_state.challenges().clone())
             .with_cache(Arc::clone(&cache))
             .with_waf_pool(Arc::clone(&waf_pool)),
     );
@@ -494,7 +494,7 @@ async fn metrics_prometheus_endpoint_and_applier_roundtrip() {
     assert!(prom.contains("nozdormu_edge_site_requests_total{site=\"site-a\"} 1"));
 
     admin.shutdown().await;
-    tls_state.shutdown().await;
+    tls_state.shutdown();
 }
 
 struct TestStreamBody {
@@ -763,7 +763,7 @@ async fn cluster_pqc_enroll_watch_snapshot_v2_and_cert_rotation_e2e() {
     let waf_pool = Arc::new(WafProfilePool::new());
     let cache = Arc::new(CacheEngine::open(CacheConfig::default()).unwrap());
     let pipeline = Arc::new(
-        ProxyPipeline::new(Arc::clone(&upstreams), tls_state.http01_responder().clone())
+        ProxyPipeline::new(Arc::clone(&upstreams), tls_state.challenges().clone())
             .with_cache(Arc::clone(&cache))
             .with_waf_pool(Arc::clone(&waf_pool)),
     );
@@ -801,7 +801,7 @@ async fn cluster_pqc_enroll_watch_snapshot_v2_and_cert_rotation_e2e() {
     handle.shutdown().await;
     let _ = enroll_task.await;
     let _ = watch_task.await;
-    tls_state.shutdown().await;
+    tls_state.shutdown();
 
     // Verify rotated ML-DSA-87 cert/key persisted and NOZKEMK1 + NOZSNAP2 are intact across restart.
     let id_store = NodeIdentityStore::new(dir.path().to_path_buf());

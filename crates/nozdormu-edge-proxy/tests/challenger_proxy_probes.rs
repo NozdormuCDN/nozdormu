@@ -27,7 +27,6 @@ use hyper::body::{Body, Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
-use lers::solver::Http01Responder;
 use nozdormu_edge_cache::{CacheConfig, CacheEngine, X_CACHE_HEADER};
 use nozdormu_edge_proxy::{ConnContext, IngressProtocol, ProxyPipeline, SiteTable};
 use nozdormu_edge_upstream::{UpstreamPoolManager, empty_body};
@@ -287,8 +286,7 @@ fn build_pipeline(origin_addr: SocketAddr) -> Arc<ProxyPipeline> {
         })
         .unwrap(),
     );
-    let pipeline =
-        Arc::new(ProxyPipeline::new(upstreams, Http01Responder::new()).with_cache(cache));
+    let pipeline = Arc::new(ProxyPipeline::new(upstreams, Default::default()).with_cache(cache));
     pipeline.reload_sites(SiteTable::from_sites(&[EdgeSiteConfig {
         automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("site-1"),

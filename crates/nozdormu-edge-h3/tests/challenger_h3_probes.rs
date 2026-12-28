@@ -171,7 +171,7 @@ async fn h3_handles_unknown_host_hop_by_hop_stripping_large_body_and_abrupt_rese
     );
     let pipeline = Arc::new(ProxyPipeline::new(
         upstreams,
-        tls_state.http01_responder().clone(),
+        tls_state.challenges().clone(),
     ));
     pipeline.reload_sites(SiteTable::from_sites(&[EdgeSiteConfig {
         automatic_https: std::collections::BTreeMap::new(),
@@ -536,7 +536,7 @@ async fn h3_concurrent_dual_cert_pqc_vs_classical_and_strict_enforcement() {
     );
     let pipeline = Arc::new(ProxyPipeline::new(
         upstreams,
-        tls_state.http01_responder().clone(),
+        tls_state.challenges().clone(),
     ));
     pipeline.reload_sites(SiteTable::from_sites(&[EdgeSiteConfig {
         automatic_https: std::collections::BTreeMap::new(),

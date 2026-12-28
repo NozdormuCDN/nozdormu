@@ -18,7 +18,6 @@ use http_body_util::{BodyExt as _, Full};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
-use lers::solver::Http01Responder;
 use nozdormu_edge_cache::{CacheConfig, CacheEngine, X_CACHE_HEADER};
 use nozdormu_edge_proxy::{ConnContext, IngressProtocol, ProxyPipeline, SiteTable};
 use nozdormu_edge_upstream::{
@@ -322,17 +321,14 @@ fn setup_three_pops(
         .expect("cache_c"),
     );
     let pipe_c =
-        Arc::new(ProxyPipeline::new(Arc::clone(&up_c), Http01Responder::new()).with_cache(cache_c));
+        Arc::new(ProxyPipeline::new(Arc::clone(&up_c), Default::default()).with_cache(cache_c));
     pipe_c.reload_sites(SiteTable::from_sites(&[make_cached_site(pool_id)]));
     let terminal_c: Arc<dyn MeshTerminalL7Handler> = pipe_c;
     relay_c.set_terminal_l7_handler(Some(terminal_c));
 
     up_a.set_mesh_relay(Some(Arc::new(relay_a.clone())));
 
-    let pipe_a = Arc::new(ProxyPipeline::new(
-        Arc::clone(&up_a),
-        Http01Responder::new(),
-    ));
+    let pipe_a = Arc::new(ProxyPipeline::new(Arc::clone(&up_a), Default::default()));
     pipe_a.reload_sites(SiteTable::from_sites(&[make_cached_site(pool_id)]));
 
     (eng_a, eng_b, eng_c, up_a, relay_a, relay_b, relay_c, pipe_a)

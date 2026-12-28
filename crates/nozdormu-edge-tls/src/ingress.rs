@@ -1,16 +1,4 @@
-//! TLS ingress state wrapping [`SniCertRouter`] inside `lers::solver::AcmeResolvesServerCert`,
-//! bound exclusively to `aws-lc-rs` via [`nozdormu_proto::tls`].
-
-use std::collections::HashMap;
-use std::net::IpAddr;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-use lers::proto::{ACME_TLS_ALPN_PROTOCOL, ChallengeToken, JwkThumbprint, SubjectId};
-use lers::solver::{
-    AcmeResolvesServerCert, ChallengeContext, ChallengeLease, ChallengeSolver as _, CleanupReaper,
-    Http01Responder, Http01Solver, ReaperOptions, TlsAlpn01Solver,
-};
+use arc_swap::ArcSwapOption;
 use nozdormu_gateway_ir::{ClientMtlsSpec, ClientMtlsVerifyMode};
 use nozdormu_proto::tls::provider_for_pqc_strict;
 use nozdormu_proto::{ChallengeOp, EdgeCertificateBundle};
@@ -21,38 +9,33 @@ use rustls::server::WebPkiClientVerifier;
 use rustls::server::danger::ClientCertVerifier;
 use rustls::sign::CertifiedKey;
 use rustls::{RootCertStore, ServerConfig};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
 use tokio_rustls::LazyConfigAcceptor;
 use tokio_rustls::rustls::server::Acceptor;
 use tokio_rustls::server::TlsStream;
+use zilliax::{Challenge, Proof, listener::Challenges};
 
 use crate::error::TlsError;
 use crate::router::{CertRoutingTable, SniCertRouter};
 
-struct ActiveChallenge {
-    lease: ChallengeLease,
-    expires_at: Option<Instant>,
+const ACME_TLS_ALPN_PROTOCOL: &[u8] = b"acme-tls/1";
+
+struct ProofListeners {
+    http: Vec<SocketAddr>,
+    https: Vec<SocketAddr>,
 }
 
-/// Unified TLS & ACME ingress state for `nozdormu-edge` listeners.
-///
-/// - Business TLS handshakes route through [`SniCertRouter`] (exact SNI, single-label wildcard,
-///   IP certificates, optional fallback).
-/// - `acme-tls/1` ALPN handshakes route through [`AcmeResolvesServerCert`] to [`TlsAlpn01Solver`].
-/// - HTTP-01 challenges are served from [`Http01Responder`] populated by [`Http01Solver`].
+#[doc = "TLS ingress with host-bound HTTP-01 and TLS-ALPN-01 proofs."]
 pub struct TlsIngressState {
     sni_router: Arc<SniCertRouter>,
-    acme_resolver: Arc<AcmeResolvesServerCert>,
     server_config: Arc<ServerConfig>,
     crypto_provider: Arc<CryptoProvider>,
     pqc_strict: bool,
-    http01_responder: Http01Responder,
-    http01_solver: Http01Solver,
-    tls_alpn01_solver: TlsAlpn01Solver,
-    reaper: CleanupReaper,
-    active_leases: Mutex<HashMap<String, ActiveChallenge>>,
+    challenges: Challenges,
+    proof_listeners: ArcSwapOption<ProofListeners>,
 }
 
 impl std::fmt::Debug for TlsIngressState {
@@ -60,7 +43,7 @@ impl std::fmt::Debug for TlsIngressState {
         f.debug_struct("TlsIngressState")
             .field("sni_router", &self.sni_router)
             .field("pqc_strict", &self.pqc_strict)
-            .field("http01_responder", &self.http01_responder)
+            .field("challenges", &self.challenges)
             .finish_non_exhaustive()
     }
 }
@@ -105,51 +88,27 @@ impl TlsIngressState {
         pqc_strict: bool,
         client_mtls: &ClientMtlsSpec,
     ) -> Result<Self, TlsError> {
-        let fallback_trait: Arc<dyn rustls::server::ResolvesServerCert> = sni_router.clone();
-        let acme_resolver = Arc::new(AcmeResolvesServerCert::new(fallback_trait));
         let crypto_provider = provider_for_pqc_strict(pqc_strict);
         let client_verifier = build_client_verifier(client_mtls, &crypto_provider)?;
         let server_config = Arc::new(build_alpn_server_config(
-            Arc::clone(&acme_resolver),
+            Arc::clone(&sni_router),
             Arc::clone(&crypto_provider),
             pqc_strict,
             client_verifier,
         )?);
-        let reaper = CleanupReaper::spawn(ReaperOptions::default());
-        let http01_responder = Http01Responder::new();
-        let http01_solver = Http01Solver::new(&http01_responder, reaper.clone());
-        let tls_alpn01_solver = TlsAlpn01Solver::new(&acme_resolver, reaper.clone());
-
         Ok(Self {
             sni_router,
-            acme_resolver,
             server_config,
             crypto_provider,
             pqc_strict,
-            http01_responder,
-            http01_solver,
-            tls_alpn01_solver,
-            reaper,
-            active_leases: Mutex::new(HashMap::new()),
+            challenges: Challenges::default(),
+            proof_listeners: ArcSwapOption::empty(),
         })
     }
 
-    /// Constructs fresh HTTP-01 and TLS-ALPN-01 solvers sharing this state's responders and reaper
-    /// (used by embedded `nozdormu-edge-acme` Auto-TLS).
-    #[must_use]
-    pub fn build_acme_solvers(&self) -> (Http01Solver, TlsAlpn01Solver) {
-        (
-            Http01Solver::new(&self.http01_responder, self.reaper.clone()),
-            TlsAlpn01Solver::new(&self.acme_resolver, self.reaper.clone()),
-        )
-    }
-
-    /// Builds a listener-scoped `rustls::ServerConfig` sharing this state's [`SniCertRouter`] and
-    /// ACME resolver with listener-specific `pqc_strict` and downstream `client_mtls` settings.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TlsError`] if building the client verifier or `ServerConfig` fails.
+    #[doc = "Build a listener-specific TLS policy sharing the live certificate router."]
+    #[doc = "# Errors"]
+    #[doc = "Rejects an invalid client verifier or protocol configuration."]
     pub fn build_listener_config(
         &self,
         pqc_strict: bool,
@@ -158,7 +117,7 @@ impl TlsIngressState {
         let provider = provider_for_pqc_strict(pqc_strict);
         let client_verifier = build_client_verifier(client_mtls, &provider)?;
         Ok(Arc::new(build_alpn_server_config(
-            Arc::clone(&self.acme_resolver),
+            Arc::clone(&self.sni_router),
             provider,
             pqc_strict,
             client_verifier,
@@ -183,23 +142,16 @@ impl TlsIngressState {
         &self.sni_router
     }
 
-    /// Returns the [`AcmeResolvesServerCert`] resolver wrapping [`SniCertRouter`].
-    #[must_use]
-    pub fn acme_resolver(&self) -> &Arc<AcmeResolvesServerCert> {
-        &self.acme_resolver
-    }
-
-    /// Returns the `rustls::ServerConfig` configured with `aws-lc-rs` and ALPN
-    /// `[b"h2", b"http/1.1", ACME_TLS_ALPN_PROTOCOL]`.
+    #[doc = "TLS configuration for regular connections."]
     #[must_use]
     pub fn server_config(&self) -> &Arc<ServerConfig> {
         &self.server_config
     }
 
-    /// Returns a clone of the shared [`Http01Responder`] table for HTTP ingress handlers.
+    #[doc = "The shared listener proof table."]
     #[must_use]
-    pub fn http01_responder(&self) -> &Http01Responder {
-        &self.http01_responder
+    pub fn challenges(&self) -> &Challenges {
+        &self.challenges
     }
 
     /// Reloads the certificate routing table from [`EdgeCertificateBundle`] entries.
@@ -297,6 +249,7 @@ impl TlsIngressState {
                 .sni_router
                 .automatic_https()
                 .and_then(|view| view.tls_alpn(sni))
+                .or_else(|| self.challenges.tls_alpn(&sni.to_ascii_lowercase()))
         {
             let mut config = build_fixed_cert_config(
                 Some(key),
@@ -330,136 +283,110 @@ impl TlsIngressState {
         Ok(tls_stream)
     }
 
-    /// Applies an ACME [`ChallengeOp`] (`UpsertHttp01`, `UpsertTlsAlpn01`, or `Remove`) via
-    /// `lers::solver` and tracks the resulting [`ChallengeLease`] with TTL expiry.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TlsError`] if parameters are invalid or presenting/releasing the challenge fails.
+    #[doc = "Apply a host-scoped listener proof and probe each configured serving address before acknowledging it."]
+    #[doc = "# Errors"]
+    #[doc = "Returns an error for invalid, expired or unreachable proofs."]
     pub async fn apply_challenge(
         &self,
         challenge_id: &str,
         op: &ChallengeOp,
     ) -> Result<(), TlsError> {
-        self.reap_expired_challenges().await;
-
-        match op {
+        self.challenges.reap();
+        let (method, host, token, authorization, ttl) = match op {
             ChallengeOp::UpsertHttp01 {
                 subject,
                 token,
                 key_authorization,
                 ttl_secs,
-            } => {
-                let ctx = build_challenge_context(challenge_id, subject, token, key_authorization)?;
-                let lease = self.http01_solver.present(&ctx).await?;
-                self.insert_lease(challenge_id.to_owned(), lease, *ttl_secs)
-                    .await;
-            }
+            } => (
+                Challenge::Http01,
+                subject,
+                token,
+                key_authorization,
+                *ttl_secs,
+            ),
             ChallengeOp::UpsertTlsAlpn01 {
                 subject,
                 token,
                 key_authorization,
                 ttl_secs,
-            } => {
-                let ctx = build_challenge_context(challenge_id, subject, token, key_authorization)?;
-                let lease = self.tls_alpn01_solver.present(&ctx).await?;
-                self.insert_lease(challenge_id.to_owned(), lease, *ttl_secs)
-                    .await;
-            }
+            } => (
+                Challenge::TlsAlpn01,
+                subject,
+                token,
+                key_authorization,
+                *ttl_secs,
+            ),
             ChallengeOp::Remove {
-                challenge_id: target_id,
+                challenge_id: owner,
             } => {
-                let removed = {
-                    let mut guard = self.active_leases.lock().await;
-                    guard.remove(target_id)
-                };
-                if let Some(entry) = removed {
-                    entry.lease.release().await?;
+                self.challenges.remove(owner);
+                return Ok(());
+            }
+        };
+        let expires = rustls_pki_types::UnixTime::now()
+            .as_secs()
+            .saturating_add(ttl.min(600));
+        let proof = Proof {
+            id: challenge_id.to_owned(),
+            method,
+            host: host.clone(),
+            token: token.clone(),
+            authorization: authorization.clone(),
+            expires: i64::try_from(expires).unwrap_or(i64::MAX),
+        };
+        self.challenges.present(&proof)?;
+        if let Some(listeners) = self.proof_listeners.load_full() {
+            let addresses = if method == Challenge::Http01 {
+                &listeners.http
+            } else {
+                &listeners.https
+            };
+            if addresses.is_empty() {
+                self.challenges.remove(challenge_id);
+                return Err(zilliax::Error::Challenge("no active challenge listener").into());
+            }
+            for &address in addresses {
+                if let Err(err) = proof
+                    .verify_listener(Arc::clone(&self.crypto_provider), address)
+                    .await
+                {
+                    self.challenges.remove(challenge_id);
+                    return Err(err.into());
                 }
             }
         }
         Ok(())
     }
 
-    /// Releases any challenge leases whose TTL has elapsed.
-    pub async fn reap_expired_challenges(&self) -> usize {
-        let now = Instant::now();
-        let expired = {
-            let mut guard = self.active_leases.lock().await;
-            let expired_keys: Vec<String> = guard
+    #[doc = "Set this epoch's proof endpoints, resolving unspecified binds to loopback."]
+    pub fn set_proof_listeners(&self, http: &[SocketAddr], https: &[SocketAddr]) {
+        let local = |addresses: &[SocketAddr]| {
+            addresses
                 .iter()
-                .filter_map(|(k, v)| v.expires_at.filter(|exp| *exp <= now).map(|_| k.clone()))
-                .collect();
-            let mut entries = Vec::with_capacity(expired_keys.len());
-            for key in expired_keys {
-                if let Some(entry) = guard.remove(&key) {
-                    entries.push(entry);
-                }
-            }
-            entries
+                .copied()
+                .map(|mut addr| {
+                    if addr.ip().is_unspecified() {
+                        addr.set_ip(if addr.is_ipv4() {
+                            Ipv4Addr::LOCALHOST.into()
+                        } else {
+                            Ipv6Addr::LOCALHOST.into()
+                        });
+                    }
+                    addr
+                })
+                .collect()
         };
-
-        let count = expired.len();
-        for entry in expired {
-            if let Err(err) = entry.lease.release().await {
-                tracing::warn!(error = %err, "failed to release expired ACME challenge lease");
-            }
-        }
-        count
+        self.proof_listeners.store(Some(Arc::new(ProofListeners {
+            http: local(http),
+            https: local(https),
+        })));
     }
 
-    /// Releases all active challenge leases and flushes the background [`CleanupReaper`].
-    pub async fn shutdown(&self) {
-        let drained: Vec<ActiveChallenge> = {
-            let mut guard = self.active_leases.lock().await;
-            guard.drain().map(|(_, v)| v).collect()
-        };
-        for entry in drained {
-            if let Err(err) = entry.lease.release().await {
-                tracing::warn!(error = %err, "failed to release ACME challenge lease on shutdown");
-            }
-        }
-        self.reaper.flush().await;
+    #[doc = "Remove all proofs at shutdown."]
+    pub fn shutdown(&self) {
+        self.challenges.clear();
     }
-
-    async fn insert_lease(&self, challenge_id: String, lease: ChallengeLease, ttl_secs: u64) {
-        let expires_at = (ttl_secs > 0).then(|| Instant::now() + Duration::from_secs(ttl_secs));
-        let previous = {
-            let mut guard = self.active_leases.lock().await;
-            guard.insert(challenge_id, ActiveChallenge { lease, expires_at })
-        };
-        if let Some(old) = previous
-            && let Err(err) = old.lease.release().await
-        {
-            tracing::warn!(error = %err, "failed to release replaced ACME challenge lease");
-        }
-    }
-}
-
-fn build_challenge_context(
-    challenge_id: &str,
-    subject: &str,
-    token: &str,
-    key_authorization: &str,
-) -> Result<ChallengeContext, TlsError> {
-    let subject_id = SubjectId::try_new(subject)?;
-    let challenge_token = ChallengeToken::try_new(token)?;
-    let Some((ka_token, ka_thumbprint)) = key_authorization.split_once('.') else {
-        return Err(TlsError::ChallengeTokenMismatch {
-            challenge_id: challenge_id.to_owned(),
-        });
-    };
-    if ka_token != token {
-        return Err(TlsError::ChallengeTokenMismatch {
-            challenge_id: challenge_id.to_owned(),
-        });
-    }
-    let thumbprint = JwkThumbprint::try_new(ka_thumbprint)?;
-    Ok(ChallengeContext::new(
-        subject_id,
-        challenge_token,
-        &thumbprint,
-    ))
 }
 
 fn build_client_verifier(
@@ -500,7 +427,7 @@ fn build_client_verifier(
 }
 
 fn build_alpn_server_config(
-    resolver: Arc<AcmeResolvesServerCert>,
+    resolver: Arc<SniCertRouter>,
     provider: Arc<CryptoProvider>,
     pqc_strict: bool,
     client_verifier: Option<Arc<dyn ClientCertVerifier>>,
@@ -520,11 +447,7 @@ fn build_alpn_server_config(
             .with_no_client_auth()
             .with_cert_resolver(resolver_trait),
     };
-    cfg.alpn_protocols = vec![
-        b"h2".to_vec(),
-        b"http/1.1".to_vec(),
-        ACME_TLS_ALPN_PROTOCOL.to_vec(),
-    ];
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(cfg)
 }
 
@@ -569,8 +492,6 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Arc;
 
-    use lers::crypto::{AcmeSigner, KeyAlgorithm};
-    use lers::proto::{ACME_TLS_ALPN_PROTOCOL, ChallengeToken, JwkThumbprint};
     use rcgen::{CertifiedKey as RcgenCertifiedKey, generate_simple_self_signed};
     use rustls::ClientConfig;
     use rustls::crypto::aws_lc_rs;
@@ -645,9 +566,8 @@ mod tests {
         let router = Arc::new(SniCertRouter::new());
         let state = Arc::new(TlsIngressState::new(router).expect("tls ingress state"));
 
-        let signer = AcmeSigner::generate(KeyAlgorithm::EcP256).expect("signer");
-        let thumbprint: JwkThumbprint = signer.thumbprint().clone();
-        let token = ChallengeToken::try_new("abcdefghijklmnopqrstuvwxyz012345").expect("token");
+        let thumbprint = "A".repeat(43);
+        let token = "token_0123456789abcdef012345";
         let ka = format!("{token}.{thumbprint}");
 
         state
@@ -655,7 +575,7 @@ mod tests {
                 "http-1",
                 &ChallengeOp::UpsertHttp01 {
                     subject: "app.example.com".to_owned(),
-                    token: token.as_str().to_owned(),
+                    token: token.to_owned(),
                     key_authorization: ka.clone(),
                     ttl_secs: 60,
                 },
@@ -663,16 +583,8 @@ mod tests {
             .await
             .expect("http01 upsert");
 
-        let path = format!("/.well-known/acme-challenge/{token}");
-        assert_eq!(
-            state
-                .http01_responder()
-                .respond(&path)
-                .expect("http01 present")
-                .as_str(),
-            ka
-        );
-
+        assert_eq!(state.challenges().http("app.example.com", token), Some(ka));
+        assert_eq!(state.challenges().http("other.example.com", token), None);
         state
             .apply_challenge(
                 "http-1",
@@ -682,8 +594,8 @@ mod tests {
             )
             .await
             .expect("http01 remove");
-        assert!(state.http01_responder().respond(&path).is_none());
-        state.shutdown().await;
+        assert!(state.challenges().http("app.example.com", token).is_none());
+        state.shutdown();
     }
 
     #[tokio::test]
@@ -700,9 +612,8 @@ mod tests {
         let router = Arc::new(SniCertRouter::with_table(table));
         let state = Arc::new(TlsIngressState::new(router).expect("tls ingress state"));
 
-        let signer = AcmeSigner::generate(KeyAlgorithm::EcP256).expect("signer");
-        let thumbprint: JwkThumbprint = signer.thumbprint().clone();
-        let token = ChallengeToken::try_new("abcdefghijklmnopqrstuvwxyz012345").expect("token");
+        let thumbprint = "A".repeat(43);
+        let token = "token_0123456789abcdef012345";
         let ka = format!("{token}.{thumbprint}");
 
         state
@@ -710,7 +621,7 @@ mod tests {
                 "alpn-1",
                 &ChallengeOp::UpsertTlsAlpn01 {
                     subject: "acme.example.org".to_owned(),
-                    token: token.as_str().to_owned(),
+                    token: token.to_owned(),
                     key_authorization: ka,
                     ttl_secs: 60,
                 },
@@ -718,6 +629,13 @@ mod tests {
             .await
             .expect("alpn upsert");
 
+        assert!(
+            !state
+                .server_config()
+                .alpn_protocols
+                .contains(&ACME_TLS_ALPN_PROTOCOL.to_vec())
+        );
+        assert!(state.challenges().tls_alpn("other.example.org").is_none());
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
 
@@ -799,7 +717,7 @@ mod tests {
         assert_eq!(&resp, b"acme");
 
         server_task.await.expect("server task");
-        state.shutdown().await;
+        state.shutdown();
     }
 
     #[derive(Debug)]
@@ -1006,7 +924,7 @@ mod tests {
         );
 
         srv_task.await.unwrap();
-        permissive_state.shutdown().await;
+        permissive_state.shutdown();
 
         // 2. pqc_strict = true: classical-only client must be rejected (both SNI and IP paths)
         let strict_state = Arc::new(TlsIngressState::new_with_pqc(router, true).unwrap());
@@ -1066,7 +984,7 @@ mod tests {
         );
 
         strict_task.await.unwrap();
-        strict_state.shutdown().await;
+        strict_state.shutdown();
     }
 
     #[tokio::test]
@@ -1143,6 +1061,6 @@ mod tests {
         );
 
         srv_task.await.unwrap();
-        state.shutdown().await;
+        state.shutdown();
     }
 }

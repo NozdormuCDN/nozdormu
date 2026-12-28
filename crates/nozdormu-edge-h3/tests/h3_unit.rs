@@ -202,7 +202,7 @@ async fn h3_post_body_cert_hot_reload_and_graceful_drain() {
 
     let pipeline = Arc::new(ProxyPipeline::new(
         upstreams,
-        tls_state.http01_responder().clone(),
+        tls_state.challenges().clone(),
     ));
     pipeline.reload_sites(SiteTable::from_sites(&[EdgeSiteConfig {
         automatic_https: std::collections::BTreeMap::new(),
@@ -483,7 +483,7 @@ async fn h3_pqc_kx_dual_cert_mldsa_and_pqc_strict() {
     );
     let pipeline = Arc::new(ProxyPipeline::new(
         upstreams,
-        tls_state.http01_responder().clone(),
+        tls_state.challenges().clone(),
     ));
     pipeline.reload_sites(SiteTable::from_sites(&[EdgeSiteConfig {
         automatic_https: std::collections::BTreeMap::new(),

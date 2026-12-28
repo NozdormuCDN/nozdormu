@@ -1,5 +1,4 @@
-//! Control-plane HTTP-01 fallback client querying `nozdormu-ctrl-hub` when an edge node lacks
-//! a local `Http01Responder` lease for `/.well-known/acme-challenge/<token>`.
+#![doc = "Control-plane fallback for host-bound HTTP-01 proofs."]
 
 use std::sync::Arc;
 use std::time::Duration;

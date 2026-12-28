@@ -5,11 +5,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
-use crate::https::decode_and_validate_tls_secret;
+use crate::https::{AutomaticGateway, Binding, decode_and_validate_tls_secret};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use nozdormu_gateway_ir::{
-    AutoTlsSpec, ClientMtlsSpec, CorsPolicy, EndpointDelta, EndpointStatus, GatewayEndpointSpec,
+    ClientMtlsSpec, CorsPolicy, EndpointDelta, EndpointStatus, GatewayEndpointSpec,
     GatewayFeatureDefaults, GatewayHealthCheckSpec, GatewayId, GatewaySnapshot, GlobalFeatureGates,
     HeaderMatch, HeaderOp, INVALID_BACKEND_POOL_ID, L4RouteKind, L4RouteSpec, L7RouteSpec,
     ListenerId, ListenerProtocol, ListenerSpec, PathMatch, PathRewrite, QueryParamMatch,
@@ -146,8 +146,8 @@ pub struct TranslatorConfig {
     pub global_features: GlobalFeatureGates,
     /// Local Pod IP injected into Peer-Ring `self_endpoints`.
     pub pod_ip: Option<String>,
-    /// Optional embedded `lers-core` Auto-TLS configuration (default `None`).
-    pub auto_tls: Option<AutoTlsSpec>,
+    #[doc = "Automatic HTTPS policy for the managed Gateway."]
+    pub auto_tls: Option<crate::HttpsPolicy>,
     /// Optional Headless Shield `Service` `(namespace, name, port)`.
     pub shield_headless_service: Option<(String, String, u16)>,
     /// Optional external `LoadBalancer` IP addresses reported in `Gateway.status.addresses`.
@@ -192,6 +192,7 @@ pub struct ResourceStatusUpdate {
 /// Complete output of [`GatewayTranslator::translate`].
 #[derive(Debug, Clone)]
 pub struct TranslationOutput {
+    pub(crate) bindings: BTreeMap<String, Binding>,
     /// Compiled immutable data-plane snapshot.
     pub snapshot: GatewaySnapshot,
     /// Desired `GatewayClass` status patches.
@@ -207,6 +208,15 @@ pub struct TranslationOutput {
     /// Desired managed per-Gateway `Service` definitions (empty when `auto_provision_service` is
     /// `false`).
     pub managed_services: Vec<DesiredGatewayService>,
+}
+
+impl EvaluatedListener<'_> {
+    fn authorizes_https(&self) -> bool {
+        self.protocol == Some(ListenerProtocol::Http)
+            && self.accepted_ok
+            && self.resolved_refs_ok
+            && !self.conflicted
+    }
 }
 
 struct EvaluatedListener<'a> {
@@ -371,7 +381,13 @@ impl GatewayTranslator {
             .collect();
 
         // Allocate deterministic internal bind ports when auto-provisioning per-Gateway Services.
-        let port_alloc = allocate_internal_ports(&owned_gateways, cfg.auto_provision_service);
+        let automatic = AutomaticGateway::select(&owned_gateways, cfg);
+        let port_alloc = allocate_internal_ports(
+            &owned_gateways,
+            cfg.auto_provision_service,
+            automatic.as_ref().map(AutomaticGateway::key),
+        );
+        let mut eligible = HashSet::new();
 
         let mut listeners = Vec::new();
         let mut certificates = Vec::new();
@@ -422,6 +438,18 @@ impl GatewayTranslator {
                     });
                 }
                 addrs
+            } else if cfg.gateway_addresses.is_empty()
+                && let Some(policy) = &cfg.auto_tls
+                && (policy.namespace.as_str(), policy.gateway.as_str()) == key
+                && let Some(service) = svc_map.get(&(
+                    cfg.service_namespace.as_deref().unwrap_or(gw_ns),
+                    policy.service.as_str(),
+                ))
+            {
+                extract_service_addresses(
+                    service,
+                    service.spec.service_type.as_deref().unwrap_or("ClusterIP"),
+                )
             } else {
                 cfg.gateway_addresses.clone()
             };
@@ -665,12 +693,14 @@ impl GatewayTranslator {
                                 "{}/{}/{}",
                                 pm.gw_ns, pm.gw_name, ev.listener.name
                             ));
+                            if automatic.is_some() && ev.authorizes_https() && refs_err.is_none() {
+                                eligible.insert(RouteId::new(rid.clone()));
+                            }
                             http_routes.push(L7RouteSpec {
                                 id: RouteId::new(rid.clone()),
                                 site_id: SiteId::new(rid),
                                 gateway_id: Some(gid),
-                                listener_port: cfg
-                                    .auto_provision_service
+                                listener_port: (cfg.auto_provision_service || automatic.is_some())
                                     .then_some(ev.internal_port),
                                 namespace: r_ns.to_owned(),
                                 name: r_name.to_owned(),
@@ -862,12 +892,14 @@ impl GatewayTranslator {
                                 "{}/{}/{}",
                                 pm.gw_ns, pm.gw_name, ev.listener.name
                             ));
+                            if automatic.is_some() && ev.authorizes_https() && refs_err.is_none() {
+                                eligible.insert(RouteId::new(rid.clone()));
+                            }
                             http_routes.push(L7RouteSpec {
                                 id: RouteId::new(rid.clone()),
                                 site_id: SiteId::new(rid),
                                 gateway_id: Some(gid),
-                                listener_port: cfg
-                                    .auto_provision_service
+                                listener_port: (cfg.auto_provision_service || automatic.is_some())
                                     .then_some(ev.internal_port),
                                 namespace: r_ns.to_owned(),
                                 name: r_name.to_owned(),
@@ -1099,7 +1131,14 @@ impl GatewayTranslator {
             if !gw_addrs.is_empty() {
                 let addrs: Vec<Value> = gw_addrs
                     .iter()
-                    .map(|v| json!({ "type": "IPAddress", "value": v }))
+                    .map(|v| {
+                        let kind = if v.parse::<std::net::IpAddr>().is_ok() {
+                            "IPAddress"
+                        } else {
+                            "Hostname"
+                        };
+                        json!({ "type": kind, "value": v })
+                    })
                     .collect();
                 gw_status_body["addresses"] = Value::Array(addrs);
             }
@@ -1212,12 +1251,34 @@ impl GatewayTranslator {
             certificates,
             waf_profiles: applied_policies.waf_profiles,
             shield_ring,
-            auto_tls: cfg.auto_tls.clone(),
+            https: nozdormu_gateway_ir::HttpsProjection::default(),
+            auto_tls: None,
             purge_watermarks: Vec::new(),
         };
+        let bindings = automatic.map_or_else(BTreeMap::new, |auto| {
+            let (namespace, name, port) = auto.key();
+            let internal = port_alloc[&auto.key()];
+            let service_ns = cfg.service_namespace.as_deref().unwrap_or(namespace);
+            let slices = slices_by_svc
+                .get(&(service_ns, auto.policy.service.as_str()))
+                .map_or(&[][..], Vec::as_slice);
+            let bindings = auto.compile(&mut snapshot, &eligible, slices, internal);
+            for (id, binding) in &bindings {
+                binding.project(id, auto.policy, service_ns, &secret_map, &mut snapshot);
+            }
+            if !bindings.is_empty()
+                && let Some(service) = managed_services
+                    .iter_mut()
+                    .find(|svc| svc.gateway_namespace == namespace && svc.gateway_name == name)
+            {
+                service.ports.push((port, internal, "TCP"));
+            }
+            bindings
+        });
         snapshot.recompute_all_route_flags();
 
         TranslationOutput {
+            bindings,
             snapshot,
             gateway_class_statuses,
             gateway_statuses,
@@ -1937,6 +1998,7 @@ fn translate_l4_routes(
 fn allocate_internal_ports<'a>(
     owned_gateways: &[&'a Gateway],
     auto_provision: bool,
+    automatic: Option<(&'a str, &'a str, u16)>,
 ) -> HashMap<(&'a str, &'a str, u16), u16> {
     let mut alloc = HashMap::new();
     let mut used: HashSet<u16> = HashSet::new();
@@ -1948,6 +2010,7 @@ fn allocate_internal_ports<'a>(
             keys.push((gw_ns, gw_name, l.port));
         }
     }
+    keys.extend(automatic);
     keys.sort_unstable();
     keys.dedup();
     for (gw_ns, gw_name, ext_port) in keys {
@@ -2009,7 +2072,10 @@ fn extract_service_addresses(svc: &Service, service_type: &str) -> Vec<String> {
             .and_then(Value::as_array)
         {
             for item in ingress {
-                if let Some(ip) = item.get("ip").and_then(Value::as_str)
+                if let Some(ip) = item
+                    .get("ip")
+                    .or_else(|| item.get("hostname"))
+                    .and_then(Value::as_str)
                     && !ip.is_empty()
                 {
                     out.push(ip.to_owned());

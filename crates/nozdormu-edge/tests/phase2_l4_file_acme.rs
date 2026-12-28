@@ -247,7 +247,7 @@ async fn shared_tls_port_demuxes_https_termination_and_tls_passthrough() {
     let upstreams = Arc::new(UpstreamPoolManager::new());
     let pipeline = Arc::new(ProxyPipeline::new(
         Arc::clone(&upstreams),
-        tls_state.http01_responder().clone(),
+        tls_state.challenges().clone(),
     ));
     let lm = ListenerManager::new(
         Arc::clone(&pipeline),
@@ -371,7 +371,7 @@ async fn proxy_protocol_v1_v2_trusted_untrusted_and_outbound_v2() {
     let upstreams = Arc::new(UpstreamPoolManager::new());
     let pipeline = Arc::new(ProxyPipeline::new(
         Arc::clone(&upstreams),
-        tls_state.http01_responder().clone(),
+        tls_state.challenges().clone(),
     ));
     let lm = ListenerManager::new(
         Arc::clone(&pipeline),
@@ -499,7 +499,7 @@ async fn tcp_route_half_close_acl_and_per_ip_limit() {
     let upstreams = Arc::new(UpstreamPoolManager::new());
     let pipeline = Arc::new(ProxyPipeline::new(
         Arc::clone(&upstreams),
-        tls_state.http01_responder().clone(),
+        tls_state.challenges().clone(),
     ));
     let lm = ListenerManager::new(
         pipeline,
@@ -632,7 +632,7 @@ async fn udp_route_nat_session_and_acl() {
     let upstreams = Arc::new(UpstreamPoolManager::new());
     let pipeline = Arc::new(ProxyPipeline::new(
         Arc::clone(&upstreams),
-        tls_state.http01_responder().clone(),
+        tls_state.challenges().clone(),
     ));
     let lm = ListenerManager::new(
         pipeline,
@@ -766,7 +766,7 @@ async fn downstream_client_mtls_require_and_optional() {
     let upstreams = Arc::new(UpstreamPoolManager::new());
     let pipeline = Arc::new(ProxyPipeline::new(
         Arc::clone(&upstreams),
-        tls_state.http01_responder().clone(),
+        tls_state.challenges().clone(),
     ));
     let lm = ListenerManager::new(
         Arc::clone(&pipeline),

@@ -76,7 +76,7 @@ fn make_applier(
     let waf_pool = Arc::new(WafProfilePool::new());
     let cache = Arc::new(CacheEngine::open(CacheConfig::default()).unwrap());
     let pipeline = Arc::new(
-        ProxyPipeline::new(Arc::clone(&upstreams), tls_state.http01_responder().clone())
+        ProxyPipeline::new(Arc::clone(&upstreams), tls_state.challenges().clone())
             .with_cache(Arc::clone(&cache))
             .with_waf_pool(Arc::clone(&waf_pool)),
     );
@@ -273,7 +273,7 @@ async fn mixed_delta_publishes_only_after_save_and_can_retry() {
     assert_eq!(disk.purge_watermarks, vec![purge]);
     assert_eq!(disk.certificates, []);
     assert!(disk.sites.is_empty() && disk.upstreams.is_empty() && disk.waf_profiles.is_empty());
-    tls.shutdown().await;
+    tls.shutdown();
 }
 
 #[tokio::test]
@@ -350,7 +350,7 @@ async fn failed_full_snapshot_keeps_routes_until_retry_and_forward_rollback() {
             .get(&disk.sites[0].upstream_pool)
             .is_some()
     );
-    tls.shutdown().await;
+    tls.shutdown();
 }
 
 #[tokio::test]
@@ -394,7 +394,7 @@ async fn offline_restarts_preserve_legacy_key_and_nozsnap1_until_write_then_upgr
                 .resolve("offline.example.com")
                 .is_some()
         );
-        tls_state.shutdown().await;
+        tls_state.shutdown();
     }
 
     // Boot #4: restore NOZSNAP1, then write a DeltaBatch -> upgrades snapshot.enc (NOZSNAP2) + snapshot.key (NOZKEMK1)
@@ -424,7 +424,7 @@ async fn offline_restarts_preserve_legacy_key_and_nozsnap1_until_write_then_upgr
         .await
         .unwrap();
     assert_eq!(new_rev, Revision::new(11));
-    tls_state_w.shutdown().await;
+    tls_state_w.shutdown();
 
     let key_after_write = std::fs::read(&key_path).unwrap();
     assert_eq!(key_after_write.len(), 4744);
@@ -461,7 +461,7 @@ async fn offline_restarts_preserve_legacy_key_and_nozsnap1_until_write_then_upgr
             cipher.open(&legacy_blob),
             Err(AgentError::Crypto(_))
         ));
-        tls_state.shutdown().await;
+        tls_state.shutdown();
     }
 }
 

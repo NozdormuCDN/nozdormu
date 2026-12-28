@@ -5,9 +5,6 @@
 //! - [`SniCertRouter`] stores an atomically swappable [`CertRoutingTable`] in an `ArcSwap`
 //!   supporting exact SNI matches, single-label wildcard (`*.example.com`) matches, IP certificate
 //!   lookups, and an optional fallback certificate.
-//! - [`TlsIngressState`] wraps [`SniCertRouter`] inside [`lers::solver::AcmeResolvesServerCert`],
-//!   binds `rustls::ServerConfig` exclusively to `aws-lc-rs` via [`nozdormu_proto::tls`],
-//!   and manages HTTP-01 and TLS-ALPN-01 [`ChallengeLease`](lers::solver::ChallengeLease) lifecycles.
 
 mod error;
 mod ingress;
