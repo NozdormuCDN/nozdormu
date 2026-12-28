@@ -8,6 +8,9 @@
 )]
 //! Comprehensive unit and integration tests for `nozdormu-dns-gslb`.
 
+#[path = "gslb_tests/overlay.rs"]
+mod overlay;
+
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -1066,103 +1069,6 @@ fn gslb_overload_5xx_backup_fallback_and_fail_open() {
         ctx,
     );
     assert_eq!(r4.header.rcode, RCode::ServFail);
-}
-
-#[test]
-fn acme_challenge_overlay_and_expiration() {
-    let geo = Arc::new(GeoEngine::new());
-    let engine = AuthoritativeEngine::new(geo);
-    engine
-        .upsert_zone(base_zone("z1", "acme.test", false))
-        .expect("zone");
-    engine
-        .upsert_record(make_record(
-            "r-static-a",
-            "z1",
-            "_acme-challenge.with-a",
-            120,
-            DnsRecordData::A(Ipv4Addr::new(192, 0, 2, 77)),
-        ))
-        .expect("record");
-
-    let lease_base = Dns01ChallengeLease {
-        challenge_id: "ch-1".to_owned(),
-        fqdn: "_acme-challenge.acme.test.".to_owned(),
-        txt_value: "token-digest-1".to_owned(),
-        ttl_secs: 60,
-    };
-    engine
-        .upsert_acme_challenge_at(lease_base, u64::from(TEST_NOW))
-        .expect("upsert challenge");
-
-    let lease_with_a = Dns01ChallengeLease {
-        challenge_id: "ch-2".to_owned(),
-        fqdn: "_acme-challenge.with-a.acme.test".to_owned(),
-        txt_value: "token-digest-2".to_owned(),
-        ttl_secs: 300,
-    };
-    engine
-        .upsert_acme_challenge_at(lease_with_a, u64::from(TEST_NOW))
-        .expect("upsert challenge 2");
-
-    let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
-
-    // TXT hit before expiration
-    let r_txt = engine.resolve(
-        &make_query("_acme-challenge.acme.test", RecordType::TXT, false, None),
-        QueryContext::with_time(ip, TEST_NOW + 10),
-    );
-    assert_eq!(r_txt.header.rcode, RCode::NoError);
-    assert_eq!(
-        r_txt.answers[0].rdata,
-        RData::txt_from_str("token-digest-1")
-    );
-    assert_eq!(engine.metrics().snapshot().acme_challenge_hits_total, 1);
-
-    // Non-TXT query when no static A exists -> NODATA (not NXDOMAIN)
-    let r_nodata = engine.resolve(
-        &make_query("_acme-challenge.acme.test", RecordType::A, false, None),
-        QueryContext::with_time(ip, TEST_NOW + 10),
-    );
-    assert_eq!(r_nodata.header.rcode, RCode::NoError);
-    assert!(r_nodata.answers.is_empty());
-
-    // Non-TXT query when static A exists -> returns static A
-    let r_static_a = engine.resolve(
-        &make_query(
-            "_acme-challenge.with-a.acme.test",
-            RecordType::A,
-            false,
-            None,
-        ),
-        QueryContext::with_time(ip, TEST_NOW + 10),
-    );
-    assert_eq!(r_static_a.header.rcode, RCode::NoError);
-    assert_eq!(
-        r_static_a.answers[0].rdata,
-        RData::A(Ipv4Addr::new(192, 0, 2, 77))
-    );
-
-    // After TTL expiration -> auto-purged, returns NXDOMAIN
-    let r_expired = engine.resolve(
-        &make_query("_acme-challenge.acme.test", RecordType::TXT, false, None),
-        QueryContext::with_time(ip, TEST_NOW + 60),
-    );
-    assert_eq!(r_expired.header.rcode, RCode::NxDomain);
-
-    // Manual removal removes ch-2 immediately
-    assert!(engine.remove_acme_challenge("ch-2"));
-    let r_removed = engine.resolve(
-        &make_query(
-            "_acme-challenge.with-a.acme.test",
-            RecordType::TXT,
-            false,
-            None,
-        ),
-        QueryContext::with_time(ip, TEST_NOW + 10),
-    );
-    assert_eq!(r_removed.header.rcode, RCode::NoError);
-    assert!(r_removed.answers.is_empty());
 }
 
 #[test]

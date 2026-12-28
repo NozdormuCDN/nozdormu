@@ -1,12 +1,14 @@
 //! Authoritative `DNS` engine (`ArcSwap` hot-reloaded state + 8-step `GSLB` & `DNSSEC` pipeline).
 
+mod response;
+
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use arc_swap::{ArcSwap, Guard};
-use nozdormu_dns_dnssec::{ShardedRrsigCache, build_nodata_nsec, build_nxdomain_nsec};
+use nozdormu_dns_dnssec::ShardedRrsigCache;
 use nozdormu_dns_geo::{GeoEngine, GeoLookupRef, GeoState, OverrideRadixTrie};
 use nozdormu_dns_wire::{
     ClientSubnet, DnsCookie, DnsMessage, DnsName, DnsQuestion, DnsRecord, Edns0Opt, EdnsOption,
@@ -21,14 +23,13 @@ use nozdormu_proto::{
 use parking_lot::Mutex;
 use tokio::sync::watch;
 
-use crate::challenge::{ChallengeOverlay, current_unix_secs};
+use crate::challenge::{ActiveChallengeEntry, ChallengeOverlay, current_unix_secs};
 use crate::cluster_dns::ClusterDnsSnapshot;
 use crate::error::GslbError;
 use crate::metrics::EngineMetrics;
 use crate::prober::{ActiveVipProber, ActiveVipProberConfig, ProberHealthMap};
 use crate::scheduler::{
-    GslbQueryKind, ScheduleOutcome, compute_ecs_scope_prefix_len, query_kind_from_rtype,
-    schedule_gslb_pool_ref,
+    GslbQueryKind, ScheduleOutcome, query_kind_from_rtype, schedule_gslb_pool_ref,
 };
 use crate::snapshot::{
     ClusterState, GslbHealthIndex, PrecompiledRrset, StoredRecord, StoredRecordPayload, ZoneEntry,
@@ -608,7 +609,7 @@ impl AuthoritativeEngine {
 
         // Step 2: Lazy zero-allocation GeoIP state guard (MMDB/Radix only queried on demand).
         let geo_guard = self.geo.load_state();
-        let mut geo = LazyGeo::new(&geo_guard, target_ip);
+        let mut context = ResolutionContext::new(&geo_guard, target_ip, ctx.now_unix);
 
         let health_index = self.health_snapshot.load();
         let matched_zone =
@@ -623,10 +624,8 @@ impl AuthoritativeEngine {
                 matched_zone,
                 &qname,
                 qtype,
-                &mut geo,
-                target_ip,
+                &mut context,
                 do_bit,
-                ctx.now_unix,
                 ecs_opt,
                 reply_cookie,
             )
@@ -655,10 +654,8 @@ impl AuthoritativeEngine {
             zone,
             &qname,
             qtype,
-            &mut geo,
-            target_ip,
+            &mut context,
             do_bit,
-            ctx.now_unix,
             ecs_opt,
             reply_cookie,
         )
@@ -716,6 +713,37 @@ impl AuthoritativeEngine {
         None
     }
 
+    fn challenge_answers(
+        &self,
+        leases: Vec<ActiveChallengeEntry>,
+        owner: &DnsName,
+        zone: Option<&ZoneEntry>,
+        now: u32,
+    ) -> Vec<AnswerItem> {
+        self.metrics
+            .acme_challenge_hits_total
+            .fetch_add(1, Ordering::Relaxed);
+        leases
+            .into_iter()
+            .map(|lease| {
+                let remaining = lease
+                    .expires_at_unix
+                    .saturating_sub(u64::from(now))
+                    .min(lease.ttl_secs);
+                AnswerItem {
+                    record: DnsRecord::new(
+                        owner.clone(),
+                        u32::try_from(remaining).unwrap_or(u32::MAX),
+                        RData::txt_from_str(&lease.txt_value),
+                    ),
+                    signing_zone_id: zone.map(|z| z.config.id.clone()),
+                    signed_owner: owner.clone(),
+                    already_signed: false,
+                }
+            })
+            .collect()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn try_resolve_acme_overlay(
         &self,
@@ -725,41 +753,21 @@ impl AuthoritativeEngine {
         matched_zone: Option<&ZoneEntry>,
         qname: &DnsName,
         qtype: RecordType,
-        geo: &mut LazyGeo<'_>,
-        target_ip: IpAddr,
+        context: &mut ResolutionContext<'_>,
         do_bit: bool,
-        now_unix: u32,
         ecs_opt: Option<ClientSubnet>,
         reply_cookie: Option<DnsCookie>,
     ) -> Option<DnsMessage> {
-        let active_challenges = self.challenges.lookup_active(qname, u64::from(now_unix));
+        let active_challenges = self
+            .challenges
+            .lookup_active(qname, u64::from(context.now_unix));
         if active_challenges.is_empty() {
             return None;
         }
 
         if qtype == RecordType::TXT || qtype == RecordType::ANY {
-            self.metrics
-                .acme_challenge_hits_total
-                .fetch_add(1, Ordering::Relaxed);
-            let min_ttl = active_challenges
-                .iter()
-                .map(|c| u32::try_from(c.ttl_secs).unwrap_or(u32::MAX))
-                .min()
-                .unwrap_or(60);
-            let mut answer_items: Vec<AnswerItem> = active_challenges
-                .iter()
-                .map(|c| AnswerItem {
-                    record: DnsRecord::new(
-                        qname.clone(),
-                        min_ttl,
-                        RData::txt_from_str(&c.txt_value),
-                    ),
-                    signing_zone_id: matched_zone.map(|z| z.config.id.clone()),
-                    signed_owner: qname.clone(),
-                    already_signed: false,
-                })
-                .collect();
-
+            let mut answer_items =
+                self.challenge_answers(active_challenges, qname, matched_zone, context.now_unix);
             if qtype == RecordType::ANY
                 && let Some(zone) = matched_zone
                 && let ResolveResolution::Positive { items, .. } = self.resolve_in_zone(
@@ -768,8 +776,7 @@ impl AuthoritativeEngine {
                     zone,
                     qname,
                     qtype,
-                    geo,
-                    target_ip,
+                    context,
                     do_bit,
                 )
             {
@@ -785,7 +792,7 @@ impl AuthoritativeEngine {
                 snapshot,
                 answer_items,
                 do_bit,
-                now_unix,
+                context.now_unix,
                 ecs_opt,
                 reply_cookie,
                 false,
@@ -794,16 +801,7 @@ impl AuthoritativeEngine {
 
         let static_has_match = matched_zone.is_some_and(|zone| {
             matches!(
-                self.resolve_in_zone(
-                    snapshot,
-                    health_index,
-                    zone,
-                    qname,
-                    qtype,
-                    geo,
-                    target_ip,
-                    do_bit,
-                ),
+                self.resolve_in_zone(snapshot, health_index, zone, qname, qtype, context, do_bit),
                 ResolveResolution::Positive { .. } | ResolveResolution::ServFail
             )
         });
@@ -827,7 +825,7 @@ impl AuthoritativeEngine {
             qname,
             &existing_types,
             do_bit,
-            now_unix,
+            context.now_unix,
             ecs_opt,
             reply_cookie,
             false,
@@ -843,23 +841,12 @@ impl AuthoritativeEngine {
         zone: &ZoneEntry,
         qname: &DnsName,
         qtype: RecordType,
-        geo: &mut LazyGeo<'_>,
-        target_ip: IpAddr,
+        context: &mut ResolutionContext<'_>,
         do_bit: bool,
-        now_unix: u32,
         ecs_opt: Option<ClientSubnet>,
         reply_cookie: Option<DnsCookie>,
     ) -> DnsMessage {
-        match self.resolve_in_zone(
-            snapshot,
-            health_index,
-            zone,
-            qname,
-            qtype,
-            geo,
-            target_ip,
-            do_bit,
-        ) {
+        match self.resolve_in_zone(snapshot, health_index, zone, qname, qtype, context, do_bit) {
             ResolveResolution::Positive {
                 items,
                 geo_decision_used,
@@ -868,7 +855,7 @@ impl AuthoritativeEngine {
                 snapshot,
                 items,
                 do_bit,
-                now_unix,
+                context.now_unix,
                 ecs_opt,
                 reply_cookie,
                 geo_decision_used,
@@ -885,7 +872,7 @@ impl AuthoritativeEngine {
                     qname,
                     &existing_types,
                     do_bit,
-                    now_unix,
+                    context.now_unix,
                     ecs_opt,
                     reply_cookie,
                     geo_decision_used,
@@ -903,7 +890,7 @@ impl AuthoritativeEngine {
                     &closest_encloser,
                     has_wildcard,
                     do_bit,
-                    now_unix,
+                    context.now_unix,
                     ecs_opt,
                     reply_cookie,
                 )
@@ -923,8 +910,7 @@ impl AuthoritativeEngine {
         zone: &ZoneEntry,
         qname: &DnsName,
         qtype: RecordType,
-        geo: &mut LazyGeo<'_>,
-        target_ip: IpAddr,
+        context: &mut ResolutionContext<'_>,
         do_bit: bool,
     ) -> ResolveResolution {
         let is_apex = *qname == zone.origin;
@@ -974,8 +960,7 @@ impl AuthoritativeEngine {
                 qname,
                 qname,
                 qtype,
-                geo,
-                target_ip,
+                context,
                 is_apex,
             );
         }
@@ -999,8 +984,7 @@ impl AuthoritativeEngine {
                 qname,
                 &wildcard_name,
                 qtype,
-                geo,
-                target_ip,
+                context,
                 false,
             );
         }
@@ -1020,8 +1004,7 @@ impl AuthoritativeEngine {
         response_owner: &DnsName,
         source_owner: &DnsName,
         qtype: RecordType,
-        geo: &mut LazyGeo<'_>,
-        target_ip: IpAddr,
+        context: &mut ResolutionContext<'_>,
         is_apex: bool,
     ) -> ResolveResolution {
         let mut items = Vec::new();
@@ -1032,7 +1015,7 @@ impl AuthoritativeEngine {
         }
 
         if let Some(owner_set) = zone.owners.get(source_owner) {
-            let (filtered, filter_geo_used) = filter_records_by_view(&owner_set.records, geo);
+            let (filtered, filter_geo_used) = filter_records_by_view(&owner_set.records, context);
             if filter_geo_used {
                 geo_used = true;
             }
@@ -1060,8 +1043,7 @@ impl AuthoritativeEngine {
                         response_owner,
                         target,
                         qtype,
-                        geo,
-                        target_ip,
+                        context,
                     );
                     if chased.servfail {
                         return ResolveResolution::ServFail;
@@ -1087,8 +1069,7 @@ impl AuthoritativeEngine {
                     response_owner,
                     source_owner,
                     qtype,
-                    geo,
-                    target_ip,
+                    context,
                     is_apex,
                 );
                 match step {
@@ -1136,8 +1117,7 @@ impl AuthoritativeEngine {
         response_owner: &DnsName,
         source_owner: &DnsName,
         qtype: RecordType,
-        geo: &mut LazyGeo<'_>,
-        target_ip: IpAddr,
+        context: &mut ResolutionContext<'_>,
         is_apex: bool,
     ) -> RecordEval {
         match &rec.payload {
@@ -1168,8 +1148,7 @@ impl AuthoritativeEngine {
                 response_owner,
                 source_owner,
                 qtype,
-                geo,
-                target_ip,
+                context,
                 target_name.as_ref(),
                 gslb_pool_id.as_ref(),
             ),
@@ -1185,8 +1164,7 @@ impl AuthoritativeEngine {
                 response_owner,
                 source_owner,
                 qtype,
-                geo,
-                target_ip,
+                context,
                 pool_id,
                 *synthesize_https,
                 https_alpn,
@@ -1204,8 +1182,7 @@ impl AuthoritativeEngine {
         response_owner: &DnsName,
         source_owner: &DnsName,
         qtype: RecordType,
-        geo: &mut LazyGeo<'_>,
-        target_ip: IpAddr,
+        context: &mut ResolutionContext<'_>,
         target_name: Option<&DnsName>,
         gslb_pool_id: Option<&nozdormu_proto::GslbPoolId>,
     ) -> RecordEval {
@@ -1218,8 +1195,7 @@ impl AuthoritativeEngine {
                 zone_id,
                 pool_id,
                 qtype,
-                geo,
-                target_ip,
+                context,
                 false,
             ) {
                 AliasFlattenResult::Ok { records, geo_used } => RecordEval::Add {
@@ -1249,8 +1225,7 @@ impl AuthoritativeEngine {
             zone_id,
             target,
             qtype,
-            geo,
-            target_ip,
+            context,
         ) {
             AliasFlattenResult::Ok { records, geo_used } => RecordEval::Add {
                 items: records,
@@ -1271,8 +1246,7 @@ impl AuthoritativeEngine {
         response_owner: &DnsName,
         source_owner: &DnsName,
         qtype: RecordType,
-        geo: &mut LazyGeo<'_>,
-        target_ip: IpAddr,
+        context: &mut ResolutionContext<'_>,
         pool_id: &nozdormu_proto::GslbPoolId,
         synthesize_https: bool,
         https_alpn: &[String],
@@ -1296,7 +1270,8 @@ impl AuthoritativeEngine {
         if kinds.is_empty() {
             return RecordEval::Skip;
         }
-        let geo_ref = geo.get();
+        let target_ip = context.target_ip;
+        let geo_ref = context.geo();
 
         let mut items = Vec::new();
         let mut geo_used = false;
@@ -1353,8 +1328,7 @@ impl AuthoritativeEngine {
         initial_owner: &DnsName,
         initial_target: &DnsName,
         qtype: RecordType,
-        geo: &mut LazyGeo<'_>,
-        target_ip: IpAddr,
+        context: &mut ResolutionContext<'_>,
     ) -> ChasedResult {
         let mut visited = HashSet::new();
         visited.insert(initial_owner.to_canonical());
@@ -1370,25 +1344,27 @@ impl AuthoritativeEngine {
                 break;
             };
             let is_apex = current == target_zone.origin;
-            let source_owner = if target_zone.name_exists(&current) {
-                current.clone()
-            } else if target_zone.has_wildcards {
-                let ce = target_zone.find_closest_encloser(&current);
-                if let Ok(wc) = ce.prepend_label(b"*")
-                    && target_zone.owners.contains_key(&wc)
-                {
-                    wc
-                } else {
+            if qtype == RecordType::TXT && self.challenges.may_have_entries() {
+                let active = self
+                    .challenges
+                    .lookup_active(&current, u64::from(context.now_unix));
+                if !active.is_empty() {
+                    out.items.extend(self.challenge_answers(
+                        active,
+                        &current,
+                        Some(target_zone),
+                        context.now_unix,
+                    ));
                     break;
                 }
-            } else {
+            }
+            let Some(source_owner) = resolve_zone_source_owner(target_zone, &current) else {
                 break;
             };
-
             let Some(owner_set) = target_zone.owners.get(&source_owner) else {
                 break;
             };
-            let (filtered, filter_geo) = filter_records_by_view(&owner_set.records, geo);
+            let (filtered, filter_geo) = filter_records_by_view(&owner_set.records, context);
             if filter_geo {
                 out.geo_used = true;
             }
@@ -1421,8 +1397,7 @@ impl AuthoritativeEngine {
                 &current,
                 &source_owner,
                 qtype,
-                geo,
-                target_ip,
+                context,
                 is_apex,
             ) {
                 ResolveResolution::Positive {
@@ -1455,8 +1430,7 @@ impl AuthoritativeEngine {
         alias_zone_id: &DnsZoneId,
         initial_target: &DnsName,
         qtype: RecordType,
-        geo: &mut LazyGeo<'_>,
-        target_ip: IpAddr,
+        context: &mut ResolutionContext<'_>,
     ) -> AliasFlattenResult {
         let mut visited = HashSet::new();
         visited.insert(response_owner.to_canonical());
@@ -1478,7 +1452,7 @@ impl AuthoritativeEngine {
             let Some(owner_set) = target_zone.owners.get(&source_owner) else {
                 return AliasFlattenResult::NoData;
             };
-            let (filtered, filter_geo) = filter_records_by_view(&owner_set.records, geo);
+            let (filtered, filter_geo) = filter_records_by_view(&owner_set.records, context);
             if filter_geo {
                 geo_used = true;
             }
@@ -1498,8 +1472,7 @@ impl AuthoritativeEngine {
                         alias_zone_id,
                         &pool_id,
                         qtype,
-                        geo,
-                        target_ip,
+                        context,
                         geo_used,
                     );
                 }
@@ -1519,8 +1492,7 @@ impl AuthoritativeEngine {
                 alias_signed_owner,
                 alias_zone_id,
                 qtype,
-                geo,
-                target_ip,
+                context,
                 is_apex,
                 geo_used,
             );
@@ -1541,8 +1513,7 @@ impl AuthoritativeEngine {
         alias_signed_owner: &DnsName,
         alias_zone_id: &DnsZoneId,
         qtype: RecordType,
-        geo: &mut LazyGeo<'_>,
-        target_ip: IpAddr,
+        context: &mut ResolutionContext<'_>,
         is_apex: bool,
         geo_used: bool,
     ) -> AliasFlattenResult {
@@ -1553,8 +1524,7 @@ impl AuthoritativeEngine {
             current,
             source_owner,
             qtype,
-            geo,
-            target_ip,
+            context,
             is_apex,
         ) {
             ResolveResolution::Positive {
@@ -1602,8 +1572,7 @@ impl AuthoritativeEngine {
         alias_zone_id: &DnsZoneId,
         pool_id: &nozdormu_proto::GslbPoolId,
         qtype: RecordType,
-        geo: &mut LazyGeo<'_>,
-        target_ip: IpAddr,
+        context: &mut ResolutionContext<'_>,
         mut geo_used: bool,
     ) -> AliasFlattenResult {
         let query_kinds: &[GslbQueryKind] = match qtype {
@@ -1616,7 +1585,8 @@ impl AuthoritativeEngine {
         if query_kinds.is_empty() {
             return AliasFlattenResult::NoData;
         }
-        let geo_ref = geo.get();
+        let target_ip = context.target_ip;
+        let geo_ref = context.geo();
         let mut out = Vec::new();
         let mut saw_servfail = false;
         for &kind in query_kinds {
@@ -1666,240 +1636,6 @@ impl AuthoritativeEngine {
                 geo_used,
             }
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn build_positive_response(
-        &self,
-        query: &DnsMessage,
-        snapshot: &ZoneSnapshot,
-        items: Vec<AnswerItem>,
-        do_bit: bool,
-        now_unix: u32,
-        ecs_opt: Option<ClientSubnet>,
-        reply_cookie: Option<DnsCookie>,
-        geo_decision_used: bool,
-    ) -> DnsMessage {
-        let mut resp = DnsMessage::new_response(query, RCode::NoError);
-        resp.header.aa = true;
-
-        // Partition items into ordered RRsets keyed by (owner, rtype).
-        let mut groups: Vec<AnswerGroup> = Vec::new();
-        for item in items {
-            let owner = if item.record.name.is_canonical() {
-                item.record.name.clone()
-            } else {
-                item.record.name.to_canonical()
-            };
-            let rtype = item.record.rtype;
-            if let Some(group) = groups
-                .iter_mut()
-                .find(|g| g.owner == owner && g.rtype == rtype)
-            {
-                group.records.push(item.record);
-            } else {
-                groups.push(AnswerGroup {
-                    owner,
-                    rtype,
-                    signing_zone_id: item.signing_zone_id,
-                    signed_owner: item.signed_owner,
-                    already_signed: item.already_signed,
-                    records: vec![item.record],
-                });
-            }
-        }
-
-        let mut touched_rrsig_cache = false;
-        for mut group in groups {
-            let min_ttl = group.records.iter().map(|r| r.ttl).min().unwrap_or(0);
-            for rr in &mut group.records {
-                rr.ttl = min_ttl;
-            }
-            resp.answers.extend(group.records.iter().cloned());
-
-            if do_bit
-                && !group.already_signed
-                && let Some(zid) = &group.signing_zone_id
-                && let Some(zone) = snapshot.zones.get(zid)
-                && zone.config.dnssec_enabled
-                && let Some(signing) = &zone.signing_state
-            {
-                touched_rrsig_cache = true;
-                let sig_result = if group.rtype == RecordType::DNSKEY && group.owner == zone.origin
-                {
-                    signing
-                        .dnskey_rrsig(now_unix, Some(&self.rrsig_cache))
-                        .map(|rrsig| {
-                            DnsRecord::new(
-                                zone.origin.clone(),
-                                signing.dnskey_ttl(),
-                                RData::RRSIG(rrsig),
-                            )
-                        })
-                } else {
-                    signing.sign_rrset_record(
-                        &group.owner,
-                        &group.signed_owner,
-                        &group.records,
-                        min_ttl,
-                        now_unix,
-                        Some(&self.rrsig_cache),
-                    )
-                };
-                match sig_result {
-                    Ok(sig_rec) => resp.answers.push(sig_rec),
-                    Err(err) => {
-                        tracing::warn!(error = %err, owner = %group.owner, "DNSSEC RRset signing failed");
-                    }
-                }
-            }
-        }
-
-        if touched_rrsig_cache {
-            self.sync_cache_metrics();
-        }
-        attach_edns(&mut resp, query, ecs_opt, reply_cookie, geo_decision_used);
-        resp
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn build_nodata_response(
-        &self,
-        query: &DnsMessage,
-        zone: Option<&ZoneEntry>,
-        qname: &DnsName,
-        existing_types: &[RecordType],
-        do_bit: bool,
-        now_unix: u32,
-        ecs_opt: Option<ClientSubnet>,
-        reply_cookie: Option<DnsCookie>,
-        geo_decision_used: bool,
-    ) -> DnsMessage {
-        let mut resp = DnsMessage::new_response(query, RCode::NoError);
-        resp.header.aa = zone.is_some();
-
-        if let Some(z) = zone {
-            let soa_ttl = z.soa_ttl();
-            let soa_rec = DnsRecord::new(z.origin.clone(), soa_ttl, z.soa_rdata());
-            resp.authorities.push(soa_rec.clone());
-
-            if do_bit
-                && z.config.dnssec_enabled
-                && let Some(signing) = &z.signing_state
-            {
-                match signing.sign_rrset_record(
-                    &z.origin,
-                    &z.origin,
-                    std::slice::from_ref(&soa_rec),
-                    soa_ttl,
-                    now_unix,
-                    Some(&self.rrsig_cache),
-                ) {
-                    Ok(sig) => resp.authorities.push(sig),
-                    Err(err) => {
-                        tracing::warn!(error = %err, zone = %z.origin, "failed to sign NODATA SOA");
-                    }
-                }
-
-                match build_nodata_nsec(
-                    signing,
-                    qname,
-                    existing_types,
-                    soa_ttl,
-                    now_unix,
-                    Some(&self.rrsig_cache),
-                ) {
-                    Ok(proof) => resp.authorities.extend(proof.records),
-                    Err(err) => {
-                        tracing::warn!(error = %err, qname = %qname, "failed to build NODATA NSEC");
-                    }
-                }
-                self.sync_cache_metrics();
-            }
-        }
-
-        attach_edns(&mut resp, query, ecs_opt, reply_cookie, geo_decision_used);
-        resp
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn build_nxdomain_response(
-        &self,
-        query: &DnsMessage,
-        zone: &ZoneEntry,
-        qname: &DnsName,
-        closest_encloser: &DnsName,
-        has_wildcard: bool,
-        do_bit: bool,
-        now_unix: u32,
-        ecs_opt: Option<ClientSubnet>,
-        reply_cookie: Option<DnsCookie>,
-    ) -> DnsMessage {
-        let mut resp = DnsMessage::new_response(query, RCode::NxDomain);
-        resp.header.aa = true;
-
-        let soa_ttl = zone.soa_ttl();
-        let soa_rec = DnsRecord::new(zone.origin.clone(), soa_ttl, zone.soa_rdata());
-        resp.authorities.push(soa_rec.clone());
-
-        if do_bit
-            && zone.config.dnssec_enabled
-            && let Some(signing) = &zone.signing_state
-        {
-            match signing.sign_rrset_record(
-                &zone.origin,
-                &zone.origin,
-                std::slice::from_ref(&soa_rec),
-                soa_ttl,
-                now_unix,
-                Some(&self.rrsig_cache),
-            ) {
-                Ok(sig) => resp.authorities.push(sig),
-                Err(err) => {
-                    tracing::warn!(error = %err, zone = %zone.origin, "failed to sign NXDOMAIN SOA");
-                }
-            }
-
-            match build_nxdomain_nsec(
-                signing,
-                qname,
-                closest_encloser,
-                has_wildcard,
-                soa_ttl,
-                now_unix,
-                Some(&self.rrsig_cache),
-            ) {
-                Ok(proof) => resp.authorities.extend(proof.records),
-                Err(err) => {
-                    tracing::warn!(error = %err, qname = %qname, "failed to build NXDOMAIN NSEC");
-                }
-            }
-            self.sync_cache_metrics();
-        }
-
-        attach_edns(&mut resp, query, ecs_opt, reply_cookie, false);
-        resp
-    }
-
-    fn finalize_simple(
-        &self,
-        query: &DnsMessage,
-        rcode: RCode,
-        aa: bool,
-        ecs_opt: Option<ClientSubnet>,
-        reply_cookie: Option<DnsCookie>,
-        geo_decision_used: bool,
-    ) -> DnsMessage {
-        let _ = self;
-        let mut resp = DnsMessage::new_response(query, rcode);
-        resp.header.aa = aa;
-        attach_edns(&mut resp, query, ecs_opt, reply_cookie, geo_decision_used);
-        resp
-    }
-
-    fn sync_cache_metrics(&self) {
-        let stats = self.rrsig_cache.stats();
-        self.metrics.sync_rrsig_cache(stats.hits, stats.misses);
     }
 }
 
@@ -1971,55 +1707,27 @@ fn lookup_precompiled_static<'a>(
         .and_then(|map| map.get(&fast.qtype))
 }
 
-struct LazyGeo<'a> {
+struct ResolutionContext<'a> {
     state: &'a GeoState,
     target_ip: IpAddr,
+    now_unix: u32,
     cached: Option<GeoLookupRef<'a>>,
 }
 
-impl<'a> LazyGeo<'a> {
-    const fn new(state: &'a GeoState, target_ip: IpAddr) -> Self {
+impl<'a> ResolutionContext<'a> {
+    const fn new(state: &'a GeoState, target_ip: IpAddr, now_unix: u32) -> Self {
         Self {
             state,
             target_ip,
+            now_unix,
             cached: None,
         }
     }
 
-    fn get(&mut self) -> &GeoLookupRef<'a> {
+    fn geo(&mut self) -> &GeoLookupRef<'a> {
         self.cached
             .get_or_insert_with(|| self.state.lookup_ref(self.target_ip))
     }
-}
-
-fn attach_edns(
-    resp: &mut DnsMessage,
-    query: &DnsMessage,
-    ecs_opt: Option<ClientSubnet>,
-    reply_cookie: Option<DnsCookie>,
-    geo_decision_used: bool,
-) {
-    let Some(req_edns) = &query.edns else {
-        return;
-    };
-    let mut options = Vec::new();
-    if let Some(ecs) = ecs_opt {
-        let scope =
-            compute_ecs_scope_prefix_len(ecs.address, ecs.source_prefix_len, geo_decision_used);
-        if let Ok(reply_ecs) = ClientSubnet::new(ecs.address, ecs.source_prefix_len, scope) {
-            options.push(EdnsOption::ClientSubnet(reply_ecs));
-        }
-    }
-    if let Some(cookie) = reply_cookie {
-        options.push(EdnsOption::Cookie(cookie));
-    }
-    resp.edns = Some(Edns0Opt {
-        udp_payload_size: SERVER_EDNS_UDP_SIZE,
-        extended_rcode: 0,
-        version: 0,
-        do_bit: req_edns.do_bit,
-        options,
-    });
 }
 
 fn collect_apex_synthesized(
@@ -2111,7 +1819,7 @@ enum RecordEval {
 
 fn filter_records_by_view<'a>(
     records: &'a [StoredRecord],
-    geo: &mut LazyGeo<'_>,
+    context: &mut ResolutionContext<'_>,
 ) -> (Vec<&'a StoredRecord>, bool) {
     let has_specific = records
         .iter()
@@ -2121,7 +1829,7 @@ fn filter_records_by_view<'a>(
         return (records.iter().collect(), false);
     }
 
-    let geo_ref = geo.get();
+    let geo_ref = context.geo();
     let specific_matches: Vec<&StoredRecord> = records
         .iter()
         .filter(|r| {
@@ -2165,16 +1873,6 @@ struct AnswerItem {
     signing_zone_id: Option<DnsZoneId>,
     signed_owner: DnsName,
     already_signed: bool,
-}
-
-#[derive(Debug, Clone)]
-struct AnswerGroup {
-    owner: DnsName,
-    rtype: RecordType,
-    signing_zone_id: Option<DnsZoneId>,
-    signed_owner: DnsName,
-    already_signed: bool,
-    records: Vec<DnsRecord>,
 }
 
 #[derive(Debug, Default)]
