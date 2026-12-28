@@ -985,6 +985,7 @@ impl CtrlStore for RedbCtrlStore {
                     )));
                 }
                 let info = JoinTokenInfo {
+                    role: token.role,
                     token_id: token.token_id,
                     node_id: token.node_id,
                     created_at_ms: token.created_at_ms,
@@ -1071,10 +1072,14 @@ impl CtrlStore for RedbCtrlStore {
                     .transpose()?;
                 let node_status = match existing {
                     Some(mut prev) => {
+                        if prev.role != rec.info.role {
+                            return Err(StoreError::Conflict);
+                        }
                         prev.last_seen_ms = now_ms;
                         prev
                     }
                     None => NodeStatusDto {
+                        role: rec.info.role,
                         node_id: node_id.clone(),
                         applied_rev: Revision::ZERO,
                         uptime_secs: 0,
@@ -2216,7 +2221,7 @@ impl CtrlStore for RedbCtrlStore {
                             .get(node.node_id.as_str())
                             .copied()
                             .unwrap_or(0);
-                        if acked < state.cache_epoch {
+                        if node.role == nozdormu_proto::NodeRole::Edge && acked < state.cache_epoch {
                             unconfirmed.push(node.node_id.as_str().to_owned());
                         }
                     }

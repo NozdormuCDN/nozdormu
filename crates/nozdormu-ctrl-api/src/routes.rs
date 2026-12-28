@@ -893,7 +893,7 @@ async fn create_join_token(
     let issued = state
         .hub
         .cluster_ca()
-        .issue_join_token(req.node_id, ttl_secs)
+        .issue_join_token(req.node_id, req.role, ttl_secs)
         .await?;
     Ok(Json(CreateJoinTokenResponse {
         info: issued.info,

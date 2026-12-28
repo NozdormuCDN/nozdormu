@@ -1048,7 +1048,7 @@ async fn e2e_acme_issuance_http01_and_tls_alpn01_with_watchhub_edge() {
     // Enroll edge node & start simulated edge TLS-ALPN-01 responder + WatchHub H2 stream.
     let node_id = NodeId::new("edge-acme-01");
     let jt = ca
-        .issue_join_token(Some(node_id.clone()), 300)
+        .issue_join_token(Some(node_id.clone()), nozdormu_proto::NodeRole::Edge, 300)
         .await
         .unwrap();
     let enrolled = ca

@@ -609,7 +609,7 @@ async fn self_hosted_dns01_quorum_timeout_rejection_and_no_nodes_trigger_cleanup
 
         let silent_id = NodeId::new("dns-silent-1");
         let jt = ca
-            .issue_join_token(Some(silent_id.clone()), 300)
+            .issue_join_token(Some(silent_id.clone()), nozdormu_proto::NodeRole::Dns, 300)
             .await
             .unwrap();
         let enrolled = ca
@@ -707,7 +707,7 @@ async fn self_hosted_dns01_quorum_timeout_rejection_and_no_nodes_trigger_cleanup
 
         let reject_id = NodeId::new("dns-reject-1");
         let jt = ca
-            .issue_join_token(Some(reject_id.clone()), 300)
+            .issue_join_token(Some(reject_id.clone()), nozdormu_proto::NodeRole::Dns, 300)
             .await
             .unwrap();
         let enrolled = ca

@@ -129,6 +129,7 @@ pub const MIGRATION_STATEMENTS: &[&str] = &[
         expires_at_ms BIGINT NOT NULL,
         consumed BOOLEAN NOT NULL DEFAULT FALSE
     )",
+    "ALTER TABLE ctrl_join_tokens ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'edge' CHECK (role IN ('edge','dns'))",
     "CREATE TABLE IF NOT EXISTS ctrl_nodes (
         node_id TEXT PRIMARY KEY,
         payload_json TEXT NOT NULL
@@ -1682,18 +1683,20 @@ impl CtrlStore for PgCtrlStore {
             conn.client()?
                 .execute(
                     "INSERT INTO ctrl_join_tokens
-                     (token_id, token_sha256, node_id, created_at_ms, expires_at_ms, consumed)
-                     VALUES ($1, $2, $3, $4, $5, FALSE)",
+                     (token_id, token_sha256, node_id, created_at_ms, expires_at_ms, consumed, role)
+                     VALUES ($1, $2, $3, $4, $5, FALSE, $6)",
                     &[
                         &token.token_id,
                         &hash_slice,
                         &node_str,
                         &created_i64,
                         &expires_i64,
+                        &token.role.to_string(),
                     ],
                 )
                 .await?;
             Ok(JoinTokenInfo {
+                role: token.role,
                 token_id: token.token_id,
                 node_id: token.node_id,
                 created_at_ms: token.created_at_ms,
@@ -1709,7 +1712,7 @@ impl CtrlStore for PgCtrlStore {
             let rows = conn
                 .client()?
                 .query(
-                    "SELECT token_id, node_id, created_at_ms, expires_at_ms, consumed
+                    "SELECT token_id, node_id, created_at_ms, expires_at_ms, consumed, role
                      FROM ctrl_join_tokens ORDER BY created_at_ms ASC, token_id ASC",
                     &[],
                 )
@@ -1718,6 +1721,10 @@ impl CtrlStore for PgCtrlStore {
             for row in rows {
                 let node_opt: Option<String> = row.get(1);
                 out.push(JoinTokenInfo {
+                    role: row
+                        .get::<_, &str>(5)
+                        .parse()
+                        .map_err(|e: &str| StoreError::InvalidInput(e.into()))?,
                     token_id: row.get(0),
                     node_id: node_opt.map(NodeId::new),
                     created_at_ms: from_pg_u64(row.get(2), "created_at_ms")?,
@@ -1744,7 +1751,7 @@ impl CtrlStore for PgCtrlStore {
 
             let Some(row) = txn
                 .query_opt(
-                    "SELECT token_id, node_id, created_at_ms, expires_at_ms, consumed
+                    "SELECT token_id, node_id, created_at_ms, expires_at_ms, consumed, role
                      FROM ctrl_join_tokens
                      WHERE token_sha256 = $1
                      FOR UPDATE",
@@ -1761,6 +1768,10 @@ impl CtrlStore for PgCtrlStore {
             let created_at_ms = from_pg_u64(row.get(2), "created_at_ms")?;
             let expires_at_ms = from_pg_u64(row.get(3), "expires_at_ms")?;
             let consumed: bool = row.get(4);
+            let role = row
+                .get::<_, &str>(5)
+                .parse()
+                .map_err(|e: &str| StoreError::InvalidInput(e.into()))?;
 
             if consumed {
                 txn.commit().await?;
@@ -1795,10 +1806,14 @@ impl CtrlStore for PgCtrlStore {
             let node_status = match existing_node {
                 Some(r) => {
                     let mut prev: NodeStatusDto = serde_json::from_str(r.get::<_, &str>(0))?;
+                    if prev.role != role {
+                        return Err(StoreError::Conflict);
+                    }
                     prev.last_seen_ms = now_ms;
                     prev
                 }
                 None => NodeStatusDto {
+                    role,
                     node_id: node_id.clone(),
                     applied_rev: Revision::ZERO,
                     uptime_secs: 0,
@@ -1819,6 +1834,7 @@ impl CtrlStore for PgCtrlStore {
 
             txn.commit().await?;
             Ok(JoinTokenInfo {
+                role,
                 token_id,
                 node_id: bound_node.map(NodeId::new),
                 created_at_ms,
@@ -3113,7 +3129,7 @@ impl CtrlStore for PgCtrlStore {
                         .get(node.node_id.as_str())
                         .copied()
                         .unwrap_or(0);
-                    if acked < state.cache_epoch {
+                    if node.role == nozdormu_proto::NodeRole::Edge && acked < state.cache_epoch {
                         unconfirmed.push(node.node_id.as_str().to_owned());
                     }
                 }

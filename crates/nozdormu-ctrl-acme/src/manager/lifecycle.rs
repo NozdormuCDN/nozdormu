@@ -169,15 +169,18 @@ impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
         &self,
         policy: CertificatePolicy,
     ) -> Result<BTreeSet<String>, AcmeError> {
-        if let Some(targets) = policy.targets {
+        let enrolled = self.hub.store().list_nodes().await?;
+        if let Some(mut targets) = policy.targets {
+            for node in enrolled {
+                if node.role != nozdormu_proto::NodeRole::Edge {
+                    targets.remove(node.node_id.as_str());
+                }
+            }
             return Ok(targets);
         }
-        let mut nodes: BTreeSet<String> = self
-            .hub
-            .store()
-            .list_nodes()
-            .await?
+        let mut nodes: BTreeSet<_> = enrolled
             .into_iter()
+            .filter(|node| node.role == nozdormu_proto::NodeRole::Edge)
             .map(|node| node.node_id.into_inner())
             .collect();
         nodes.extend(

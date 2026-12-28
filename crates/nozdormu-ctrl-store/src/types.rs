@@ -26,6 +26,8 @@ pub struct StoredApiToken {
 /// Input parameters for creating a new single-use time-limited node enrollment join token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateJoinToken {
+    #[doc = "The WatchHub stream authorized by this enrollment."]
+    pub role: nozdormu_proto::NodeRole,
     /// Unique join token identifier.
     pub token_id: String,
     /// SHA-256 digest of the raw join token secret.

@@ -698,6 +698,7 @@ async fn full_crud_purge_prefetch_nodes_telemetry_and_tls() {
         .post(format!("{}/api/v1/nodes/join-tokens", h.base_url))
         .bearer_auth(&h.admin_token)
         .json(&CreateJoinTokenRequest {
+            role: nozdormu_proto::NodeRole::Edge,
             node_id: Some(NodeId::new("edge-nyc-1")),
             ttl_secs: Some(600),
         })
@@ -943,6 +944,7 @@ async fn api_mutations_push_watchhub_deltas_and_scope_telemetry_by_tenant() {
         .post(format!("{}/api/v1/nodes/join-tokens", h.base_url))
         .bearer_auth(&h.admin_token)
         .json(&CreateJoinTokenRequest {
+            role: nozdormu_proto::NodeRole::Edge,
             node_id: Some(NodeId::new("edge-stream-1")),
             ttl_secs: Some(600),
         })

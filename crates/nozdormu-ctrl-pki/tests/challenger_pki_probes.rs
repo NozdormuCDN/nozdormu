@@ -49,7 +49,11 @@ async fn legacy_ecdsa_ca_validates_existing_ecdsa_node_cert_and_enrolls_new_ml_d
         .await
         .unwrap();
     let jt_legacy = legacy_ca
-        .issue_join_token(Some(NodeId::new("edge-legacy-ecdsa")), 300)
+        .issue_join_token(
+            Some(NodeId::new("edge-legacy-ecdsa")),
+            nozdormu_proto::NodeRole::Edge,
+            300,
+        )
         .await
         .unwrap();
     let enrolled_legacy = legacy_ca
@@ -81,7 +85,11 @@ async fn legacy_ecdsa_ca_validates_existing_ecdsa_node_cert_and_enrolls_new_ml_d
     );
 
     let jt_pqc = reloaded
-        .issue_join_token(Some(NodeId::new("edge-new-mldsa")), 300)
+        .issue_join_token(
+            Some(NodeId::new("edge-new-mldsa")),
+            nozdormu_proto::NodeRole::Edge,
+            300,
+        )
         .await
         .unwrap();
     let enrolled_pqc = reloaded
@@ -330,7 +338,12 @@ async fn cluster_cert_algorithm_and_x509_boundary_probes() {
         .unwrap();
     for bad_nid in ["", "bad/node", "bad:node", &"x".repeat(254)] {
         assert!(matches!(
-            ca.issue_join_token(Some(NodeId::new(bad_nid)), 60).await,
+            ca.issue_join_token(
+                Some(NodeId::new(bad_nid)),
+                nozdormu_proto::NodeRole::Edge,
+                60
+            )
+            .await,
             Err(PkiError::InvalidNodeId(_))
         ));
         assert!(matches!(

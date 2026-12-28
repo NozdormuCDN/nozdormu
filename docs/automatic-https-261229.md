@@ -52,6 +52,8 @@ An automatic binding returns 503 with `Retry-After` until the worker verifies th
 
 ## Private trust
 
+Create a token for each node with `nozdormu-cli nodes token create --node-id pop-1 --role edge`. Use `--role dns` for a DNS agent. The assigned role limits the authenticated node to its [WatchHub stream](../crates/nozdormu-ctrl-hub/src/server.rs). Check the assignment with `nozdormu-cli nodes list`.
+
 Keep the enrollment CA separate from tenant site roots. For a cluster using a direct-signing root, take an offline backup with the envelope keys and stop writers. Prepare the verification bundle, distribute it to agents and verify the SHA-256 digest of the installed PEM on each node. Activate the delegated signer with that digest. [Trust operations](../crates/nozdormu-ctrl-pki/src/authority.rs) · [CLI](../crates/nozdormu-ctrl/src/main.rs)
 
 ```sh

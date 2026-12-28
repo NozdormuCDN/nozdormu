@@ -260,6 +260,7 @@ async fn enroll_rejects_malformed_oversized_expired_and_concurrent_join_token_ra
     let expired_secret = "noz_join_expired_probe_token";
     store
         .create_join_token(CreateJoinToken {
+            role: nozdormu_proto::NodeRole::Edge,
             token_id: "jt_expired".to_owned(),
             token_sha256: sha256_bytes(expired_secret.as_bytes()),
             node_id: None,
@@ -277,7 +278,10 @@ async fn enroll_rejects_malformed_oversized_expired_and_concurrent_join_token_ra
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
     // 4. 16-way concurrent single-use JoinToken race -> strictly 1 succeeds, 15 fail with 401
-    let issued = ca.issue_join_token(None, 300).await.unwrap();
+    let issued = ca
+        .issue_join_token(None, nozdormu_proto::NodeRole::Edge, 300)
+        .await
+        .unwrap();
     let token = issued.raw_token.expose_secret().to_owned();
     let mut futs = Vec::with_capacity(16);
     for i in 0..16usize {
@@ -316,7 +320,11 @@ async fn watchhub_h2_stream_rejects_oversized_truncated_corrupt_and_spoofed_fram
 
     // Enroll a valid edge node
     let jt = ca
-        .issue_join_token(Some(NodeId::new("edge-probe-1")), 300)
+        .issue_join_token(
+            Some(NodeId::new("edge-probe-1")),
+            nozdormu_proto::NodeRole::Edge,
+            300,
+        )
         .await
         .unwrap();
     let enroll_body = serde_json::to_vec(&EnrollRequest {
@@ -661,7 +669,7 @@ async fn hub_mtls_rejects_downgraded_cipher_suites_even_with_pqc_kx_and_secp384r
 
     let node_id = NodeId::new("edge-downgrade-01");
     let jt = ca
-        .issue_join_token(Some(node_id.clone()), 300)
+        .issue_join_token(Some(node_id.clone()), nozdormu_proto::NodeRole::Edge, 300)
         .await
         .unwrap();
     let enrolled = ca

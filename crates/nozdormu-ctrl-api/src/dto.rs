@@ -463,6 +463,9 @@ pub struct PrefetchApiResponse {
 /// Request body for `POST /api/v1/nodes/join-tokens`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateJoinTokenRequest {
+    #[doc = "The WatchHub stream authorized by this enrollment."]
+    #[serde(default)]
+    pub role: nozdormu_proto::NodeRole,
     /// Optional expected `NodeId` bound to this single-use token.
     #[serde(default)]
     pub node_id: Option<NodeId>,

@@ -302,6 +302,7 @@ fn tenant_and_rbac_models_json_roundtrip() {
         expires_at_ms: None,
     };
     let join = JoinTokenInfo {
+        role: nozdormu_proto::NodeRole::Dns,
         token_id: "jt-1".to_owned(),
         node_id: Some(NodeId::new("edge-fra-01")),
         created_at_ms: 1_750_000_000_000,
@@ -309,6 +310,7 @@ fn tenant_and_rbac_models_json_roundtrip() {
         consumed: false,
     };
     let status = NodeStatusDto {
+        role: nozdormu_proto::NodeRole::Dns,
         node_id: NodeId::new("edge-fra-01"),
         applied_rev: Revision::new(7),
         uptime_secs: 1234,
@@ -325,6 +327,10 @@ fn tenant_and_rbac_models_json_roundtrip() {
         serde_json::from_str(&json).expect("deserialize governance tuple");
     assert_eq!(decoded.0.id.as_str(), "tenant-a");
     assert_eq!(decoded.3.applied_rev, Revision::new(7));
+    assert_eq!(decoded.2.role, nozdormu_proto::NodeRole::Dns);
+    assert_eq!(decoded.3.role, decoded.2.role);
+    assert_eq!(decoded.2.role.to_string(), "dns");
+    assert!("invalid".parse::<nozdormu_proto::NodeRole>().is_err());
 }
 
 #[test]

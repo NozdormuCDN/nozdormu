@@ -65,7 +65,10 @@ async fn enrollment_single_use_expiry_mismatch_and_renewal() {
     .unwrap();
 
     // Unbound join token enrolls edge-hk-01 once, then rejects replay.
-    let issued = ca.issue_join_token(None, 300).await.unwrap();
+    let issued = ca
+        .issue_join_token(None, nozdormu_proto::NodeRole::Edge, 300)
+        .await
+        .unwrap();
     let raw_tok = issued.raw_token.expose_secret().to_owned();
     let identity = ca
         .enroll_node(&NodeId::new("edge-hk-01"), &raw_tok)
@@ -90,6 +93,7 @@ async fn enrollment_single_use_expiry_mismatch_and_renewal() {
     // Expired join token fails
     store
         .create_join_token(CreateJoinToken {
+            role: nozdormu_proto::NodeRole::Edge,
             token_id: "jt-old".to_owned(),
             token_sha256: sha256_bytes(b"expired-secret"),
             node_id: None,
@@ -108,7 +112,11 @@ async fn enrollment_single_use_expiry_mismatch_and_renewal() {
 
     // Bound join token rejects wrong node_id
     let bound = ca
-        .issue_join_token(Some(NodeId::new("edge-tokyo-01")), 300)
+        .issue_join_token(
+            Some(NodeId::new("edge-tokyo-01")),
+            nozdormu_proto::NodeRole::Edge,
+            300,
+        )
         .await
         .unwrap();
     let wrong_node = ca
@@ -143,7 +151,11 @@ async fn rustls_mtls_handshake_verifies_enrolled_node_and_rejects_rogue_cert() {
         .unwrap();
 
     let issued = ca
-        .issue_join_token(Some(NodeId::new("edge-fra-01")), 300)
+        .issue_join_token(
+            Some(NodeId::new("edge-fra-01")),
+            nozdormu_proto::NodeRole::Edge,
+            300,
+        )
         .await
         .unwrap();
     let identity = ca
@@ -319,7 +331,11 @@ async fn default_ca_is_ml_dsa_87_and_hub_node_certs_are_ml_dsa_65() {
     );
 
     let jt = ca
-        .issue_join_token(Some(NodeId::new("edge-pqc-01")), 300)
+        .issue_join_token(
+            Some(NodeId::new("edge-pqc-01")),
+            nozdormu_proto::NodeRole::Edge,
+            300,
+        )
         .await
         .unwrap();
     let enrolled = ca
@@ -426,7 +442,11 @@ async fn configurable_ml_dsa_87_leaf_and_hub_certs_with_online_renewal() {
     );
 
     let jt = ca
-        .issue_join_token(Some(NodeId::new("edge-87")), 300)
+        .issue_join_token(
+            Some(NodeId::new("edge-87")),
+            nozdormu_proto::NodeRole::Edge,
+            300,
+        )
         .await
         .unwrap();
     let enrolled = ca
@@ -488,7 +508,11 @@ async fn legacy_ecdsa_p256_cluster_ca_reloads_compatibly_under_default_config() 
 
     // The reloaded legacy CA can still issue ML-DSA-65 leaf certs and verify them with cluster_mtls_provider().
     let jt = reloaded
-        .issue_join_token(Some(NodeId::new("edge-legacy-ca")), 300)
+        .issue_join_token(
+            Some(NodeId::new("edge-legacy-ca")),
+            nozdormu_proto::NodeRole::Edge,
+            300,
+        )
         .await
         .unwrap();
     let enrolled = reloaded

@@ -428,7 +428,7 @@ async fn connect_mock_edge_stream(
     node_id: &NodeId,
 ) -> (mpsc::Sender<Bytes>, tokio::task::JoinHandle<()>) {
     let jt = ca
-        .issue_join_token(Some(node_id.clone()), 300)
+        .issue_join_token(Some(node_id.clone()), nozdormu_proto::NodeRole::Edge, 300)
         .await
         .unwrap();
     let enrolled = ca
@@ -687,7 +687,11 @@ async fn cluster_cli_apply_pqc_mtls_delta_health_cert_rotation_and_nozdnss1_offl
     // 2. Enroll & cold-start real `nozdormu-dns` cluster node
     let dns_node_id = NodeId::new("dns-cluster-01");
     let jt = client
-        .create_join_token(Some(dns_node_id.clone()), Some(300))
+        .create_join_token(
+            Some(dns_node_id.clone()),
+            nozdormu_proto::NodeRole::Dns,
+            Some(300),
+        )
         .await
         .unwrap();
 
@@ -1733,7 +1737,11 @@ async fn cname_delegated_acme_dns01_wildcard_issuance_and_lease_cleanup() {
     // Start real `nozdormu-dns` cluster node
     let dns_node_id = NodeId::new("dns-acme-01");
     let jt = client
-        .create_join_token(Some(dns_node_id.clone()), Some(300))
+        .create_join_token(
+            Some(dns_node_id.clone()),
+            nozdormu_proto::NodeRole::Dns,
+            Some(300),
+        )
         .await
         .unwrap();
     let dns_dir = TempDir::new().unwrap();

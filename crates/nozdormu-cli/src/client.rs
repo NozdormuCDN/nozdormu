@@ -267,12 +267,17 @@ impl CtrlClient {
     pub async fn create_join_token(
         &self,
         node_id: Option<NodeId>,
+        role: nozdormu_proto::NodeRole,
         ttl_secs: Option<u64>,
     ) -> Result<CreateJoinTokenResponse, CliError> {
         self.send_json(
             Method::POST,
             "/api/v1/nodes/join-tokens",
-            Some(&CreateJoinTokenRequest { node_id, ttl_secs }),
+            Some(&CreateJoinTokenRequest {
+                node_id,
+                role,
+                ttl_secs,
+            }),
         )
         .await
     }

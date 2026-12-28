@@ -20,7 +20,7 @@ use nozdormu_ctrl_store::StoreError;
 use nozdormu_proto::tls::cluster_mtls_provider;
 use nozdormu_proto::{
     CtrlToDnsFrame, CtrlToEdgeFrame, DEFAULT_MAX_FRAME_BYTES, DnsToCtrlFrame, EdgeToCtrlFrame,
-    EnrollRequest, encode_frame, try_decode_frame,
+    EnrollRequest, NodeRole, encode_frame, try_decode_frame,
 };
 use rustls::ServerConfig;
 use tokio::net::{TcpListener, TcpStream};
@@ -366,7 +366,7 @@ async fn serve_mtls_connection(
     let svc = service_fn(move |req| {
         let hub = hub.clone();
         let node_id = peer_node_id.clone();
-        async move { Ok::<_, Infallible>(handle_mtls_stream_request(&hub, &node_id, req)) }
+        async move { Ok::<_, Infallible>(handle_mtls_stream_request(&hub, &node_id, req).await) }
     });
     if let Err(err) = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
         .serve_connection(io, svc)
@@ -447,7 +447,7 @@ async fn serve_enroll(hub: &WatchHub, req: Request<Incoming>) -> Response<BoxBod
     }
 }
 
-fn handle_mtls_stream_request(
+async fn handle_mtls_stream_request(
     hub: &WatchHub,
     authenticated_node: &nozdormu_proto::NodeId,
     req: Request<Incoming>,
@@ -465,10 +465,21 @@ fn handle_mtls_stream_request(
             nozdormu_proto::framing::WATCH_CONTENT_TYPE,
         );
     }
-    match req.uri().path() {
-        "/hub/v1/stream" => handle_edge_mtls_stream_request(hub, authenticated_node, req),
-        "/hub/v1/dns-stream" => handle_dns_mtls_stream_request(hub, authenticated_node, req),
-        _ => text_response(StatusCode::NOT_FOUND, "not found"),
+    let role = match req.uri().path() {
+        "/hub/v1/stream" => NodeRole::Edge,
+        "/hub/v1/dns-stream" => NodeRole::Dns,
+        _ => return text_response(StatusCode::NOT_FOUND, "not found"),
+    };
+    match hub.store().get_node(authenticated_node).await {
+        Ok(Some(node)) if node.role == role => {}
+        Ok(_) => return text_response(StatusCode::FORBIDDEN, "unauthorized node role"),
+        Err(_) => {
+            return text_response(StatusCode::SERVICE_UNAVAILABLE, "node registry unavailable");
+        }
+    }
+    match role {
+        NodeRole::Edge => handle_edge_mtls_stream_request(hub, authenticated_node, req),
+        NodeRole::Dns => handle_dns_mtls_stream_request(hub, authenticated_node, req),
     }
 }
 

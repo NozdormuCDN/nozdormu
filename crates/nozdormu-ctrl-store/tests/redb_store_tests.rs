@@ -447,6 +447,7 @@ async fn redb_join_tokens_and_node_enrollment() {
 
     store
         .create_join_token(CreateJoinToken {
+            role: nozdormu_proto::NodeRole::Dns,
             token_id: "jt-1".to_owned(),
             token_sha256: sha256_bytes(b"join-secret-1"),
             node_id: Some(NodeId::new("edge-1")),
@@ -468,6 +469,7 @@ async fn redb_join_tokens_and_node_enrollment() {
         .await
         .unwrap();
     assert!(consumed.consumed);
+    assert_eq!(consumed.role, nozdormu_proto::NodeRole::Dns);
     assert!(matches!(
         store
             .consume_join_token_and_enroll("join-secret-1", &NodeId::new("edge-1"), 2_500)
@@ -477,6 +479,7 @@ async fn redb_join_tokens_and_node_enrollment() {
 
     store
         .create_join_token(CreateJoinToken {
+            role: nozdormu_proto::NodeRole::Dns,
             token_id: "jt-expired".to_owned(),
             token_sha256: sha256_bytes(b"join-expired"),
             node_id: None,
@@ -497,6 +500,7 @@ async fn redb_join_tokens_and_node_enrollment() {
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(node.role, nozdormu_proto::NodeRole::Dns);
     node.connected = true;
     node.applied_rev = Revision::new(4);
     store.upsert_node_status(node.clone()).await.unwrap();

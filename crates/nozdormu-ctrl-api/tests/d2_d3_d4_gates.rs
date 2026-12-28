@@ -561,9 +561,13 @@ async fn d4_ctrl_observation_session_id_tracks_high_water_without_zeroing() {
     let mtls_addr = hub_handle.mtls_addr();
 
     let join =
-        h.ca.issue_join_token(Some(NodeId::new("edge-obs-1")), 300)
-            .await
-            .unwrap();
+        h.ca.issue_join_token(
+            Some(NodeId::new("edge-obs-1")),
+            nozdormu_proto::NodeRole::Edge,
+            300,
+        )
+        .await
+        .unwrap();
 
     // Enroll edge node before opening observation window
     let enroll_cert_der =

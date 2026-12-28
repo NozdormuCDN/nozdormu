@@ -968,14 +968,22 @@ async fn d1_cluster_mode_l2_handover_and_readonly_sync_abort() {
 
         store.set_migration_committed(true).await.unwrap();
         let join_tok1 = ca
-            .issue_join_token(Some(NodeId::new("node-d1-w1")), 300)
+            .issue_join_token(
+                Some(NodeId::new("node-d1-w1")),
+                nozdormu_proto::NodeRole::Edge,
+                300,
+            )
             .await
             .unwrap()
             .raw_token
             .expose_secret()
             .to_owned();
         let join_tok2 = ca
-            .issue_join_token(Some(NodeId::new("node-d1-w2")), 300)
+            .issue_join_token(
+                Some(NodeId::new("node-d1-w2")),
+                nozdormu_proto::NodeRole::Edge,
+                300,
+            )
             .await
             .unwrap()
             .raw_token

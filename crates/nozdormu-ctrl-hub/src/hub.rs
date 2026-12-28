@@ -1589,6 +1589,7 @@ impl WatchHub {
                 prev
             }
             None => NodeStatusDto {
+                role: nozdormu_proto::NodeRole::Dns,
                 node_id: node_id.clone(),
                 applied_rev: Revision::ZERO,
                 uptime_secs: 0,
@@ -2161,6 +2162,7 @@ impl WatchHub {
                 prev
             }
             None => NodeStatusDto {
+                role: nozdormu_proto::NodeRole::Edge,
                 node_id: node_id.clone(),
                 applied_rev: last_seen_rev,
                 uptime_secs: 0,

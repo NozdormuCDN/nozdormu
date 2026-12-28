@@ -266,6 +266,16 @@ async fn connect_h2_stream(
         let _ = conn.await;
     });
 
+    let (closed, rx) = mpsc::channel(1);
+    drop(closed);
+    let request = Request::post("/hub/v1/dns-stream")
+        .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
+        .body(ChannelBody { rx })
+        .unwrap();
+    assert_eq!(
+        sender.send_request(request).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
     let (wrong_tx, wrong_rx) = mpsc::channel::<Bytes>(1);
     drop(wrong_tx);
     let wrong = Request::builder()
@@ -383,7 +393,7 @@ async fn enroll_h2_stream_snapshot_delta_telemetry_renew_and_http01_fallback() {
     // 1. Node Enrollment via HTTPS POST /hub/v1/enroll (no client cert).
     let node_id = NodeId::new("edge-hk-01");
     let join_token = ca
-        .issue_join_token(Some(node_id.clone()), 300)
+        .issue_join_token(Some(node_id.clone()), nozdormu_proto::NodeRole::Edge, 300)
         .await
         .unwrap();
     let enroll_req = EnrollRequest {
@@ -656,7 +666,7 @@ async fn reconnect_delta_catchup_compacted_snapshot_fallback_and_san_enforcement
 
     let node_id = NodeId::new("edge-sg-01");
     let jt = ca
-        .issue_join_token(Some(node_id.clone()), 300)
+        .issue_join_token(Some(node_id.clone()), nozdormu_proto::NodeRole::Edge, 300)
         .await
         .unwrap();
     let enrolled = ca
@@ -845,7 +855,7 @@ async fn concurrent_hello_and_revision_push_orders_snapshot_before_deltas() {
     for idx in 1..=6u64 {
         let node_id = NodeId::new(format!("edge-race-{idx:02}"));
         let jt = ca
-            .issue_join_token(Some(node_id.clone()), 300)
+            .issue_join_token(Some(node_id.clone()), nozdormu_proto::NodeRole::Edge, 300)
             .await
             .unwrap();
         let enrolled = ca
@@ -981,7 +991,7 @@ async fn hub_mtls_enforces_pqc_ml_dsa_ml_kem_aes256_and_rejects_classical_kx_and
     // Enroll edge node -> ML-DSA-65 leaf cert
     let node_id = NodeId::new("edge-pqc-hub-01");
     let jt = ca
-        .issue_join_token(Some(node_id.clone()), 300)
+        .issue_join_token(Some(node_id.clone()), nozdormu_proto::NodeRole::Edge, 300)
         .await
         .unwrap();
     let enrolled = ca
@@ -1133,6 +1143,16 @@ async fn connect_dns_h2_stream(
     });
 
     let (raw_tx, raw_rx) = mpsc::channel::<Bytes>(64);
+    let (closed, rx) = mpsc::channel(1);
+    drop(closed);
+    let request = Request::post("/hub/v1/stream")
+        .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
+        .body(ChannelBody { rx })
+        .unwrap();
+    assert_eq!(
+        sender.send_request(request).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
     let (frame_tx, mut frame_rx) = mpsc::channel::<DnsToCtrlFrame>(64);
     tokio::spawn(async move {
         while let Some(frame) = frame_rx.recv().await {
@@ -1198,7 +1218,7 @@ async fn dns_stream_deltas_gslb_health_fusion_probing_and_dns01_quorum() {
     // Enroll edge-1 and dns-1.
     let edge_id = NodeId::new("edge-1");
     let edge_jt = ca
-        .issue_join_token(Some(edge_id.clone()), 60)
+        .issue_join_token(Some(edge_id.clone()), nozdormu_proto::NodeRole::Edge, 60)
         .await
         .unwrap();
     let (status, edge_bytes) = enroll_via_https(
@@ -1214,7 +1234,10 @@ async fn dns_stream_deltas_gslb_health_fusion_probing_and_dns01_quorum() {
     let edge_enroll: EnrollResponse = serde_json::from_slice(&edge_bytes).unwrap();
 
     let dns_id = NodeId::new("dns-1");
-    let dns_jt = ca.issue_join_token(Some(dns_id.clone()), 60).await.unwrap();
+    let dns_jt = ca
+        .issue_join_token(Some(dns_id.clone()), nozdormu_proto::NodeRole::Dns, 60)
+        .await
+        .unwrap();
     let (status, dns_bytes) = enroll_via_https(
         handle.enroll_addr(),
         &tls_id.cert_chain_pem,

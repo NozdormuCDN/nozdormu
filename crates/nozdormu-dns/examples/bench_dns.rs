@@ -905,7 +905,13 @@ async fn measure_gslb_failover_convergence() -> BenchResult<ConvergenceReport> {
     .await?;
 
     let edge_node_id = NodeId::new("edge-bench-01");
-    let edge_jt = ca.issue_join_token(Some(edge_node_id.clone()), 300).await?;
+    let edge_jt = ca
+        .issue_join_token(
+            Some(edge_node_id.clone()),
+            nozdormu_proto::NodeRole::Edge,
+            300,
+        )
+        .await?;
     let edge_enrolled = ca
         .enroll_node(&edge_node_id, edge_jt.raw_token.expose_secret())
         .await?;
@@ -1072,7 +1078,13 @@ async fn measure_gslb_failover_convergence() -> BenchResult<ConvergenceReport> {
         .await?;
 
     let dns_node_id = NodeId::new("dns-bench-01");
-    let dns_jt = ca.issue_join_token(Some(dns_node_id.clone()), 300).await?;
+    let dns_jt = ca
+        .issue_join_token(
+            Some(dns_node_id.clone()),
+            nozdormu_proto::NodeRole::Dns,
+            300,
+        )
+        .await?;
     let dns_cfg = DnsConfig {
         mode: DnsMode::Cluster,
         workers: Some(2),

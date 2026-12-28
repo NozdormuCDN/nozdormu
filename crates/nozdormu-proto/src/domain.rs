@@ -76,9 +76,44 @@ pub struct ApiTokenDto {
     pub expires_at_ms: Option<u64>,
 }
 
+#[doc = "The type of agent permitted to use a node identity."]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NodeRole {
+    #[doc = "CDN Edge configuration and certificate distribution."]
+    #[default]
+    Edge,
+    #[doc = "Authoritative DNS replication and DNS-01 proofs."]
+    Dns,
+}
+
+impl std::fmt::Display for NodeRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Edge => "edge",
+            Self::Dns => "dns",
+        })
+    }
+}
+
+impl std::str::FromStr for NodeRole {
+    type Err = &'static str;
+
+    fn from_str(role: &str) -> Result<Self, Self::Err> {
+        match role {
+            "edge" => Ok(Self::Edge),
+            "dns" => Ok(Self::Dns),
+            _ => Err("expected edge or dns"),
+        }
+    }
+}
+
 /// Single-use node enrollment join token metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoinTokenInfo {
+    #[doc = "The WatchHub stream authorized by this enrollment."]
+    #[serde(default)]
+    pub role: NodeRole,
     /// Token identifier.
     pub token_id: String,
     /// Optional expected [`NodeId`] bound to this token.
@@ -571,6 +606,9 @@ pub struct SiteMetricsSummary {
 /// Live status summary of an enrolled edge node tracked by the control plane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeStatusDto {
+    #[doc = "The WatchHub stream authorized by this enrollment."]
+    #[serde(default)]
+    pub role: NodeRole,
     /// Enrolled node identifier.
     pub node_id: NodeId,
     /// Latest configuration revision applied by the node.

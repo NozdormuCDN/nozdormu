@@ -380,6 +380,7 @@ impl ClusterCa {
     pub async fn issue_join_token(
         &self,
         node_id: Option<NodeId>,
+        role: nozdormu_proto::NodeRole,
         ttl_secs: u64,
     ) -> Result<IssuedJoinToken, PkiError> {
         if let Some(ref nid) = node_id {
@@ -394,6 +395,7 @@ impl ClusterCa {
         let info = self
             .store
             .create_join_token(CreateJoinToken {
+                role,
                 token_id,
                 token_sha256,
                 node_id,

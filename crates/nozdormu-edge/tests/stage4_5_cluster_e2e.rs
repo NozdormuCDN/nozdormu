@@ -609,7 +609,7 @@ async fn cluster_enroll_sync_purge_prefetch_cert_rotation_offline_autonomy_and_t
     let node_id = NodeId::new("edge-cluster-01");
     let jt = ctrl
         .ca
-        .issue_join_token(Some(node_id.clone()), 300)
+        .issue_join_token(Some(node_id.clone()), nozdormu_proto::NodeRole::Edge, 300)
         .await
         .unwrap();
 
@@ -1470,7 +1470,7 @@ async fn distributed_acme_http01_ctrl_fallback_tls_alpn01_and_live_https_cert_pu
     let node_id = NodeId::new("edge-acme-01");
     let jt = ctrl
         .ca
-        .issue_join_token(Some(node_id.clone()), 300)
+        .issue_join_token(Some(node_id.clone()), nozdormu_proto::NodeRole::Edge, 300)
         .await
         .unwrap();
     let edge_dir = TempDir::new().unwrap();
@@ -2004,7 +2004,7 @@ async fn pqc_cluster_mtls_nozkemk1_acme_mldsa_and_dual_cert_h2_negotiation() {
     let node_id = NodeId::new("edge-pqc-01");
     let jt = ctrl
         .ca
-        .issue_join_token(Some(node_id.clone()), 300)
+        .issue_join_token(Some(node_id.clone()), nozdormu_proto::NodeRole::Edge, 300)
         .await
         .unwrap();
     let edge_dir = TempDir::new().unwrap();

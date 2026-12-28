@@ -118,10 +118,14 @@ async fn setup_pqc_hub() -> (
 
 async fn enroll_certs(
     ca: &ClusterCa,
+    role: nozdormu_proto::NodeRole,
     node_id: &str,
 ) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
     let nid = NodeId::new(node_id);
-    let jt = ca.issue_join_token(Some(nid.clone()), 300).await.unwrap();
+    let jt = ca
+        .issue_join_token(Some(nid.clone()), role, 300)
+        .await
+        .unwrap();
     let enrolled = ca
         .enroll_node(&nid, jt.raw_token.expose_secret())
         .await
@@ -246,7 +250,8 @@ async fn open_edge_h2_stream(
 #[tokio::test]
 async fn dns_stream_rejects_classical_x25519_secp_and_tls12_clients_and_accepts_pqc() {
     let (_dir, _store, ca, _hub, handle) = setup_pqc_hub().await;
-    let (node_certs, node_key) = enroll_certs(&ca, "dns-pqc-probe").await;
+    let (node_certs, node_key) =
+        enroll_certs(&ca, nozdormu_proto::NodeRole::Dns, "dns-pqc-probe").await;
     let roots = ca.root_cert_store().unwrap();
 
     // 1. Classical X25519 (TLS 1.3) MUST be rejected by /hub/v1/dns-stream mTLS listener.
@@ -359,8 +364,8 @@ async fn dns_stream_rejects_classical_x25519_secp_and_tls12_clients_and_accepts_
 #[tokio::test]
 async fn dns_stream_rejects_san_spoofed_hello_and_spoofed_heartbeat() {
     let (_dir, _store, ca, hub, handle) = setup_pqc_hub().await;
-    let (certs_a, key_a) = enroll_certs(&ca, "node-a").await;
-    let _ = enroll_certs(&ca, "node-b").await;
+    let (certs_a, key_a) = enroll_certs(&ca, nozdormu_proto::NodeRole::Dns, "node-a").await;
+    let _ = enroll_certs(&ca, nozdormu_proto::NodeRole::Dns, "node-b").await;
     let roots = ca.root_cert_store().unwrap();
 
     // Probe 1: node-a cert sends Hello { node_id: "node-b" } -> MUST be rejected immediately.
@@ -487,8 +492,8 @@ async fn gslb_health_snapshot_exact_bps_boundaries_and_concurrent_edge_churn() {
 
     let edge_a = NodeId::new("edge-bps-a");
     let edge_b = NodeId::new("edge-bps-b");
-    let (certs_a, key_a) = enroll_certs(&ca, "edge-bps-a").await;
-    let (certs_b, key_b) = enroll_certs(&ca, "edge-bps-b").await;
+    let (certs_a, key_a) = enroll_certs(&ca, nozdormu_proto::NodeRole::Edge, "edge-bps-a").await;
+    let (certs_b, key_b) = enroll_certs(&ca, nozdormu_proto::NodeRole::Edge, "edge-bps-b").await;
 
     let pool = GslbPoolConfig {
         id: GslbPoolId::new("pool-bps"),
@@ -853,8 +858,8 @@ async fn embedded_dns_failover_tracks_exact_5xx_bps_and_edge_disconnect_recovery
 
     let edge_a = NodeId::new("emb-edge-a");
     let edge_b = NodeId::new("emb-edge-b");
-    let (certs_a, key_a) = enroll_certs(&ca, "emb-edge-a").await;
-    let (certs_b, key_b) = enroll_certs(&ca, "emb-edge-b").await;
+    let (certs_a, key_a) = enroll_certs(&ca, nozdormu_proto::NodeRole::Edge, "emb-edge-a").await;
+    let (certs_b, key_b) = enroll_certs(&ca, nozdormu_proto::NodeRole::Edge, "emb-edge-b").await;
 
     let pool = GslbPoolConfig {
         id: GslbPoolId::new("pool-emb"),

@@ -154,6 +154,9 @@ pub enum NodesTokenCommand {
         /// Optional expected `NodeId` bound to this token.
         #[arg(long, value_name = "NODE_ID")]
         node_id: Option<String>,
+        #[doc = "Agent role (edge or dns)."]
+        #[arg(long, default_value_t)]
+        role: nozdormu_proto::NodeRole,
         /// Token lifetime in seconds (defaults to `3600`).
         #[arg(long, default_value_t = 3600)]
         ttl_secs: u64,
@@ -654,18 +657,23 @@ pub async fn execute_cli<W: Write>(cli: Cli, out: &mut W) -> Result<(), CliError
         }
         Command::Nodes(nodes) => match nodes.command {
             NodesCommand::Token(tok) => match tok.command {
-                NodesTokenCommand::Create { node_id, ttl_secs } => {
+                NodesTokenCommand::Create {
+                    node_id,
+                    role,
+                    ttl_secs,
+                } => {
                     let resp = client
-                        .create_join_token(node_id.map(NodeId::new), Some(ttl_secs))
+                        .create_join_token(node_id.map(NodeId::new), role, Some(ttl_secs))
                         .await?;
                     if cli.json {
                         write_json(out, &resp)?;
                     } else {
                         writeln!(
                             out,
-                            "token_id={} node_id={} expires_at_ms={} join_token={}",
+                            "token_id={} node_id={} role={} expires_at_ms={} join_token={}",
                             resp.info.token_id,
                             resp.info.node_id.as_ref().map_or("-", NodeId::as_str),
+                            resp.info.role,
                             resp.info.expires_at_ms,
                             resp.join_token.expose_secret()
                         )?;
@@ -682,8 +690,13 @@ pub async fn execute_cli<W: Write>(cli: Cli, out: &mut W) -> Result<(), CliError
                     for n in list {
                         writeln!(
                             out,
-                            "{}\tconnected={}\trev={}\tuptime_s={}\tactive_conns={}",
-                            n.node_id, n.connected, n.applied_rev, n.uptime_secs, n.active_conns
+                            "{}\trole={}\tconnected={}\trev={}\tuptime_s={}\tactive_conns={}",
+                            n.node_id,
+                            n.role,
+                            n.connected,
+                            n.applied_rev,
+                            n.uptime_secs,
+                            n.active_conns
                         )?;
                     }
                 }

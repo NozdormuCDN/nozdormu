@@ -472,7 +472,7 @@ async fn stage7_mesh_roster_convergence_ctrl_kill_self_heal_and_gslb_loop() {
     for name in ["pop-tyo", "pop-sjc", "pop-fra"] {
         let dir = TempDir::new().unwrap();
         let tok = ca
-            .issue_join_token(Some(NodeId::new(name)), 60)
+            .issue_join_token(Some(NodeId::new(name)), nozdormu_proto::NodeRole::Edge, 60)
             .await
             .unwrap();
         let cfg = build_mesh_cluster_edge_cfg(

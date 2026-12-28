@@ -509,7 +509,11 @@ async fn ce11_post_restart_http_body_sha256_and_origin_delta_idempotency() {
     let state_dir = dir.path().join("edge_state");
     let l2_dir = dir.path().join("edge_l2");
     let join_tok = ca
-        .issue_join_token(Some(NodeId::new("node-ce11")), 300)
+        .issue_join_token(
+            Some(NodeId::new("node-ce11")),
+            nozdormu_proto::NodeRole::Edge,
+            300,
+        )
         .await
         .unwrap()
         .raw_token

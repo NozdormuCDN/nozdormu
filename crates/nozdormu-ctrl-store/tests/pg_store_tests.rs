@@ -28,7 +28,7 @@ use tokio::sync::broadcast;
 #[test]
 fn pg_ddl_migrations_are_idempotent_and_complete() {
     let sql = migration_sql();
-    assert_eq!(MIGRATION_STATEMENTS.len(), 41);
+    assert_eq!(MIGRATION_STATEMENTS.len(), 42);
     for required_table in [
         "ctrl_cluster_meta",
         "ctrl_tenants",
@@ -383,6 +383,7 @@ async fn verify_revisions_and_listen_notify(
 async fn verify_join_tokens_and_leases(store: &PgCtrlStore) -> Result<(), StoreError> {
     store
         .create_join_token(CreateJoinToken {
+            role: nozdormu_proto::NodeRole::Dns,
             token_id: "pg-jt-race".to_owned(),
             token_sha256: sha256_bytes(b"pg-race-secret"),
             node_id: None,
@@ -415,6 +416,16 @@ async fn verify_join_tokens_and_leases(store: &PgCtrlStore) -> Result<(), StoreE
     }
     assert_eq!(wins, 1);
     assert_eq!(already_used, 7);
+    assert_eq!(
+        store
+            .list_join_tokens()
+            .await?
+            .into_iter()
+            .find(|t| t.token_id == "pg-jt-race")
+            .unwrap()
+            .role,
+        nozdormu_proto::NodeRole::Dns
+    );
 
     assert!(
         store
