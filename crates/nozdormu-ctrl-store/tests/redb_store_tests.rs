@@ -515,6 +515,7 @@ async fn redb_cluster_ca_and_leader_leases() {
     let cipher = test_cipher().unwrap();
 
     let ca1 = ClusterCaState {
+        issuer: None,
         ca_cert_pem: "CA-1".to_owned(),
         encrypted_ca_key: cipher
             .seal_text(SecretAad::cluster_ca(), &SecretText::new("KEY-1"))
@@ -522,18 +523,39 @@ async fn redb_cluster_ca_and_leader_leases() {
         created_at_ms: 1_000,
     };
     let ca2 = ClusterCaState {
+        issuer: None,
         ca_cert_pem: "CA-2".to_owned(),
         encrypted_ca_key: cipher
             .seal_text(SecretAad::cluster_ca(), &SecretText::new("KEY-2"))
             .unwrap(),
         created_at_ms: 2_000,
     };
-    assert_eq!(
-        store.save_cluster_ca_if_absent(ca1.clone()).await.unwrap(),
-        ca1
-    );
-    assert_eq!(store.save_cluster_ca_if_absent(ca2).await.unwrap(), ca1);
-
+    use nozdormu_ctrl_store::{AuthorityScope, AuthorityState};
+    store
+        .exchange_authority(
+            AuthorityScope::Cluster,
+            None,
+            AuthorityState {
+                current: ca1.clone(),
+                overlap: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .exchange_authority(
+                AuthorityScope::Cluster,
+                None,
+                AuthorityState {
+                    current: ca2,
+                    overlap: None
+                }
+            )
+            .await,
+        Err(StoreError::Conflict)
+    ));
+    assert_eq!(store.get_cluster_ca().await.unwrap(), Some(ca1));
     assert!(
         store
             .try_acquire_named_lease("ctrl-leader", "ctrl-a", 30, 1_000)

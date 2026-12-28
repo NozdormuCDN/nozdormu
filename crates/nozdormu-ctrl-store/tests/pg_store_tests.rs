@@ -28,7 +28,7 @@ use tokio::sync::broadcast;
 #[test]
 fn pg_ddl_migrations_are_idempotent_and_complete() {
     let sql = migration_sql();
-    assert_eq!(MIGRATION_STATEMENTS.len(), 37);
+    assert_eq!(MIGRATION_STATEMENTS.len(), 41);
     for required_table in [
         "ctrl_cluster_meta",
         "ctrl_tenants",
@@ -37,6 +37,8 @@ fn pg_ddl_migrations_are_idempotent_and_complete() {
         "ctrl_upstreams",
         "ctrl_waf_profiles",
         "ctrl_certs",
+        "ctrl_certificate_lifecycles",
+        "ctrl_authorities",
         "ctrl_purges",
         "ctrl_prefetches",
         "ctrl_join_tokens",

@@ -31,8 +31,8 @@ use crate::store::{
     project_upstream_for_limit, validate_edge_commit_limits,
 };
 use crate::types::{
-    ClusterCaState, ClusterMeta, CreateJoinToken, CtrlDeltaOp, DeltaResult, DnsDeltaResult,
-    LeaseRecord, MigrationState, StoredAcmeAccountRecord, StoredAcmeCertRecord, StoredApiToken,
+    ClusterMeta, CreateJoinToken, CtrlDeltaOp, DeltaResult, DnsDeltaResult, LeaseRecord,
+    MigrationState, StoredAcmeAccountRecord, StoredAcmeCertRecord, StoredApiToken,
     StoredDnsDeltaOp, StoredDnsRevisionEvent, StoredJoinToken, StoredRevisionEvent, now_unix_ms,
 };
 
@@ -66,7 +66,6 @@ const DNS_CHANGELOG: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("dns
 const MIGRATION_STATE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("migration_state");
 
 const META_KEY: &str = "meta";
-const CA_KEY: &str = "cluster_ca";
 const MIGRATION_KEY: &str = "migration";
 
 /// Pure-Rust embedded [`CtrlStore`] implementation backed by `redb`.
@@ -1206,40 +1205,40 @@ impl CtrlStore for RedbCtrlStore {
         })
     }
 
-    fn get_cluster_ca(&self) -> StoreFuture<'_, Option<ClusterCaState>> {
+    fn get_authority(
+        &self,
+        scope: crate::AuthorityScope,
+    ) -> StoreFuture<'_, Option<crate::AuthorityState>> {
         Box::pin(async move {
-            self.read_task(|txn| {
-                let tbl = txn.open_table(CLUSTER_META)?;
-                match tbl.get(CA_KEY)? {
-                    Some(v) => Ok(Some(serde_json::from_slice(v.value())?)),
-                    None => Ok(None),
-                }
+            self.read_task(move |txn| {
+                let table = txn.open_table(CLUSTER_META)?;
+                table
+                    .get(scope.key().as_str())?
+                    .map(|v| serde_json::from_slice(v.value()).map_err(StoreError::from))
+                    .transpose()
             })
             .await
         })
     }
 
-    fn save_cluster_ca_if_absent(&self, state: ClusterCaState) -> StoreFuture<'_, ClusterCaState> {
+    fn exchange_authority(
+        &self,
+        scope: crate::AuthorityScope,
+        previous: Option<crate::AuthorityState>,
+        next: crate::AuthorityState,
+    ) -> StoreFuture<'_, ()> {
         Box::pin(async move {
             self.write_task(move |txn| {
-                let mut tbl = txn.open_table(CLUSTER_META)?;
-                if let Some(existing) = tbl.get(CA_KEY)? {
-                    return Ok(serde_json::from_slice(existing.value())?);
+                let mut table = txn.open_table(CLUSTER_META)?;
+                let key = scope.key();
+                let prior: Option<crate::AuthorityState> = table
+                    .get(key.as_str())?
+                    .map(|v| serde_json::from_slice(v.value()))
+                    .transpose()?;
+                if prior != previous {
+                    return Err(StoreError::Conflict);
                 }
-                let bytes = serde_json::to_vec(&state)?;
-                tbl.insert(CA_KEY, bytes.as_slice())?;
-                Ok(state)
-            })
-            .await
-        })
-    }
-
-    fn set_cluster_ca(&self, state: ClusterCaState) -> StoreFuture<'_, ()> {
-        Box::pin(async move {
-            self.write_task(move |txn| {
-                let mut tbl = txn.open_table(CLUSTER_META)?;
-                let bytes = serde_json::to_vec(&state)?;
-                tbl.insert(CA_KEY, bytes.as_slice())?;
+                table.insert(key.as_str(), serde_json::to_vec(&next)?.as_slice())?;
                 Ok(())
             })
             .await

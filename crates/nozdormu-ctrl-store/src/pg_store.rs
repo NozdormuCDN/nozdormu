@@ -44,7 +44,7 @@ use crate::store::{
     project_upstream_for_limit, validate_edge_commit_limits,
 };
 use crate::types::{
-    ClusterCaState, CreateJoinToken, CtrlDeltaOp, DeltaResult, DnsDeltaResult, MigrationState,
+    CreateJoinToken, CtrlDeltaOp, DeltaResult, DnsDeltaResult, MigrationState,
     StoredAcmeAccountRecord, StoredAcmeCertRecord, StoredDnsDeltaOp, StoredDnsRevisionEvent,
     StoredRevisionEvent, now_unix_ms,
 };
@@ -64,6 +64,8 @@ pub const MIGRATION_STATEMENTS: &[&str] = &[
     "INSERT INTO ctrl_cluster_meta (id, current_revision, earliest_retained_revision, node_auth_epoch)
      VALUES (1, 0, 1, 1)
      ON CONFLICT (id) DO NOTHING",
+    "CREATE TABLE IF NOT EXISTS ctrl_authorities(id TEXT PRIMARY KEY,payload_json TEXT NOT NULL)",
+    "INSERT INTO ctrl_authorities(id,payload_json) SELECT 'cluster_ca',ca_state_json FROM ctrl_cluster_meta WHERE id=1 AND ca_state_json IS NOT NULL ON CONFLICT(id) DO NOTHING",
     "CREATE TABLE IF NOT EXISTS ctrl_tenants (
         id TEXT PRIMARY KEY,
         payload_json TEXT NOT NULL
@@ -1966,58 +1968,49 @@ impl CtrlStore for PgCtrlStore {
         })
     }
 
-    fn get_cluster_ca(&self) -> StoreFuture<'_, Option<ClusterCaState>> {
+    fn get_authority(
+        &self,
+        scope: crate::AuthorityScope,
+    ) -> StoreFuture<'_, Option<crate::AuthorityState>> {
         Box::pin(async move {
             let conn = self.pool.checkout().await?;
             let row = conn
                 .client()?
                 .query_opt(
-                    "SELECT ca_state_json FROM ctrl_cluster_meta WHERE id = 1",
-                    &[],
+                    "SELECT payload_json FROM ctrl_authorities WHERE id=$1",
+                    &[&scope.key()],
                 )
                 .await?;
-            match row.and_then(|r| r.get::<_, Option<String>>(0)) {
-                Some(json) => Ok(Some(serde_json::from_str(&json)?)),
-                None => Ok(None),
-            }
+            row.map(|r| serde_json::from_str(r.get(0)).map_err(StoreError::from))
+                .transpose()
         })
     }
 
-    fn save_cluster_ca_if_absent(&self, state: ClusterCaState) -> StoreFuture<'_, ClusterCaState> {
+    fn exchange_authority(
+        &self,
+        scope: crate::AuthorityScope,
+        previous: Option<crate::AuthorityState>,
+        next: crate::AuthorityState,
+    ) -> StoreFuture<'_, ()> {
         Box::pin(async move {
-            let state_json = serde_json::to_string(&state)?;
             let mut conn = self.pool.checkout().await?;
             let txn = conn.client_mut()?.transaction().await?;
+            let key = scope.key();
+            txn.query_one("SELECT pg_advisory_xact_lock(4,hashtext($1))", &[&key])
+                .await?;
             let row = txn
-                .query_one(
-                    "SELECT ca_state_json FROM ctrl_cluster_meta WHERE id = 1 FOR UPDATE",
-                    &[],
+                .query_opt(
+                    "SELECT payload_json FROM ctrl_authorities WHERE id=$1",
+                    &[&key],
                 )
                 .await?;
-            if let Some(existing) = row.get::<_, Option<String>>(0) {
-                txn.commit().await?;
-                return Ok(serde_json::from_str(&existing)?);
+            let prior: Option<crate::AuthorityState> =
+                row.map(|r| serde_json::from_str(r.get(0))).transpose()?;
+            if prior != previous {
+                return Err(StoreError::Conflict);
             }
-            txn.execute(
-                "UPDATE ctrl_cluster_meta SET ca_state_json = $1 WHERE id = 1",
-                &[&state_json],
-            )
-            .await?;
+            txn.execute("INSERT INTO ctrl_authorities(id,payload_json) VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET payload_json=EXCLUDED.payload_json",&[&key,&serde_json::to_string(&next)?]).await?;
             txn.commit().await?;
-            Ok(state)
-        })
-    }
-
-    fn set_cluster_ca(&self, state: ClusterCaState) -> StoreFuture<'_, ()> {
-        Box::pin(async move {
-            let state_json = serde_json::to_string(&state)?;
-            let conn = self.pool.checkout().await?;
-            conn.client()?
-                .execute(
-                    "UPDATE ctrl_cluster_meta SET ca_state_json = $1 WHERE id = 1",
-                    &[&state_json],
-                )
-                .await?;
             Ok(())
         })
     }

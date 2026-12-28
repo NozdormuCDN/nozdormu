@@ -40,10 +40,6 @@ pub enum CtrlError {
     /// Control-plane REST API error.
     #[error("api error: {0}")]
     Api(#[from] nozdormu_ctrl_api::ApiError),
-
-    /// X.509 certificate generation error.
-    #[error("certificate generation error: {0}")]
-    Rcgen(#[from] rcgen::Error),
 }
 
 const fn default_kek_key_id() -> u32 {
@@ -413,6 +409,17 @@ impl Default for AcmeConfig {
 }
 
 impl CtrlConfig {
+    #[doc = "Resolve infrastructure signing policy for daemon and offline operations."]
+    #[must_use]
+    pub fn cluster_policy(&self) -> nozdormu_ctrl_pki::ClusterCaConfig {
+        nozdormu_ctrl_pki::ClusterCaConfig {
+            ca_algorithm: self.hub.ca_algorithm,
+            hub_cert_algorithm: self.hub.hub_cert_algorithm,
+            node_cert_algorithm: self.hub.node_cert_algorithm,
+            ..nozdormu_ctrl_pki::ClusterCaConfig::default()
+        }
+    }
+
     /// Loads and validates a [`CtrlConfig`] from a TOML file at `path`.
     ///
     /// # Errors

@@ -27,7 +27,7 @@ pub use store::{
     project_upstream, validate_edge_commit_limits,
 };
 pub use types::{
-    ClusterCaState, CreateJoinToken, DEFAULT_LEADER_LEASE_NAME, DeltaResult, DnsDeltaResult,
-    LeaseRecord, MigrationState, StoredAcmeAccountRecord, StoredAcmeCertRecord, StoredApiToken,
-    now_unix_ms,
+    AuthorityScope, AuthorityState, ClusterCaState, CreateJoinToken, DEFAULT_LEADER_LEASE_NAME,
+    DeltaResult, DnsDeltaResult, LeaseRecord, MigrationState, SealedIssuer,
+    StoredAcmeAccountRecord, StoredAcmeCertRecord, StoredApiToken, TrustOverlap, now_unix_ms,
 };

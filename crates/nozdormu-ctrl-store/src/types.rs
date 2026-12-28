@@ -48,12 +48,64 @@ pub(crate) struct StoredJoinToken {
 /// Persisted internal cluster root CA certificate and encrypted private key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterCaState {
+    #[doc = "Delegation-capable roots carry a constrained issuing certificate."]
+    #[serde(default)]
+    pub issuer: Option<SealedIssuer>,
     /// Root CA certificate in PEM format.
     pub ca_cert_pem: String,
     /// Root CA private key (PKCS#8 PEM) sealed with [`SecretAad::cluster_ca`](crate::SecretAad::cluster_ca).
     pub encrypted_ca_key: SealedBlob,
     /// Creation timestamp in Unix milliseconds.
     pub created_at_ms: u64,
+}
+
+#[doc = "One constrained private signing key and its chain."]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedIssuer {
+    #[doc = "Intermediate certificate."]
+    pub certificate_pem: String,
+    #[doc = "Private key sealed in the authority scope."]
+    pub key: SealedBlob,
+}
+
+#[doc = "Private authority state at a single trust boundary."]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorityState {
+    #[doc = "Current signing generation."]
+    #[serde(flatten)]
+    pub current: ClusterCaState,
+    #[doc = "The one other generation accepted during a trust change."]
+    #[serde(default)]
+    pub overlap: Option<TrustOverlap>,
+}
+
+#[doc = "Signer position during trust migration."]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrustOverlap {
+    #[doc = "Distribute the next root before activating its signer."]
+    Next(ClusterCaState),
+    #[doc = "Keep the old root available while clients rotate."]
+    Previous(ClusterCaState),
+}
+
+#[doc = "Tenant and service trust domains."]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthorityScope {
+    #[doc = "Infrastructure enrollment."]
+    Cluster,
+    #[doc = "Private site certificates of one tenant."]
+    Sites(nozdormu_proto::TenantId),
+}
+
+impl AuthorityScope {
+    #[doc = "Stable namespace for storage and envelope binding."]
+    #[must_use]
+    pub fn key(&self) -> String {
+        match self {
+            Self::Cluster => "cluster_ca".into(),
+            Self::Sites(tenant) => format!("sites/{tenant}"),
+        }
+    }
 }
 
 /// Persisted ACME account record stored with AEAD-sealed private keys.

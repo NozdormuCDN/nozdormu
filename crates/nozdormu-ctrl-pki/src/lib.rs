@@ -3,20 +3,17 @@
 //! renewal, and mTLS peer identity verification for NozdormuCDN.
 
 use std::fmt;
-use std::net::IpAddr;
+mod authority;
+pub use authority::{TrustAction, change_cluster_trust};
 use std::str::FromStr;
 use std::sync::Arc;
 
 use nozdormu_ctrl_store::{
-    ClusterCaState, CreateJoinToken, CtrlStore, EnvelopeCipher, SecretAad, StoreError,
-    bytes_to_hex, now_unix_ms, random_bytes, sha256_bytes,
+    AuthorityScope, CreateJoinToken, CtrlStore, EnvelopeCipher, StoreError, bytes_to_hex,
+    now_unix_ms, random_bytes, sha256_bytes,
 };
 use nozdormu_proto::{EnrollResponse, JoinTokenInfo, NodeId, SecretText};
-use rcgen::{
-    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    Issuer, KeyIdMethod, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PKCS_ML_DSA_65,
-    PKCS_ML_DSA_87, SanType, SignatureAlgorithm, string::Ia5String,
-};
+use rcgen::{PKCS_ECDSA_P256_SHA256, PKCS_ML_DSA_65, PKCS_ML_DSA_87, SignatureAlgorithm};
 use rustls::RootCertStore;
 use rustls::server::WebPkiClientVerifier;
 use rustls::server::danger::ClientCertVerifier;
@@ -24,9 +21,9 @@ use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use time::{Duration, OffsetDateTime};
+use time::OffsetDateTime;
 use x509_parser::extensions::{GeneralName, ParsedExtension};
-use zeroize::Zeroizing;
+use zilliax::{Identity, Profile};
 
 /// Canonical URI SAN prefix encoding an edge node's [`NodeId`].
 pub const NODE_URI_SAN_PREFIX: &str = "urn:nozdormu:node:";
@@ -72,6 +69,16 @@ impl ClusterCertAlgorithm {
     }
 }
 
+impl From<ClusterCertAlgorithm> for zilliax::Algorithm {
+    fn from(value: ClusterCertAlgorithm) -> Self {
+        match value {
+            ClusterCertAlgorithm::MlDsa87 => Self::MlDsa87,
+            ClusterCertAlgorithm::MlDsa65 => Self::MlDsa65,
+            ClusterCertAlgorithm::EcdsaP256 => Self::P256,
+        }
+    }
+}
+
 impl fmt::Display for ClusterCertAlgorithm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -94,6 +101,9 @@ impl FromStr for ClusterCertAlgorithm {
 /// Errors returned by [`ClusterCa`] and edge mTLS verification helpers.
 #[derive(Debug, Error)]
 pub enum PkiError {
+    #[doc = "Certificate policy, signing or chain validation failure."]
+    #[error(transparent)]
+    Certificate(#[from] zilliax::Error),
     /// Control-plane store or AEAD cipher error.
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -255,7 +265,8 @@ pub struct ClusterCa {
     store: Arc<dyn CtrlStore>,
     ca_cert_pem: String,
     ca_cert_der: CertificateDer<'static>,
-    ca_key_pem: Zeroizing<String>,
+    issuer: zilliax::Issuer,
+    cipher: Arc<EnvelopeCipher>,
     config: ClusterCaConfig,
 }
 
@@ -281,42 +292,18 @@ impl ClusterCa {
         cipher: Arc<EnvelopeCipher>,
         config: ClusterCaConfig,
     ) -> Result<Self, PkiError> {
-        let state = if let Some(existing) = store.get_cluster_ca().await? {
-            existing
-        } else {
-            let fresh = Self::generate_ca_state(&cipher, &config)?;
-            store.save_cluster_ca_if_absent(fresh).await?
-        };
-
-        let ca_key_secret = cipher.open_text(SecretAad::cluster_ca(), &state.encrypted_ca_key)?;
-        let ca_key_pem = Zeroizing::new(ca_key_secret.expose_secret().to_owned());
-
-        // Validate CA keypair + certificate parse cleanly on boot (supports ML-DSA and legacy ECDSA).
-        let key_pair = KeyPair::from_pem(&ca_key_pem)?;
-        let _issuer = Issuer::from_ca_cert_pem(&state.ca_cert_pem, key_pair)?;
-        let ca_cert_der = CertificateDer::from_pem_slice(state.ca_cert_pem.as_bytes())
-            .map_err(|e| PkiError::InvalidCertificate(format!("invalid CA PEM: {e}")))?;
-
+        let (issuer, ca_cert_pem) =
+            authority::load(store.as_ref(), &cipher, &config, &AuthorityScope::Cluster).await?;
+        let ca_cert_der = CertificateDer::from_pem_slice(issuer.root_pem().as_bytes())
+            .map_err(zilliax::Error::from)?;
         Ok(Self {
             store,
-            ca_cert_pem: state.ca_cert_pem,
+            ca_cert_pem,
             ca_cert_der,
-            ca_key_pem,
+            issuer,
+            cipher,
             config,
         })
-    }
-
-    /// Alias of [`ClusterCa::load_or_init`] taking an explicit [`ClusterCaConfig`].
-    ///
-    /// # Errors
-    ///
-    /// Same as [`ClusterCa::load_or_init`].
-    pub async fn load_or_init_with_config(
-        store: Arc<dyn CtrlStore>,
-        cipher: Arc<EnvelopeCipher>,
-        config: ClusterCaConfig,
-    ) -> Result<Self, PkiError> {
-        Self::load_or_init(store, cipher, config).await
     }
 
     /// Returns a copy of this [`ClusterCa`] handle with updated [`ClusterCaConfig`] settings
@@ -331,37 +318,6 @@ impl ClusterCa {
     #[must_use]
     pub const fn config(&self) -> &ClusterCaConfig {
         &self.config
-    }
-
-    fn generate_ca_state(
-        cipher: &EnvelopeCipher,
-        config: &ClusterCaConfig,
-    ) -> Result<ClusterCaState, PkiError> {
-        let key_pair = Zeroizing::new(KeyPair::generate_for(
-            config.ca_algorithm.rcgen_algorithm(),
-        )?);
-        let now = OffsetDateTime::now_utc();
-        let mut params = CertificateParams::default();
-        params.distinguished_name = DistinguishedName::new();
-        params
-            .distinguished_name
-            .push(DnType::CommonName, &config.ca_common_name);
-        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-        params.key_identifier_method = KeyIdMethod::Sha256;
-        params.not_before = now - Duration::minutes(5);
-        params.not_after = now + Duration::days(i64::from(config.ca_validity_days.max(1)));
-
-        let ca_cert = params.self_signed(&*key_pair)?;
-        let ca_cert_pem = ca_cert.pem();
-        let ca_key_pem = SecretText::new(key_pair.serialize_pem());
-        let encrypted_ca_key = cipher.seal_text(SecretAad::cluster_ca(), &ca_key_pem)?;
-
-        Ok(ClusterCaState {
-            ca_cert_pem,
-            encrypted_ca_key,
-            created_at_ms: now_unix_ms(),
-        })
     }
 
     /// Returns the Cluster Root CA certificate in PEM format.
@@ -383,9 +339,11 @@ impl ClusterCa {
     /// Returns [`PkiError::InvalidCertificate`] if adding the CA certificate fails.
     pub fn root_cert_store(&self) -> Result<RootCertStore, PkiError> {
         let mut roots = RootCertStore::empty();
-        roots
-            .add(self.ca_cert_der.clone())
-            .map_err(|e| PkiError::InvalidCertificate(format!("failed to add root CA: {e}")))?;
+        for der in CertificateDer::pem_slice_iter(self.ca_cert_pem.as_bytes()) {
+            roots
+                .add(der.map_err(zilliax::Error::from)?)
+                .map_err(|err| PkiError::InvalidCertificate(err.to_string()))?;
+        }
         Ok(roots)
     }
 
@@ -549,94 +507,33 @@ impl ClusterCa {
         validity_days: u32,
         algorithm: ClusterCertAlgorithm,
     ) -> Result<SignedServerCert, PkiError> {
-        let ca_key = KeyPair::from_pem(&self.ca_key_pem)?;
-        let issuer = Issuer::from_ca_cert_pem(&self.ca_cert_pem, ca_key)?;
-
-        let leaf_key = Zeroizing::new(KeyPair::generate_for(algorithm.rcgen_algorithm())?);
-        let now = OffsetDateTime::now_utc();
-        let not_before = now - Duration::minutes(5);
-        let not_after = now + Duration::days(i64::from(validity_days.max(1)));
-
-        let mut params = CertificateParams::default();
-        params.distinguished_name = DistinguishedName::new();
-        params
-            .distinguished_name
-            .push(DnType::CommonName, common_name);
-        params.is_ca = IsCa::NoCa;
-        params.key_usages = vec![
-            KeyUsagePurpose::DigitalSignature,
-            KeyUsagePurpose::KeyEncipherment,
-        ];
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        params.use_authority_key_identifier_extension = true;
-        params.key_identifier_method = KeyIdMethod::Sha256;
-        params.not_before = not_before;
-        params.not_after = not_after;
-
-        for san in subject_alt_names {
-            let trimmed = san.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Ok(ip) = trimmed.parse::<IpAddr>() {
-                params.subject_alt_names.push(SanType::IpAddress(ip));
-            } else {
-                let dns = Ia5String::try_from(trimmed).map_err(PkiError::Rcgen)?;
-                params.subject_alt_names.push(SanType::DnsName(dns));
-            }
-        }
-
-        let leaf_cert = params.signed_by(&*leaf_key, &issuer)?;
-        let chain_pem = format!("{}\n{}", leaf_cert.pem(), self.ca_cert_pem);
+        let mut identity = Identity::server(
+            subject_alt_names
+                .iter()
+                .map(|v| v.trim())
+                .filter(|name| !name.is_empty()),
+        )?;
+        identity.common_name = Some(common_name.to_owned());
+        identity.algorithm = algorithm.into();
+        identity.lifetime_seconds = validity_days.max(1).saturating_mul(86400);
+        let bundle = self.issuer.issue(&identity, OffsetDateTime::now_utc())?;
         Ok(SignedServerCert {
-            chain_pem,
-            key_pem: SecretText::new(leaf_key.serialize_pem()),
-            not_after_unix: not_after.unix_timestamp(),
+            chain_pem: bundle.chain.pem().to_owned(),
+            key_pem: SecretText::new(bundle.key_pem()),
+            not_after_unix: bundle.chain.info()?.not_after,
         })
     }
 
     fn sign_leaf_cert(&self, node_id: &NodeId) -> Result<RenewedNodeCert, PkiError> {
-        let ca_key = KeyPair::from_pem(&self.ca_key_pem)?;
-        let issuer = Issuer::from_ca_cert_pem(&self.ca_cert_pem, ca_key)?;
-
-        let leaf_key = Zeroizing::new(KeyPair::generate_for(
-            self.config.node_cert_algorithm.rcgen_algorithm(),
-        )?);
-        let now = OffsetDateTime::now_utc();
-        let not_before = now - Duration::minutes(5);
-        let not_after = now + Duration::days(i64::from(self.config.leaf_validity_days.max(1)));
-
-        let mut params = CertificateParams::default();
-        params.distinguished_name = DistinguishedName::new();
-        params
-            .distinguished_name
-            .push(DnType::CommonName, node_id.as_str());
-        params.is_ca = IsCa::NoCa;
-        params.key_usages = vec![
-            KeyUsagePurpose::DigitalSignature,
-            KeyUsagePurpose::KeyEncipherment,
-        ];
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-        params.use_authority_key_identifier_extension = true;
-        params.key_identifier_method = KeyIdMethod::Sha256;
-        params.not_before = not_before;
-        params.not_after = not_after;
-
-        let uri_san = format!("{NODE_URI_SAN_PREFIX}{}", node_id.as_str());
-        params.subject_alt_names.push(SanType::URI(
-            Ia5String::try_from(uri_san.as_str()).map_err(PkiError::Rcgen)?,
-        ));
-        if is_valid_dns_san(node_id.as_str())
-            && let Ok(dns) = Ia5String::try_from(node_id.as_str())
-        {
-            params.subject_alt_names.push(SanType::DnsName(dns));
-        }
-
-        let leaf_cert = params.signed_by(&*leaf_key, &issuer)?;
+        let mut identity =
+            Identity::new(Profile::Client).with_uri(format!("{NODE_URI_SAN_PREFIX}{node_id}"))?;
+        identity.algorithm = self.config.node_cert_algorithm.into();
+        identity.lifetime_seconds = self.config.leaf_validity_days.max(1).saturating_mul(86400);
+        let bundle = self.issuer.issue(&identity, OffsetDateTime::now_utc())?;
         Ok(RenewedNodeCert {
-            chain_pem: leaf_cert.pem(),
-            key_pem: SecretText::new(leaf_key.serialize_pem()),
-            not_after_unix: not_after.unix_timestamp(),
+            chain_pem: bundle.chain.pem().to_owned(),
+            key_pem: SecretText::new(bundle.key_pem()),
+            not_after_unix: bundle.chain.info()?.not_after,
         })
     }
 }
@@ -772,20 +669,4 @@ fn validate_node_id(node_id: &NodeId) -> Result<(), PkiError> {
     } else {
         Err(PkiError::InvalidNodeId(node_id.to_string()))
     }
-}
-
-fn is_valid_dns_san(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 253
-        && !s.starts_with('.')
-        && !s.ends_with('.')
-        && s.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
 }

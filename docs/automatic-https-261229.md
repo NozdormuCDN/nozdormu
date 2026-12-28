@@ -34,3 +34,15 @@ Give each tenant an administrator-approved `certificates` policy. A domain grant
 ```
 
 For a private ACME service, set `acme.ca_cert_path` for transport authentication and `acme.leaf_ca_cert_path` for the issued chain. Keep account and certificate keys under the same Ctrl envelope configuration on every replica. Supply DNS or IP SANs when uploading an external server certificate. [ACME settings](../crates/nozdormu-ctrl/src/config.rs) · [Account registration](../crates/nozdormu-ctrl-acme/src/manager/account.rs) · [Order recovery](../crates/nozdormu-ctrl-acme/src/manager/lifecycle.rs)
+
+## Private trust
+
+Keep the enrollment CA separate from tenant site roots. For a cluster using a direct-signing root, take an offline backup with the envelope keys and stop writers. Prepare the verification bundle, distribute it to agents and verify the SHA-256 digest of the installed PEM on each node. Activate the delegated signer with that digest. [Trust operations](../crates/nozdormu-ctrl-pki/src/authority.rs) · [CLI](../crates/nozdormu-ctrl/src/main.rs)
+
+```sh
+nozdormu-ctrl --config ctrl.toml trust prepare > roots.pem
+sha256sum roots.pem
+nozdormu-ctrl --config ctrl.toml trust activate --digest "$verified_digest"
+```
+
+Restart replicas to load the selected signer. Use `trust rollback --digest` during overlap. A direct-signing root requires the matching original server for rollback. Use `trust retire --digest` after all clients have rotated and the rollback window has closed. Export the final bundle with `trust show`.

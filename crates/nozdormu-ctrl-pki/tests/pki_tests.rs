@@ -199,13 +199,15 @@ async fn rustls_mtls_handshake_verifies_enrolled_node_and_rejects_rogue_cert() {
     });
 
     // Valid client config with enrolled cert
-    let client_cert = CertificateDer::from_pem_slice(identity.node_cert_pem.as_bytes()).unwrap();
+    let client_chain = CertificateDer::pem_slice_iter(identity.node_cert_pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
     let client_key = PrivateKeyDer::from_pem_slice(identity.node_key_pem.as_bytes()).unwrap();
     let client_cfg = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_root_certificates(srv_roots.clone())
-        .with_client_auth_cert(vec![client_cert], client_key)
+        .with_client_auth_cert(client_chain, client_key)
         .unwrap();
     let connector = TlsConnector::from(Arc::new(client_cfg));
     let tcp = TcpStream::connect(addr).await.unwrap();
@@ -382,7 +384,12 @@ async fn default_ca_is_ml_dsa_87_and_hub_node_certs_are_ml_dsa_65() {
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .with_root_certificates(ca.root_cert_store().unwrap())
-        .with_client_auth_cert(vec![node_der], client_key)
+        .with_client_auth_cert(
+            CertificateDer::pem_slice_iter(enrolled.node_cert_pem.as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            client_key,
+        )
         .unwrap();
     let connector = TlsConnector::from(Arc::new(client_cfg));
     let tcp = TcpStream::connect(addr).await.unwrap();
@@ -405,7 +412,7 @@ async fn configurable_ml_dsa_87_leaf_and_hub_certs_with_online_renewal() {
         node_cert_algorithm: ClusterCertAlgorithm::MlDsa87,
         ..ClusterCaConfig::default()
     };
-    let ca = ClusterCa::load_or_init_with_config(Arc::clone(&store), Arc::clone(&cipher), cfg)
+    let ca = ClusterCa::load_or_init(Arc::clone(&store), Arc::clone(&cipher), cfg)
         .await
         .unwrap();
 
@@ -530,7 +537,9 @@ async fn legacy_ecdsa_p256_cluster_ca_reloads_compatibly_under_default_config() 
         .unwrap()
         .with_root_certificates(reloaded.root_cert_store().unwrap())
         .with_client_auth_cert(
-            vec![node_der],
+            CertificateDer::pem_slice_iter(enrolled.node_cert_pem.as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
             PrivateKeyDer::from_pem_slice(enrolled.node_key_pem.as_bytes()).unwrap(),
         )
         .unwrap();
@@ -605,4 +614,84 @@ async fn rogue_ml_dsa_65_client_cert_with_valid_san_is_rejected() {
         assert!(stream.read(&mut buf).await.is_err());
     }
     server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn delegated_authority_overlap_and_tenant_separation() {
+    use nozdormu_ctrl_pki::{TrustAction, change_cluster_trust};
+    let (_dir, store, cipher) = setup_store_and_cipher().await.unwrap();
+    let cfg = ClusterCaConfig::default();
+    let old = ClusterCa::load_or_init(store.clone(), cipher.clone(), cfg.clone())
+        .await
+        .unwrap();
+    let site = old.site_issuer(&"shop".into()).await.unwrap();
+    assert_ne!(site.root_pem(), old.ca_cert_pem());
+    assert_ne!(
+        site.root_pem(),
+        old.site_issuer(&"other".into()).await.unwrap().root_pem()
+    );
+    assert_eq!(
+        site.root_pem(),
+        old.site_issuer(&"shop".into()).await.unwrap().root_pem()
+    );
+    let bundle = change_cluster_trust(store.as_ref(), &cipher, &cfg, TrustAction::Prepare)
+        .await
+        .unwrap();
+    assert_eq!(
+        bundle,
+        change_cluster_trust(store.as_ref(), &cipher, &cfg, TrustAction::Prepare)
+            .await
+            .unwrap()
+    );
+    assert_eq!(CertificateDer::pem_slice_iter(bundle.as_bytes()).count(), 2);
+    assert!(
+        change_cluster_trust(
+            store.as_ref(),
+            &cipher,
+            &cfg,
+            TrustAction::Activate("stale")
+        )
+        .await
+        .is_err()
+    );
+    let digest = zilliax::fingerprint(bundle.as_bytes());
+    change_cluster_trust(
+        store.as_ref(),
+        &cipher,
+        &cfg,
+        TrustAction::Activate(&digest),
+    )
+    .await
+    .unwrap();
+    let new = ClusterCa::load_or_init(store.clone(), cipher.clone(), cfg.clone())
+        .await
+        .unwrap();
+    assert_ne!(old.ca_cert_der(), new.ca_cert_der());
+    assert_eq!(new.root_cert_store().unwrap().len(), 2);
+    change_cluster_trust(
+        store.as_ref(),
+        &cipher,
+        &cfg,
+        TrustAction::Rollback(&digest),
+    )
+    .await
+    .unwrap();
+    let restored = ClusterCa::load_or_init(store.clone(), cipher.clone(), cfg.clone())
+        .await
+        .unwrap();
+    assert_eq!(old.ca_cert_der(), restored.ca_cert_der());
+    change_cluster_trust(
+        store.as_ref(),
+        &cipher,
+        &cfg,
+        TrustAction::Activate(&digest),
+    )
+    .await
+    .unwrap();
+    change_cluster_trust(store.as_ref(), &cipher, &cfg, TrustAction::Retire(&digest))
+        .await
+        .unwrap();
+    let final_ca = ClusterCa::load_or_init(store, cipher, cfg).await.unwrap();
+    assert_eq!(new.ca_cert_der(), final_ca.ca_cert_der());
+    assert_eq!(final_ca.root_cert_store().unwrap().len(), 1);
 }

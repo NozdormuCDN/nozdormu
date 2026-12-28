@@ -18,7 +18,7 @@ serde.workspace = true
 thiserror.workspace = true
 time.workspace = true
 x509-parser.workspace = true
-zeroize.workspace = true
+zilliax.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

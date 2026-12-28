@@ -147,16 +147,18 @@ async fn legacy_ecdsa_ca_validates_existing_ecdsa_node_cert_and_enrolls_new_ml_d
         verified_nodes
     });
 
-    for (cert_der, key_pem) in [
-        (legacy_node_der, enrolled_legacy.node_key_pem),
-        (pqc_node_der, enrolled_pqc.node_key_pem),
+    for (chain, key_pem) in [
+        (enrolled_legacy.node_cert_pem, enrolled_legacy.node_key_pem),
+        (enrolled_pqc.node_cert_pem, enrolled_pqc.node_key_pem),
     ] {
         let client_cfg = ClientConfig::builder_with_provider(Arc::clone(&pqc_provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_root_certificates(reloaded.root_cert_store().unwrap())
             .with_client_auth_cert(
-                vec![cert_der],
+                CertificateDer::pem_slice_iter(chain.as_bytes())
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap(),
                 PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap(),
             )
             .unwrap();

@@ -22,12 +22,10 @@ nozdormu-ctrl-hub.workspace = true
 nozdormu-ctrl-pki.workspace = true
 nozdormu-ctrl-store.workspace = true
 nozdormu-proto = { workspace = true, features = ["tls"] }
-rcgen.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-time.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "net"] }
 toml.workspace = true
 tracing.workspace = true
@@ -36,6 +34,7 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true

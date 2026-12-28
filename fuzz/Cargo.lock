@@ -3144,7 +3144,7 @@ dependencies = [
 [[package]]
 name = "zilliax"
 version = "0.1.0"
-source = "git+ssh://git@github.com/NozdormuCDN/zilliax.git?rev=fca5a0f1dc52d0e8baa8de61e90e2764c33d0006#fca5a0f1dc52d0e8baa8de61e90e2764c33d0006"
+source = "git+ssh://git@github.com/NozdormuCDN/zilliax.git?rev=b659931a0c8ea24cdc7b97ab8172318b4e98b1b4#b659931a0c8ea24cdc7b97ab8172318b4e98b1b4"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",

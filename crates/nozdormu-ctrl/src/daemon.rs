@@ -13,20 +13,14 @@ use lers::http::TrustAnchors;
 use nozdormu_ctrl_acme::{AcmeManager, AcmeManagerConfig, RenewalLoopHandle, parse_key_algorithm};
 use nozdormu_ctrl_api::{ApiTlsIdentity, CtrlApiConfig, CtrlApiServer, CtrlApiServerHandle};
 use nozdormu_ctrl_hub::{HubServer, HubServerConfig, HubTlsIdentity, WatchHub, WatchHubConfig};
-use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig};
+use nozdormu_ctrl_pki::ClusterCa;
 use nozdormu_ctrl_store::{
-    CtrlStore, EnvelopeCipher, RedbCtrlStore, SecretAad, bytes_to_hex, now_unix_ms, random_bytes,
-    sha256_bytes,
+    CtrlStore, EnvelopeCipher, RedbCtrlStore, bytes_to_hex, now_unix_ms, random_bytes, sha256_bytes,
 };
 use nozdormu_proto::{ApiTokenDto, ApiTokenRole, SecretText};
-use rcgen::{
-    CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose, SanType, string::Ia5String,
-};
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject as _;
-use time::{Duration as TimeDuration, OffsetDateTime};
-use tracing::{info, warn};
+use tracing::info;
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -523,15 +517,9 @@ impl CtrlDaemon {
             &kek_kem_path,
             cfg.kek_key_id,
         )?);
-        let ca_cfg = ClusterCaConfig {
-            ca_algorithm: cfg.hub.ca_algorithm,
-            hub_cert_algorithm: cfg.hub.hub_cert_algorithm,
-            node_cert_algorithm: cfg.hub.node_cert_algorithm,
-            ..ClusterCaConfig::default()
-        };
+        let ca_cfg = cfg.cluster_policy();
         let cluster_ca = Arc::new(
-            ClusterCa::load_or_init_with_config(Arc::clone(&store), Arc::clone(&cipher), ca_cfg)
-                .await?,
+            ClusterCa::load_or_init(Arc::clone(&store), Arc::clone(&cipher), ca_cfg).await?,
         );
 
         apply_bootstrap_config(&cfg, store.as_ref()).await?;
@@ -550,7 +538,14 @@ impl CtrlDaemon {
             hub_cfg,
         );
 
-        let hub_tls_identity = resolve_hub_tls_identity(&cfg, store.as_ref(), &cipher).await?;
+        let hub_tls_identity = resolve_hub_tls_identity(
+            &cfg,
+            &cluster_ca,
+            cfg.hub.enroll_addr,
+            "nozdormu-enrollment",
+        )?;
+        let stream_identity =
+            resolve_hub_tls_identity(&cfg, &cluster_ca, cfg.hub.mtls_addr, "nozdormu-watchhub")?;
         let hub_server = HubServer::new(
             hub.clone(),
             HubServerConfig {
@@ -558,7 +553,7 @@ impl CtrlDaemon {
                 mtls_addr: cfg.hub.mtls_addr,
                 http01_addr: cfg.hub.http01_addr,
                 tls_identity: hub_tls_identity.clone(),
-                mtls_tls_identity: None,
+                mtls_tls_identity: Some(stream_identity),
                 provider: None,
             },
         );
@@ -687,10 +682,11 @@ async fn apply_bootstrap_config(cfg: &CtrlConfig, store: &dyn CtrlStore) -> Resu
     Ok(())
 }
 
-async fn resolve_hub_tls_identity(
+fn resolve_hub_tls_identity(
     cfg: &CtrlConfig,
-    store: &dyn CtrlStore,
-    cipher: &EnvelopeCipher,
+    ca: &ClusterCa,
+    addr: SocketAddr,
+    service: &str,
 ) -> Result<HubTlsIdentity, CtrlError> {
     if let (Some(cert_path), Some(key_path)) = (&cfg.hub.tls_cert_path, &cfg.hub.tls_key_path) {
         let cert_pem = fs::read_to_string(cert_path)?;
@@ -698,22 +694,13 @@ async fn resolve_hub_tls_identity(
         return Ok(HubTlsIdentity::from_pem(cert_pem, key_pem));
     }
 
-    let ca_state = store
-        .get_cluster_ca()
-        .await?
-        .ok_or_else(|| CtrlError::Config("cluster CA missing after initialization".to_owned()))?;
-    let ca_key_secret = cipher.open_text(SecretAad::cluster_ca(), &ca_state.encrypted_ca_key)?;
-    let ca_key = KeyPair::from_pem(ca_key_secret.expose_secret())?;
-    let issuer = Issuer::from_ca_cert_pem(&ca_state.ca_cert_pem, ca_key)?;
-
-    let mut sans = BTreeSet::new();
-    sans.insert("localhost".to_owned());
-    sans.insert("127.0.0.1".to_owned());
-    if !cfg.hub.enroll_addr.ip().is_unspecified() {
-        sans.insert(cfg.hub.enroll_addr.ip().to_string());
-    }
-    if !cfg.hub.mtls_addr.ip().is_unspecified() {
-        sans.insert(cfg.hub.mtls_addr.ip().to_string());
+    let mut sans = BTreeSet::from([
+        "localhost".to_owned(),
+        "127.0.0.1".to_owned(),
+        "::1".to_owned(),
+    ]);
+    if !addr.ip().is_unspecified() {
+        sans.insert(addr.ip().to_string());
     }
     for s in &cfg.hub.tls_sans {
         if !s.trim().is_empty() {
@@ -721,40 +708,8 @@ async fn resolve_hub_tls_identity(
         }
     }
 
-    let leaf_key = Zeroizing::new(KeyPair::generate_for(
-        cfg.hub.hub_cert_algorithm.rcgen_algorithm(),
-    )?);
-    let now = OffsetDateTime::now_utc();
-    let mut params = CertificateParams::default();
-    params.distinguished_name = DistinguishedName::new();
-    params
-        .distinguished_name
-        .push(DnType::CommonName, "nozdormu-ctrl-hub");
-    params.is_ca = IsCa::NoCa;
-    params.key_usages = vec![
-        KeyUsagePurpose::DigitalSignature,
-        KeyUsagePurpose::KeyEncipherment,
-    ];
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    params.not_before = now - TimeDuration::minutes(5);
-    params.not_after = now + TimeDuration::days(365);
-
-    for san in sans {
-        if let Ok(ip) = san.parse() {
-            params.subject_alt_names.push(SanType::IpAddress(ip));
-        } else if let Ok(dns) = Ia5String::try_from(san.as_str()) {
-            params.subject_alt_names.push(SanType::DnsName(dns));
-        } else {
-            warn!(san, "ignoring invalid hub TLS SAN entry");
-        }
-    }
-
-    let leaf_cert = params.signed_by(&*leaf_key, &issuer)?;
-    let chain_pem = format!("{}\n{}", leaf_cert.pem(), ca_state.ca_cert_pem);
-    Ok(HubTlsIdentity::from_pem(
-        chain_pem,
-        SecretText::new(leaf_key.serialize_pem()),
-    ))
+    let cert = ca.sign_server_cert(service, &sans.into_iter().collect::<Vec<_>>(), 365)?;
+    Ok(HubTlsIdentity::from_pem(cert.chain_pem, cert.key_pem))
 }
 
 fn build_acme_config(cfg: &CtrlConfig) -> Result<AcmeManagerConfig, CtrlError> {

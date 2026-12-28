@@ -241,14 +241,28 @@ pub trait CtrlStore: Send + Sync {
     // ── Cluster CA Secret State ──────────────────────────────────────────────
 
     /// Fetches the persisted internal cluster CA state if initialized.
-    fn get_cluster_ca(&self) -> StoreFuture<'_, Option<ClusterCaState>>;
+    fn get_cluster_ca(&self) -> StoreFuture<'_, Option<ClusterCaState>> {
+        Box::pin(async move {
+            Ok(self
+                .get_authority(crate::AuthorityScope::Cluster)
+                .await?
+                .map(|state| state.current))
+        })
+    }
 
-    /// Atomically persists `state` if no cluster CA has been initialized yet, returning the
-    /// canonical persisted [`ClusterCaState`] (either `state` or the pre-existing winner).
-    fn save_cluster_ca_if_absent(&self, state: ClusterCaState) -> StoreFuture<'_, ClusterCaState>;
+    #[doc = "Read one private trust domain."]
+    fn get_authority(
+        &self,
+        scope: crate::AuthorityScope,
+    ) -> StoreFuture<'_, Option<crate::AuthorityState>>;
 
-    /// Overwrites the persisted internal cluster CA state.
-    fn set_cluster_ca(&self, state: ClusterCaState) -> StoreFuture<'_, ()>;
+    #[doc = "Install the next authority state if the full prior generation still matches."]
+    fn exchange_authority(
+        &self,
+        scope: crate::AuthorityScope,
+        previous: Option<crate::AuthorityState>,
+        next: crate::AuthorityState,
+    ) -> StoreFuture<'_, ()>;
 
     // ── Revision Changelog & Edge Snapshot ───────────────────────────────────
 
