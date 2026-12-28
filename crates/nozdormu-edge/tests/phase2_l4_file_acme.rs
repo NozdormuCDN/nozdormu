@@ -1133,7 +1133,12 @@ async fn auto_tls_subsystem_dormant_active_cached_reload_and_deactivate() {
         );
         assert!(
             !owner
-                .reconcile_fs(Some(&spec), GlobalFeatureMode::Off, tls.clone())
+                .reconcile_fs(
+                    Some(&spec),
+                    GlobalFeatureMode::Off,
+                    tls.clone(),
+                    Default::default()
+                )
                 .await
                 .unwrap()
         );

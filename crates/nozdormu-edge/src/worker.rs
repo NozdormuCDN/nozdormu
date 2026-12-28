@@ -548,7 +548,7 @@ async fn run_worker_ctrl(
                 }
             }
             _ = restore.tick(), if state.auto_tls.is_some() && state.lease_epoch.load(Ordering::Acquire) > 0 && !state.sealed.load(Ordering::Acquire) && !owner.is_active() => {
-                match owner.reconcile_fs(state.auto_tls.as_ref(),nozdormu_gateway_ir::GlobalFeatureMode::On,Arc::clone(&state.tls_state)).await {
+                match owner.reconcile_fs(state.auto_tls.as_ref(),nozdormu_gateway_ir::GlobalFeatureMode::On,Arc::clone(&state.tls_state),state.listeners.clone()).await {
                     Ok(active) => state.status.feature_auto_tls_active.store(active,Ordering::Release),
                     Err(error) => tracing::warn!(%error, "worker waiting for certificate ownership"),
                 }

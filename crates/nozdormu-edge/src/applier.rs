@@ -205,11 +205,13 @@ impl GatewayApplier {
             if let Some(cfg) = snapshot.auto_tls.as_ref()
                 && cfg.local.is_some()
             {
+                let (_, listeners) = self.listener_manager.http_endpoints().await;
                 self.auto_tls
                     .reconcile_fs(
                         Some(cfg),
                         snapshot.features.auto_tls,
                         Arc::clone(&self.tls_state),
+                        listeners,
                     )
                     .await?;
             }

@@ -315,7 +315,11 @@ impl CertRoutingTable {
                     id: bundle.id.clone(),
                     subjects: bundle.subjects.clone(),
                     delivery: delivery.clone(),
-                    probe: ServingProbe::new(&cert, &bundle.chain_pem)?,
+                    probe: ServingProbe::new(
+                        nozdormu_proto::tls::pqc_priority_provider(),
+                        &cert,
+                        zilliax::Chain::from_pem(&bundle.chain_pem)?.info()?,
+                    )?,
                     observed: ArcSwapOption::empty(),
                 };
                 table.deployments.insert(bundle.id.clone(), Arc::new(entry));

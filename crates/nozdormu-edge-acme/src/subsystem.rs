@@ -17,7 +17,9 @@ use lers::storage::{
     AccountId, AccountStore, CertName, CertStore, CertificateBundle, RenewalStateStore,
     StoredAccount,
 };
-use nozdormu_edge_tls::{SniCertRouter, TlsIngressState, certified_key_from_pem_strs};
+use nozdormu_edge_tls::{
+    ServingListeners, SniCertRouter, TlsIngressState, certified_key_from_pem_strs,
+};
 use nozdormu_gateway_ir::{AutoTlsSpec, GlobalFeatureMode};
 use parking_lot::Mutex;
 use rustls::sign::CertifiedKey;
@@ -131,9 +133,10 @@ Returns the storage or lifecycle error if ownership cannot be acquired."]
     pub fn start_local(
         spec: &AutoTlsSpec,
         tls_state: &TlsIngressState,
+        listeners: ServingListeners,
     ) -> Result<Self, AcmeSubsystemError> {
         let manager = Self::dormant();
-        manager.open(spec, tls_state)?;
+        manager.open(spec, tls_state, listeners)?;
         Ok(manager)
     }
 
@@ -141,6 +144,7 @@ Returns the storage or lifecycle error if ownership cannot be acquired."]
         &self,
         spec: &AutoTlsSpec,
         tls_state: &TlsIngressState,
+        listeners: ServingListeners,
     ) -> Result<(), AcmeSubsystemError> {
         let plan = spec
             .local
@@ -151,7 +155,11 @@ Returns the storage or lifecycle error if ownership cannot be acquired."]
             .as_ref()
             .ok_or_else(|| AcmeSubsystemError::Config("missing state directory".into()))?;
         let store = zilliax::Store::open(path)?;
-        let owner = plan.clone().start(store)?;
+        let owner = plan.clone().start_with_listeners(
+            store,
+            listeners,
+            Arc::clone(tls_state.crypto_provider()),
+        )?;
         let router = tls_state.sni_router().clone();
         router.set_automatic_https(Some(owner.view()));
         self.local.store(Some(Arc::new(LocalOwner {
@@ -190,6 +198,7 @@ Returns the storage or lifecycle error on rejection."]
         spec: Option<&AutoTlsSpec>,
         global_mode: GlobalFeatureMode,
         tls_state: Arc<TlsIngressState>,
+        listeners: ServingListeners,
     ) -> Result<bool, AcmeSubsystemError> {
         let _guard = self.lifecycle_lock.lock().await;
         let Some(spec) = spec
@@ -209,7 +218,7 @@ Returns the storage or lifecycle error on rejection."]
                 return Ok(true);
             }
         }
-        self.open(spec, &tls_state)?;
+        self.open(spec, &tls_state, listeners)?;
         Ok(true)
     }
 

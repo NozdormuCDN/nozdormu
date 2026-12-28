@@ -439,7 +439,17 @@ impl EdgeRuntime {
         let auto_tls = compiled
             .auto_tls
             .as_ref()
-            .map(|spec| AutoTlsSubsystem::start_local(spec, &tls_state).map(Arc::new))
+            .map(|spec| {
+                AutoTlsSubsystem::start_local(
+                    spec,
+                    &tls_state,
+                    nozdormu_edge_tls::ServingListeners {
+                        https: tls_addrs.clone(),
+                        h3: h3_addrs.clone(),
+                    },
+                )
+                .map(Arc::new)
+            })
             .transpose()?;
         admin_status
             .feature_auto_tls_active
@@ -812,23 +822,11 @@ impl EdgeRuntime {
                 }
             }));
         }
-        let bound = listener_manager.bound_listeners().await;
-        let mut http_addrs = Vec::new();
-        let mut tls_addrs = Vec::new();
-        let mut h3_addrs = Vec::new();
-        for (_, proto, addr) in bound {
-            match proto {
-                nozdormu_gateway_ir::ListenerProtocol::Http => http_addrs.push(addr),
-                nozdormu_gateway_ir::ListenerProtocol::Https => tls_addrs.push(addr),
-                nozdormu_gateway_ir::ListenerProtocol::H3 => h3_addrs.push(addr),
-                _ => {}
-            }
-        }
-
+        let (http_addrs, tls) = listener_manager.http_endpoints().await;
         Ok(EdgeServerHandle {
             http_addrs,
-            https_addrs: tls_addrs,
-            h3_addrs,
+            https_addrs: tls.https,
+            h3_addrs: tls.h3,
             admin_addr,
             pipeline: Some(pipeline),
             cache_subsystem: Some(cache_subsystem),
@@ -983,23 +981,11 @@ impl EdgeRuntime {
             None => (None, None),
         };
 
-        let bound = listener_manager.bound_listeners().await;
-        let mut http_addrs = Vec::new();
-        let mut tls_addrs = Vec::new();
-        let mut h3_addrs = Vec::new();
-        for (_, proto, addr) in bound {
-            match proto {
-                nozdormu_gateway_ir::ListenerProtocol::Http => http_addrs.push(addr),
-                nozdormu_gateway_ir::ListenerProtocol::Https => tls_addrs.push(addr),
-                nozdormu_gateway_ir::ListenerProtocol::H3 => h3_addrs.push(addr),
-                _ => {}
-            }
-        }
-
+        let (http_addrs, tls) = listener_manager.http_endpoints().await;
         Ok(EdgeServerHandle {
             http_addrs,
-            https_addrs: tls_addrs,
-            h3_addrs,
+            https_addrs: tls.https,
+            h3_addrs: tls.h3,
             admin_addr,
             pipeline: Some(pipeline),
             cache_subsystem: Some(cache_subsystem),

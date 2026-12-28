@@ -9,7 +9,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use nozdormu_edge_h3::{H3TransportOptions, bind_h3_endpoint_with_options, serve_h3_endpoint};
 use nozdormu_edge_proxy::{ProxyPipeline, ServerDrainConfig};
-use nozdormu_edge_tls::TlsIngressState;
+use nozdormu_edge_tls::{ServingListeners, TlsIngressState};
 use nozdormu_edge_upstream::{
     IngressTransportTuning, UpstreamPoolManager, tune_udp_socket_buffers,
 };
@@ -203,6 +203,21 @@ impl ListenerManager {
             .iter()
             .map(|(id, entry)| (id.clone(), entry.protocol, entry.bound_addr))
             .collect()
+    }
+
+    #[doc = "Return bound plain HTTP addresses and TLS probe endpoints."]
+    pub async fn http_endpoints(&self) -> (Vec<SocketAddr>, ServingListeners) {
+        let mut http = Vec::new();
+        let mut tls = ServingListeners::default();
+        for entry in self.active.lock().await.values() {
+            match entry.protocol {
+                ListenerProtocol::Http => http.push(entry.bound_addr),
+                ListenerProtocol::Https => tls.https.push(entry.bound_addr),
+                ListenerProtocol::H3 => tls.h3.push(entry.bound_addr),
+                _ => {}
+            }
+        }
+        (http, tls)
     }
 
     /// Signals every active listener to stop accepting and awaits graceful drain completion.

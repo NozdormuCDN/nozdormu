@@ -729,6 +729,7 @@ pub struct ShieldRingSpec {
 /// Embedded `lers-core` automatic HTTPS (`Auto-TLS`) specification.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AutoTlsSpec {
+    #[cfg(feature = "local-automation")]
     #[doc = "Validated local automation plan, never accepted from a remote snapshot."]
     #[serde(skip)]
     pub local: Option<std::sync::Arc<zilliax::gateway::Gateway>>,
@@ -754,6 +755,7 @@ pub struct AutoTlsSpec {
     pub use_ml_dsa: bool,
 }
 
+#[cfg(feature = "local-automation")]
 impl AutoTlsSpec {
     #[doc = "Compile a local plan from terminating routes. An explicit domain list is one SAN group.
 
