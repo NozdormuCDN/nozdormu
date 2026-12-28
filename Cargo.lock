@@ -1886,6 +1886,7 @@ version = "0.9.0"
 dependencies = [
  "aws-lc-rs",
  "nozdormu-ctrl-store",
+ "nozdormu-node",
  "nozdormu-proto",
  "rcgen",
  "rustls",
@@ -1908,6 +1909,7 @@ version = "0.9.0"
 dependencies = [
  "aws-lc-rs",
  "futures-util",
+ "nozdormu-node",
  "nozdormu-proto",
  "rcgen",
  "redb",
@@ -2563,6 +2565,7 @@ dependencies = [
 name = "nozdormu-node"
 version = "0.9.0"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "http",
  "http-body-util",
@@ -4479,7 +4482,7 @@ dependencies = [
 [[package]]
 name = "zilliax"
 version = "0.1.0"
-source = "git+ssh://git@github.com/NozdormuCDN/zilliax.git?rev=a008f262ee4c82bfd3a4587462d4ad68ba3a0218#a008f262ee4c82bfd3a4587462d4ad68ba3a0218"
+source = "git+ssh://git@github.com/NozdormuCDN/zilliax.git?rev=42151a43584363f8ba7e1a8a799f9c1509da8bf5#42151a43584363f8ba7e1a8a799f9c1509da8bf5"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",

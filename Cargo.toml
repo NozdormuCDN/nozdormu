@@ -48,7 +48,7 @@ publish = false
 
 [workspace.dependencies]
 # Internal workspace crates
-nozdormu-node = { path = "crates/nozdormu-node" }
+nozdormu-node = { path = "crates/nozdormu-node", default-features = false }
 nozdormu-proto = { path = "crates/nozdormu-proto" }
 nozdormu-k8s-client = { path = "crates/nozdormu-k8s-client" }
 nozdormu-gateway-ir = { path = "crates/nozdormu-gateway-ir" }
@@ -84,7 +84,7 @@ nozdormu-mesh-te = { path = "crates/nozdormu-mesh-te" }
 nozdormu-edge = { path = "crates/nozdormu-edge" }
 
 # External proprietary WAF repository (private SSH Git; zero `../` path coupling)
-zilliax = { git = "ssh://git@github.com/NozdormuCDN/zilliax.git", rev = "a008f262ee4c82bfd3a4587462d4ad68ba3a0218", default-features = false }
+zilliax = { git = "ssh://git@github.com/NozdormuCDN/zilliax.git", rev = "42151a43584363f8ba7e1a8a799f9c1509da8bf5", default-features = false }
 zephrys = { git = "ssh://git@github.com/NozdormuCDN/zephrys.git", branch = "main" }
 
 # Open-source ecosystem single-crate packages managed via crates.io

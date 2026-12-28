@@ -21,6 +21,7 @@ postgres = [
 [dependencies]
 aws-lc-rs.workspace = true
 futures-util = { workspace = true, optional = true }
+nozdormu-node.workspace = true
 nozdormu-proto.workspace = true
 redb.workspace = true
 rustls = { workspace = true, optional = true }

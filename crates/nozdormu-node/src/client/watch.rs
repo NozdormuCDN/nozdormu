@@ -1,4 +1,4 @@
-use crate::{Client, Driver, Error, Exchange, ParsedEndpoint, TIMEOUT, tls};
+use super::{Client, Driver, Error, Exchange, ParsedEndpoint, TIMEOUT, tls};
 use bytes::{Bytes, BytesMut};
 use http::header::{CONTENT_TYPE, HOST};
 use http::{Request, StatusCode};

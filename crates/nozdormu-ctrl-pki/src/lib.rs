@@ -22,9 +22,6 @@ use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use time::OffsetDateTime;
-use x509_parser::extensions::{GeneralName, ParsedExtension};
-use zilliax::{Identity, Profile};
 
 const OID_ML_DSA_65: &str = "2.16.840.1.101.3.4.3.18";
 const OID_ML_DSA_87: &str = "2.16.840.1.101.3.4.3.19";
@@ -360,27 +357,19 @@ impl ClusterCa {
         authorize: impl FnOnce(NodeRequest) -> NodeUpdate,
     ) -> Result<EnrollResponse, PkiError> {
         validate_node_id(&csr.node_id)?;
-        let mut identity = Identity::new(Profile::Client).with_uri(csr.node_id.identity_uri())?;
-        identity.algorithm = self.node_algorithm();
-        identity.lifetime_seconds = self.config.leaf_validity_days.max(1).saturating_mul(86400);
-        let request = NodeRequest::new(
-            csr.role,
-            csr.operation,
-            csr.csr_pem,
+        let id = csr.node_id.clone();
+        let request = NodeRequest::from_csr(
+            csr,
             Arc::clone(&self.issuer),
-            move |issuer, pem| issuer.sign(&identity, pem, OffsetDateTime::now_utc()),
-        );
+            self.node_algorithm(),
+            self.config.leaf_validity_days.max(1).saturating_mul(86400),
+        )?;
         let receipt = self
             .store
-            .update_node(&csr.node_id, authorize(request))
+            .update_node(&id, authorize(request))
             .await?
             .ok_or(StoreError::Conflict)?;
-        Ok(EnrollResponse {
-            operation: receipt.operation,
-            cluster_ca_pem: self.ca_cert_pem.clone(),
-            node_cert_pem: receipt.chain_pem,
-            not_after_unix: receipt.not_after_unix,
-        })
+        Ok(receipt.response(self.ca_cert_pem.clone()))
     }
 }
 
@@ -436,41 +425,8 @@ pub fn detect_cert_algorithm(der_cert: &[u8]) -> Result<ClusterCertAlgorithm, Pk
 /// Returns [`PkiError::InvalidCertificate`] if the certificate cannot be parsed, lacks
 /// `clientAuth` EKU, or has missing/ambiguous node SAN entries.
 pub fn verify_edge_peer_san(der_cert: &[u8]) -> Result<NodeId, PkiError> {
-    let (_, cert) = x509_parser::parse_x509_certificate(der_cert)
-        .map_err(|e| PkiError::InvalidCertificate(format!("failed to parse leaf DER: {e}")))?;
-
-    let mut has_client_auth = false;
-    let mut saw_eku = false;
-    for ext in cert.extensions() {
-        if let ParsedExtension::ExtendedKeyUsage(eku) = ext.parsed_extension() {
-            saw_eku = true;
-            if eku.client_auth && !eku.any && !eku.server_auth {
-                has_client_auth = true;
-            }
-        }
-    }
-    if !saw_eku || !has_client_auth {
-        return Err(PkiError::InvalidCertificate(
-            "peer certificate lacks clientAuth Extended Key Usage".to_owned(),
-        ));
-    }
-
-    let san = cert
-        .subject_alternative_name()
-        .map_err(|e| PkiError::InvalidCertificate(format!("invalid SAN extension: {e}")))?
-        .ok_or_else(|| {
-            PkiError::InvalidCertificate("peer certificate has no SAN extension".to_owned())
-        })?;
-
-    let [GeneralName::URI(uri)] = san.value.general_names.as_slice() else {
-        return Err(PkiError::InvalidCertificate("expected one node URI".into()));
-    };
-    let raw = uri
-        .strip_prefix(NodeId::URI_PREFIX)
-        .ok_or_else(|| PkiError::InvalidCertificate("missing node URI".into()))?;
-    let node = NodeId::new(raw);
-    validate_node_id(&node)?;
-    Ok(node)
+    nozdormu_node::authenticated_node(der_cert)
+        .map_err(|e| PkiError::InvalidCertificate(e.to_string()))
 }
 
 fn validate_node_id(node_id: &NodeId) -> Result<(), PkiError> {
