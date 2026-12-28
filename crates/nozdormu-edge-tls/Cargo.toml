@@ -19,6 +19,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "sync", "time"] }
 tokio-rustls.workspace = true
 tracing.workspace = true
+zilliax = { workspace = true, features = ["automation"] }
 
 [dev-dependencies]
 rcgen.workspace = true

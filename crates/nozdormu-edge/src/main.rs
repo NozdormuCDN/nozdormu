@@ -20,8 +20,8 @@ static GLOBAL: MiMalloc = MiMalloc;
 )]
 struct Cli {
     /// Path to the TOML configuration file.
-    #[arg(long, value_name = "PATH")]
-    config: PathBuf,
+    #[arg(long, value_name = "PATH", required_unless_present = "gateway_file")]
+    config: Option<PathBuf>,
 
     /// Operating mode override (`standalone`, `cluster`, `file-watch`, or `kubernetes`).
     #[arg(long, value_parser = ["standalone", "cluster", "file-watch", "kubernetes"])]
@@ -89,7 +89,10 @@ fn main() -> ExitCode {
 
 #[allow(clippy::too_many_lines)]
 fn run_cli(cli: &Cli) -> Result<(), EdgeError> {
-    let mut cfg = EdgeConfig::from_toml_file(&cli.config)?;
+    let mut cfg = match &cli.config {
+        Some(path) => EdgeConfig::from_toml_file(path)?,
+        None => EdgeConfig::from_toml_str("mode = 'file-watch'")?,
+    };
     if let Some(mode_str) = cli.mode.as_deref() {
         cfg.mode = match mode_str {
             "standalone" => EdgeMode::Standalone,
@@ -151,8 +154,17 @@ fn run_cli(cli: &Cli) -> Result<(), EdgeError> {
     }
 
     if cli.check {
-        cfg.validate_check()?;
-        let _ = writeln!(io::stdout(), "configuration OK: {}", cli.config.display());
+        if let Some(spec) = cfg.validate_check()?
+            && let Some(plan) = spec.local
+        {
+            let mut report = serde_json::to_value(plan.as_ref())
+                .map_err(|err| EdgeError::Config(err.to_string()))?;
+            report["enabled"] = serde_json::json!(spec.enabled);
+            report["state"] = serde_json::json!(spec.storage_dir);
+            let _ = writeln!(io::stdout(), "{report:#}");
+        } else if let Some(path) = cli.config.as_ref().or(cli.gateway_file.as_ref()) {
+            let _ = writeln!(io::stdout(), "configuration OK: {}", path.display());
+        }
         return Ok(());
     }
 

@@ -106,6 +106,7 @@ impl WorkerHandle {
 struct WorkerRuntimeState {
     incarnation: u64,
     lease_epoch: AtomicU64,
+    auto_tls: Option<nozdormu_gateway_ir::AutoTlsSpec>,
     sealed: AtomicBool,
     pipeline: Arc<ProxyPipeline>,
     tls_state: Arc<TlsIngressState>,
@@ -152,12 +153,14 @@ impl WorkerRuntime {
             .unwrap_or_else(default_incarnation);
         let shards = config.front_shards.max(4);
 
+        let mut auto_tls = None;
         let mut cache_cfg = config.cache.to_cache_config();
         let deferred_l2_dir = cache_cfg.cache_dir.take();
         let (tls_state, upstreams, cache, metrics, access_log_handle, pipeline, agent_opt, status) =
             match config.mode {
                 EdgeMode::Standalone => {
                     let compiled = config.validate_and_compile()?;
+                    auto_tls = compiled.auto_tls;
                     let upstreams = Arc::new(UpstreamPoolManager::from_configs(
                         &compiled.upstream_configs,
                     )?);
@@ -186,6 +189,7 @@ impl WorkerRuntime {
                             Arc::clone(&upstreams),
                             tls_state.http01_responder().clone(),
                         )
+                        .with_tls_router(Arc::clone(tls_state.sni_router()))
                         .with_cache(Arc::clone(&cache))
                         .with_skip_waf_on_cache_hit(config.cache.skip_waf_on_cache_hit)
                         .with_governance(Arc::new(compiled.governance_table))
@@ -322,6 +326,7 @@ impl WorkerRuntime {
         let state = Arc::new(WorkerRuntimeState {
             incarnation,
             lease_epoch: AtomicU64::new(0),
+            auto_tls,
             sealed: AtomicBool::new(false),
             pipeline: Arc::clone(&pipeline),
             tls_state,
@@ -528,6 +533,8 @@ async fn run_worker_ctrl(
         return;
     }
 
+    let owner = nozdormu_edge_acme::AutoTlsSubsystem::dormant();
+    let mut restore = tokio::time::interval(Duration::from_secs(1));
     let mut lines = TokioBufReader::new(rd).lines();
     loop {
         tokio::select! {
@@ -535,6 +542,12 @@ async fn run_worker_ctrl(
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     break;
+                }
+            }
+            _ = restore.tick(), if state.auto_tls.is_some() && state.lease_epoch.load(Ordering::Acquire) > 0 && !state.sealed.load(Ordering::Acquire) && !owner.is_active() => {
+                match owner.reconcile_fs(state.auto_tls.as_ref(),nozdormu_gateway_ir::GlobalFeatureMode::On,Arc::clone(&state.tls_state)).await {
+                    Ok(active) => state.status.feature_auto_tls_active.store(active,Ordering::Release),
+                    Err(error) => tracing::warn!(%error, "worker waiting for certificate ownership"),
                 }
             }
             next = lines.next_line() => {
@@ -685,7 +698,10 @@ async fn run_worker_ctrl(
                             l2_checkpoint_seq,
                         }).await;
                     }
-                    FrontToWorkerMsg::Seal { op_id: _, lease_epoch: _ } => {
+                    FrontToWorkerMsg::Seal { op_id: _, lease_epoch } => {
+                        if lease_epoch < state.lease_epoch.load(Ordering::Acquire) { continue; }
+                        owner.shutdown().await;
+                        state.status.feature_auto_tls_active.store(false,Ordering::Release);
                         state.sealed.store(true, Ordering::Release);
                         state.cache.set_draining_readonly(true);
                         state.status.draining_readonly.store(true, Ordering::Relaxed);
@@ -747,6 +763,7 @@ async fn run_worker_ctrl(
             }
         }
     }
+    owner.shutdown().await;
     drop(tx);
     let _ = wr_task.await;
 }

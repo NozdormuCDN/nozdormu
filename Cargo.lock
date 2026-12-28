@@ -1052,6 +1052,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
+name = "hex"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
 name = "hickory-net"
 version = "0.26.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1216,6 +1222,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rustls",
+ "rustls-native-certs",
+ "rustls-platform-verifier",
  "tokio",
  "tokio-rustls",
  "tower-service",
@@ -1358,6 +1366,31 @@ checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
 dependencies = [
  "equivalent",
  "hashbrown",
+]
+
+[[package]]
+name = "instant-acme"
+version = "0.8.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6960de33c1f8e1e4915a6fdf070c5c31d3befda6524a8f518b6e9a478e2f76e"
+dependencies = [
+ "async-trait",
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "bytes",
+ "http",
+ "http-body",
+ "http-body-util",
+ "httpdate",
+ "hyper-rustls",
+ "rcgen",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "time",
+ "tokio",
+ "x509-parser",
 ]
 
 [[package]]
@@ -2150,6 +2183,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "zilliax",
 ]
 
 [[package]]
@@ -2304,6 +2338,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "zilliax",
 ]
 
 [[package]]
@@ -2371,6 +2406,7 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+ "zilliax",
 ]
 
 [[package]]
@@ -2380,6 +2416,7 @@ dependencies = [
  "nozdormu-proto",
  "serde",
  "thiserror",
+ "zilliax",
 ]
 
 [[package]]
@@ -3036,6 +3073,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "aws-lc-rs",
+ "log",
  "once_cell",
  "rustls-pki-types",
  "rustls-webpki",
@@ -4407,6 +4445,40 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "zilliax"
+version = "0.1.0"
+source = "git+ssh://git@github.com/NozdormuCDN/zilliax.git?rev=9b466cb3120c5d66720e25f1733efe83ba4bc6da#9b466cb3120c5d66720e25f1733efe83ba4bc6da"
+dependencies = [
+ "arc-swap",
+ "aws-lc-rs",
+ "bytes",
+ "hex",
+ "http",
+ "http-body-util",
+ "httpdate",
+ "hyper-rustls",
+ "hyper-util",
+ "idna",
+ "instant-acme",
+ "rcgen",
+ "redb",
+ "rustls",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "webpki-roots",
+ "x509-parser",
+ "zeroize",
 ]
 
 [[package]]

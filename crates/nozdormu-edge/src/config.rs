@@ -630,6 +630,9 @@ pub struct ListenersConfig {
 /// TLS certificate configuration for standalone mode.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TlsConfig {
+    #[doc = "Automatic HTTPS for authorized standalone site names."]
+    #[serde(default)]
+    pub auto_tls: Option<nozdormu_gateway_ir::AutoTlsSpec>,
     /// When `true`, restrict TCP HTTPS TLS key exchange strictly to post-quantum `ML-KEM` groups.
     #[serde(default)]
     pub pqc_strict: bool,
@@ -1078,6 +1081,7 @@ impl EdgeConfig {
         struct ExtraListenersSection {
             #[serde(default)]
             listeners: Option<ExtraH3Listeners>,
+            features: Option<GlobalFeatureGates>,
         }
         #[derive(Deserialize)]
         struct ExtraH3Listeners {
@@ -1086,8 +1090,11 @@ impl EdgeConfig {
         }
 
         let mut cfg: Self = toml::from_str(raw)?;
+        let extra = toml::from_str::<ExtraListenersSection>(raw)?;
+        if extra.features.is_none() && cfg.mode != EdgeMode::Cluster {
+            cfg.features.auto_tls = nozdormu_gateway_ir::GlobalFeatureMode::OnDemand;
+        }
         if cfg.h3_listen_addrs.is_empty()
-            && let Ok(extra) = toml::from_str::<ExtraListenersSection>(raw)
             && let Some(listeners) = extra.listeners
             && !listeners.h3.is_empty()
         {
@@ -1169,7 +1176,7 @@ impl EdgeConfig {
     /// # Errors
     ///
     /// Returns [`EdgeError`] if configuration validation fails.
-    pub fn validate_check(&self) -> Result<(), EdgeError> {
+    pub fn validate_check(&self) -> Result<Option<nozdormu_gateway_ir::AutoTlsSpec>, EdgeError> {
         if self.h3_max_window_bytes < 65_536
             || self.h3_max_window_bytes > nozdormu_edge_h3::MAX_H3_MAX_WINDOW_BYTES
         {
@@ -1179,13 +1186,10 @@ impl EdgeConfig {
             )));
         }
         match self.mode {
-            EdgeMode::Standalone => {
-                let _ = self.validate_and_compile()?;
-                Ok(())
-            }
+            EdgeMode::Standalone => Ok(self.validate_and_compile()?.auto_tls),
             EdgeMode::Cluster => {
                 let _ = self.validate_cluster()?;
-                Ok(())
+                Ok(None)
             }
             EdgeMode::FileWatch => {
                 let path = self.gateway_file.as_ref().ok_or_else(|| {
@@ -1194,9 +1198,11 @@ impl EdgeConfig {
                             .to_owned(),
                     )
                 })?;
-                let cfg = nozdormu_gateway_file::GatewayFileConfig::load_path(path)?;
-                let _ = cfg.compile_to_snapshot(1, 1)?;
-                Ok(())
+                let mut opts = nozdormu_gateway_file::FileWatchOptions::new(path);
+                opts.allow_automatic_https = self.features.auto_tls.allows_activation();
+                Ok(nozdormu_gateway_file::FileWatchProvider::new(opts)
+                    .load_initial()?
+                    .auto_tls)
             }
             EdgeMode::Kubernetes => {
                 if self.kubernetes.is_none() {
@@ -1204,7 +1210,7 @@ impl EdgeConfig {
                         "`kubernetes` mode requires a `[kubernetes]` section".to_owned(),
                     ));
                 }
-                Ok(())
+                Ok(None)
             }
         }
     }
@@ -1260,9 +1266,24 @@ impl EdgeConfig {
         let governance_table = SiteGovernanceTable::new();
         governance_table.reload_from_sites(&site_configs)?;
         let cert_table = build_cert_routing_table(&self.tls)?;
+        let mut auto_tls = self
+            .tls
+            .auto_tls
+            .clone()
+            .filter(|cfg| cfg.enabled && self.features.auto_tls.allows_activation());
+        if let Some(spec) = &mut auto_tls {
+            spec.compile_local(
+                self.listeners.http.first().copied(),
+                self.listeners.https.first().copied(),
+                site_configs.iter().flat_map(|site| &site.hosts),
+                self.tls.certificates.iter().flat_map(|cert| &cert.subjects),
+            )
+            .map_err(|err| EdgeError::Config(err.to_string()))?;
+        }
         let site_table = SiteTable::from_sites(&site_configs);
 
         Ok(CompiledStandaloneConfig {
+            auto_tls: auto_tls.filter(|cfg| cfg.enabled),
             upstream_configs,
             site_table,
             cert_table,
@@ -1484,6 +1505,8 @@ fn compile_waf_profiles(
 /// Validated, ready-to-activate standalone runtime artifacts.
 #[derive(Debug)]
 pub struct CompiledStandaloneConfig {
+    #[doc = "Validated local automation owner."]
+    pub auto_tls: Option<nozdormu_gateway_ir::AutoTlsSpec>,
     /// Compiled upstream pool configs.
     pub upstream_configs: Vec<EdgeUpstreamPoolConfig>,
     /// Compiled host-to-site routing table.

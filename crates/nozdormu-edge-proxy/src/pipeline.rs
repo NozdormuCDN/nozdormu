@@ -119,6 +119,7 @@ pub struct ProxyPipeline {
     waf_spool: Arc<WafSpoolGovernor>,
     upstreams: Arc<UpstreamPoolManager>,
     http01_responder: Http01Responder,
+    tls_router: Option<Arc<nozdormu_edge_tls::SniCertRouter>>,
     ctrl_http01_fallback: Option<Arc<dyn Http01FallbackClient>>,
     self_endpoints: ArcSwap<HashSet<String>>,
     hooks: Option<Arc<dyn ProxyHooks>>,
@@ -147,6 +148,13 @@ impl std::fmt::Debug for ProxyPipeline {
 }
 
 impl ProxyPipeline {
+    #[doc = "Use the same managed bindings as the ingress certificate resolver."]
+    #[must_use]
+    pub fn with_tls_router(mut self, router: Arc<nozdormu_edge_tls::SniCertRouter>) -> Self {
+        self.tls_router = Some(router);
+        self
+    }
+
     /// Creates a new [`ProxyPipeline`] with no-op Stage 1 hooks.
     #[must_use]
     pub fn new(upstreams: Arc<UpstreamPoolManager>, http01_responder: Http01Responder) -> Self {
@@ -162,6 +170,7 @@ impl ProxyPipeline {
             upstreams,
             http01_responder,
             ctrl_http01_fallback: None,
+            tls_router: None,
             self_endpoints: ArcSwap::from_pointee(HashSet::new()),
             hooks: None,
             cache_subsystem: Arc::new(CacheSubsystem::dormant(CacheConfig {
@@ -196,6 +205,10 @@ impl ProxyPipeline {
     #[must_use]
     pub fn is_direct_h1_eligible(&self) -> bool {
         self.direct_h1_eligible.load(Ordering::Acquire)
+            && self
+                .tls_router
+                .as_ref()
+                .is_none_or(|router| router.automatic_https().is_none())
     }
 
     /// Returns `true` when at least one active site has Origin Shield enabled under global gates.
@@ -741,7 +754,23 @@ impl ProxyPipeline {
         };
 
         // 1. ACME HTTP-01 challenge check (GET / HEAD on /.well-known/acme-challenge/<token>)
-        if (req.method() == Method::GET || req.method() == Method::HEAD)
+        if !conn_ctx.is_tls
+            && let Some(view) = self
+                .tls_router
+                .as_ref()
+                .and_then(|router| router.automatic_https())
+        {
+            let host = req
+                .uri()
+                .authority()
+                .map(http::uri::Authority::as_str)
+                .or_else(|| req.headers().get(http::header::HOST)?.to_str().ok());
+            if let Some(response) = host.and_then(|host| view.http(host, req.method(), req.uri())) {
+                return response.map(full_body);
+            }
+        }
+        if !conn_ctx.is_tls
+            && (req.method() == Method::GET || req.method() == Method::HEAD)
             && req.uri().path().starts_with(WELL_KNOWN_PREFIX)
             && let Some(resp) = self.try_serve_http01(&req).await
         {
@@ -784,6 +813,23 @@ impl ProxyPipeline {
             .or_else(|| sni_borrow.map(str::to_ascii_lowercase))
             .unwrap_or_default();
 
+        if conn_ctx.is_tls
+            && let Some(router) = &self.tls_router
+            && let Some(view) = router.automatic_https()
+        {
+            let identity = conn_ctx
+                .tls_sni
+                .clone()
+                .unwrap_or_else(|| conn_ctx.local_addr.ip().to_string());
+            if !identity
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(&norm_host_lookup)
+                && (view.certificate(&identity).is_some()
+                    || view.certificate(&norm_host_lookup).is_some())
+            {
+                return plain_error(StatusCode::MISDIRECTED_REQUEST, "misdirected request");
+            }
+        }
         if conn_ctx.is_tls
             && conn_ctx.tls_sni.is_some()
             && router_arc.is_misdirected_https(

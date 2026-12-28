@@ -291,7 +291,22 @@ impl TlsIngressState {
             protocols.next() == Some(ACME_TLS_ALPN_PROTOCOL) && protocols.next().is_none()
         });
 
-        let config = if !offers_only_acme_tls
+        let config = if offers_only_acme_tls
+            && let Some(sni) = hello.server_name()
+            && let Some(key) = self
+                .sni_router
+                .automatic_https()
+                .and_then(|view| view.tls_alpn(sni))
+        {
+            let mut config = build_fixed_cert_config(
+                Some(key),
+                provider_for_pqc_strict(pqc_strict),
+                pqc_strict,
+                None,
+            )?;
+            config.alpn_protocols = vec![ACME_TLS_ALPN_PROTOCOL.to_vec()];
+            Arc::new(config)
+        } else if !offers_only_acme_tls
             && hello.server_name().is_none()
             && let Some(ip) = local_ip
             && self.sni_router.lookup_exact_ip(ip).is_some()

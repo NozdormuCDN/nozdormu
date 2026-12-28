@@ -730,6 +730,9 @@ fn is_first_party_license_file_exempt(pkg: &MetadataPackage) -> bool {
     let Some(source) = pkg.source.as_deref() else {
         return false;
     };
+    if pkg.name == "zilliax" {
+        return source.starts_with("git+ssh://git@github.com/NozdormuCDN/zilliax.git?rev=");
+    }
     if ZEPHRYS_CRATES.contains(&pkg.name.as_str()) {
         return source.starts_with(ZEPHRYS_GIT_PREFIX);
     }
@@ -1058,6 +1061,17 @@ mod tests {
             publish: None,
             manifest_path: PathBuf::from("Cargo.toml"),
         };
+        let source = "git+ssh://git@github.com/NozdormuCDN/zilliax.git?rev=a78aee9#abc";
+        assert!(is_first_party_license_file_exempt(&make_pkg(
+            "zilliax", source
+        )));
+        assert!(!is_first_party_license_file_exempt(&make_pkg(
+            "zilliax", CRATES_IO
+        )));
+        assert!(!is_first_party_license_file_exempt(&make_pkg(
+            "zilliax",
+            "git+ssh://git@github.com/NozdormuCDN/zilliax.git.evil?rev=test"
+        )));
         assert!(is_first_party_license_file_exempt(&make_pkg(
             "zephrys",
             "git+ssh://git@github.com/NozdormuCDN/zephrys.git?branch=main#cdb6d75"

@@ -26,9 +26,22 @@ pub struct FileWatchOptions {
     pub debounce: Duration,
     /// Listen for Unix `SIGHUP` to trigger an immediate reload.
     pub enable_sighup: bool,
+    #[doc = "Honor the process-wide automatic HTTPS kill switch before compiling any revision."]
+    pub allow_automatic_https: bool,
 }
 
 impl FileWatchOptions {
+    fn compile(&self, generation: u64) -> Result<GatewaySnapshot, FileProviderError> {
+        let mut cfg = GatewayFileConfig::load_path(&self.path)?;
+        if !self.allow_automatic_https {
+            cfg.features.auto_tls = nozdormu_gateway_ir::GlobalFeatureMode::Off;
+        }
+        if !cfg.features.auto_tls.allows_activation() {
+            cfg.auto_tls = None;
+        }
+        cfg.compile_to_snapshot(generation, generation)
+    }
+
     /// Builds default watcher options for `path` (`500ms` poll, `150ms` debounce).
     #[must_use]
     pub fn new(path: impl Into<PathBuf>) -> Self {
@@ -37,6 +50,7 @@ impl FileWatchOptions {
             poll_interval: Duration::from_millis(500),
             debounce: Duration::from_millis(150),
             enable_sighup: false,
+            allow_automatic_https: true,
         }
     }
 }
@@ -115,9 +129,8 @@ impl FileWatchProvider {
     /// Returns [`FileProviderError`] if the initial config cannot be read, parsed, or validated.
     pub fn load_initial(&mut self) -> Result<GatewaySnapshot, FileProviderError> {
         let digest = compute_path_digest(&self.options.path)?;
-        let cfg = GatewayFileConfig::load_path(&self.options.path)?;
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        let snap = cfg.compile_to_snapshot(generation, generation)?;
+        let snap = self.options.compile(generation)?;
         self.last_digest = digest;
         Ok(snap)
     }
@@ -194,12 +207,8 @@ impl FileWatchProvider {
                 }
                 let final_digest = compute_path_digest(&opts.path).unwrap_or(cur_digest);
                 let next_gen = generation_bg.load(Ordering::Acquire) + 1;
-                let path_clone = opts.path.clone();
-                let load_res = tokio::task::spawn_blocking(move || {
-                    let cfg = GatewayFileConfig::load_path(&path_clone)?;
-                    cfg.compile_to_snapshot(next_gen, next_gen)
-                })
-                .await;
+                let options = opts.clone();
+                let load_res = tokio::task::spawn_blocking(move || options.compile(next_gen)).await;
 
                 match load_res {
                     Ok(Ok(snap)) => {

@@ -98,7 +98,7 @@ pub struct ClientMtlsSpec {
 }
 
 /// Declarative listener specification consumed by `ListenerManager`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ListenerSpec {
     /// Unique listener identifier.
     pub id: ListenerId,
@@ -497,7 +497,7 @@ pub struct GatewayEndpointSpec {
 }
 
 /// Complete upstream pool specification in the Gateway IR.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct UpstreamPoolSpec {
     /// Unique upstream pool identifier.
     pub id: UpstreamPoolId,
@@ -617,7 +617,7 @@ impl Default for RouteFeaturePolicy {
 pub const INVALID_BACKEND_POOL_ID: &str = "__nozdormu_invalid_backend__";
 
 /// Compiled L7 HTTP/gRPC route specification.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct L7RouteSpec {
     /// Unique route identifier.
     pub id: RouteId,
@@ -729,6 +729,9 @@ pub struct ShieldRingSpec {
 /// Embedded `lers-core` automatic HTTPS (`Auto-TLS`) specification.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AutoTlsSpec {
+    #[doc = "Validated local automation plan, never accepted from a remote snapshot."]
+    #[serde(skip)]
+    pub local: Option<std::sync::Arc<zilliax::gateway::Gateway>>,
     /// Enable automatic ACME issuance and ARI renewal.
     pub enabled: bool,
     /// ACME directory URL (e.g. Let's Encrypt production or staging).
@@ -740,15 +743,98 @@ pub struct AutoTlsSpec {
     /// Managed domain names.
     #[serde(default)]
     pub domains: Vec<String>,
-    /// Filesystem directory for `FsStore` (pure-gateway mode).
+    #[doc = "Directory holding local certificate state."]
     #[serde(default)]
     pub storage_dir: Option<PathBuf>,
-    /// Kubernetes Secret namespace for `KubeSecretLersStore` (K8s mode).
+    #[doc = "Namespace of the controller automation Secrets."]
     #[serde(default)]
     pub kube_secret_namespace: Option<String>,
     /// Request post-quantum `ML-DSA` certificates when supported by the ACME CA.
     #[serde(default)]
     pub use_ml_dsa: bool,
+}
+
+impl AutoTlsSpec {
+    #[doc = "Compile a local plan from terminating routes. An explicit domain list is one SAN group.
+
+# Errors
+Rejects unauthorized names, ambiguous ownership, invalid challenges and missing listeners."]
+    pub fn compile_local<'a>(
+        &mut self,
+        http: Option<std::net::SocketAddr>,
+        https: Option<std::net::SocketAddr>,
+        hosts: impl Iterator<Item = &'a String>,
+        external: impl Iterator<Item = &'a String>,
+    ) -> Result<(), zilliax::Error> {
+        use zilliax::{Algorithm, Error, Identity, acme::Config, gateway::Gateway, normalize_name};
+        let https = https.ok_or(Error::Policy(
+            "automatic TLS requires a terminating HTTPS listener",
+        ))?;
+        let mut accepted = hosts
+            .filter(|name| name.as_str() != "*" && !name.is_empty())
+            .map(|host| normalize_name(host))
+            .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+        for name in external {
+            if name == "*" {
+                continue;
+            }
+            let name = normalize_name(name)?;
+            accepted.retain(|host| {
+                host != &name
+                    && !name.strip_prefix("*.").is_some_and(|suffix| {
+                        host.split_once('.').is_some_and(|(_, base)| base == suffix)
+                    })
+            });
+        }
+        let mut groups = if self.domains.is_empty() {
+            accepted
+                .iter()
+                .map(|name| Identity::server([name]))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            let group = Identity::server(&self.domains)?;
+            if !group.names.is_subset(&accepted) {
+                return Err(Error::Policy(
+                    "SAN must be an accepted terminating hostname without an external owner",
+                ));
+            }
+            vec![group]
+        };
+        if groups.is_empty() {
+            self.enabled = false;
+            return Ok(());
+        }
+        if self.use_ml_dsa {
+            for group in &mut groups {
+                group.algorithm = Algorithm::MlDsa65;
+            }
+        }
+        let mut acme = Config::default();
+        if !self.directory_url.is_empty() {
+            acme.directory.clone_from(&self.directory_url);
+        }
+        acme.contacts = self
+            .contact_emails
+            .iter()
+            .map(|email| {
+                if email.starts_with("mailto:") {
+                    email.clone()
+                } else {
+                    format!("mailto:{email}")
+                }
+            })
+            .collect();
+        self.local = Some(std::sync::Arc::new(Gateway::for_listener(
+            "standalone",
+            http,
+            https,
+            acme,
+            groups,
+        )?));
+        self.storage_dir
+            .get_or_insert_with(|| PathBuf::from(".zilliax"));
+        Ok(())
+    }
 }
 
 /// Immutable, versioned gateway snapshot pushed by any configuration provider into the data plane.

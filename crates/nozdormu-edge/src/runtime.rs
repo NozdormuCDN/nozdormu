@@ -412,6 +412,7 @@ impl EdgeRuntime {
 
         let pipeline = Arc::new(
             ProxyPipeline::new(Arc::clone(&upstreams), tls_state.http01_responder().clone())
+                .with_tls_router(Arc::clone(tls_state.sni_router()))
                 .with_global_features(config.features.clone())
                 .with_cache_subsystem(Arc::clone(&cache_subsystem))
                 .with_skip_waf_on_cache_hit(config.cache.skip_waf_on_cache_hit)
@@ -435,6 +436,14 @@ impl EdgeRuntime {
                 &upstreams,
             )?;
 
+        let auto_tls = compiled
+            .auto_tls
+            .as_ref()
+            .map(|spec| AutoTlsSubsystem::start_local(spec, &tls_state).map(Arc::new))
+            .transpose()?;
+        admin_status
+            .feature_auto_tls_active
+            .store(auto_tls.is_some(), Ordering::Release);
         Ok(EdgeServerHandle {
             http_addrs: plain_addrs,
             https_addrs: tls_addrs,
@@ -443,7 +452,7 @@ impl EdgeRuntime {
             pipeline: Some(pipeline),
             cache_subsystem: Some(cache_subsystem),
             waf_subsystem: Some(waf_subsystem),
-            auto_tls: None,
+            auto_tls,
             listener_manager: None,
             file_watch: None,
             kube_provider: None,
@@ -851,6 +860,7 @@ impl EdgeRuntime {
         })?;
         let mut opts = FileWatchOptions::new(gw_path);
         opts.enable_sighup = config.enable_sighup_reload;
+        opts.allow_automatic_https = config.features.auto_tls.allows_activation();
         let mut provider = FileWatchProvider::new(opts);
         let initial_snapshot = provider.load_initial()?;
 
@@ -883,6 +893,7 @@ impl EdgeRuntime {
         ));
         let pipeline = Arc::new(
             ProxyPipeline::new(Arc::clone(&upstreams), tls_state.http01_responder().clone())
+                .with_tls_router(Arc::clone(tls_state.sni_router()))
                 .with_global_features(initial_snapshot.features.clone())
                 .with_cache_subsystem(Arc::clone(&cache_subsystem))
                 .with_skip_waf_on_cache_hit(config.cache.skip_waf_on_cache_hit)

@@ -5,7 +5,6 @@
 //! - `UDPRoute` 64-shard NAT session forwarding and CIDR ACL
 //! - Downstream client mTLS (`ClientMtlsVerifyMode::Require`)
 //! - `FileWatchProvider` TOML/YAML hot-reload, dynamic listener binding, and invalid rollback
-//! - `AutoTlsSubsystem` dormant / cached `FsStore` activation / overlay reapply / deactivation
 
 #![allow(
     clippy::expect_used,
@@ -26,8 +25,6 @@ use hyper::client::conn::http1 as client_h1;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use lers::proto::SubjectId;
-use lers::storage::{CertName, CertStore as _, CertificateBundle, FsStore};
 use nozdormu_edge::{EdgeConfig, EdgeMode, EdgeRuntime};
 use nozdormu_edge_acme::AutoTlsSubsystem;
 use nozdormu_edge_proxy::ProxyPipeline;
@@ -37,10 +34,10 @@ use nozdormu_edge_tls::{
 use nozdormu_edge_upstream::UpstreamPoolManager;
 use nozdormu_gateway_file::GatewayFileConfig;
 use nozdormu_gateway_ir::{
-    AutoTlsSpec, ClientMtlsSpec, ClientMtlsVerifyMode, EndpointStatus, GatewayEndpointSpec,
-    GatewaySnapshot, GlobalFeatureGates, GlobalFeatureMode, L4RouteKind, L4RouteSpec, L7RouteSpec,
-    ListenerId, ListenerProtocol, ListenerSpec, PathMatch, RouteFeatureFlags, RouteFeaturePolicy,
-    RouteId, RouteMatch, TlsMode, UpstreamPoolSpec, WeightedBackendRef,
+    ClientMtlsSpec, ClientMtlsVerifyMode, EndpointStatus, GatewayEndpointSpec, GatewaySnapshot,
+    GlobalFeatureGates, GlobalFeatureMode, L4RouteKind, L4RouteSpec, L7RouteSpec, ListenerId,
+    ListenerProtocol, ListenerSpec, PathMatch, RouteFeatureFlags, RouteFeaturePolicy, RouteId,
+    RouteMatch, TlsMode, UpstreamPoolSpec, WeightedBackendRef,
 };
 use nozdormu_gateway_l4::{
     ListenerManager, encode_proxy_protocol_v2, parse_inbound_proxy_protocol,
@@ -53,7 +50,6 @@ use rcgen::{
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
-use secrecy::SecretString;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -1085,54 +1081,63 @@ async fn auto_tls_subsystem_dormant_active_cached_reload_and_deactivate() {
     assert_eq!(sub.loaded_cert_count(), 0);
 
     let dir = TempDir::new().unwrap();
-    let store = FsStore::new(dir.path());
-    let rc = generate_simple_self_signed(vec!["auto.local".to_owned()]).unwrap();
-    let subject = SubjectId::try_new("auto.local").unwrap();
-    let cert_name = CertName::from_subject(&subject);
-    let bundle = CertificateBundle::try_new(
-        cert_name,
-        rc.cert.pem(),
-        SecretString::from(rc.signing_key.serialize_pem()),
+    let origin = spawn_echo_http("auto").await;
+    let port = || {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    };
+    let http = port();
+    let https = port();
+    let path = dir.path().join("gateway.toml");
+    fs::write(
+        &path,
+        format!("http='{http}'\nhttps='{https}'\n[reverse_proxy]\n'auto.local'='{origin}'"),
     )
     .unwrap();
-    store.save_certificate(&bundle).await.unwrap();
-
-    let sni_router = Arc::new(SniCertRouter::new());
-    let tls_state = Arc::new(TlsIngressState::new(Arc::clone(&sni_router)).unwrap());
-    let spec = AutoTlsSpec {
-        enabled: true,
-        directory_url: "https://acme.invalid/directory".to_owned(),
-        contact_emails: vec!["ops@example.com".to_owned()],
-        domains: vec!["auto.local".to_owned()],
-        storage_dir: Some(dir.path().to_path_buf()),
-        kube_secret_namespace: None,
-        use_ml_dsa: false,
-    };
-
-    let active = sub
-        .reconcile_fs(
-            Some(&spec),
-            GlobalFeatureMode::OnDemand,
-            Arc::clone(&tls_state),
-        )
+    let mut config = EdgeConfig::from_toml_str("mode = 'file-watch'").unwrap();
+    config.gateway_file = Some(path.clone());
+    let spec = config.validate_check().unwrap().unwrap();
+    let mut disabled = config.clone();
+    disabled.features.auto_tls = GlobalFeatureMode::Off;
+    assert!(disabled.validate_check().unwrap().is_none());
+    assert!(!dir.path().join(".zilliax").exists());
+    let mut first = None;
+    for _ in 0..2 {
+        let handle = EdgeRuntime::start_async(&config).await.unwrap();
+        let owner = handle.auto_tls_subsystem().unwrap();
+        assert!(owner.is_active());
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while owner.loaded_cert_count() == 0 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
         .await
         .unwrap();
-    assert!(active);
-    assert!(sub.is_active());
-    assert_eq!(sub.loaded_cert_count(), 1);
-    assert!(sni_router.resolve_host("auto.local").is_some());
-
-    // Static cert reload + overlay reapply retains Auto-TLS cert.
-    tls_state.reload_table(CertRoutingTable::new());
-    assert!(sni_router.resolve_host("auto.local").is_none());
-    sub.reapply_overlay(&sni_router);
-    assert!(sni_router.resolve_host("auto.local").is_some());
-
-    // Global Off deactivates cleanly back to dormant.
-    let off = sub
-        .reconcile_fs(Some(&spec), GlobalFeatureMode::Off, Arc::clone(&tls_state))
-        .await
-        .unwrap();
-    assert!(!off);
-    assert!(!sub.is_active());
+        let tls = handle.tls_state();
+        let router = tls.sni_router();
+        let key = router.resolve_host("auto.local").unwrap();
+        assert_eq!(&key.cert, first.get_or_insert_with(|| key.cert.clone()));
+        tls.reload_table(CertRoutingTable::new());
+        assert!(router.resolve_host("auto.local").is_some());
+        assert!(router.resolve_host("other.local").is_none());
+        let mut client = TcpStream::connect(http).await.unwrap();
+        client.write_all(b"POST /auth?k=1 HTTP/1.1\r\nHost: Auto.Local\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).await.unwrap();
+        assert!(reply.starts_with("HTTP/1.1 308"), "{reply}");
+        assert!(
+            reply.contains(&format!("https://auto.local:{}/auth?k=1", https.port())),
+            "{reply}"
+        );
+        assert!(
+            !owner
+                .reconcile_fs(Some(&spec), GlobalFeatureMode::Off, tls.clone())
+                .await
+                .unwrap()
+        );
+        assert!(router.resolve_host("auto.local").is_none());
+        handle.shutdown().await;
+    }
 }

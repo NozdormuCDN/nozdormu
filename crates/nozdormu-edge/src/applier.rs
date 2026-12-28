@@ -128,6 +128,7 @@ impl GatewayApplier {
     /// Returns [`EdgeError`] if upstream pool compilation, WAF/Cache/TLS reconciliation, route
     /// compilation, or dynamic listener binding fails.
     pub async fn apply_snapshot(&self, mut snapshot: GatewaySnapshot) -> Result<(), EdgeError> {
+        self.auto_tls.preflight(snapshot.auto_tls.as_ref())?;
         snapshot.recompute_all_route_flags();
 
         // 1. Diff-reconcile upstream pools (preserves warm connections & Draining semantics).
@@ -200,10 +201,9 @@ impl GatewayApplier {
         self.merge_static_h3_listeners(&mut snapshot.listeners);
         let _stats = self.listener_manager.reconcile(&snapshot).await?;
 
-        // 8. Reconcile embedded `lers-core` Auto-TLS when configured with local `FsStore`.
         if snapshot.any_auto_tls_active() {
             if let Some(cfg) = snapshot.auto_tls.as_ref()
-                && cfg.storage_dir.is_some()
+                && cfg.local.is_some()
             {
                 self.auto_tls
                     .reconcile_fs(

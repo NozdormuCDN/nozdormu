@@ -14,7 +14,7 @@ use lers::crypto::{AcmeSigner, KeyAlgorithm, PrivateKeyMaterial};
 use lers::http::{HttpTransport, ReqwestTransport, TransportOptions};
 use lers::proto::SubjectId;
 use lers::storage::{
-    AccountId, AccountStore, CertName, CertStore, CertificateBundle, FsStore, RenewalStateStore,
+    AccountId, AccountStore, CertName, CertStore, CertificateBundle, RenewalStateStore,
     StoredAccount,
 };
 use nozdormu_edge_tls::{SniCertRouter, TlsIngressState, certified_key_from_pem_strs};
@@ -42,6 +42,13 @@ impl<T> AutoTlsStore for T where
 {
 }
 
+struct LocalOwner {
+    path: std::path::PathBuf,
+    listener: (Option<std::net::SocketAddr>, std::net::SocketAddr),
+    router: Arc<SniCertRouter>,
+    owner: AsyncMutex<Option<zilliax::gateway::Automation>>,
+}
+
 struct ActiveAutoTls {
     spec: AutoTlsSpec,
     shutdown_tx: watch::Sender<bool>,
@@ -55,6 +62,7 @@ type CertOverlayMap = HashMap<String, (Vec<String>, Arc<CertifiedKey>)>;
 /// When dormant (`None`), zero background renewal tasks, account keys, storage locks, or network
 /// clients exist.
 pub struct AutoTlsSubsystem {
+    local: ArcSwapOption<LocalOwner>,
     active: ArcSwapOption<ActiveAutoTls>,
     overlay_certs: Arc<Mutex<CertOverlayMap>>,
     lifecycle_lock: AsyncMutex<()>,
@@ -81,6 +89,7 @@ impl AutoTlsSubsystem {
     pub fn dormant() -> Self {
         Self {
             active: ArcSwapOption::empty(),
+            local: ArcSwapOption::empty(),
             overlay_certs: Arc::new(Mutex::new(HashMap::new())),
             lifecycle_lock: AsyncMutex::new(()),
         }
@@ -89,13 +98,20 @@ impl AutoTlsSubsystem {
     /// Returns `true` when the background Auto-TLS renewal loop is active.
     #[must_use]
     pub fn is_active(&self) -> bool {
-        self.active.load().is_some()
+        self.local.load().is_some() || self.active.load().is_some()
     }
 
     /// Returns the number of certificates currently cached in the live Auto-TLS overlay.
     #[must_use]
     pub fn loaded_cert_count(&self) -> usize {
-        self.overlay_certs.lock().len()
+        self.local
+            .load()
+            .as_ref()
+            .and_then(|owner| owner.router.automatic_https())
+            .map_or_else(
+                || self.overlay_certs.lock().len(),
+                |view| view.active_count(),
+            )
     }
 
     /// Re-applies all active Auto-TLS certificates on top of `sni_router` (call after static
@@ -108,45 +124,99 @@ impl AutoTlsSubsystem {
         }
     }
 
-    /// Reconciles Auto-TLS using the local filesystem [`FsStore`] (pure-gateway Caddy mode).
-    ///
-    /// Returns `Ok(true)` if Auto-TLS is active after reconciliation, or `Ok(false)` if dormant.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AcmeSubsystemError`] if config, storage directory, or HTTP transport setup fails.
+    #[doc = "Start a validated local plan after listener admission.
+
+# Errors
+Returns the storage or lifecycle error if ownership cannot be acquired."]
+    pub fn start_local(
+        spec: &AutoTlsSpec,
+        tls_state: &TlsIngressState,
+    ) -> Result<Self, AcmeSubsystemError> {
+        let manager = Self::dormant();
+        manager.open(spec, tls_state)?;
+        Ok(manager)
+    }
+
+    fn open(
+        &self,
+        spec: &AutoTlsSpec,
+        tls_state: &TlsIngressState,
+    ) -> Result<(), AcmeSubsystemError> {
+        let plan = spec
+            .local
+            .as_deref()
+            .ok_or_else(|| AcmeSubsystemError::Config("expected local bindings".into()))?;
+        let path = spec
+            .storage_dir
+            .as_ref()
+            .ok_or_else(|| AcmeSubsystemError::Config("missing state directory".into()))?;
+        let store = zilliax::Store::open(path)?;
+        let owner = plan.clone().start(store)?;
+        let router = tls_state.sni_router().clone();
+        router.set_automatic_https(Some(owner.view()));
+        self.local.store(Some(Arc::new(LocalOwner {
+            path: path.clone(),
+            listener: (plan.http, plan.https),
+            router,
+            owner: AsyncMutex::new(Some(owner)),
+        })));
+        Ok(())
+    }
+
+    #[doc = "Check invariants before applying any part of a file revision.
+
+# Errors
+A live owner requires the same local state and probe listeners."]
+    pub fn preflight(&self, spec: Option<&AutoTlsSpec>) -> Result<(), AcmeSubsystemError> {
+        if let Some(current) = self.local.load().as_ref()
+            && let Some(spec) = spec.filter(|s| s.enabled)
+            && let Some(plan) = spec.local.as_deref()
+            && (Some(&current.path) != spec.storage_dir.as_ref()
+                || current.listener != (plan.http, plan.https))
+        {
+            return Err(AcmeSubsystemError::Config(
+                "state directory or automatic listener change requires restart".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[doc = "Reconcile an accepted file with its local certificate owner.
+
+# Errors
+Returns the storage or lifecycle error on rejection."]
     pub async fn reconcile_fs(
         &self,
         spec: Option<&AutoTlsSpec>,
         global_mode: GlobalFeatureMode,
         tls_state: Arc<TlsIngressState>,
     ) -> Result<bool, AcmeSubsystemError> {
-        let Some(cfg) =
-            spec.filter(|s| global_mode.allows_activation() && s.enabled && !s.domains.is_empty())
+        let _guard = self.lifecycle_lock.lock().await;
+        let Some(spec) = spec
+            .filter(|cfg| global_mode.allows_activation() && cfg.enabled && cfg.local.is_some())
         else {
-            self.deactivate().await;
+            self.deactivate_locked().await;
             return Ok(false);
         };
-        let storage_dir = cfg.storage_dir.clone().ok_or_else(|| {
-            AcmeSubsystemError::Config(
-                "`auto_tls.storage_dir` is required for FsStore mode".to_owned(),
-            )
-        })?;
-        let store = FsStore::new(storage_dir);
-        let transport = ReqwestTransport::new(&TransportOptions::default())?;
-        self.reconcile_with_store(spec, global_mode, tls_state, store, transport)
-            .await
+        self.preflight(Some(spec))?;
+        if let Some(current) = self.local.load_full() {
+            let mut locked = current.owner.lock().await;
+            if let Some(owner) = locked.as_mut()
+                && owner.is_running()
+                && let Some(plan) = spec.local.as_deref()
+            {
+                owner.reload(plan.clone()).await?;
+                return Ok(true);
+            }
+        }
+        self.open(spec, &tls_state)?;
+        Ok(true)
     }
 
-    /// Reconciles Auto-TLS with any pluggable [`AutoTlsStore`] using the default
-    /// `ReqwestTransport`.
-    ///
-    /// Returns `Ok(true)` if Auto-TLS is active after reconciliation, or `Ok(false)` if dormant.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AcmeSubsystemError`] if config, HTTP transport setup, or loading cached
-    /// certificates fails.
+    #[doc = "Activate Kubernetes certificate storage.
+
+# Errors
+Returns storage and transport failures."]
     pub async fn reconcile_with_default_transport<S: AutoTlsStore>(
         &self,
         spec: Option<&AutoTlsSpec>,
@@ -290,6 +360,12 @@ impl AutoTlsSubsystem {
     }
 
     async fn deactivate_locked(&self) {
+        if let Some(local) = self.local.swap(None) {
+            local.router.set_automatic_https(None);
+            if let Some(owner) = local.owner.lock().await.take() {
+                owner.shutdown().await;
+            }
+        }
         let Some(prev) = self.active.swap(None) else {
             return;
         };

@@ -429,6 +429,7 @@ SecRule REQUEST_URI "@contains /admin/sql" "id:6001,phase:1,deny,status:403,log,
             batch_size: 32,
         },
         tls: TlsConfig {
+            auto_tls: None,
             pqc_strict: false,
             fallback_cert: None,
             fallback_certs: Vec::new(),
@@ -880,6 +881,7 @@ async fn stage6_h3_pqc_dual_cert_and_h3_pqc_strict_enforcement() {
         h3_listen_addrs: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
         h3_pqc_strict,
         tls: TlsConfig {
+            auto_tls: None,
             pqc_strict: false,
             fallback_cert: None,
             fallback_certs: Vec::new(),

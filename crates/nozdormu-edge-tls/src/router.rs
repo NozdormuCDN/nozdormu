@@ -4,11 +4,12 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use nozdormu_proto::EdgeCertificateBundle;
 use rustls::SignatureScheme;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
+use zilliax::gateway::AutomaticHttps;
 
 use crate::error::TlsError;
 use crate::pem::certified_key_from_pem;
@@ -348,9 +349,26 @@ impl CertRoutingTable {
 #[derive(Debug, Default)]
 pub struct SniCertRouter {
     table: ArcSwap<CertRoutingTable>,
+    automatic: ArcSwapOption<AutomaticHttps>,
 }
 
 impl SniCertRouter {
+    #[doc = "Publish or detach the local automatic HTTPS view for TCP and QUIC."]
+    pub fn set_automatic_https(&self, view: Option<AutomaticHttps>) {
+        self.automatic.store(view.map(Arc::new));
+    }
+
+    #[doc = "Currently accepted automatic bindings."]
+    #[must_use]
+    pub fn automatic_https(&self) -> Option<Arc<AutomaticHttps>> {
+        self.automatic.load_full()
+    }
+
+    fn managed(&self, host: &str, offered: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
+        let key = self.automatic.load().as_ref()?.certificate(host)?;
+        (offered.is_empty() || key.key.choose_scheme(offered).is_some()).then_some(key)
+    }
+
     /// Creates an empty [`SniCertRouter`].
     #[must_use]
     pub fn new() -> Self {
@@ -362,6 +380,7 @@ impl SniCertRouter {
     pub fn with_table(table: CertRoutingTable) -> Self {
         Self {
             table: ArcSwap::from_pointee(table),
+            automatic: ArcSwapOption::empty(),
         }
     }
 
@@ -408,7 +427,7 @@ impl SniCertRouter {
     /// Resolves a certificate for a host string (exact -> single-label wildcard -> IP -> fallback).
     #[must_use]
     pub fn resolve_host(&self, host: &str) -> Option<Arc<CertifiedKey>> {
-        self.table.load().resolve_host(host)
+        self.resolve_host_for_schemes(host, &[])
     }
 
     /// Resolves a certificate for a host string matching `offered` signature schemes.
@@ -418,13 +437,14 @@ impl SniCertRouter {
         host: &str,
         offered: &[SignatureScheme],
     ) -> Option<Arc<CertifiedKey>> {
-        self.table.load().resolve_host_for_schemes(host, offered)
+        self.managed(host, offered)
+            .or_else(|| self.table.load().resolve_host_for_schemes(host, offered))
     }
 
     /// Resolves a certificate for an IP address (falling back to the fallback cert if configured).
     #[must_use]
     pub fn resolve_ip(&self, ip: IpAddr) -> Option<Arc<CertifiedKey>> {
-        self.table.load().resolve_ip(ip)
+        self.resolve_ip_for_schemes(ip, &[])
     }
 
     /// Resolves a certificate for an IP address matching `offered` signature schemes.
@@ -434,13 +454,14 @@ impl SniCertRouter {
         ip: IpAddr,
         offered: &[SignatureScheme],
     ) -> Option<Arc<CertifiedKey>> {
-        self.table.load().resolve_ip_for_schemes(ip, offered)
+        self.lookup_exact_ip_for_schemes(ip, offered)
+            .or_else(|| self.table.load().fallback_for_schemes(offered))
     }
 
     /// Looks up an explicit IP certificate without returning the fallback cert.
     #[must_use]
     pub fn lookup_exact_ip(&self, ip: IpAddr) -> Option<Arc<CertifiedKey>> {
-        self.table.load().get_ip(ip)
+        self.lookup_exact_ip_for_schemes(ip, &[])
     }
 
     /// Looks up an explicit IP certificate matching `offered` signature schemes without returning
@@ -451,7 +472,10 @@ impl SniCertRouter {
         ip: IpAddr,
         offered: &[SignatureScheme],
     ) -> Option<Arc<CertifiedKey>> {
-        self.table.load().get_ip_for_schemes(ip, offered)
+        self.table
+            .load()
+            .get_ip_for_schemes(ip, offered)
+            .or_else(|| self.managed(&ip.to_string(), offered))
     }
 
     /// Resolves a certificate using SNI if present, or `local_ip` if SNI is absent, then fallback.
@@ -473,16 +497,11 @@ impl SniCertRouter {
         local_ip: Option<IpAddr>,
         offered: &[SignatureScheme],
     ) -> Option<Arc<CertifiedKey>> {
-        let guard = self.table.load();
-        if let Some(sni) = server_name {
-            return guard.resolve_host_for_schemes(sni, offered);
+        match (server_name, local_ip) {
+            (Some(host), _) => self.resolve_host_for_schemes(host, offered),
+            (None, Some(ip)) => self.resolve_ip_for_schemes(ip, offered),
+            (None, None) => self.table.load().fallback_for_schemes(offered),
         }
-        if let Some(ip) = local_ip
-            && let Some(slot) = guard.ip_certs.get(&ip)
-        {
-            return slot.select(offered);
-        }
-        guard.fallback_for_schemes(offered)
     }
 }
 

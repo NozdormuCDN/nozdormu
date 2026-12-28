@@ -250,6 +250,7 @@ async fn standalone_h1_h2_tls_sni_wildcard_ip_and_websocket_e2e() {
             https: vec!["127.0.0.1:0".parse().unwrap()],
         },
         tls: TlsConfig {
+            auto_tls: None,
             pqc_strict: false,
             fallback_cert: None,
             fallback_certs: Vec::new(),

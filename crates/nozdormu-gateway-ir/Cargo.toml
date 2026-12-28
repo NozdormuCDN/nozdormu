@@ -11,6 +11,7 @@ publish.workspace = true
 nozdormu-proto.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+zilliax = { workspace = true, features = ["automation"] }
 
 [lints]
 workspace = true

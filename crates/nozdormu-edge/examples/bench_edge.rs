@@ -347,6 +347,7 @@ SecRule REQUEST_URI "@contains /blocked-attack" "id:7001,phase:1,deny,status:403
         },
         h3_listen_addrs: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
         tls: TlsConfig {
+            auto_tls: None,
             pqc_strict: false,
             fallback_cert: None,
             fallback_certs: Vec::new(),

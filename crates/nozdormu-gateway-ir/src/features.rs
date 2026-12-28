@@ -51,7 +51,7 @@ pub struct GlobalFeatureGates {
     /// Master toggle for Origin Shield routing (`Dedicated` or `PeerRing`).
     #[serde(default)]
     pub origin_shield: GlobalFeatureMode,
-    /// Master toggle for embedded `lers-core` automatic HTTPS (`Auto-TLS`).
+    #[doc = "Master toggle for automatic HTTPS."]
     #[serde(default)]
     pub auto_tls: GlobalFeatureMode,
 }

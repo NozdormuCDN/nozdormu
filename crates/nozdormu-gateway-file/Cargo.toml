@@ -18,6 +18,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "signal", "sync", "time"] }
 toml.workspace = true
 tracing.workspace = true
+zilliax = { workspace = true, features = ["automation"] }
 
 [dev-dependencies]
 tempfile.workspace = true

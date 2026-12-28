@@ -6,18 +6,22 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use nozdormu_gateway_ir::{
-    AutoTlsSpec, GatewaySnapshot, GlobalFeatureGates, L4RouteSpec, L7RouteSpec, ListenerSpec,
-    ShieldRingSpec, UpstreamPoolSpec,
+    AutoTlsSpec, GatewayEndpointSpec, GatewaySnapshot, GlobalFeatureGates, L4RouteSpec,
+    L7RouteSpec, ListenerId, ListenerProtocol, ListenerSpec, RouteFeaturePolicy, RouteId,
+    RouteMatch, ShieldRingSpec, UpstreamPoolSpec, WeightedBackendRef,
 };
 use nozdormu_proto::{
-    CertId, CertSource, EdgeCertificateBundle, SecretText, TenantId, WafProfileConfig, WafProfileId,
+    CertId, CertSource, EdgeCertificateBundle, SecretText, SiteId, TenantId, UpstreamPoolId,
+    WafProfileConfig, WafProfileId,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::error::FileProviderError;
+use zilliax::gateway::{Gateway, Issuer};
 
 /// Top-level declarative TOML/YAML gateway configuration for `--mode file-watch`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GatewayFileConfig {
     /// Global 3-tier feature toggles (defaults to [`GlobalFeatureGates::on_demand`] for pure
     /// gateway zero-overhead startup).
@@ -127,6 +131,80 @@ impl GatewayFileConfig {
             .and_then(|s| s.to_str())
             .map(str::to_ascii_lowercase);
         match ext.as_deref() {
+            Some("toml")
+                if content
+                    .parse::<toml::Table>()
+                    .is_ok_and(|table| table.contains_key("reverse_proxy")) =>
+            {
+                let plan = Gateway::parse(content, "standalone").map_err(|err| {
+                    FileProviderError::Validation(format!("{}: {err}", path.display()))
+                })?;
+                let mut cfg = Self::default();
+                let tls = plan
+                    .sites()
+                    .values()
+                    .any(|site| site.issuer != Issuer::Http);
+                for (id, protocol, addr) in [
+                    ("http", ListenerProtocol::Http, plan.http),
+                    ("https", ListenerProtocol::Https, tls.then_some(plan.https)),
+                    ("h3", ListenerProtocol::H3, tls.then_some(plan.https)),
+                ] {
+                    if let Some(addr) = addr {
+                        cfg.listeners.push(ListenerSpec {
+                            id: ListenerId::new(id),
+                            protocol,
+                            bind_addr: addr.ip().to_string(),
+                            port: addr.port(),
+                            ..ListenerSpec::default()
+                        });
+                    }
+                }
+                for (host, site) in plan.sites() {
+                    let pool_id = UpstreamPoolId::new(host);
+                    cfg.upstreams.push(UpstreamPoolSpec {
+                        id: pool_id.clone(),
+                        endpoints: vec![GatewayEndpointSpec {
+                            addr: site.upstream.clone(),
+                            weight: 1,
+                            tls: false,
+                            status: nozdormu_gateway_ir::EndpointStatus::Ready,
+                        }],
+                        ..UpstreamPoolSpec::default()
+                    });
+                    let secure = site.issuer != Issuer::Http;
+                    cfg.http_routes.push(L7RouteSpec {
+                        id: RouteId::new(host),
+                        site_id: SiteId::new(host),
+                        name: host.clone(),
+                        listener_port: if secure {
+                            None
+                        } else {
+                            plan.http.map(|addr| addr.port())
+                        },
+                        matches: vec![RouteMatch {
+                            hostnames: vec![host.clone()],
+                            ..RouteMatch::default()
+                        }],
+                        backends: vec![WeightedBackendRef {
+                            pool_id,
+                            weight: 1,
+                            filters: Vec::new(),
+                        }],
+                        policy: RouteFeaturePolicy {
+                            h3_alt_svc: secure,
+                            ..RouteFeaturePolicy::default()
+                        },
+                        ..L7RouteSpec::default()
+                    });
+                }
+                cfg.auto_tls = Some(AutoTlsSpec {
+                    enabled: tls,
+                    storage_dir: Some(path.with_file_name(".zilliax")),
+                    local: Some(std::sync::Arc::new(plan)),
+                    ..AutoTlsSpec::default()
+                });
+                Ok(cfg)
+            }
             Some("toml") => toml::from_str(content).map_err(|source| FileProviderError::Toml {
                 path: path.to_path_buf(),
                 source,
@@ -182,6 +260,11 @@ impl GatewayFileConfig {
                 merged.shield_ring = part.shield_ring;
             }
             if part.auto_tls.is_some() {
+                if merged.auto_tls.is_some() {
+                    return Err(FileProviderError::Validation(
+                        "more than one automation owner in gateway directory".to_owned(),
+                    ));
+                }
                 merged.auto_tls = part.auto_tls;
             }
         }
@@ -331,6 +414,53 @@ impl GatewayFileConfig {
             });
         }
 
+        let mut auto_tls = self.auto_tls.clone();
+        if self.features.auto_tls.allows_activation()
+            && let Some(spec) = auto_tls
+                .as_mut()
+                .filter(|cfg| cfg.enabled && cfg.local.is_none())
+        {
+            let listener = |protocol| {
+                self.listeners.iter().find(|l| {
+                    l.protocol == protocol && l.tls_mode == nozdormu_gateway_ir::TlsMode::Terminate
+                })
+            };
+            let addr = |listener: &ListenerSpec| {
+                listener
+                    .bind_addr
+                    .parse::<IpAddr>()
+                    .ok()
+                    .map(|ip| std::net::SocketAddr::new(ip, listener.port))
+            };
+            let https = listener(ListenerProtocol::Https);
+            let hosts = self
+                .http_routes
+                .iter()
+                .filter(|route| {
+                    route.listener_port.is_none() || route.listener_port == https.map(|l| l.port)
+                })
+                .flat_map(|route| &route.matches)
+                .flat_map(|rule| &rule.hostnames)
+                .filter(|name| {
+                    https.is_some_and(|l| {
+                        l.hostnames.is_empty()
+                            || l.hostnames.iter().any(|pattern| {
+                                pattern.eq_ignore_ascii_case(name)
+                                    || pattern.strip_prefix("*.").is_some_and(|base| {
+                                        name.split_once('.')
+                                            .is_some_and(|(_, s)| s.eq_ignore_ascii_case(base))
+                                    })
+                            })
+                    })
+                });
+            spec.compile_local(
+                listener(ListenerProtocol::Http).and_then(addr),
+                https.and_then(addr),
+                hosts,
+                self.certificates.iter().flat_map(|cert| &cert.subjects),
+            )
+            .map_err(|err| FileProviderError::Validation(err.to_string()))?;
+        }
         let mut snap = GatewaySnapshot {
             generation,
             revision,
@@ -342,7 +472,7 @@ impl GatewayFileConfig {
             certificates,
             waf_profiles,
             shield_ring: self.shield_ring.clone(),
-            auto_tls: self.auto_tls.clone(),
+            auto_tls,
             purge_watermarks: Vec::new(),
         };
         snap.recompute_all_route_flags();
@@ -389,4 +519,86 @@ fn read_inline_or_path(
     Err(FileProviderError::Validation(format!(
         "{label} must specify either inline text or a file path"
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nozdormu_gateway_ir::ListenerProtocol;
+
+    #[test]
+    fn shorthand_builds_real_routes_and_defers_issuance_until_acceptance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gateway.toml");
+        let cfg = GatewayFileConfig::parse_str(
+            &path,
+            "[reverse_proxy]\n'App.Example.org.'='127.0.0.1:8080'\nlocalhost='127.0.0.1:8081'",
+        )
+        .unwrap();
+        let snap = cfg.compile_to_snapshot(1, 1).unwrap();
+        assert_eq!(
+            snap.listeners
+                .iter()
+                .map(|l| (l.protocol, l.port))
+                .collect::<Vec<_>>(),
+            [
+                (ListenerProtocol::Http, 80),
+                (ListenerProtocol::Https, 443),
+                (ListenerProtocol::H3, 443)
+            ]
+        );
+        assert_eq!(snap.http_routes.len(), 2);
+        assert_eq!(
+            snap.http_routes[0].matches[0].hostnames,
+            ["app.example.org"]
+        );
+        assert_eq!(snap.upstreams[0].endpoints[0].addr, "127.0.0.1:8080");
+        assert!(snap.any_auto_tls_active());
+        assert_eq!(
+            snap.auto_tls.unwrap().storage_dir,
+            Some(dir.path().join(".zilliax"))
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn only_accepted_terminating_names_can_form_a_san_group() {
+        let mut cfg = GatewayFileConfig::parse_str(
+            Path::new("g.toml"),
+            "[reverse_proxy]\n'a.local'='one:80'\n'b.local'='two:80'",
+        )
+        .unwrap();
+        cfg.auto_tls = Some(AutoTlsSpec {
+            enabled: true,
+            domains: vec!["a.local".into(), "b.local".into()],
+            ..AutoTlsSpec::default()
+        });
+        let spec = cfg.compile_to_snapshot(1, 1).unwrap().auto_tls.unwrap();
+        let plan = spec.local.unwrap();
+        assert_eq!(plan.sites()["a.local"].identity.names.len(), 2);
+        cfg.auto_tls
+            .as_mut()
+            .unwrap()
+            .domains
+            .push("other.local".into());
+        assert!(cfg.compile_to_snapshot(1, 1).is_err());
+        cfg.features.auto_tls = nozdormu_gateway_ir::GlobalFeatureMode::Off;
+        assert!(!cfg.compile_to_snapshot(1, 1).unwrap().any_auto_tls_active());
+    }
+
+    #[test]
+    fn malformed_automation_cannot_turn_into_an_empty_gateway() {
+        for text in [
+            "[reverse_proxy]\n'*.example.org'='host:80'",
+            "[reverse_proxy]\n'LOCALHOST'='a:80'\nlocalhost='b:80'",
+            "[reverse_proxy]\nlocalhost='bad'",
+            "[reverse_prox]\nsite='bad:80'",
+            "listeners=[]\n[reverse_proxy]\nlocalhost='b:80'",
+        ] {
+            assert!(
+                GatewayFileConfig::parse_str(Path::new("g.toml"), text).is_err(),
+                "{text}"
+            );
+        }
+    }
 }
