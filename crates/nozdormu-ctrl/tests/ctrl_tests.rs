@@ -2,6 +2,8 @@
 //! Integration tests for `nozdormu-ctrl`: config validation, `--check`, `bootstrap-token`,
 //! `0o600` KEK generation, Cluster CA auto-signed Hub TLS, and daemon startup/shutdown smoke test.
 
+#[path = "../../nozdormu-ctrl-pki/tests/support/mod.rs"]
+mod support;
 use std::fs;
 use std::process::Command;
 use std::sync::Arc;
@@ -21,9 +23,9 @@ use nozdormu_proto::{
     CertId, CertSource, CertificateBundleDto, SecretText, TenantConfig, TenantId,
 };
 use reqwest::StatusCode;
+use rustls::ClientConfig;
+use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use tempfile::TempDir;
 
 fn write_test_config(dir: &TempDir, extra_top_level: &str) -> std::path::PathBuf {
@@ -83,6 +85,14 @@ fn config_check_binary_and_validation() {
     );
 
     // Invalid mismatched TLS pair must fail --check
+    let mut invalid = cfg.clone();
+    invalid.api.tls_sans = Some(vec!["invalid host".into()]);
+    assert!(invalid.validate().is_err());
+    invalid.api.tls_sans = Some(vec![]);
+    invalid.api.tls_key_path = Some(dir.path().join("key"));
+    invalid.api.tls_cert_path = Some(dir.path().join("cert"));
+    assert!(invalid.validate().is_err());
+    assert!(!cfg.data_dir.exists());
     let bad_path = dir.path().join("bad.toml");
     fs::write(
         &bad_path,
@@ -409,94 +419,222 @@ async fn legacy_32b_kek_compatibility_and_kem_upgrade() {
     handle.shutdown().await;
 }
 
-#[derive(Debug)]
-struct AcceptAnyCertForTest;
+fn verified_client(ca: &ClusterCa, node: Option<(&str, &SecretText)>) -> reqwest::Client {
+    use rustls::pki_types::PrivateKeyDer;
+    let builder = ClientConfig::builder_with_provider(pqc_priority_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(ca.root_cert_store().unwrap());
+    let mut tls = match node {
+        None => builder.with_no_client_auth(),
+        Some((pem, key)) => builder
+            .with_client_auth_cert(
+                CertificateDer::pem_slice_iter(pem.as_bytes())
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap(),
+                PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap(),
+            )
+            .unwrap(),
+    };
+    tls.alpn_protocols = vec![b"h2".to_vec()];
+    reqwest::Client::builder()
+        .http2_prior_knowledge()
+        .no_proxy()
+        .tls_backend_preconfigured(tls)
+        .tls_info(true)
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap()
+}
 
-impl rustls::client::danger::ServerCertVerifier for AcceptAnyCertForTest {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
+async fn served_leaf(client: &reqwest::Client, endpoint: &str) -> reqwest::Result<String> {
+    let response = client.get(endpoint).send().await?.error_for_status()?;
+    let leaf = zilliax::fingerprint(
+        response
+            .extensions()
+            .get::<reqwest::tls::TlsInfo>()
+            .unwrap()
+            .peer_certificate()
+            .unwrap(),
+    );
+    response.bytes().await?;
+    Ok(leaf)
+}
 
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+#[tokio::test]
+async fn live_control_plane_reloads_trust_and_retains_authenticated_connections() {
+    use nozdormu_ctrl_pki::{TrustAction, change_cluster_trust};
+    use nozdormu_proto::{EnrollResponse, NodeId, NodeRole};
+    use std::time::Duration;
+    let dir = TempDir::new().unwrap();
+    let mut cfg = CtrlConfig::from_file(&write_test_config(&dir, "")).unwrap();
+    cfg.api.tls_sans = Some(vec!["admin.internal".into()]);
+    let policy = cfg.cluster_policy();
+    let handle = CtrlDaemon::start(cfg).await.unwrap();
+    let api = format!("https://{}/healthz", handle.api_listen_addr().unwrap());
+    let enrollment = format!(
+        "https://{}/hub/v1/enroll",
+        handle.hub_enroll_addr().unwrap()
+    );
+    let stream = format!("https://{}/hub/v1/rotate", handle.hub_mtls_addr().unwrap());
+    let old = handle.hub().cluster_ca();
+    let client = verified_client(&old, None);
+    let old_leaf = served_leaf(&client, &api).await.unwrap();
+    let enroll_leaf = served_leaf(&client, &enrollment).await.unwrap();
+    assert_ne!(old_leaf, enroll_leaf);
+    let node = NodeId::new("edge-reload");
+    let role = NodeRole::Edge;
+    let token = old
+        .issue_join_token(Some(node.clone()), role, 60)
+        .await
+        .unwrap();
+    let (request, key) = support::prepare(&old, &node, role, token.raw_token.expose_secret());
+    let receipt: EnrollResponse = client
+        .post(&enrollment)
+        .json(&request)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let identity = Some((receipt.node_cert_pem.as_str(), &key));
+    let mtls = verified_client(&old, identity);
+    let hub_leaf = served_leaf(&mtls, &stream).await.unwrap();
+    assert_ne!(enroll_leaf, hub_leaf);
+    let change = |action| {
+        change_cluster_trust(
+            handle.store().as_ref(),
+            handle.hub().cipher(),
+            &policy,
+            action,
+        )
+    };
+    let bundle = change(TrustAction::Prepare).await.unwrap();
+    let digest = zilliax::fingerprint(bundle.as_bytes());
+    for (action, uses_old) in [
+        (TrustAction::Prepare, true),
+        (TrustAction::Activate(&digest), false),
+        (TrustAction::Rollback(&digest), true),
+        (TrustAction::Activate(&digest), false),
+        (TrustAction::Retire(&digest), false),
+    ] {
+        let expected = change(action).await.unwrap();
+        let active = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let ca = handle.hub().cluster_ca();
+                if ca.ca_cert_pem() == expected
+                    && (ca.ca_cert_der() == old.ca_cert_der()) == uses_old
+                {
+                    break ca;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let fresh = verified_client(&active, None);
+        assert_eq!(
+            served_leaf(&fresh, &api).await.unwrap() == old_leaf,
+            uses_old
+        );
+        assert_eq!(
+            served_leaf(&fresh, &enrollment).await.unwrap() == enroll_leaf,
+            uses_old
+        );
+        let renewed = verified_client(&active, identity);
+        if matches!(action, TrustAction::Retire(_)) {
+            assert!(served_leaf(&renewed, &stream).await.is_err());
+            assert!(
+                served_leaf(&verified_client(&old, None), &api)
+                    .await
+                    .is_err()
+            );
+        } else {
+            assert_eq!(
+                served_leaf(&renewed, &stream).await.unwrap() == hub_leaf,
+                uses_old
+            );
+        }
+        assert_eq!(served_leaf(&client, &api).await.unwrap(), old_leaf);
     }
+    handle.shutdown().await;
+}
 
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        pqc_priority_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
+#[tokio::test]
+async fn external_api_pair_is_validated_before_reload() {
+    use nozdormu_ctrl_pki::Service;
+    use std::time::Duration;
+    let dir = TempDir::new().unwrap();
+    let ca = ClusterCa::load_or_init(
+        Arc::new(
+            RedbCtrlStore::open(dir.path().join("issuer.redb"))
+                .await
+                .unwrap(),
+        ),
+        Arc::new(EnvelopeCipher::new(1, [5; 32]).unwrap()),
+        ClusterCaConfig::default(),
+    )
+    .await
+    .unwrap();
+    let first = ca.service(Service::Api, ["127.0.0.1"]).await.unwrap();
+    let second = ca
+        .service(Service::Api, ["127.0.0.1", "localhost"])
+        .await
+        .unwrap();
+    let crt = dir.path().join("server.crt");
+    let key = dir.path().join("server.key");
+    fs::write(&crt, &first.cert_chain_pem).unwrap();
+    fs::write(&key, first.key_pem.expose_secret()).unwrap();
+    let mut cfg = CtrlConfig::from_file(&write_test_config(&dir, "")).unwrap();
+    cfg.api.tls_cert_path = Some(crt.clone());
+    cfg.api.tls_key_path = Some(key.clone());
+    let handle = CtrlDaemon::start(cfg).await.unwrap();
+    let endpoint = format!("https://{}/healthz", handle.api_listen_addr().unwrap());
+    let old = served_leaf(&verified_client(&ca, None), &endpoint)
+        .await
+        .unwrap();
+    fs::write(&crt, &second.cert_chain_pem).unwrap();
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    assert_eq!(
+        served_leaf(&verified_client(&ca, None), &endpoint)
+            .await
+            .unwrap(),
+        old
+    );
+    fs::write(&key, second.key_pem.expose_secret()).unwrap();
+    let expected = zilliax::Chain::from_pem(second.cert_chain_pem)
+        .unwrap()
+        .info()
+        .unwrap()
+        .fingerprint;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if served_leaf(&verified_client(&ca, None), &endpoint)
+                .await
+                .unwrap()
+                == expected
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    handle.shutdown().await;
 }
 
 #[tokio::test]
 async fn api_pqc_strict_rejects_classical_only_client_and_accepts_pqc() {
     let dir = tempfile::tempdir().unwrap();
-    let api_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
-    let api_cert =
-        rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned(), "localhost".to_owned()])
-            .unwrap()
-            .self_signed(&api_key)
-            .unwrap();
-    let cert_path = dir.path().join("api.crt");
-    let key_path = dir.path().join("api.key");
-    fs::write(&cert_path, api_cert.pem()).unwrap();
-    fs::write(&key_path, api_key.serialize_pem()).unwrap();
-
-    let data_dir = dir.path().join("data");
-    let kek_path = dir.path().join("secrets/master.kek");
-    let cfg_path = dir.path().join("ctrl-strict.toml");
-    fs::write(
-        &cfg_path,
-        format!(
-            r#"
-data_dir = "{data_dir}"
-kek_path = "{kek_path}"
-
-[store]
-kind = "redb"
-
-[hub]
-enroll_addr = "127.0.0.1:0"
-mtls_addr = "127.0.0.1:0"
-
-[api]
-listen_addr = "127.0.0.1:0"
-tls_cert_path = "{cert_path}"
-tls_key_path = "{key_path}"
-pqc_strict = true
-"#,
-            data_dir = data_dir.display(),
-            kek_path = kek_path.display(),
-            cert_path = cert_path.display(),
-            key_path = key_path.display(),
-        ),
-    )
-    .unwrap();
-
-    let cfg = CtrlConfig::from_file(&cfg_path).unwrap();
-    assert!(cfg.api.pqc_strict);
+    let mut cfg = CtrlConfig::from_file(&write_test_config(&dir, "")).unwrap();
+    cfg.api.tls_sans = Some(Vec::new());
+    cfg.api.pqc_strict = true;
     let handle = CtrlDaemon::start(cfg).await.unwrap();
+    let ca = handle.hub().cluster_ca();
     let api_addr = handle.api_listen_addr().unwrap();
 
     // 1. Classical-only client is rejected when api.pqc_strict = true
@@ -505,8 +643,7 @@ pqc_strict = true
     let classical_tls = ClientConfig::builder_with_provider(Arc::new(classical_provider))
         .with_safe_default_protocol_versions()
         .unwrap()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyCertForTest))
+        .with_root_certificates(ca.root_cert_store().unwrap())
         .with_no_client_auth();
     let classical_client = reqwest::Client::builder()
         .no_proxy()
@@ -524,8 +661,7 @@ pqc_strict = true
     let pqc_tls = ClientConfig::builder_with_provider(pqc_priority_provider())
         .with_safe_default_protocol_versions()
         .unwrap()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyCertForTest))
+        .with_root_certificates(ca.root_cert_store().unwrap())
         .with_no_client_auth();
     let pqc_client = reqwest::Client::builder()
         .no_proxy()

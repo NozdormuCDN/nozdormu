@@ -325,6 +325,12 @@ pub struct HubConfig {
     /// Optional server TLS private key PEM path (auto-signed by `ClusterCa` when omitted).
     #[serde(default)]
     pub tls_key_path: Option<PathBuf>,
+    #[doc = "Optional external certificate chain for the authenticated stream listener."]
+    #[serde(default)]
+    pub mtls_cert_path: Option<PathBuf>,
+    #[doc = "Private key matching the authenticated stream listener certificate."]
+    #[serde(default)]
+    pub mtls_key_path: Option<PathBuf>,
     /// Additional SAN DNS names or IPs placed on auto-generated `ClusterCa`-signed hub certs.
     #[serde(default)]
     pub tls_sans: Vec<String>,
@@ -350,10 +356,13 @@ pub struct HubConfig {
 pub struct ApiConfig {
     /// TCP socket address for the REST API (`127.0.0.1:8080`, `0.0.0.0:8443`, etc.).
     pub listen_addr: SocketAddr,
-    /// Optional TLS certificate chain PEM path (serves plaintext HTTP when omitted).
+    #[doc = "Managed API names. An empty list uses the loopback and specific bind addresses."]
+    #[serde(default)]
+    pub tls_sans: Option<Vec<String>>,
+    #[doc = "External API certificate chain."]
     #[serde(default)]
     pub tls_cert_path: Option<PathBuf>,
-    /// Optional TLS private key PEM path (serves plaintext HTTP when omitted).
+    #[doc = "External API private key."]
     #[serde(default)]
     pub tls_key_path: Option<PathBuf>,
     /// Maximum HTTP request body size in bytes (defaults to `4 MiB`).
@@ -465,18 +474,7 @@ impl CtrlConfig {
         if let Some(ref hex) = self.bootstrap_admin_token_hash {
             let _ = decode_sha256_hex(hex)?;
         }
-        if self.hub.tls_cert_path.is_some() != self.hub.tls_key_path.is_some() {
-            return Err(CtrlError::Config(
-                "hub.tls_cert_path and hub.tls_key_path must both be set or both omitted"
-                    .to_owned(),
-            ));
-        }
-        if self.api.tls_cert_path.is_some() != self.api.tls_key_path.is_some() {
-            return Err(CtrlError::Config(
-                "api.tls_cert_path and api.tls_key_path must both be set or both omitted"
-                    .to_owned(),
-            ));
-        }
+        crate::services::Sources::compile(self)?;
         if self.api.max_body_bytes == 0 {
             return Err(CtrlError::Config(
                 "api.max_body_bytes must be greater than zero".to_owned(),

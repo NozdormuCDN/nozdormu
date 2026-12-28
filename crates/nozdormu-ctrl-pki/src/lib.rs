@@ -5,7 +5,7 @@
 use std::fmt;
 mod authority;
 mod service;
-pub use authority::{TrustAction, change_cluster_trust};
+pub use authority::{ServiceVersion, TrustAction, change_cluster_trust};
 pub use service::{ServerIdentity, Service};
 use std::str::FromStr;
 use std::sync::Arc;

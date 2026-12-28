@@ -1760,7 +1760,6 @@ dependencies = [
  "nozdormu-ctrl-pki",
  "nozdormu-ctrl-store",
  "nozdormu-proto",
- "rcgen",
  "reqwest",
  "rustls",
  "rustls-pki-types",
@@ -1774,6 +1773,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "zeroize",
+ "zilliax",
 ]
 
 [[package]]

@@ -714,7 +714,7 @@ async fn full_crud_purge_prefetch_nodes_telemetry_and_tls() {
     assert_eq!(jt.info.node_id, Some(NodeId::new("edge-nyc-1")));
 
     let (request, _) = support::prepare(
-        h.hub.cluster_ca(),
+        &h.hub.cluster_ca(),
         &NodeId::new("edge-nyc-1"),
         nozdormu_proto::NodeRole::Edge,
         jt.join_token.expose_secret(),
@@ -982,20 +982,13 @@ async fn api_mutations_push_watchhub_deltas_and_scope_telemetry_by_tenant() {
         .await
         .unwrap();
     let (request, enrolled_key) = support::prepare(
-        h.hub.cluster_ca(),
+        &h.hub.cluster_ca(),
         &NodeId::new("edge-stream-1"),
         nozdormu_proto::NodeRole::Edge,
         jt.join_token.expose_secret(),
     );
     let enrolled = h.hub.handle_enroll(request).await.unwrap();
-    let hub_certs: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_slice_iter(h.hub.cluster_ca().ca_cert_pem().as_bytes())
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-    let mut roots = rustls::RootCertStore::empty();
-    for c in hub_certs {
-        roots.add(c).unwrap();
-    }
+    let roots = h.hub.cluster_ca().root_cert_store().unwrap();
     let client_certs: Vec<CertificateDer<'static>> =
         CertificateDer::pem_slice_iter(enrolled.node_cert_pem.as_bytes())
             .collect::<Result<Vec<_>, _>>()

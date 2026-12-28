@@ -15,7 +15,7 @@ use hyper::body::{Body, Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
-use nozdormu_ctrl_pki::{PkiError, verify_edge_peer_san};
+use nozdormu_ctrl_pki::{ClusterCa, PkiError, verify_edge_peer_san};
 use nozdormu_ctrl_store::StoreError;
 use nozdormu_proto::tls::cluster_mtls_provider;
 use nozdormu_proto::{
@@ -38,6 +38,7 @@ type BoxBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
 /// Running [`HubServer`] handle exposing bound listener addresses and graceful shutdown.
 #[derive(Debug)]
 pub struct HubServerHandle {
+    tls: HubTls,
     enroll_addr: SocketAddr,
     mtls_addr: SocketAddr,
     http01_addr: Option<SocketAddr>,
@@ -48,6 +49,12 @@ pub struct HubServerHandle {
 }
 
 impl HubServerHandle {
+    #[doc = "Access the running listener pair for credential updates."]
+    #[must_use]
+    pub fn tls(&self) -> HubTls {
+        self.tls.clone()
+    }
+
     /// Returns the bound address of the server-TLS enrollment and HTTP-01 listener.
     #[must_use]
     pub const fn enroll_addr(&self) -> SocketAddr {
@@ -114,25 +121,21 @@ impl HubServer {
             .clone()
             .unwrap_or_else(cluster_mtls_provider);
 
-        let enroll_tls = build_server_tls_config(
+        let initial = Listeners::new(
+            &self.hub.cluster_ca(),
             &self.config.tls_identity,
-            Arc::clone(&provider),
-            None,
-            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            self.config
+                .mtls_tls_identity
+                .as_ref()
+                .unwrap_or(&self.config.tls_identity),
+            provider.clone(),
         )?;
-        let mtls_identity = self
-            .config
-            .mtls_tls_identity
-            .as_ref()
-            .unwrap_or(&self.config.tls_identity);
-        let client_verifier = self.hub.cluster_ca().client_cert_verifier()?;
-        let mtls_tls = build_server_tls_config(
-            mtls_identity,
+        let (live, listeners) = watch::channel(initial);
+        let tls = HubTls {
+            live,
+            authority: self.hub.cluster_ca.clone(),
             provider,
-            Some(client_verifier),
-            vec![b"h2".to_vec()],
-        )?;
-
+        };
         let enroll_listener = TcpListener::bind(self.config.enroll_addr).await?;
         let enroll_addr = enroll_listener.local_addr()?;
 
@@ -156,13 +159,13 @@ impl HubServer {
         tasks.push(spawn_enroll_loop(
             self.hub.clone(),
             enroll_listener,
-            TlsAcceptor::from(enroll_tls),
+            listeners.clone(),
             shutdown_rx.clone(),
         ));
         tasks.push(spawn_mtls_loop(
             self.hub.clone(),
             mtls_listener,
-            TlsAcceptor::from(mtls_tls),
+            listeners,
             shutdown_rx.clone(),
         ));
         if let Some(listener) = http01_listener {
@@ -170,6 +173,7 @@ impl HubServer {
         }
 
         Ok(HubServerHandle {
+            tls,
             enroll_addr,
             mtls_addr,
             http01_addr,
@@ -178,6 +182,63 @@ impl HubServer {
             watcher,
             dns_watcher,
         })
+    }
+}
+
+#[derive(Debug)]
+struct Listeners {
+    enrollment: Arc<ServerConfig>,
+    stream: Arc<ServerConfig>,
+}
+
+impl Listeners {
+    fn new(
+        ca: &ClusterCa,
+        enrollment: &HubTlsIdentity,
+        stream: &HubTlsIdentity,
+        provider: Arc<rustls::crypto::CryptoProvider>,
+    ) -> Result<Self, HubError> {
+        Ok(Self {
+            enrollment: build_server_tls_config(
+                enrollment,
+                provider.clone(),
+                None,
+                vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            )?,
+            stream: build_server_tls_config(
+                stream,
+                provider,
+                Some(ca.client_cert_verifier()?),
+                vec![b"h2".to_vec()],
+            )?,
+        })
+    }
+}
+
+#[doc = "Live enrollment and WatchHub TLS settings for new connections."]
+#[derive(Clone, Debug)]
+pub struct HubTls {
+    live: watch::Sender<Listeners>,
+    authority: watch::Sender<Arc<ClusterCa>>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl HubTls {
+    #[doc = "Publish a verified listener pair, client verifier and active signer together."]
+    #[doc = "# Errors"]
+    #[doc = "Rejects any invalid credential or trust bundle before publication."]
+    pub fn reload(
+        &self,
+        ca: Arc<ClusterCa>,
+        enrollment: &HubTlsIdentity,
+        stream: &HubTlsIdentity,
+    ) -> Result<(), HubError> {
+        let next = Listeners::new(&ca, enrollment, stream, self.provider.clone())?;
+        self.authority.send_modify(|current| {
+            self.live.send_replace(next);
+            *current = ca;
+        });
+        Ok(())
     }
 }
 
@@ -203,7 +264,7 @@ fn build_server_tls_config(
 fn spawn_enroll_loop(
     hub: WatchHub,
     listener: TcpListener,
-    acceptor: TlsAcceptor,
+    listeners: watch::Receiver<Listeners>,
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -219,7 +280,7 @@ fn spawn_enroll_loop(
                     match accepted {
                         Ok((stream, _peer)) => {
                             let hub = hub.clone();
-                            let acceptor = acceptor.clone();
+                            let acceptor = TlsAcceptor::from(listeners.borrow().enrollment.clone());
                             tokio::spawn(async move {
                                 match acceptor.accept(stream).await {
                                     Ok(tls_stream) => {
@@ -296,7 +357,7 @@ fn spawn_http01_loop(
 fn spawn_mtls_loop(
     hub: WatchHub,
     listener: TcpListener,
-    acceptor: TlsAcceptor,
+    listeners: watch::Receiver<Listeners>,
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -312,7 +373,7 @@ fn spawn_mtls_loop(
                     match accepted {
                         Ok((stream, peer_addr)) => {
                             let hub = hub.clone();
-                            let acceptor = acceptor.clone();
+                            let acceptor = TlsAcceptor::from(listeners.borrow().stream.clone());
                             tokio::spawn(async move {
                                 serve_mtls_connection(hub, acceptor, stream, peer_addr).await;
                             });

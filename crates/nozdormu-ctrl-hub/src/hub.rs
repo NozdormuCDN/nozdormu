@@ -294,7 +294,7 @@ impl MeshClusterState {
 pub struct WatchHub {
     store: Arc<dyn CtrlStore>,
     cipher: Arc<EnvelopeCipher>,
-    cluster_ca: Arc<ClusterCa>,
+    pub(crate) cluster_ca: watch::Sender<Arc<ClusterCa>>,
     config: WatchHubConfig,
     sessions: Arc<RwLock<HashMap<NodeId, NodeSession>>>,
     ack_waiters: Arc<Mutex<HashMap<String, PendingAckWaiter>>>,
@@ -340,7 +340,7 @@ impl WatchHub {
         Self {
             store,
             cipher,
-            cluster_ca,
+            cluster_ca: watch::Sender::new(cluster_ca),
             config,
             sessions: Arc::new(RwLock::new(HashMap::new())),
             ack_waiters: Arc::new(Mutex::new(HashMap::new())),
@@ -401,8 +401,8 @@ impl WatchHub {
 
     /// Returns a reference to the underlying [`ClusterCa`].
     #[must_use]
-    pub fn cluster_ca(&self) -> &Arc<ClusterCa> {
-        &self.cluster_ca
+    pub fn cluster_ca(&self) -> Arc<ClusterCa> {
+        self.cluster_ca.borrow().clone()
     }
 
     /// Returns the hub configuration.
@@ -597,7 +597,7 @@ impl WatchHub {
     /// Returns [`HubError::Pki`] if the join token is invalid, expired, already used, or bound to
     /// another node, or if `node_id` is invalid.
     pub async fn handle_enroll(&self, req: EnrollRequest) -> Result<EnrollResponse, HubError> {
-        Ok(self.cluster_ca.enroll_node(req).await?)
+        Ok(self.cluster_ca().enroll_node(req).await?)
     }
 
     /// Looks up an active HTTP-01 challenge key authorization for `GET /.well-known/acme-challenge/<token>`.

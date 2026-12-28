@@ -52,7 +52,7 @@ An automatic binding returns 503 with `Retry-After` until the worker verifies th
 
 ## Private trust
 
-Ctrl keeps independent, sealed server identities for enrollment and authenticated streams. Replicas sharing the same authority and names can reuse each identity through restart. [Service credentials](../crates/nozdormu-ctrl-pki/src/service.rs)
+Ctrl keeps independent, sealed server identities for enrollment and authenticated streams. Replicas sharing the same authority and names reuse each identity through restart. Set `api.tls_sans = ["admin.internal"]` to enable private HTTPS for the REST API. An empty list includes loopback and the specific bind address. External PEM pairs are watched for replacement. Set `hub.mtls_cert_path` and `hub.mtls_key_path` for a separate external stream identity. [Service credentials](../crates/nozdormu-ctrl-pki/src/service.rs)
 
 Create a token for each node with `nozdormu-cli nodes token create --node-id pop-1 --role edge`. Use `--role dns` for a DNS agent. The assigned role limits the authenticated node to its [WatchHub stream](../crates/nozdormu-ctrl-hub/src/server.rs). Check the assignment with `nozdormu-cli nodes list`.
 
@@ -68,7 +68,7 @@ sha256sum roots.pem
 nozdormu-ctrl --config ctrl.toml trust activate --digest "$verified_digest"
 ```
 
-Restart replicas to load the selected signer. Use `trust rollback --digest` during overlap. A direct-signing root requires the matching original server for rollback. Use `trust retire --digest` after all clients have rotated and the rollback window has closed. Export the final bundle with `trust show`.
+PostgreSQL replicas pick up trust edits on new connections. Stop the embedded redb writer for offline trust commands, then restart it. Use `trust rollback --digest` during overlap. A direct-signing root requires the matching original server for rollback. Use `trust retire --digest` after all clients have rotated and the rollback window has closed. Export the final bundle with `trust show`.
 
 ## Kubernetes Gateway
 

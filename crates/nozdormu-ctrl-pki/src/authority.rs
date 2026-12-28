@@ -35,6 +35,40 @@ fn bundle(state: &AuthorityState) -> String {
     }
 }
 
+fn renewal_deadline(ca: &ClusterCaState) -> Result<i64, PkiError> {
+    let issuer = ca.issuer.as_ref().ok_or(StoreError::Conflict)?;
+    let expires = zilliax::Chain::from_pem(issuer.certificate_pem.clone())?
+        .info()?
+        .not_after;
+    let root = zilliax::Chain::from_pem(ca.ca_cert_pem.clone())?
+        .info()?
+        .not_after;
+    Ok(if expires < root {
+        expires - 30 * 86400
+    } else {
+        expires
+    })
+}
+
+#[doc = "A sealed authority snapshot with the next service or delegation deadline."]
+pub struct ServiceVersion {
+    state: AuthorityState,
+    deadline: i64,
+}
+
+impl ServiceVersion {
+    #[doc = "Detect a trust edit, credential renewal by another writer, or a local deadline."]
+    #[doc = "# Errors"]
+    #[doc = "Returns a storage error if the current generation cannot be read."]
+    pub async fn changed(&self, store: &dyn CtrlStore) -> Result<bool, PkiError> {
+        let state = store
+            .get_authority(AuthorityScope::Cluster)
+            .await?
+            .ok_or(StoreError::Conflict)?;
+        Ok(OffsetDateTime::now_utc().unix_timestamp() >= self.deadline || self.state != state)
+    }
+}
+
 pub(super) async fn load(
     store: &dyn CtrlStore,
     cipher: &EnvelopeCipher,
@@ -67,13 +101,7 @@ pub(super) async fn load(
                 "prepare and activate a delegated cluster signer with the trust command".into(),
             )
         })?;
-        let deadline = zilliax::Chain::from_pem(issuer.certificate_pem.clone())?
-            .info()?
-            .not_after;
-        let root_deadline = zilliax::Chain::from_pem(ca.ca_cert_pem.clone())?
-            .info()?
-            .not_after;
-        if deadline < now.unix_timestamp() + 30 * 86400 && deadline < root_deadline {
+        if renewal_deadline(ca)? <= now.unix_timestamp() {
             let root = cipher.open_text(scope.root_aad(), &ca.encrypted_ca_key)?;
             let algorithm = match scope {
                 AuthorityScope::Cluster => cfg.ca_algorithm.into(),
@@ -111,6 +139,30 @@ pub(super) async fn load(
 }
 
 impl ClusterCa {
+    #[doc = "Observe the active signer before loading a set of listener credentials."]
+    #[doc = "# Errors"]
+    #[doc = "Fails when the authority changed or cannot be read."]
+    pub async fn service_version(&self) -> Result<ServiceVersion, PkiError> {
+        let state = self
+            .store
+            .get_authority(AuthorityScope::Cluster)
+            .await?
+            .ok_or(StoreError::Conflict)?;
+        state.current.check_issuer(&self.issuer)?;
+        if bundle(&state) != self.ca_cert_pem {
+            return Err(StoreError::Conflict.into());
+        }
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let deadline = state
+            .current
+            .services
+            .values()
+            .map(|v| v.renew_at)
+            .filter(|t| *t > now)
+            .fold(renewal_deadline(&state.current)?, i64::min);
+        Ok(ServiceVersion { state, deadline })
+    }
+
     #[doc = "Obtain the tenant's isolated private site issuer."]
     #[doc = "# Errors"]
     #[doc = "Returns an error on storage, protection or issuer validation failure."]

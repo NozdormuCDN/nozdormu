@@ -219,11 +219,29 @@ pub(crate) struct CtrlApiState {
     pub(crate) inflight_requests: AtomicU64,
 }
 
+#[doc = "TLS configuration applied to newly accepted API connections."]
+#[derive(Debug, Clone)]
+pub struct ApiTls {
+    live: watch::Sender<Arc<ServerConfig>>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl ApiTls {
+    #[doc = "Verify a candidate and replace the current server configuration."]
+    #[doc = "# Errors"]
+    #[doc = "Rejects invalid or mismatched material before publication."]
+    pub fn reload(&self, identity: &ApiTlsIdentity) -> Result<(), ApiError> {
+        self.live
+            .send_replace(build_tls_config(identity, self.provider.clone())?);
+        Ok(())
+    }
+}
+
 /// Running [`CtrlApiServer`] handle exposing the bound address and graceful shutdown.
 #[derive(Debug)]
 pub struct CtrlApiServerHandle {
     listen_addr: SocketAddr,
-    is_tls: bool,
+    tls: Option<ApiTls>,
     shutdown_tx: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
 }
@@ -238,7 +256,13 @@ impl CtrlApiServerHandle {
     /// Returns `true` when the API listener is serving TLS.
     #[must_use]
     pub const fn is_tls(&self) -> bool {
-        self.is_tls
+        self.tls.is_some()
+    }
+
+    #[doc = "Access the TLS publisher for a secure API listener."]
+    #[must_use]
+    pub fn tls(&self) -> Option<ApiTls> {
+        self.tls.clone()
     }
 
     /// Signals the API server accept loop to stop and awaits its completion.
@@ -311,18 +335,19 @@ impl CtrlApiServer {
     ///
     /// Returns [`ApiError`] if TLS setup or TCP binding fails.
     pub async fn serve(self) -> Result<CtrlApiServerHandle, ApiError> {
-        let acceptor = match &self.config.tls {
+        let tls = match &self.config.tls {
             Some(identity) => {
                 let provider = self
                     .config
                     .provider
                     .clone()
                     .unwrap_or_else(pqc_priority_provider);
-                Some(build_tls_acceptor(identity, provider)?)
+                let live = watch::Sender::new(build_tls_config(identity, provider.clone())?);
+                Some(ApiTls { live, provider })
             }
             None => None,
         };
-        let is_tls = acceptor.is_some();
+        let acceptor = tls.as_ref().map(|tls| tls.live.subscribe());
 
         let listener = TcpListener::bind(self.config.listen_addr).await?;
         let listen_addr = listener.local_addr()?;
@@ -332,17 +357,17 @@ impl CtrlApiServer {
         let task = spawn_accept_loop(listener, acceptor, router, shutdown_rx);
         Ok(CtrlApiServerHandle {
             listen_addr,
-            is_tls,
+            tls,
             shutdown_tx,
             task: Some(task),
         })
     }
 }
 
-fn build_tls_acceptor(
+fn build_tls_config(
     identity: &ApiTlsIdentity,
     provider: Arc<rustls::crypto::CryptoProvider>,
-) -> Result<TlsAcceptor, ApiError> {
+) -> Result<Arc<ServerConfig>, ApiError> {
     let key = identity.certified_key(&provider)?;
     let mut cfg = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -350,12 +375,12 @@ fn build_tls_acceptor(
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(key)));
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(TlsAcceptor::from(Arc::new(cfg)))
+    Ok(Arc::new(cfg))
 }
 
 fn spawn_accept_loop(
     listener: TcpListener,
-    acceptor: Option<TlsAcceptor>,
+    acceptor: Option<watch::Receiver<Arc<ServerConfig>>>,
     router: Router,
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
@@ -372,7 +397,7 @@ fn spawn_accept_loop(
                     match accepted {
                         Ok((stream, _peer)) => {
                             let router = router.clone();
-                            let acceptor = acceptor.clone();
+                            let acceptor = acceptor.as_ref().map(|rx| TlsAcceptor::from(rx.borrow().clone()));
                             tokio::spawn(async move {
                                 match acceptor {
                                     Some(tls) => match tls.accept(stream).await {

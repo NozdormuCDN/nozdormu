@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod daemon;
+mod services;
 
 pub use config::{
     AcmeConfig, ApiConfig, CtrlConfig, CtrlError, HubConfig, StoreConfig, decode_sha256_hex,
