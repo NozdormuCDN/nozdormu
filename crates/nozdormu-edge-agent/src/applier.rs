@@ -11,7 +11,7 @@ use futures_util::{StreamExt, stream};
 use nozdormu_edge_cache::CacheEngine;
 use nozdormu_edge_proxy::{ProxyPipeline, SiteTable};
 use nozdormu_edge_tls::{CertRoutingTable, ServingListeners, TlsIngressState};
-use nozdormu_edge_upstream::{UpstreamPool, UpstreamPoolManager};
+use nozdormu_edge_upstream::UpstreamPoolManager;
 use nozdormu_edge_waf::WafProfilePool;
 use nozdormu_proto::{
     CertificateReceiptV1, EdgeClusterSnapshot, EdgeClusterSnapshotV2, EdgeConfigDeltaOp,
@@ -536,10 +536,9 @@ impl ClusterStateApplier {
                 }
                 EdgeConfigDeltaOp::UpsertUpstream(pool_cfg) => {
                     let pool_cfg = *pool_cfg;
-                    let compiled = Arc::new(UpstreamPool::from_config(&pool_cfg)?);
                     upstreams
                         .get_or_insert_with(|| self.upstreams.staged_copy())
-                        .upsert_pool(compiled);
+                        .upsert_config(&pool_cfg)?;
                     if let Some(existing) = snap.upstreams.iter_mut().find(|u| u.id == pool_cfg.id)
                     {
                         *existing = pool_cfg;

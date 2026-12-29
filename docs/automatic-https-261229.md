@@ -52,6 +52,8 @@ An automatic binding returns 503 with `Retry-After` until the worker verifies th
 
 ## Origin clients
 
+For standalone Edge, set `client_cert_path`, `client_key_path` and optionally `ca_path` under `upstreams.origin_mtls`. For server-only private trust supply just `ca_path`. Each pool accepts a matching key and valid chain together. [Local reload](../crates/nozdormu-edge/src/runtime/credentials.rs)
+
 Set `origin_mtls = { issuer = "private" }` on a manifest upstream with TLS endpoints. Set `ca_pem` inside that table for a private origin server. To hand an existing external client over to Ctrl, include `takeover = true`. [Pool authentication](../crates/nozdormu-ctrl-api/src/dto.rs) · [Authority selection](../crates/nozdormu-ctrl-acme/src/manager/lifecycle.rs)
 
 Use the certificate ID in `origin_clients` from `apply` with the same `certs` operations. Install the tenant's client trust on the origin, require a client certificate and authorize the pool URI `urn:nozdormu:origin:<tenant>:<pool>`. Refresh the signed CRL after a revocation. [Trust endpoint](../crates/nozdormu-ctrl-api/src/routes/certificates.rs)

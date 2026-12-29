@@ -155,6 +155,7 @@ impl WorkerRuntime {
         let shards = config.front_shards.max(4);
 
         let mut auto_tls = None;
+        let mut local_pools = Vec::new();
         let mut cache_cfg = config.cache.to_cache_config();
         let deferred_l2_dir = cache_cfg.cache_dir.take();
         let (tls_state, upstreams, cache, metrics, access_log_handle, pipeline, agent_opt, status) =
@@ -165,6 +166,7 @@ impl WorkerRuntime {
                     let upstreams = Arc::new(UpstreamPoolManager::from_configs(
                         &compiled.upstream_configs,
                     )?);
+                    local_pools = compiled.upstream_configs;
                     upstreams.set_transport_tuning(config.ingress_transport_tuning());
                     let sni_router = Arc::new(SniCertRouter::with_table(compiled.cert_table));
                     let tls_state = Arc::new(TlsIngressState::new_with_pqc(
@@ -357,6 +359,7 @@ impl WorkerRuntime {
         {
             tasks.push(prefetch_h);
         }
+        tasks.extend(config.watch_origin_files(local_pools, &upstreams, shutdown_rx.clone()));
         tasks.push(spawn_health_prober(upstreams, shutdown_rx.clone()));
         tasks.push(tokio::spawn(accept_handed_tcp(
             data_listener,

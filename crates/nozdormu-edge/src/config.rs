@@ -1579,7 +1579,9 @@ fn load_cert_key(
     Ok(certified_key_from_pem_strs(&cert_str, &key_str)?)
 }
 
-fn load_origin_mtls(mtls: &StandaloneOriginMtlsConfig) -> Result<EdgeOriginMtls, EdgeError> {
+pub(crate) fn load_origin_mtls(
+    mtls: &StandaloneOriginMtlsConfig,
+) -> Result<EdgeOriginMtls, EdgeError> {
     let ca_pem = match (&mtls.ca_pem, &mtls.ca_path) {
         (Some(pem), _) => Some(pem.clone()),
         (None, Some(path)) => {

@@ -2158,6 +2158,7 @@ dependencies = [
  "nozdormu-mesh-te",
  "nozdormu-node",
  "nozdormu-proto",
+ "nozdormu-test-pki",
  "parking_lot",
  "quinn",
  "rcgen",

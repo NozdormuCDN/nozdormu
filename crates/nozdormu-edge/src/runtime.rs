@@ -35,6 +35,7 @@ use nozdormu_mesh_te::{MeshEngineState, MeshQuicRelay};
 use nozdormu_proto::WafMode;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
+mod credentials;
 mod mesh;
 use mesh::{MeshRuntimeBundle, start_mesh_runtime};
 
@@ -424,7 +425,7 @@ impl EdgeRuntime {
         let admin_status = Arc::new(AgentStatus::default());
         sync_status_feature_flags(&admin_status, &pipeline, &cache_subsystem, &waf_subsystem);
 
-        let (shutdown_tx, _shutdown_rx, plain_addrs, tls_addrs, h3_addrs, tasks) =
+        let (shutdown_tx, shutdown_rx, plain_addrs, tls_addrs, h3_addrs, mut tasks) =
             spawn_listeners_and_workers(
                 config,
                 &pipeline,
@@ -433,6 +434,7 @@ impl EdgeRuntime {
                 &upstreams,
             )?;
 
+        tasks.extend(config.watch_origin_files(compiled.upstream_configs, &upstreams, shutdown_rx));
         let auto_tls = compiled
             .auto_tls
             .as_ref()
