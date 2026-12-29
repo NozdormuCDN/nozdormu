@@ -1,4 +1,4 @@
-//! Workspace dependency, proprietary license, git source, and manifest policy verification.
+//! Workspace dependency, MITNC-1.0 license, git source, and manifest policy verification.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -195,7 +195,7 @@ pub(crate) fn workspace_member_names() -> Result<Vec<String>, TaskError> {
 }
 
 /// Runs `cargo metadata --format-version 1 --all-features --filter-platform <host_triple>` and
-/// verifies all proprietary, dependency, git-source, and DNS-purity policies.
+/// verifies all license, dependency, git-source, and DNS-purity policies.
 pub(crate) fn verify_workspace_and_deps() -> Result<(), TaskError> {
     let host_triple = detect_host_triple()?;
     report(format_args!(
@@ -208,7 +208,7 @@ pub(crate) fn verify_workspace_and_deps() -> Result<(), TaskError> {
     let root_forbids_unsafe = check_root_unsafe_forbid(&root.join("Cargo.toml"))?;
 
     let mut violations = Vec::new();
-    check_proprietary_license_files(root, &mut violations)?;
+    check_mitnc_license_files(root, &mut violations)?;
     check_no_external_path_deps(root, &mut violations)?;
 
     let metadata = load_target_metadata(&host_triple)?;
@@ -302,26 +302,23 @@ pub(crate) fn verify_workspace_and_deps() -> Result<(), TaskError> {
     }
 }
 
-fn check_proprietary_license_files(
-    root: &Path,
-    violations: &mut Vec<String>,
-) -> Result<(), TaskError> {
+fn check_mitnc_license_files(root: &Path, violations: &mut Vec<String>) -> Result<(), TaskError> {
     let license_path = root.join("LICENSE");
     match fs::read_to_string(&license_path) {
         Ok(content) => {
-            if !content.contains("All Rights Reserved") {
+            if !content.contains("MIT + NO CLAUDE License (MITNC-1.0)")
+                || !content.contains("SPDX-License-Identifier: LicenseRef-MITNC-1.0")
+                || !content.contains("NO CLAUDE EXCLUSION")
+            {
                 violations.push(
-                    "root LICENSE must contain proprietary \"All Rights Reserved\" notice"
+                    "root LICENSE must contain the MITNC-1.0 (LicenseRef-MITNC-1.0) text"
                         .to_owned(),
                 );
-            }
-            if content.contains("MIT License") {
-                violations.push("root LICENSE must not contain \"MIT License\"".to_owned());
             }
         }
         Err(_) => {
             violations.push(format!(
-                "missing root proprietary LICENSE file at {}",
+                "missing root MITNC-1.0 LICENSE file at {}",
                 license_path.display()
             ));
         }
@@ -611,7 +608,7 @@ fn check_workspace_member(
     }
     if let Some(lic) = pkg.license.as_deref() {
         violations.push(format!(
-            "workspace crate `{}` must use proprietary `license-file` (found SPDX `license = \"{lic}\"`)",
+            "workspace crate `{}` must use `license-file` for MITNC-1.0 (found SPDX `license = \"{lic}\"`)",
             pkg.name
         ));
     }

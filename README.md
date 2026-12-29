@@ -7,17 +7,17 @@
  ██║╚██╗██║██║   ██║ ███╔╝  ██║  ██║██║   ██║██╔══██╗██║╚██╔╝██║██║   ██║
  ██║ ╚████║╚██████╔╝███████╗██████╔╝╚██████╔╝██║  ██║██║ ╚═╝ ██║╚██████╔╝
  ╚═╝  ╚═══╝ ╚═════╝ ╚══════╝╚═════╝  ╚═════╝ ╚═╝  ╚═╝╚═╝     ╚═╝ ╚═════╝
-                ━━━  P R O P R I E T A R Y   C D N   G A T E W A Y  ━━━
+                ━━━  M I T N C - 1 . 0   C D N   G A T E W A Y  ━━━
 ```
 
-### 面向 CDN 场景优化的下一代全功能纯 Rust 网关（闭源专有版）
+### 面向 CDN 场景优化的下一代全功能纯 Rust 网关
 
 **`nozdormu-edge`（L4/L7/H3/缓存/WAF）· `nozdormu-ctrl` & `nozdormu-cli`（后量子控制面）· `nozdormu-dns`（权威 DNS & GSLB）· `nozdormu-k8s-ctrl`（Gateway API）**
 
 <p>
   <img alt="Rust Edition 2024" src="https://img.shields.io/badge/Rust-2024%20Edition-f74c00?style=for-the-badge&logo=rust&logoColor=white" />
   <img alt="Unsafe Forbid" src="https://img.shields.io/badge/Safety-%23!%5Bforbid(unsafe__code)%5D-success?style=for-the-badge" />
-  <img alt="License Proprietary" src="https://img.shields.io/badge/License-Proprietary%20(All%20Rights%20Reserved)-red?style=for-the-badge" />
+  <img alt="License MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-lightgrey?style=for-the-badge" />
 </p>
 
 </div>
@@ -28,7 +28,7 @@
 
 **Nozdormu** 是面向 CDN 与边缘场景优化的下一代全功能纯 Rust 网关单一仓库（Monorepo）：
 
-- **闭源专有软件**：版权归 NozdormuCDN 所有，保留所有权利（见 [LICENSE](LICENSE)），全工作区强制 `publish = false`。
+- **MITNC-1.0 协议**：采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（`LicenseRef-MITNC-1.0`），全工作区当前保留 `publish = false`。
 - **零外部运维底座依赖**：不依赖 `bob`、`cho`、`hearthstone` 等外部组件；支持独立文件热更、Cluster WatchHub 集群模式及标准 Kubernetes Gateway API v1.2+。
 - **单一无环工作区**：合并了原 `nozdormu-edge`、`nozdormu-ctrl`、`nozdormu-dns` 三个仓库并保留完整 Git 历史，彻底消除跨仓三角路径依赖。
 - [Edge dependencies](docs/edge-dependencies-261229.md) use crates.io exclusively for the MITNC-1.0 packages `windlord`, `dredge-ng`, `lers-acme` and `zilliax`, with zero private Git dependencies. Proprietary WAF engines (such as `zephrys`) plug in out-of-tree via the Pingora-style `WafEngine` SPI in downstream distributions (e.g. `nozdormu-pro`).
@@ -62,7 +62,7 @@
 要求 Rust `1.99.0+`（Edition `2024`），全部依赖来自 `crates.io`，无需任何私有 SSH 密钥：
 
 ```bash
-# 运行完整 CI 门禁（格式、Clippy、全工作区单测/E2E/文档测试、Rustdoc、闭源/依赖/Git来源/DNS纯净度审计）
+# 运行完整 CI 门禁（格式、Clippy、全工作区单测/E2E/文档测试、Rustdoc、协议/依赖/Git来源/DNS纯净度审计）
 cargo xtask ci
 
 # 构建全部生产二进制
@@ -78,6 +78,6 @@ cargo build --release -p nozdormu-edge -p nozdormu-ctrl -p nozdormu-cli -p nozdo
 
 ---
 
-## 版权声明
+## 协议与版权
 
-Copyright (c) 2026 NozdormuCDN. All Rights Reserved. 详见 [LICENSE](LICENSE)。
+本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（`LicenseRef-MITNC-1.0`）协议，Copyright (c) 2026 NozdormuCDN Contributors。
