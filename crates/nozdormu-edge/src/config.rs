@@ -1169,7 +1169,13 @@ impl EdgeConfig {
             }
         }
         match self.mode {
-            EdgeMode::Standalone => Ok(self.validate_and_compile()?.auto_tls),
+            EdgeMode::Standalone => {
+                let compiled = self.validate_and_compile()?;
+                nozdormu_edge_upstream::UpstreamPoolManager::from_configs(
+                    &compiled.upstream_configs,
+                )?;
+                Ok(compiled.auto_tls)
+            }
             EdgeMode::Cluster => {
                 let _ = self.validate_cluster()?;
                 Ok(None)
@@ -1574,18 +1580,6 @@ fn load_cert_key(
 }
 
 fn load_origin_mtls(mtls: &StandaloneOriginMtlsConfig) -> Result<EdgeOriginMtls, EdgeError> {
-    let client_cert_pem = load_pem_field(
-        mtls.client_cert_pem.as_deref(),
-        mtls.client_cert_path.as_deref(),
-        "origin_mtls",
-        "client_cert",
-    )?;
-    let client_key_pem = load_pem_field(
-        mtls.client_key_pem.as_deref(),
-        mtls.client_key_path.as_deref(),
-        "origin_mtls",
-        "client_key",
-    )?;
     let ca_pem = match (&mtls.ca_pem, &mtls.ca_path) {
         (Some(pem), _) => Some(pem.clone()),
         (None, Some(path)) => {
@@ -1599,7 +1593,30 @@ fn load_origin_mtls(mtls: &StandaloneOriginMtlsConfig) -> Result<EdgeOriginMtls,
         (None, None) => None,
     };
 
-    Ok(EdgeOriginMtls {
+    if mtls.client_cert_pem.is_none()
+        && mtls.client_cert_path.is_none()
+        && mtls.client_key_pem.is_none()
+        && mtls.client_key_path.is_none()
+    {
+        return ca_pem.map(EdgeOriginMtls::ServerAuth).ok_or_else(|| {
+            EdgeError::Config(
+                "origin_mtls needs a server CA or a client certificate and key".into(),
+            )
+        });
+    }
+    let client_cert_pem = load_pem_field(
+        mtls.client_cert_pem.as_deref(),
+        mtls.client_cert_path.as_deref(),
+        "origin_mtls",
+        "client_cert",
+    )?;
+    let client_key_pem = load_pem_field(
+        mtls.client_key_pem.as_deref(),
+        mtls.client_key_path.as_deref(),
+        "origin_mtls",
+        "client_key",
+    )?;
+    Ok(EdgeOriginMtls::Mutual {
         client_cert_pem,
         client_key_pem: SecretText::new(client_key_pem),
         ca_pem,

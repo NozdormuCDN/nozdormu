@@ -304,9 +304,8 @@ impl UpstreamPoolManager {
             return val;
         }
         let fresh = self.pools.load_full();
-        let fresh_epoch = self.epoch.load(Ordering::Acquire);
         TL_POOLS.with(|cell| {
-            *cell.borrow_mut() = Some((self.manager_id, fresh_epoch, fresh));
+            *cell.borrow_mut() = Some((self.manager_id, epoch, fresh));
         });
         if let Some(func) = f_opt {
             TL_POOLS.with(|cell| {

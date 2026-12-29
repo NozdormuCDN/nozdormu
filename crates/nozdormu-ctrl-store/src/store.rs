@@ -546,7 +546,7 @@ pub fn project_upstream(
         Some(mtls) => {
             let aad = SecretAad::upstream_origin_mtls(pool.tenant_id.as_str(), pool.id.as_str());
             let client_key_pem = cipher.open_text(aad, &mtls.encrypted_client_key)?;
-            Some(EdgeOriginMtls {
+            Some(EdgeOriginMtls::Mutual {
                 client_cert_pem: mtls.client_cert_pem.clone(),
                 client_key_pem,
                 ca_pem: mtls.ca_pem.clone(),
@@ -719,7 +719,7 @@ pub(crate) fn project_upstream_for_limit(pool: &UpstreamPoolConfig) -> EdgeUpstr
             .ciphertext
             .len()
             .saturating_sub(16);
-        EdgeOriginMtls {
+        EdgeOriginMtls::Mutual {
             client_cert_pem: mtls.client_cert_pem.clone(),
             client_key_pem: SecretText::new("x".repeat(key_len)),
             ca_pem: mtls.ca_pem.clone(),

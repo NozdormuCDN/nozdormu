@@ -899,9 +899,21 @@ async fn origin_sni_mtls_and_active_health_check_through_edge() {
             h3_alt_svc: false,
             ..Default::default()
         }],
-        ..Default::default()
+        ..EdgeConfig::from_toml_str("").unwrap()
     };
 
+    let mut ca_only = cfg.clone();
+    let origin = ca_only.upstreams[0].origin_mtls.as_mut().unwrap();
+    origin.client_key_pem = None;
+    assert!(ca_only.validate_check().is_err());
+    ca_only.upstreams[0]
+        .origin_mtls
+        .as_mut()
+        .unwrap()
+        .client_cert_pem = None;
+    ca_only.validate_check().unwrap();
+    ca_only.upstreams[0].origin_mtls.as_mut().unwrap().ca_pem = Some(cli_cert.pem());
+    assert!(ca_only.validate_check().is_err());
     let handle = EdgeRuntime::start(&cfg).unwrap();
     let edge_addr = handle.http_addrs()[0];
 

@@ -351,15 +351,10 @@ async fn redb_atomic_revisions_and_snapshot_projection() {
             .expose_secret(),
         "super-hmac-secret"
     );
-    assert_eq!(
-        snap.upstreams[0]
-            .origin_mtls
-            .as_ref()
-            .unwrap()
-            .client_key_pem
-            .expose_secret(),
-        "ORIGIN-KEY-PEM"
-    );
+    assert!(matches!(
+        &snap.upstreams[0].origin_mtls,
+        Some(nozdormu_proto::EdgeOriginMtls::Mutual { client_key_pem, .. }) if client_key_pem.expose_secret() == "ORIGIN-KEY-PEM"
+    ));
     assert_eq!(snap.certificates[0].key_pem.expose_secret(), "CERT-KEY-PEM");
     assert_eq!(snap.purge_watermarks, vec![purge]);
 }
@@ -792,29 +787,19 @@ async fn ml_kem_1024_same_key_id_legacy_compat_and_redb_pqc_projection() {
 
     let projected = project_upstream(&strict_pool, &upgraded).unwrap();
     assert!(projected.pqc_strict);
-    assert_eq!(
-        projected
-            .origin_mtls
-            .as_ref()
-            .unwrap()
-            .client_key_pem
-            .expose_secret(),
-        "ORIGIN-KEY-PEM"
-    );
+    assert!(matches!(
+        &projected.origin_mtls,
+        Some(nozdormu_proto::EdgeOriginMtls::Mutual { client_key_pem, .. }) if client_key_pem.expose_secret() == "ORIGIN-KEY-PEM"
+    ));
 
     store.upsert_upstream_pool(strict_pool).await.unwrap();
     let snap = store.build_edge_snapshot(&upgraded).await.unwrap();
     assert_eq!(snap.upstreams.len(), 1);
     assert!(snap.upstreams[0].pqc_strict);
-    assert_eq!(
-        snap.upstreams[0]
-            .origin_mtls
-            .as_ref()
-            .unwrap()
-            .client_key_pem
-            .expose_secret(),
-        "ORIGIN-KEY-PEM"
-    );
+    assert!(matches!(
+        &snap.upstreams[0].origin_mtls,
+        Some(nozdormu_proto::EdgeOriginMtls::Mutual { client_key_pem, .. }) if client_key_pem.expose_secret() == "ORIGIN-KEY-PEM"
+    ));
 
     let DeltaResult::Deltas(deltas) = store
         .list_events_since(Revision::ZERO, &upgraded)

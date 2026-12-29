@@ -1578,15 +1578,15 @@ dependencies = [
  "quinn-proto",
  "rustc-hash",
  "rustls",
- "rustls-pki-types",
  "socket2",
  "thiserror",
+ "time",
  "tokio",
  "tokio-rustls",
  "tracing",
  "webpki-roots",
  "windlord",
- "zeroize",
+ "zilliax",
 ]
 
 [[package]]

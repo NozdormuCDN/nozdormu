@@ -3,6 +3,7 @@ resolver = "3"
 exclude = ["fuzz"]
 members = [
     "crates/xtask",
+    "crates/nozdormu-test-pki",
     "crates/nozdormu-proto",
     "crates/nozdormu-node",
     "crates/nozdormu-k8s-client",
@@ -48,6 +49,7 @@ publish = false
 
 [workspace.dependencies]
 # Internal workspace crates
+nozdormu-test-pki = { path = "crates/nozdormu-test-pki" }
 nozdormu-node = { path = "crates/nozdormu-node", default-features = false }
 nozdormu-proto = { path = "crates/nozdormu-proto" }
 nozdormu-k8s-client = { path = "crates/nozdormu-k8s-client" }

@@ -2366,21 +2366,21 @@ dependencies = [
  "hyper-util",
  "nozdormu-gateway-ir",
  "nozdormu-proto",
+ "nozdormu-test-pki",
  "parking_lot",
  "quinn",
  "quinn-proto",
- "rcgen",
  "rustc-hash",
  "rustls",
- "rustls-pki-types",
  "socket2",
  "thiserror",
+ "time",
  "tokio",
  "tokio-rustls",
  "tracing",
  "webpki-roots",
  "windlord",
- "zeroize",
+ "zilliax",
 ]
 
 [[package]]
@@ -2601,6 +2601,14 @@ dependencies = [
  "serde_json",
  "thiserror",
  "zeroize",
+]
+
+[[package]]
+name = "nozdormu-test-pki"
+version = "0.9.0"
+dependencies = [
+ "time",
+ "zilliax",
 ]
 
 [[package]]

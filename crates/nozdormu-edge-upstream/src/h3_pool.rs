@@ -11,17 +11,13 @@ use bytes::{Buf as _, Bytes};
 use http::{Request, Response};
 use http_body_util::BodyExt as _;
 use hyper::body::{Body, Frame};
-use nozdormu_proto::EdgeOriginMtls;
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig, Endpoint, EndpointConfig, TokioRuntime, TransportConfig, VarInt};
-use rustls::RootCertStore;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
 use tokio::sync::Mutex as AsyncMutex;
 use windlord::quinn::{
     H3CongestionAlgo, H3TransportOptions, MAX_H3_MAX_WINDOW_BYTES, ProbTelemetryCollector,
     build_controller_factory_with_telemetry,
 };
-use zeroize::Zeroizing;
 
 use crate::body::BoxBody;
 use crate::error::UpstreamError;
@@ -77,14 +73,15 @@ impl H3ClientState {
     /// Builds a lazy HTTP/3 client configuration (`Endpoint` socket is bound on first H3 dial so
     /// TCP-only pools allocate zero UDP file descriptors).
     pub(crate) fn new(
-        mtls: Option<&EdgeOriginMtls>,
-        pqc_strict: bool,
+        tls: &rustls::ClientConfig,
         max_window_bytes: u64,
         congestion: H3CongestionAlgo,
         is_v6: bool,
     ) -> Result<Self, UpstreamError> {
         let clamped_win = max_window_bytes.clamp(65_536, MAX_H3_MAX_WINDOW_BYTES);
-        let tls_cfg = build_h3_client_tls_config(mtls, pqc_strict)?;
+        let mut tls_cfg = tls.clone();
+        tls_cfg.alpn_protocols = vec![b"h3".to_vec()];
+        tls_cfg.resumption = rustls::client::Resumption::default();
         let quic_crypto = QuicClientConfig::try_from(tls_cfg)
             .map_err(|err| UpstreamError::TlsConfig(format!("invalid QUIC TLS config: {err}")))?;
 
@@ -273,64 +270,6 @@ impl Body for H3ResponseBody {
             ))))),
         }
     }
-}
-
-fn build_h3_client_tls_config(
-    mtls: Option<&EdgeOriginMtls>,
-    pqc_strict: bool,
-) -> Result<rustls::ClientConfig, UpstreamError> {
-    let mut roots = RootCertStore::empty();
-    if let Some(ca_pem) = mtls.and_then(|m| m.ca_pem.as_deref()) {
-        let ca_certs: Vec<CertificateDer<'static>> =
-            CertificateDer::pem_slice_iter(ca_pem.as_bytes())
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|err| UpstreamError::TlsConfig(format!("invalid origin CA PEM: {err}")))?;
-        if ca_certs.is_empty() {
-            return Err(UpstreamError::TlsConfig(
-                "origin_mtls.ca_pem contained no certificates".to_owned(),
-            ));
-        }
-        for cert in ca_certs {
-            roots
-                .add(cert)
-                .map_err(|err| UpstreamError::TlsConfig(format!("failed to add CA cert: {err}")))?;
-        }
-    } else {
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    }
-
-    let provider = nozdormu_proto::tls::provider_for_pqc_strict(pqc_strict);
-    let builder = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|err| UpstreamError::TlsConfig(err.to_string()))?
-        .with_root_certificates(roots);
-
-    let mut cfg = if let Some(mtls_cfg) = mtls {
-        let client_chain: Vec<CertificateDer<'static>> =
-            CertificateDer::pem_slice_iter(mtls_cfg.client_cert_pem.as_bytes())
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|err| {
-                    UpstreamError::TlsConfig(format!("invalid origin client cert PEM: {err}"))
-                })?;
-        if client_chain.is_empty() {
-            return Err(UpstreamError::TlsConfig(
-                "origin_mtls.client_cert_pem contained no certificates".to_owned(),
-            ));
-        }
-        let client_key = Zeroizing::new(
-            PrivateKeyDer::from_pem_slice(mtls_cfg.client_key_pem.as_bytes()).map_err(|err| {
-                UpstreamError::TlsConfig(format!("invalid origin client key PEM: {err}"))
-            })?,
-        );
-        builder
-            .with_client_auth_cert(client_chain, client_key.clone_key())
-            .map_err(|err| UpstreamError::TlsConfig(format!("origin mTLS cert/key error: {err}")))?
-    } else {
-        builder.with_no_client_auth()
-    };
-
-    cfg.alpn_protocols = vec![b"h3".to_vec()];
-    Ok(cfg)
 }
 
 async fn resolve_first_addr(addr: &str, timeout: Duration) -> Result<SocketAddr, UpstreamError> {

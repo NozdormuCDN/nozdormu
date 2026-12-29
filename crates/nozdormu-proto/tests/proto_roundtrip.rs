@@ -114,7 +114,7 @@ fn sample_snapshot() -> EdgeClusterSnapshot {
         lb_policy: LbPolicy::P2cEwma,
         health_check: HealthCheckConfig::default(),
         origin_sni: Some("origin.example.com".to_owned()),
-        origin_mtls: Some(EdgeOriginMtls {
+        origin_mtls: Some(EdgeOriginMtls::Mutual {
             client_cert_pem: "-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----"
                 .to_owned(),
             client_key_pem: SecretText::new(

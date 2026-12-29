@@ -18,7 +18,7 @@ use nozdormu_gateway_ir::{
     UpstreamProtocol, WeightedBackendRef,
 };
 use nozdormu_k8s_client::Condition;
-use nozdormu_proto::{EdgeCertificateBundle, IpAclConfig, SecretText, SiteId, UpstreamPoolId};
+use nozdormu_proto::{EdgeCertificateBundle, IpAclConfig, SiteId, UpstreamPoolId};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -1200,11 +1200,7 @@ impl GatewayTranslator {
                         .map(|v| v.hostname.clone())
                         .filter(|s| !s.is_empty());
                     let ca_pem = resolve_btp_ca_pem(policy, &svc_ns, &cm_map, &secret_map);
-                    let mtls = ca_pem.map(|ca| nozdormu_proto::EdgeOriginMtls {
-                        client_cert_pem: String::new(),
-                        client_key_pem: SecretText::new(String::new()),
-                        ca_pem: Some(ca),
-                    });
+                    let mtls = ca_pem.map(nozdormu_proto::EdgeOriginMtls::ServerAuth);
                     (sni, mtls, true)
                 }
                 None => (None, None, false),
