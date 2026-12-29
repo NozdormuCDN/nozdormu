@@ -156,20 +156,35 @@ impl HubServer {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut tasks = Vec::with_capacity(3);
 
-        tasks.push(spawn_enroll_loop(
-            self.hub.clone(),
+        let hub = self.hub.clone();
+        let enrollment = listeners.clone();
+        tasks.push(spawn_listener(
             enroll_listener,
-            listeners.clone(),
             shutdown_rx.clone(),
+            move |stream, peer| {
+                let hub = hub.clone();
+                let acceptor = TlsAcceptor::from(enrollment.borrow().enrollment.clone());
+                async move {
+                    match acceptor.accept(stream).await {
+                        Ok(stream) => serve_public(hub, stream, true).await,
+                        Err(error) => debug!(%peer,%error,"enrollment TLS handshake failed"),
+                    }
+                }
+            },
         ));
-        tasks.push(spawn_mtls_loop(
-            self.hub.clone(),
+        let hub = self.hub.clone();
+        tasks.push(spawn_listener(
             mtls_listener,
-            listeners,
             shutdown_rx.clone(),
+            move |stream, peer| {
+                let acceptor = TlsAcceptor::from(listeners.borrow().stream.clone());
+                serve_mtls_connection(hub.clone(), acceptor, stream, peer)
+            },
         ));
         if let Some(listener) = http01_listener {
-            tasks.push(spawn_http01_loop(self.hub, listener, shutdown_rx));
+            tasks.push(spawn_listener(listener, shutdown_rx, move |stream, _| {
+                serve_public(self.hub.clone(), stream, false)
+            }));
         }
 
         Ok(HubServerHandle {
@@ -261,131 +276,59 @@ fn build_server_tls_config(
     Ok(Arc::new(cfg))
 }
 
-fn spawn_enroll_loop(
-    hub: WatchHub,
+fn spawn_listener<F, C>(
     listener: TcpListener,
-    listeners: watch::Receiver<Listeners>,
     mut shutdown: watch::Receiver<bool>,
-) -> JoinHandle<()> {
+    serve: F,
+) -> JoinHandle<()>
+where
+    F: Fn(TcpStream, SocketAddr) -> C + Send + 'static,
+    C: Future<Output = ()> + Send + 'static,
+{
     tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 biased;
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        break;
+                _ = shutdown.changed() => break,
+                result = connections.join_next(), if !connections.is_empty() => {
+                    if let Some(Err(error)) = result {
+                        warn!(%error, "WatchHub connection task failed");
                     }
                 }
-                accepted = listener.accept() => {
-                    match accepted {
-                        Ok((stream, _peer)) => {
-                            let hub = hub.clone();
-                            let acceptor = TlsAcceptor::from(listeners.borrow().enrollment.clone());
-                            tokio::spawn(async move {
-                                match acceptor.accept(stream).await {
-                                    Ok(tls_stream) => {
-                                        let io = TokioIo::new(tls_stream);
-                                        let svc = service_fn(move |req| {
-                                            let hub = hub.clone();
-                                            async move { Ok::<_, Infallible>(handle_enroll_or_challenge(hub, req).await) }
-                                        });
-                                        if let Err(err) = auto::Builder::new(TokioExecutor::new())
-                                            .serve_connection(io, svc)
-                                            .await
-                                        {
-                                            debug!(error = %err, "enrollment TLS HTTP connection closed");
-                                        }
-                                    }
-                                    Err(err) => {
-                                        debug!(error = %err, "enrollment TLS handshake failed");
-                                    }
-                                }
-                            });
-                        }
-                        Err(err) => {
-                            warn!(error = %err, "enrollment TCP accept error");
-                        }
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, addr)) => {
+                        connections.spawn(serve(stream, addr));
                     }
+                    Err(error) => warn!(%error, "WatchHub TCP accept failed"),
                 }
             }
         }
+        connections.shutdown().await;
     })
 }
 
-fn spawn_http01_loop(
-    hub: WatchHub,
-    listener: TcpListener,
-    mut shutdown: watch::Receiver<bool>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                biased;
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        break;
-                    }
-                }
-                accepted = listener.accept() => {
-                    match accepted {
-                        Ok((stream, _peer)) => {
-                            let hub = hub.clone();
-                            tokio::spawn(async move {
-                                let io = TokioIo::new(stream);
-                                let svc = service_fn(move |req| {
-                                    let hub = hub.clone();
-                                    async move { Ok::<_, Infallible>(handle_http01_only(hub, req).await) }
-                                });
-                                if let Err(err) = auto::Builder::new(TokioExecutor::new())
-                                    .serve_connection(io, svc)
-                                    .await
-                                {
-                                    debug!(error = %err, "HTTP-01 fallback connection closed");
-                                }
-                            });
-                        }
-                        Err(err) => {
-                            warn!(error = %err, "HTTP-01 fallback TCP accept error");
-                        }
-                    }
-                }
-            }
+async fn serve_public<S>(hub: WatchHub, stream: S, enroll: bool)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let service = service_fn(move |request| {
+        let hub = hub.clone();
+        async move {
+            let response = if enroll {
+                handle_enroll_or_challenge(hub, request).await
+            } else {
+                handle_http01_only(hub, request).await
+            };
+            Ok::<_, Infallible>(response)
         }
-    })
-}
-
-fn spawn_mtls_loop(
-    hub: WatchHub,
-    listener: TcpListener,
-    listeners: watch::Receiver<Listeners>,
-    mut shutdown: watch::Receiver<bool>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                biased;
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        break;
-                    }
-                }
-                accepted = listener.accept() => {
-                    match accepted {
-                        Ok((stream, peer_addr)) => {
-                            let hub = hub.clone();
-                            let acceptor = TlsAcceptor::from(listeners.borrow().stream.clone());
-                            tokio::spawn(async move {
-                                serve_mtls_connection(hub, acceptor, stream, peer_addr).await;
-                            });
-                        }
-                        Err(err) => {
-                            warn!(error = %err, "mTLS WatchHub TCP accept error");
-                        }
-                    }
-                }
-            }
-        }
-    })
+    });
+    if let Err(error) = auto::Builder::new(TokioExecutor::new())
+        .serve_connection(TokioIo::new(stream), service)
+        .await
+    {
+        debug!(%error, "WatchHub public HTTP connection closed");
+    }
 }
 
 async fn serve_mtls_connection(

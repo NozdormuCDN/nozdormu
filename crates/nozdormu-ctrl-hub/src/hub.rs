@@ -3,6 +3,9 @@
 
 #[path = "hub/delivery.rs"]
 mod delivery;
+#[path = "hub/mesh.rs"]
+mod mesh;
+use mesh::MeshClusterState;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -12,13 +15,11 @@ use std::time::Duration;
 use nozdormu_ctrl_pki::ClusterCa;
 use nozdormu_ctrl_store::{CtrlStore, DnsDeltaResult, EnvelopeCipher, NodeUpdate, now_unix_ms};
 use nozdormu_proto::{
-    CAP_GATEWAY_V3, CAP_MESH_GSLB_V1, CAP_MESH_ROUTE_V1, ChallengeOp, CtrlToDnsFrame,
-    CtrlToEdgeFrame, Dns01ChallengeOp, DnsClusterSnapshot, DnsRevisionEvent, DnsToCtrlFrame,
-    EdgeToCtrlFrame, EnrollRequest, EnrollResponse, GslbEndpointHealth, GslbHealthSnapshot,
-    GslbPoolId, MeshExecutionMode, MeshGslbHealthSnapshotV1, MeshGslbNodeHealthDto,
-    MeshNodeTelemetryDto, MeshPeerEndpointDto, MeshRosterPayloadV1, NodeId, NodeRole,
-    NodeStatusDto, ObservationSessionRegistry, Revision, SecretBytes, SiteId, SiteMetricsSummary,
-    check_delta_batch_wire_limit, current_open_fds,
+    CAP_MESH_ROUTE_V1, ChallengeOp, CtrlToDnsFrame, CtrlToEdgeFrame, Dns01ChallengeOp,
+    DnsClusterSnapshot, DnsRevisionEvent, DnsToCtrlFrame, EdgeToCtrlFrame, EnrollRequest,
+    EnrollResponse, GslbEndpointHealth, GslbHealthSnapshot, GslbPoolId, MeshGslbHealthSnapshotV1,
+    NodeId, NodeRole, NodeStatusDto, ObservationSessionRegistry, Revision, SiteId,
+    SiteMetricsSummary, check_delta_batch_wire_limit, current_open_fds,
 };
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Notify, RwLock, broadcast, mpsc, oneshot, watch};
@@ -112,6 +113,8 @@ impl Drop for RevisionWatcherHandle {
 #[derive(Debug, Clone)]
 struct NodeSession {
     session_id: u64,
+    mesh_generation: Option<u64>,
+    agent_fingerprint: Option<String>,
     tx: mpsc::Sender<CtrlToEdgeFrame>,
     last_seen_ms: u64,
     applied_rev: Revision,
@@ -198,98 +201,6 @@ impl MetricsBuffer {
     }
 }
 
-type CachedV3Snapshot = (u64, u64, Vec<u8>);
-
-#[derive(Debug, Clone)]
-struct MeshNodeState {
-    relay_fingerprint: Option<String>,
-    probe_addr: Option<String>,
-    relay_addr: Option<String>,
-    region: Option<String>,
-    can_relay: bool,
-    latest_telemetry: Option<MeshNodeTelemetryDto>,
-}
-
-#[derive(Debug, Clone)]
-struct MeshClusterState {
-    cluster_secret: [u8; 32],
-    generation: u64,
-    mode: MeshExecutionMode,
-    max_relay_hops: u8,
-    nodes: HashMap<NodeId, MeshNodeState>,
-}
-
-impl MeshClusterState {
-    fn new_random() -> Self {
-        let mut cluster_secret = [0u8; 32];
-        let _ = aws_lc_rs::rand::fill(&mut cluster_secret);
-        Self {
-            cluster_secret,
-            generation: 1,
-            mode: MeshExecutionMode::Enforce,
-            max_relay_hops: 2,
-            nodes: HashMap::new(),
-        }
-    }
-
-    fn build_roster(&self) -> MeshRosterPayloadV1 {
-        let mut peers: Vec<MeshPeerEndpointDto> = self
-            .nodes
-            .iter()
-            .filter_map(|(id, st)| {
-                let probe_addr = st.probe_addr.clone()?;
-                let relay_addr = st.relay_addr.clone()?;
-                Some(MeshPeerEndpointDto {
-                    node_id: id.clone(),
-                    probe_addr,
-                    relay_addr,
-                    region: st.region.clone(),
-                    relay_fingerprint: st.relay_fingerprint.clone(),
-                    can_relay: st.can_relay,
-                })
-            })
-            .collect();
-        peers.sort_by(|a, b| a.node_id.cmp(&b.node_id));
-        MeshRosterPayloadV1 {
-            generation: self.generation,
-            cluster_secret: SecretBytes::new(self.cluster_secret.to_vec()),
-            peers,
-            mode: self.mode,
-            max_relay_hops: self.max_relay_hops,
-        }
-    }
-
-    fn build_gslb_snapshot(&self, timestamp_ms: u64) -> MeshGslbHealthSnapshotV1 {
-        let mut nodes: Vec<MeshGslbNodeHealthDto> = self
-            .nodes
-            .values()
-            .filter_map(|st| {
-                let t = st.latest_telemetry.as_ref()?;
-                let relay_rescued = t.pools.iter().any(|p| p.relay_rescued);
-                let effective_origin_cost_ms = t
-                    .pools
-                    .iter()
-                    .map(|p| p.effective_cost_ms)
-                    .min()
-                    .unwrap_or(0);
-                Some(MeshGslbNodeHealthDto {
-                    node_id: t.node_id.clone(),
-                    relay_rescued,
-                    all_egress_isolated: t.all_egress_isolated,
-                    effective_origin_cost_ms,
-                    bottleneck_bw_kbps: t.min_bottleneck_bw_kbps,
-                    egress_cong_q16: t.max_egress_cong_q16,
-                })
-            })
-            .collect();
-        nodes.sort_by(|a, b| a.node_id.cmp(&b.node_id));
-        MeshGslbHealthSnapshotV1 {
-            timestamp_ms,
-            nodes,
-        }
-    }
-}
-
 /// Control-plane `WatchHub` coordinating edge node enrollment, mTLS HTTP/2 configuration sync,
 /// distributed ACME challenges, node certificate rotation, and edge telemetry ingestion.
 #[derive(Clone)]
@@ -307,7 +218,7 @@ pub struct WatchHub {
     waf_audit_events: Arc<RwLock<VecDeque<StoredWafAuditEvent>>>,
     last_pushed_rev: Arc<Mutex<Option<Revision>>>,
     last_pushed_dns_rev: Arc<Mutex<Option<Revision>>>,
-    latest_v3_snapshot: Arc<RwLock<Option<CachedV3Snapshot>>>,
+
     next_session_id: Arc<AtomicU64>,
     watcher_started: Arc<AtomicBool>,
     dns_watcher_started: Arc<AtomicBool>,
@@ -353,7 +264,7 @@ impl WatchHub {
             waf_audit_events: Arc::new(RwLock::new(VecDeque::new())),
             last_pushed_rev: Arc::new(Mutex::new(None)),
             last_pushed_dns_rev: Arc::new(Mutex::new(None)),
-            latest_v3_snapshot: Arc::new(RwLock::new(None)),
+
             next_session_id: Arc::new(AtomicU64::new(1)),
             watcher_started: Arc::new(AtomicBool::new(false)),
             dns_watcher_started: Arc::new(AtomicBool::new(false)),
@@ -411,200 +322,6 @@ impl WatchHub {
     #[must_use]
     pub fn config(&self) -> &WatchHubConfig {
         &self.config
-    }
-
-    /// Updates the cluster-wide mesh execution mode and broadcasts a refreshed roster.
-    pub async fn set_mesh_execution_mode(&self, mode: MeshExecutionMode) {
-        let roster = {
-            let mut guard = self.mesh.write().await;
-            guard.mode = mode;
-            guard.generation = guard.generation.saturating_add(1);
-            guard.build_roster()
-        };
-        let _ = self.broadcast_mesh_roster(roster).await;
-    }
-
-    /// Registers or updates a mesh peer endpoint and broadcasts the refreshed roster.
-    pub async fn upsert_mesh_peer(&self, peer: MeshPeerEndpointDto) -> usize {
-        let roster = {
-            let mut guard = self.mesh.write().await;
-            guard.nodes.insert(
-                peer.node_id,
-                MeshNodeState {
-                    probe_addr: Some(peer.probe_addr),
-                    relay_addr: Some(peer.relay_addr),
-                    region: peer.region,
-                    relay_fingerprint: peer.relay_fingerprint,
-                    can_relay: peer.can_relay,
-                    latest_telemetry: None,
-                },
-            );
-            guard.generation = guard.generation.saturating_add(1);
-            guard.build_roster()
-        };
-        self.broadcast_mesh_roster(roster).await
-    }
-
-    /// Returns the current synthesized [`MeshRosterPayloadV1`].
-    pub async fn current_mesh_roster(&self) -> MeshRosterPayloadV1 {
-        self.mesh.read().await.build_roster()
-    }
-
-    async fn broadcast_mesh_roster(&self, roster: MeshRosterPayloadV1) -> usize {
-        let frame = CtrlToEdgeFrame::MeshRosterV1(roster);
-        let senders: Vec<mpsc::Sender<CtrlToEdgeFrame>> = self
-            .sessions
-            .read()
-            .await
-            .values()
-            .filter(|s| s.capabilities.iter().any(|c| c == CAP_MESH_ROUTE_V1))
-            .map(|s| s.tx.clone())
-            .collect();
-        let mut sent = 0usize;
-        for tx in senders {
-            if tx.try_send(frame.clone()).is_ok() {
-                sent += 1;
-            }
-        }
-        sent
-    }
-
-    async fn handle_mesh_telemetry_report(
-        &self,
-        authenticated_node: &NodeId,
-        report: MeshNodeTelemetryDto,
-    ) -> Result<(), HubError> {
-        if &report.node_id != authenticated_node
-            || report
-                .relay_fingerprint
-                .as_deref()
-                .is_some_and(|value| !nozdormu_proto::mesh::valid_relay_fingerprint(value))
-            || [&report.relay_addr, &report.probe_addr]
-                .into_iter()
-                .flatten()
-                .any(|addr| addr.parse::<std::net::SocketAddr>().is_err())
-        {
-            return Err(HubError::InvalidNode(report.node_id));
-        }
-        let (roster_to_push, gslb_snap) = {
-            let mut guard = self.mesh.write().await;
-            let mut roster_changed = false;
-            let entry = guard
-                .nodes
-                .entry(report.node_id.clone())
-                .or_insert_with(|| {
-                    roster_changed = true;
-                    MeshNodeState {
-                        probe_addr: None,
-                        relay_addr: None,
-                        relay_fingerprint: None,
-                        region: None,
-                        can_relay: true,
-                        latest_telemetry: None,
-                    }
-                });
-            if report.probe_addr.is_some() && entry.probe_addr != report.probe_addr {
-                entry.probe_addr.clone_from(&report.probe_addr);
-                roster_changed = true;
-            }
-            if entry.relay_addr != report.relay_addr
-                || entry.relay_fingerprint != report.relay_fingerprint
-            {
-                entry.relay_addr.clone_from(&report.relay_addr);
-                entry
-                    .relay_fingerprint
-                    .clone_from(&report.relay_fingerprint);
-                roster_changed = true;
-            }
-            if report.region.is_some() && entry.region != report.region {
-                entry.region.clone_from(&report.region);
-                roster_changed = true;
-            }
-            entry.latest_telemetry = Some(report);
-            let roster = if roster_changed {
-                guard.generation = guard.generation.saturating_add(1);
-                Some(guard.build_roster())
-            } else {
-                None
-            };
-            let gslb = guard.build_gslb_snapshot(now_unix_ms());
-            (roster, gslb)
-        };
-        if let Some(roster) = roster_to_push {
-            let _ = self.broadcast_mesh_roster(roster).await;
-        }
-        let sinks = self.snapshot_dns_sinks().await;
-        for sink in &sinks {
-            sink.apply_mesh_gslb_health(gslb_snap.clone());
-        }
-        let frame = CtrlToDnsFrame::MeshGslbHealthV1(gslb_snap);
-        let senders: Vec<mpsc::Sender<CtrlToDnsFrame>> = self
-            .dns_sessions
-            .read()
-            .await
-            .values()
-            .filter(|s| s.capabilities.iter().any(|c| c == CAP_MESH_GSLB_V1))
-            .map(|s| s.tx.clone())
-            .collect();
-        for tx in senders {
-            let _ = tx.try_send(frame.clone());
-        }
-        Ok(())
-    }
-
-    /// Caches and broadcasts a V3 Gateway API IR full snapshot ONLY to connected edge nodes
-    /// advertising [`CAP_GATEWAY_V3`]. Returns the number of target sessions delivered to.
-    pub async fn broadcast_gateway_snapshot_v3(
-        &self,
-        generation: u64,
-        revision: u64,
-        payload_json: Vec<u8>,
-    ) -> usize {
-        *self.latest_v3_snapshot.write().await = Some((generation, revision, payload_json.clone()));
-        let frame = CtrlToEdgeFrame::GatewaySnapshotV3 {
-            generation,
-            revision,
-            payload_json,
-        };
-        let senders: Vec<mpsc::Sender<CtrlToEdgeFrame>> = self
-            .sessions
-            .read()
-            .await
-            .values()
-            .filter(|s| s.capabilities.iter().any(|c| c == CAP_GATEWAY_V3))
-            .map(|s| s.tx.clone())
-            .collect();
-        let mut sent = 0usize;
-        for tx in senders {
-            if tx.send(frame.clone()).await.is_ok() {
-                sent += 1;
-            }
-        }
-        sent
-    }
-
-    /// Broadcasts a fast V3 endpoint delta ONLY to connected edge nodes advertising
-    /// [`CAP_GATEWAY_V3`]. Returns the number of target sessions delivered to.
-    pub async fn broadcast_endpoint_delta_v3(&self, revision: u64, payload_json: Vec<u8>) -> usize {
-        let frame = CtrlToEdgeFrame::EndpointDeltaV3 {
-            revision,
-            payload_json,
-        };
-        let senders: Vec<mpsc::Sender<CtrlToEdgeFrame>> = self
-            .sessions
-            .read()
-            .await
-            .values()
-            .filter(|s| s.capabilities.iter().any(|c| c == CAP_GATEWAY_V3))
-            .map(|s| s.tx.clone())
-            .collect();
-        let mut sent = 0usize;
-        for tx in senders {
-            if tx.send(frame.clone()).await.is_ok() {
-                sent += 1;
-            }
-        }
-        sent
     }
 
     /// Handles a node enrollment request (`POST /hub/v1/enroll`), atomically consuming the
@@ -2035,6 +1752,7 @@ impl WatchHub {
     ///
     /// Returns [`HubError::Store`] if querying the store or projecting secrets fails.
     pub async fn push_pending_revisions(&self) -> Result<(), HubError> {
+        self.push_mesh_rosters().await;
         let mut last_guard = self.last_pushed_rev.lock().await;
         let current = self.store.current_revision().await?;
         let Some(published) = *last_guard else {
@@ -2103,6 +1821,9 @@ impl WatchHub {
                 }
             }
             let mut store_rx = hub.store.subscribe_revisions();
+            let mut node_updates = Some(hub.store.subscribe_node_changes());
+            let mut refresh = tokio::time::interval(Duration::from_secs(30));
+            refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let poll_interval = hub
                 .config
                 .revision_poll_interval
@@ -2137,6 +1858,18 @@ impl WatchHub {
                                 store_rx = None;
                             }
                             None => {}
+                        }
+                    }
+                    event = recv_opt(&mut node_updates) => {
+                        if let Some(Err(broadcast::error::RecvError::Closed)) = event {
+                            node_updates = None;
+                        } else if let Err(err) = hub.reconcile_mesh_members(event.and_then(Result::ok).as_ref()).await {
+                            warn!(error = %err, "failed to reconcile mesh membership");
+                        }
+                    }
+                    _ = refresh.tick() => {
+                        if let Err(err) = hub.reconcile_mesh_members(None).await {
+                            warn!(error = %err, "failed to refresh mesh membership");
                         }
                     }
                     () = hub.rev_notify.notified() => {
@@ -2219,6 +1952,7 @@ impl WatchHub {
                 current: sync_rev,
             });
         }
+        let agent_fingerprint = status.certificate_fingerprint.clone();
         self.store.upsert_node_status(status).await?;
         if rev_guard.is_none() {
             *rev_guard = Some(sync_rev);
@@ -2228,29 +1962,18 @@ impl WatchHub {
             .await
             .map_err(|_| HubError::ChannelClosed)?;
 
-        if capabilities.iter().any(|c| c == CAP_GATEWAY_V3)
-            && let Some((generation, revision, payload_json)) =
-                self.latest_v3_snapshot.read().await.clone()
-        {
-            let _ = tx
-                .send(CtrlToEdgeFrame::GatewaySnapshotV3 {
-                    generation,
-                    revision,
-                    payload_json,
-                })
-                .await;
-        }
-        if capabilities.iter().any(|c| c == CAP_MESH_ROUTE_V1) {
-            let roster = self.mesh.read().await.build_roster();
-            let _ = tx.send(CtrlToEdgeFrame::MeshRosterV1(roster)).await;
-        }
-
+        let mesh_generation = capabilities
+            .iter()
+            .any(|capability| capability == CAP_MESH_ROUTE_V1)
+            .then_some(0);
         let connected_count = {
             let mut guard = self.sessions.write().await;
             guard.insert(
                 node_id,
                 NodeSession {
                     session_id,
+                    agent_fingerprint,
+                    mesh_generation,
                     tx,
                     last_seen_ms: now_ms,
                     applied_rev: last_seen_rev,
@@ -2263,6 +1986,9 @@ impl WatchHub {
             guard.len()
         };
         drop(rev_guard);
+        if mesh_generation.is_some() {
+            self.push_mesh_rosters().await;
+        }
         self.certificate_notify.notify_one();
         self.observe_session_gauges(connected_count, Some(sync_rev.as_u64()));
         if self.has_dns_consumers().await {
@@ -2381,7 +2107,7 @@ impl WatchHub {
                     .await?;
             }
             EdgeToCtrlFrame::MeshTelemetryReportV1(report) => {
-                self.handle_mesh_telemetry_report(authenticated_node, report)
+                self.handle_mesh_telemetry_report(authenticated_node, session_id, report)
                     .await?;
             }
         }
@@ -2647,9 +2373,9 @@ fn compute_required_dns_acks(
     }
 }
 
-async fn recv_opt(
-    rx: &mut Option<broadcast::Receiver<Revision>>,
-) -> Option<Result<Revision, broadcast::error::RecvError>> {
+async fn recv_opt<T: Clone>(
+    rx: &mut Option<broadcast::Receiver<T>>,
+) -> Option<Result<T, broadcast::error::RecvError>> {
     match rx {
         Some(receiver) => Some(receiver.recv().await),
         None => std::future::pending().await,

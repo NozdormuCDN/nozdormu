@@ -410,7 +410,7 @@ async fn stage7_mesh_roster_convergence_ctrl_kill_self_heal_and_gslb_loop() {
 
     let mut edges = Vec::new();
     let mut edge_dirs = Vec::new();
-    for name in ["pop-tyo", "pop-sjc", "pop-fra"] {
+    for name in ["pop-tyo", "pop-sjc", "pop-fra", "pop-retired"] {
         let dir = TempDir::new().unwrap();
         let tok = ca
             .issue_join_token(Some(NodeId::new(name)), nozdormu_proto::NodeRole::Edge, 60)
@@ -440,6 +440,7 @@ async fn stage7_mesh_roster_convergence_ctrl_kill_self_heal_and_gslb_loop() {
     }
 
     // 1. Wait for WatchHub to auto-distribute MeshRosterV1 and P2P probes to converge.
+    let retiring = edges.pop().unwrap();
     let tyo_admin = edges[0].admin_addr().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -451,7 +452,7 @@ async fn stage7_mesh_roster_convergence_ctrl_kill_self_heal_and_gslb_loop() {
             && v["relay_fingerprint"]
                 .as_str()
                 .is_some_and(|f| f.len() == 64)
-            && v["active_peer_links"].as_u64().unwrap_or(0) >= 2
+            && v["active_peer_links"].as_u64().unwrap_or(0) >= 3
             && mesh_dns_updates.load(Ordering::Relaxed) >= 1
         {
             break;
@@ -493,11 +494,49 @@ async fn stage7_mesh_roster_convergence_ctrl_kill_self_heal_and_gslb_loop() {
     assert!(mtext.contains("nozdormu_mesh_owd_shift_us"));
     assert!(mtext.contains("nozdormu_mesh_data_liveness_saves_total"));
 
-    // 2. Kill WatchHub/HubServer completely!
+    let retired = NodeId::new("pop-retired");
+    let tyo_mesh = edges[0].mesh_engine().unwrap();
+    let before = hub.current_mesh_roster().await;
+    assert_eq!(before.peers.len(), 4);
+    let certificate = store
+        .get_node(&retired)
+        .await
+        .unwrap()
+        .unwrap()
+        .certificate_fingerprint
+        .unwrap();
+    retiring.shutdown().await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while hub.is_node_connected(&retired).await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(tyo_mesh.peer_relay_addr(&retired).is_some());
+    store
+        .update_node(
+            &retired,
+            nozdormu_ctrl_store::NodeUpdate::Revoke {
+                fingerprint: certificate,
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while tyo_mesh.peer_relay_addr(&retired).is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("offline revocation must reach other relays");
+    let after = hub.current_mesh_roster().await;
+    assert!(after.generation > before.generation);
+    assert_ne!(after.cluster_secret, before.cluster_secret);
+    assert_eq!(after.peers.len(), 3);
     hub_handle.shutdown().await;
-
-    // Wait briefly so sibling LSAs advertising healthy origin are already in pop-tyo's LSDB.
     tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(!hub.is_node_connected(&tyo).await);
 
     // 3. Break ONLY pop-tyo's direct origin leg (closed port), keeping pop-sjc/pop-fra healthy.
     let broken_cfg = EdgeUpstreamPoolConfig {

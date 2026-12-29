@@ -678,3 +678,38 @@ async fn recipient_scope_and_live_certificate_receipts_survive_resync() {
     };
     assert_eq!(events[0].op, EdgeConfigDeltaOp::DeleteCert(id));
 }
+
+#[tokio::test]
+async fn mesh_membership_catches_up_after_an_initial_snapshot_fills_the_queue() {
+    use nozdormu_proto::{CAP_MESH_ROUTE_V1, MeshExecutionMode};
+    let (_dir, hub) = fixture().await;
+    let (tx, mut rx) = mpsc::channel(1);
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        hub.register_session(
+            NodeId::new("edge"),
+            1,
+            tx,
+            Revision::ZERO,
+            vec![CAP_MESH_ROUTE_V1.into()],
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    hub.set_mesh_execution_mode(MeshExecutionMode::Observe)
+        .await;
+    hub.set_mesh_execution_mode(MeshExecutionMode::Simulate)
+        .await;
+    assert!(matches!(
+        rx.recv().await,
+        Some(CtrlToEdgeFrame::FullSnapshot(_) | CtrlToEdgeFrame::FullSnapshotV2(_))
+    ));
+    hub.push_pending_revisions().await.unwrap();
+    let CtrlToEdgeFrame::MeshRosterV1(applied) = rx.try_recv().unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(applied, hub.current_mesh_roster().await);
+    hub.push_pending_revisions().await.unwrap();
+    assert!(rx.try_recv().is_err());
+}
