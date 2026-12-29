@@ -6,7 +6,7 @@ logLevel: "info"
 
 image:
   repository: ghcr.io/nozdormucdn/nozdormu-edge
-  tag: "0.9.0"
+  tag: "0.9.1"
   pullPolicy: IfNotPresent
 
 watchHub:

@@ -10,7 +10,7 @@ udpWorkers: 2
 
 image:
   repository: ghcr.io/nozdormucdn/nozdormu-dns
-  tag: "0.9.0"
+  tag: "0.9.1"
   pullPolicy: IfNotPresent
 
 priorityClassName: system-cluster-critical
