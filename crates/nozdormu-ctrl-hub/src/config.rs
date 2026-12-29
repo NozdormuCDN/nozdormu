@@ -12,7 +12,7 @@ pub use nozdormu_ctrl_pki::ServerIdentity as HubTlsIdentity;
 pub enum ChallengeQuorumPolicy {
     /// Require an `ok: true` ACK from every connected edge node; if `0` nodes are connected,
     /// HTTP-01 falls back to the control-plane responder when enabled, while TLS-ALPN-01 returns
-    /// [`HubError::NoConnectedNodes`].
+    /// [`crate::HubError::NoConnectedNodes`].
     #[default]
     AllConnectedOrHttp01Fallback,
     /// Require an `ok: true` ACK from every connected edge node, failing if `0` nodes are
