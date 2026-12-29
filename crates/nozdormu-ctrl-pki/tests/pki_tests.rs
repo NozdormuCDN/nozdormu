@@ -191,23 +191,17 @@ async fn rustls_mtls_handshake_verifies_enrolled_node_and_rejects_rogue_cert() {
 
     // Generate a server certificate for "hub.internal" (test server cert)
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let srv_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let mut srv_params = CertificateParams::new(vec!["hub.internal".to_owned()]).unwrap();
-    srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let srv_cert = srv_params.self_signed(&srv_key).unwrap();
+    let server = nozdormu_test_pki::ServerDer::new(["hub.internal"]);
 
     let mut srv_roots = RootCertStore::empty();
-    srv_roots.add(srv_cert.der().clone()).unwrap();
+    srv_roots.add(server.root).unwrap();
 
     let client_verifier = ca.client_cert_verifier().unwrap();
     let server_cfg = ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_client_cert_verifier(client_verifier)
-        .with_single_cert(
-            vec![srv_cert.der().clone()],
-            PrivateKeyDer::from_pem_slice(srv_key.serialize_pem().as_bytes()).unwrap(),
-        )
+        .with_single_cert(server.chain, server.key)
         .unwrap();
 
     let acceptor = TlsAcceptor::from(Arc::new(server_cfg));

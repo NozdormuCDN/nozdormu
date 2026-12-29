@@ -227,7 +227,7 @@ async fn api_pqc_cert_algorithms_upstream_pqc_strict_and_tls_pqc_strict() {
     use nozdormu_ctrl_store::SecretAad;
     use nozdormu_proto::tls::{CLASSICAL_KX_GROUPS, pqc_strict_provider};
     use nozdormu_proto::{CertSource, CertificateBundleDto};
-    use rcgen::PKCS_ML_DSA_65;
+
     use tokio::sync::Mutex;
     use url::Url;
 
@@ -254,25 +254,24 @@ async fn api_pqc_cert_algorithms_upstream_pqc_strict_and_tls_pqc_strict() {
                     .lock()
                     .await
                     .push((key_algorithm, account_key_algorithm));
-                let kp = KeyPair::generate_for(&PKCS_ML_DSA_65).unwrap();
-                let cert = CertificateParams::new(subject_strs.clone())
-                    .unwrap()
-                    .self_signed(&kp)
-                    .unwrap();
+                let (cert, _) = nozdormu_test_pki::server_with(
+                    &subject_strs,
+                    nozdormu_test_pki::Algorithm::MlDsa65,
+                );
                 let cid = cert_id.unwrap_or_else(|| CertId::new("issued-pqc-1"));
                 let aad = SecretAad::certificate_key(tenant_id.as_str(), cid.as_str());
                 let encrypted_key = self
                     .hub
                     .cipher()
-                    .seal_text(aad, &SecretText::new(kp.serialize_pem()))?;
+                    .seal_text(aad, &SecretText::new(cert.key_pem()))?;
                 let dto = CertificateBundleDto {
                     delivery: None,
                     id: cid,
                     tenant_id,
                     subjects: subject_strs,
-                    chain_pem: cert.pem(),
+                    chain_pem: cert.chain.pem().to_owned(),
                     encrypted_key,
-                    not_after_unix: 2_000_000_000,
+                    not_after_unix: cert.chain.info().unwrap().not_after,
                     source: CertSource::Acme,
                 };
                 let revision = self.hub.store().upsert_certificate(dto.clone()).await?;
@@ -334,8 +333,11 @@ async fn api_pqc_cert_algorithms_upstream_pqc_strict_and_tls_pqc_strict() {
         calls: Mutex::new(Vec::new()),
     });
 
-    let (srv_cert_pem, srv_key_pem) = generate_self_signed_leaf("127.0.0.1");
-    let identity = ApiTlsIdentity::from_pem(srv_cert_pem.clone(), SecretText::new(srv_key_pem));
+    let (server, root) = nozdormu_test_pki::server(["127.0.0.1", "localhost"]);
+    let identity = ApiTlsIdentity::from_pem(
+        server.chain.pem().to_owned(),
+        SecretText::new(server.key_pem()),
+    );
     let listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     let mut cfg = CtrlApiConfig::tls_with_pqc(listen, identity, true);
     cfg.default_acme_directory_url = Some(Url::parse("https://acme.example.test/dir").unwrap());
@@ -346,7 +348,7 @@ async fn api_pqc_cert_algorithms_upstream_pqc_strict_and_tls_pqc_strict() {
         .unwrap();
     let base_url = format!("https://127.0.0.1:{}", handle.listen_addr().port());
 
-    let ca_der = CertificateDer::from_pem_slice(srv_cert_pem.as_bytes()).unwrap();
+    let ca_der = CertificateDer::from_pem_slice(root.as_bytes()).unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca_der).unwrap();
 

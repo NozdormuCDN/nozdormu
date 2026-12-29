@@ -12,7 +12,7 @@ use nozdormu_ctrl_store::{
     SecretAad, StoreError, build_rustls_client_config, build_rustls_client_config_with_pqc,
     migration_sql, sha256_bytes,
 };
-use nozdormu_ctrl_store::{EncryptedOriginMtls, UpstreamPoolConfig};
+use nozdormu_ctrl_store::{EncryptedOriginMtls, NodeRequest, NodeUpdate, UpstreamPoolConfig};
 use nozdormu_proto::{
     ApiTokenDto, ApiTokenRole, CachePolicyConfig, CompressionConfig, DnsConfigDeltaOp,
     DnsRecordConfig, DnsRecordData, DnsRecordId, DnsZoneConfig, DnsZoneId, DnssecKeyMaterial,
@@ -20,8 +20,7 @@ use nozdormu_proto::{
     LbPolicy, NodeId, Revision, SecretText, SiteConfig, SiteId, SiteWafBinding, TenantConfig,
     TenantId, UpstreamEndpoint, UpstreamPoolId, UrlAuthConfig, UrlAuthMode,
 };
-use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject as _};
+use rustls::pki_types::{PrivateKeyDer, ServerName, pem::PemObject as _};
 use rustls::{ClientConfig, ClientConnection, NamedGroup, ServerConfig, ServerConnection};
 use tokio::sync::broadcast;
 
@@ -124,11 +123,9 @@ fn pg_rustls_client_config_validates_pem_and_uses_aws_lc_rs() {
     assert!(build_rustls_client_config("not-a-pem").is_err());
     assert!(build_rustls_client_config_with_pqc("", true).is_err());
 
-    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let params = CertificateParams::new(vec!["postgres.internal".to_owned()]).unwrap();
-    let cert = params.self_signed(&key).unwrap();
+    let root = nozdormu_test_pki::issuer().root_pem().to_owned();
 
-    let cfg_default = build_rustls_client_config(&cert.pem()).unwrap();
+    let cfg_default = build_rustls_client_config(&root).unwrap();
     assert!(!cfg_default.alpn_protocols.contains(&b"invalid".to_vec()));
     let default_kx: Vec<_> = cfg_default
         .crypto_provider()
@@ -149,7 +146,7 @@ fn pg_rustls_client_config_validates_pem_and_uses_aws_lc_rs() {
         ]
     );
 
-    let cfg_priority = build_rustls_client_config_with_pqc(&cert.pem(), false).unwrap();
+    let cfg_priority = build_rustls_client_config_with_pqc(&root, false).unwrap();
     let priority_kx: Vec<_> = cfg_priority
         .crypto_provider()
         .kx_groups
@@ -158,7 +155,7 @@ fn pg_rustls_client_config_validates_pem_and_uses_aws_lc_rs() {
         .collect();
     assert_eq!(priority_kx, default_kx);
 
-    let cfg_strict = build_rustls_client_config_with_pqc(&cert.pem(), true).unwrap();
+    let cfg_strict = build_rustls_client_config_with_pqc(&root, true).unwrap();
     let strict_kx: Vec<_> = cfg_strict
         .crypto_provider()
         .kx_groups
@@ -177,7 +174,7 @@ fn pg_rustls_client_config_validates_pem_and_uses_aws_lc_rs() {
 
     let pg_cfg = PgStoreConfig::new(
         "postgres://postgres@127.0.0.1:5432/postgres",
-        PgTlsMode::RustlsCaPem(cert.pem()),
+        PgTlsMode::RustlsCaPem(root),
     );
     assert!(!pg_cfg.pqc_strict);
     assert!(pg_cfg.with_pqc_strict(true).pqc_strict);
@@ -185,15 +182,13 @@ fn pg_rustls_client_config_validates_pem_and_uses_aws_lc_rs() {
 
 #[test]
 fn pg_rustls_pqc_priority_and_strict_handshake() {
-    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let params = CertificateParams::new(vec!["postgres.internal".to_owned()]).unwrap();
-    let cert = params.self_signed(&key).unwrap();
-    let cfg_default = build_rustls_client_config(&cert.pem()).unwrap();
-    let cfg_strict = build_rustls_client_config_with_pqc(&cert.pem(), true).unwrap();
+    let (server, root) = nozdormu_test_pki::server(["postgres.internal"]);
+    let cfg_default = build_rustls_client_config(&root).unwrap();
+    let cfg_strict = build_rustls_client_config_with_pqc(&root, true).unwrap();
 
     // Verify real TLS 1.3 key exchange behavior against both PQC and classical-only PG servers.
-    let cert_der = CertificateDer::from_pem_slice(cert.pem().as_bytes()).unwrap();
-    let key_der = PrivateKeyDer::from_pem_slice(key.serialize_pem().as_bytes()).unwrap();
+    let chain = server.chain.der().unwrap();
+    let key_der = PrivateKeyDer::from_pem_slice(server.key_pem().as_bytes()).unwrap();
 
     let mut pqc_provider = rustls::crypto::aws_lc_rs::default_provider();
     pqc_provider.kx_groups = nozdormu_proto::tls::PQC_KX_GROUPS.to_vec();
@@ -202,7 +197,7 @@ fn pg_rustls_pqc_priority_and_strict_handshake() {
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
-            .with_single_cert(vec![cert_der.clone()], key_der.clone_key())
+            .with_single_cert(chain.clone(), key_der.clone_key())
             .unwrap(),
     );
 
@@ -213,7 +208,7 @@ fn pg_rustls_pqc_priority_and_strict_handshake() {
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
-            .with_single_cert(vec![cert_der], key_der)
+            .with_single_cert(chain, key_der)
             .unwrap(),
     );
 
@@ -380,7 +375,9 @@ async fn verify_revisions_and_listen_notify(
     assert_eq!(notified, vec![1, 2, 3, 4, 5]);
 }
 
-async fn verify_join_tokens_and_leases(store: &PgCtrlStore) -> Result<(), StoreError> {
+async fn verify_join_tokens_and_leases(
+    store: &PgCtrlStore,
+) -> Result<(), Box<dyn std::error::Error>> {
     store
         .create_join_token(CreateJoinToken {
             role: nozdormu_proto::NodeRole::Dns,
@@ -395,8 +392,7 @@ async fn verify_join_tokens_and_leases(store: &PgCtrlStore) -> Result<(), StoreE
         "test",
         zilliax::Algorithm::P256,
         time::OffsetDateTime::now_utc(),
-    )
-    .unwrap();
+    )?;
     let scope = nozdormu_ctrl_store::AuthorityScope::Cluster;
     let state = nozdormu_ctrl_store::AuthorityState {
         current: scope.seal_authority(&ca, &EnvelopeCipher::new(1, [1; 32])?)?,
@@ -407,21 +403,22 @@ async fn verify_join_tokens_and_leases(store: &PgCtrlStore) -> Result<(), StoreE
     let mut race_handles = Vec::new();
     for i in 0..8u32 {
         let s = store.clone();
-        let issuer = issuer.clone();
+        let node_id = NodeId::new(format!("pg-node-{i}"));
+        let alg = zilliax::Algorithm::P256;
+        let (enrollment, _) = nozdormu_test_pki::enrollment(
+            alg,
+            &node_id,
+            nozdormu_proto::NodeRole::Dns,
+            "pg-race-secret",
+        );
+        let request = NodeRequest::from_csr(
+            enrollment.request,
+            issuer.clone(),
+            alg,
+            86_400,
+            nozdormu_node::CredentialKind::Agent,
+        )?;
         race_handles.push(tokio::spawn(async move {
-            use nozdormu_ctrl_store::{NodeRequest, NodeUpdate};
-            let node_id = NodeId::new(format!("pg-node-{i}"));
-            let identity = zilliax::Identity::new(zilliax::Profile::Client)
-                .with_uri(node_id.identity_uri())
-                .unwrap();
-            let csr = zilliax::SigningRequest::new(&identity).unwrap();
-            let request = NodeRequest::new(
-                nozdormu_proto::NodeRole::Dns,
-                format!("op{i}"),
-                csr.csr,
-                issuer,
-                move |signer, csr| signer.sign(&identity, csr, time::OffsetDateTime::now_utc()),
-            );
             s.update_node(
                 &node_id,
                 NodeUpdate::Enroll {
@@ -436,25 +433,20 @@ async fn verify_join_tokens_and_leases(store: &PgCtrlStore) -> Result<(), StoreE
     let mut wins = 0usize;
     let mut already_used = 0usize;
     for h in race_handles {
-        if let Ok(res) = h.await {
-            match res {
-                Ok(_) => wins += 1,
-                Err(StoreError::JoinTokenAlreadyUsed) => already_used += 1,
-                Err(other) => return Err(other),
-            }
+        match h.await? {
+            Ok(_) => wins += 1,
+            Err(StoreError::JoinTokenAlreadyUsed) => already_used += 1,
+            Err(other) => return Err(other.into()),
         }
     }
     assert_eq!(wins, 1);
     assert_eq!(already_used, 7);
-    assert_eq!(
+    assert!(
         store
             .list_join_tokens()
             .await?
-            .into_iter()
-            .find(|t| t.token_id == "pg-jt-race")
-            .unwrap()
-            .role,
-        nozdormu_proto::NodeRole::Dns
+            .iter()
+            .any(|t| t.token_id == "pg-jt-race" && t.role == nozdormu_proto::NodeRole::Dns)
     );
 
     assert!(

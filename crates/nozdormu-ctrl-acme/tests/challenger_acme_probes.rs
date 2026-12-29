@@ -34,8 +34,7 @@ use rcgen::{
 };
 use rustls::ServerConfig;
 use rustls::crypto::aws_lc_rs;
-use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::CertificateDer;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -260,13 +259,7 @@ async fn upload_custom_cert_rejects_malformed_mldsa_pems_and_cross_alg_mismatch(
 async fn spawn_kx_server(
     kx_groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
 ) -> (SocketAddr, CertificateDer<'static>, watch::Sender<bool>) {
-    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let cert = CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
-        .unwrap()
-        .self_signed(&key)
-        .unwrap();
-    let cert_der = cert.der().clone();
-    let key_der = PrivateKeyDer::from_pem_slice(key.serialize_pem().as_bytes()).unwrap();
+    let server = nozdormu_test_pki::ServerDer::new(["localhost", "127.0.0.1"]);
 
     let mut provider = aws_lc_rs::default_provider();
     provider.kx_groups = kx_groups;
@@ -274,7 +267,7 @@ async fn spawn_kx_server(
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
-        .with_single_cert(vec![cert_der.clone()], key_der)
+        .with_single_cert(server.chain, server.key)
         .unwrap();
     server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
@@ -311,7 +304,7 @@ async fn spawn_kx_server(
         }
     });
 
-    (addr, cert_der, tx)
+    (addr, server.root, tx)
 }
 
 #[tokio::test]

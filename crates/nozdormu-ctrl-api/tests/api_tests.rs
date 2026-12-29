@@ -33,7 +33,7 @@ use nozdormu_proto::{
     SiteWafBinding, TenantConfig, TenantId, UpstreamEndpoint, UpstreamPoolId, UrlAuthMode,
     WafProfileConfig, WafProfileId,
 };
-use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
+
 use reqwest::StatusCode;
 use rustls::ClientConfig;
 use rustls::crypto::aws_lc_rs;
@@ -153,13 +153,6 @@ async fn setup_server(tls: Option<(ApiTlsIdentity, String)>) -> TestHarness {
         admin_token,
         client,
     }
-}
-
-fn generate_self_signed_leaf(cn_or_san: &str) -> (String, String) {
-    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let params = CertificateParams::new(vec![cn_or_san.to_owned()]).unwrap();
-    let cert = params.self_signed(&key).unwrap();
-    (cert.pem(), key.serialize_pem())
 }
 
 #[tokio::test]
@@ -498,10 +491,12 @@ async fn rbac_multi_tenant_isolation_and_read_only_enforcement() {
 
 #[tokio::test]
 async fn full_crud_purge_prefetch_nodes_telemetry_and_tls() {
-    let (server_cert_pem, server_key_pem) = generate_self_signed_leaf("127.0.0.1");
-    let identity =
-        ApiTlsIdentity::from_pem(server_cert_pem.clone(), SecretText::new(server_key_pem));
-    let h = setup_server(Some((identity, server_cert_pem))).await;
+    let (server, root) = nozdormu_test_pki::server(["127.0.0.1", "localhost"]);
+    let identity = ApiTlsIdentity::from_pem(
+        server.chain.pem().to_owned(),
+        SecretText::new(server.key_pem()),
+    );
+    let h = setup_server(Some((identity, root))).await;
     assert!(h.handle.is_tls());
 
     // Tenant CRUD
@@ -632,7 +627,7 @@ async fn full_crud_purge_prefetch_nodes_telemetry_and_tls() {
     assert!(site_resp.item.url_auth.as_ref().unwrap().has_secret);
 
     // Custom Cert upload + list + delete
-    let (leaf_pem, leaf_key_pem) = generate_self_signed_leaf("cdn.acme.test");
+    let (leaf, _) = nozdormu_test_pki::server(["cdn.acme.test"]);
     let cert_resp: CertMutationResponse = h
         .client
         .post(format!("{}/api/v1/certs/upload", h.base_url))
@@ -641,8 +636,8 @@ async fn full_crud_purge_prefetch_nodes_telemetry_and_tls() {
             tenant_id: Some(TenantId::new("acme")),
             cert_id: Some(CertId::new("cert-acme")),
             subjects: vec![],
-            chain_pem: leaf_pem,
-            key_pem: SecretText::new(leaf_key_pem),
+            chain_pem: leaf.chain.pem().to_owned(),
+            key_pem: SecretText::new(leaf.key_pem()),
         })
         .send()
         .await

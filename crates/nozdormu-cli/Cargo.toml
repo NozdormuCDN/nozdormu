@@ -30,7 +30,7 @@ nozdormu-ctrl-acme.workspace = true
 nozdormu-ctrl-hub.workspace = true
 nozdormu-ctrl-pki.workspace = true
 nozdormu-ctrl-store.workspace = true
-rcgen.workspace = true
+nozdormu-test-pki.workspace = true
 tempfile.workspace = true
 
 [lints]

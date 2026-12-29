@@ -24,7 +24,7 @@ use nozdormu_proto::{
     ApiTokenDto, ApiTokenRole, DnsRecordConfig, DnsZoneConfig, GeoOverrideRule, GslbHealthSnapshot,
     GslbPoolConfig, PurgeKind, PurgeMode, SecretText, SiteId, TenantId, WafProfileId,
 };
-use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
+
 use tempfile::TempDir;
 
 struct LiveApi {
@@ -75,14 +75,9 @@ async fn start_live_tls_api() -> LiveApi {
     let token_file = dir.path().join("admin.token");
     fs::write(&token_file, format!("{admin_token}\n")).unwrap();
 
-    let server_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let server_cert = CertificateParams::new(vec!["127.0.0.1".to_owned(), "localhost".to_owned()])
-        .unwrap()
-        .self_signed(&server_key)
-        .unwrap();
-    let cert_pem = server_cert.pem();
+    let (server, root) = nozdormu_test_pki::server(["127.0.0.1", "localhost"]);
     let ca_cert_file = dir.path().join("api-ca.pem");
-    fs::write(&ca_cert_file, &cert_pem).unwrap();
+    fs::write(&ca_cert_file, root).unwrap();
 
     let hub = WatchHub::new(store.clone(), cipher, cluster_ca, WatchHubConfig::default());
     let acme = Arc::new(
@@ -92,7 +87,10 @@ async fn start_live_tls_api() -> LiveApi {
     let listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     let cfg = CtrlApiConfig::tls(
         listen,
-        ApiTlsIdentity::from_pem(cert_pem, SecretText::new(server_key.serialize_pem())),
+        ApiTlsIdentity::from_pem(
+            server.chain.pem().to_owned(),
+            SecretText::new(server.key_pem()),
+        ),
     );
     let handle = CtrlApiServer::new(hub, acme.clone(), cfg)
         .serve()
@@ -112,15 +110,6 @@ async fn start_live_tls_api() -> LiveApi {
     }
 }
 
-fn generate_leaf_pem(domain: &str) -> (String, String) {
-    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let cert = CertificateParams::new(vec![domain.to_owned()])
-        .unwrap()
-        .self_signed(&key)
-        .unwrap();
-    (cert.pem(), key.serialize_pem())
-}
-
 async fn run_cli_args(args: &[&str]) -> String {
     let cli = Cli::try_parse_from(args).unwrap();
     let mut buf = Vec::new();
@@ -132,11 +121,11 @@ async fn run_cli_args(args: &[&str]) -> String {
 async fn cli_toml_and_yaml_apply_and_ops_commands() {
     let api = start_live_tls_api().await;
 
-    let (cert_pem, key_pem) = generate_leaf_pem("toml.example.com");
+    let (site, _) = nozdormu_test_pki::server(["toml.example.com"]);
     let cert_path = api.dir.path().join("toml-cert.pem");
     let key_path = api.dir.path().join("toml-key.pem");
-    fs::write(&cert_path, &cert_pem).unwrap();
-    fs::write(&key_path, &key_pem).unwrap();
+    fs::write(&cert_path, site.chain.pem()).unwrap();
+    fs::write(&key_path, site.key_pem()).unwrap();
 
     // 1. Declarative TOML apply
     let toml_manifest = api.dir.path().join("stack.toml");
@@ -205,7 +194,7 @@ h3_alt_svc = true
     );
 
     // 2. Declarative YAML apply (serde-saphyr)
-    let (yaml_cert_pem, yaml_key_pem) = generate_leaf_pem("yaml.example.com");
+    let (yaml_site, _) = nozdormu_test_pki::server(["yaml.example.com"]);
     let yaml_manifest = api.dir.path().join("stack.yaml");
     let yaml_body = format!(
         r#"
@@ -239,8 +228,8 @@ sites:
       - yaml.example.com
     upstream_pool: up-yaml
 "#,
-        indent_pem(&yaml_cert_pem, 6),
-        indent_pem(&yaml_key_pem, 6),
+        indent_pem(yaml_site.chain.pem(), 6),
+        indent_pem(yaml_site.key_pem(), 6),
     );
     fs::write(&yaml_manifest, yaml_body).unwrap();
 
@@ -447,7 +436,7 @@ async fn cli_pqc_strict_certs_issue_ml_dsa_upload_and_upstream_manifest() {
     use nozdormu_ctrl_store::SecretAad;
     use nozdormu_proto::tls::CLASSICAL_KX_GROUPS;
     use nozdormu_proto::{CertId, CertSource, CertificateBundleDto, UpstreamPoolId};
-    use rcgen::PKCS_ML_DSA_65;
+
     use tokio::sync::Mutex;
 
     struct MockPqcAcmeOps {
@@ -473,25 +462,24 @@ async fn cli_pqc_strict_certs_issue_ml_dsa_upload_and_upstream_manifest() {
                     .lock()
                     .await
                     .push((key_algorithm, account_key_algorithm));
-                let kp = KeyPair::generate_for(&PKCS_ML_DSA_65).unwrap();
-                let cert = CertificateParams::new(subject_strs.clone())
-                    .unwrap()
-                    .self_signed(&kp)
-                    .unwrap();
+                let (cert, _) = nozdormu_test_pki::server_with(
+                    &subject_strs,
+                    nozdormu_test_pki::Algorithm::MlDsa65,
+                );
                 let cid = cert_id.unwrap_or_else(|| CertId::new("cli-pqc-issued"));
                 let aad = SecretAad::certificate_key(tenant_id.as_str(), cid.as_str());
                 let encrypted_key = self
                     .hub
                     .cipher()
-                    .seal_text(aad, &SecretText::new(kp.serialize_pem()))?;
+                    .seal_text(aad, &SecretText::new(cert.key_pem()))?;
                 let dto = CertificateBundleDto {
                     delivery: None,
                     id: cid,
                     tenant_id,
                     subjects: subject_strs,
-                    chain_pem: cert.pem(),
+                    chain_pem: cert.chain.pem().to_owned(),
                     encrypted_key,
-                    not_after_unix: 2_000_000_000,
+                    not_after_unix: cert.chain.info().unwrap().not_after,
                     source: CertSource::Acme,
                 };
                 let revision = self.hub.store().upsert_certificate(dto.clone()).await?;
@@ -543,13 +531,9 @@ async fn cli_pqc_strict_certs_issue_ml_dsa_upload_and_upstream_manifest() {
         .await
         .unwrap();
 
-    let srv_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let srv_cert = CertificateParams::new(vec!["127.0.0.1".to_owned(), "localhost".to_owned()])
-        .unwrap()
-        .self_signed(&srv_key)
-        .unwrap();
+    let (server, root) = nozdormu_test_pki::server(["127.0.0.1", "localhost"]);
     let ca_cert_file = dir.path().join("pqc-api-ca.pem");
-    fs::write(&ca_cert_file, srv_cert.pem()).unwrap();
+    fs::write(&ca_cert_file, root).unwrap();
 
     let hub = WatchHub::new(store.clone(), cipher, cluster_ca, WatchHubConfig::default());
     let recorder = Arc::new(MockPqcAcmeOps {
@@ -558,8 +542,10 @@ async fn cli_pqc_strict_certs_issue_ml_dsa_upload_and_upstream_manifest() {
     });
 
     // 1. PQC-strict CtrlApiServer + --pqc-strict CLI
-    let identity =
-        ApiTlsIdentity::from_pem(srv_cert.pem(), SecretText::new(srv_key.serialize_pem()));
+    let identity = ApiTlsIdentity::from_pem(
+        server.chain.pem().to_owned(),
+        SecretText::new(server.key_pem()),
+    );
     let mut cfg = CtrlApiConfig::tls_with_pqc(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         identity.clone(),

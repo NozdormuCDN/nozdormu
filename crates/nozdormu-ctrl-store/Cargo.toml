@@ -39,7 +39,7 @@ zeroize.workspace = true
 zilliax = { workspace = true, features = ["hosted"] }
 
 [dev-dependencies]
-rcgen.workspace = true
+nozdormu-test-pki.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 
