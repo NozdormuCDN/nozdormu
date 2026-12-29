@@ -9,10 +9,9 @@ use std::sync::atomic::Ordering;
 use nozdormu_edge_acme::AutoTlsSubsystem;
 use nozdormu_edge_agent::AgentStatus;
 use nozdormu_edge_cache::CacheSubsystem;
-use nozdormu_edge_proxy::ProxyPipeline;
+use nozdormu_edge_proxy::{ProxyPipeline, WafSubsystem};
 use nozdormu_edge_tls::TlsIngressState;
 use nozdormu_edge_upstream::UpstreamPoolManager;
-use nozdormu_edge_waf::WafSubsystem;
 use nozdormu_gateway_ir::{
     EndpointDelta, GatewaySnapshot, ListenerProtocol, ListenerSpec, ProviderEvent,
 };
@@ -289,8 +288,8 @@ mod tests {
 
     use nozdormu_edge_acme::AutoTlsSubsystem;
     use nozdormu_edge_cache::{CacheConfig, CacheSubsystem};
+    use nozdormu_edge_proxy::compute_bundle_sha256;
     use nozdormu_edge_tls::SniCertRouter;
-    use nozdormu_edge_waf::compute_bundle_sha256;
     use nozdormu_proto::{WafProfileConfig, WafProfileId};
 
     use super::*;
@@ -300,7 +299,10 @@ mod tests {
         let upstreams = Arc::new(UpstreamPoolManager::new());
         let tls_state = Arc::new(TlsIngressState::new(Arc::new(SniCertRouter::new())).unwrap());
         let cache_subsystem = Arc::new(CacheSubsystem::dormant(CacheConfig::default()));
-        let waf_subsystem = Arc::new(WafSubsystem::dormant_with_grace(Duration::from_millis(30)));
+        let waf_subsystem = Arc::new(WafSubsystem::with_engine_and_grace(
+            Arc::new(nozdormu_edge_proxy::waf::mock::MockWafEngine),
+            Duration::from_millis(30),
+        ));
         let auto_tls = Arc::new(AutoTlsSubsystem::dormant());
         let pipeline = Arc::new(
             ProxyPipeline::new(Arc::clone(&upstreams), tls_state.challenges().clone())

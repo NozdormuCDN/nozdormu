@@ -32,8 +32,11 @@ use hyper::client::conn::http1 as client_h1;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use nozdormu_edge::{EdgeConfig, EdgeMode, EdgeRuntime, KubernetesConfig, StandaloneCacheConfig};
+use nozdormu_edge::{
+    EdgeConfig, EdgeExtensions, EdgeMode, EdgeRuntime, KubernetesConfig, StandaloneCacheConfig,
+};
 use nozdormu_edge_agent::{AccessLogConfig, AccessLogEntry, AccessLogFormat, AccessLogWriter};
+use nozdormu_edge_proxy::waf::mock::MockWafEngine;
 use nozdormu_gateway_ir::GlobalFeatureGates;
 use nozdormu_proto::current_open_fds;
 use parking_lot::Mutex;
@@ -467,7 +470,12 @@ async fn policy_crds_hot_toggle_waf_cache_l2_shield_traffic_and_observability() 
         ..Default::default()
     };
 
-    let handle = EdgeRuntime::start_async(&cfg).await.unwrap();
+    let handle = EdgeRuntime::start_async_with_extensions(
+        &cfg,
+        EdgeExtensions::new().with_waf_engine(Arc::new(MockWafEngine)),
+    )
+    .await
+    .unwrap();
     let http_addr = SocketAddr::from(([127, 0, 0, 1], 18201));
     let admin_addr = handle.admin_addr().unwrap();
 

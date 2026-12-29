@@ -11,10 +11,7 @@ use crate::task_error::TaskError;
 
 const ALLOWED_SYS_CRATES: &[&str] = &["aws-lc-sys", "linux-raw-sys"];
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
-const ZEPHRYS_GIT_PREFIX: &str = "git+ssh://git@github.com/NozdormuCDN/zephrys.git";
-const DREDGE_GIT_PREFIX: &str = "git+ssh://git@github.com/NozdormuCDN/dredge.git";
 
-const ZEPHRYS_CRATES: &[&str] = &["zephrys", "zephrys-injection", "zephrys-semantic"];
 const FIRST_PARTY_MITNC_CRATES: &[&str] = &[
     "dredge-ng",
     "dredge-simd",
@@ -731,11 +728,8 @@ fn is_first_party_license_file_exempt(pkg: &MetadataPackage) -> bool {
     let Some(source) = pkg.source.as_deref() else {
         return false;
     };
-    if ZEPHRYS_CRATES.contains(&pkg.name.as_str()) {
-        return source.starts_with(ZEPHRYS_GIT_PREFIX);
-    }
     if FIRST_PARTY_MITNC_CRATES.contains(&pkg.name.as_str()) {
-        return source == CRATES_IO || source.starts_with(DREDGE_GIT_PREFIX);
+        return source == CRATES_IO;
     }
     false
 }
@@ -1038,13 +1032,13 @@ mod tests {
 
     #[test]
     fn git_source_and_first_party_license_file_rules_work() {
-        let allow_git = vec!["ssh://git@github.com/NozdormuCDN/zephrys.git".to_owned()];
-        assert!(is_allowed_git_source(
-            "git+ssh://git@github.com/NozdormuCDN/zephrys.git?branch=main#cdb6d75",
+        let allow_git: Vec<String> = Vec::new();
+        assert!(!is_allowed_git_source(
+            "git+https://github.com/attacker/example.git?branch=main#deadbeef",
             &allow_git
         ));
         assert!(!is_allowed_git_source(
-            "git+https://github.com/attacker/zephrys.git?branch=main#deadbeef",
+            "git+ssh://git@github.com/NozdormuCDN/example.git?branch=main#deadbeef",
             &allow_git
         ));
 
@@ -1065,13 +1059,6 @@ mod tests {
         assert!(!is_first_party_license_file_exempt(&make_pkg(
             "zilliax",
             "git+ssh://git@github.com/NozdormuCDN/zilliax.git?rev=a78aee9#abc"
-        )));
-        assert!(is_first_party_license_file_exempt(&make_pkg(
-            "zephrys",
-            "git+ssh://git@github.com/NozdormuCDN/zephrys.git?branch=main#cdb6d75"
-        )));
-        assert!(!is_first_party_license_file_exempt(&make_pkg(
-            "zephrys", CRATES_IO
         )));
         assert!(is_first_party_license_file_exempt(&make_pkg(
             "dredge-ng",

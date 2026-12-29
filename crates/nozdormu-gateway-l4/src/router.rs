@@ -152,6 +152,12 @@ impl L4RouteTable {
         Self::default()
     }
 
+    /// Returns `true` when at least one TLS passthrough route is configured.
+    #[must_use]
+    pub fn has_tls_routes(&self) -> bool {
+        !self.tls.is_empty()
+    }
+
     /// Compiles a slice of [`L4RouteSpec`] entries into an immutable [`L4RouteTable`].
     ///
     /// # Errors

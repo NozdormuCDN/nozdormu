@@ -1,9 +1,11 @@
 #![doc = "Encrypted redb control storage contracts."]
 
+use std::collections::BTreeMap;
+
 use nozdormu_ctrl_store::{
-    ALG_ML_KEM_1024_HKDF_SHA384_AES_256_GCM, ClusterCaState, CtrlStore, DeltaResult,
-    DnsDeltaResult, EnvelopeCipher, RedbCtrlStore, SecretAad, StoreError, project_upstream,
-    sha256_bytes,
+    ALG_ML_KEM_1024_HKDF_SHA384_AES_256_GCM, AuthorityScope, AuthorityState, ClusterCaState,
+    CtrlStore, DeltaResult, DnsDeltaResult, EnvelopeCipher, RedbCtrlStore, SecretAad, StoreError,
+    project_upstream, sha256_bytes,
 };
 use nozdormu_ctrl_store::{EncryptedOriginMtls, UpstreamPoolConfig};
 use nozdormu_proto::{
@@ -443,7 +445,7 @@ async fn redb_cluster_ca_and_leader_leases() {
 
     let ca1 = ClusterCaState {
         issuer: None,
-        services: Default::default(),
+        services: BTreeMap::default(),
         ca_cert_pem: "CA-1".to_owned(),
         encrypted_ca_key: cipher
             .seal_text(SecretAad::cluster_ca(), &SecretText::new("KEY-1"))
@@ -452,14 +454,13 @@ async fn redb_cluster_ca_and_leader_leases() {
     };
     let ca2 = ClusterCaState {
         issuer: None,
-        services: Default::default(),
+        services: BTreeMap::default(),
         ca_cert_pem: "CA-2".to_owned(),
         encrypted_ca_key: cipher
             .seal_text(SecretAad::cluster_ca(), &SecretText::new("KEY-2"))
             .unwrap(),
         created_at_ms: 2_000,
     };
-    use nozdormu_ctrl_store::{AuthorityScope, AuthorityState};
     store
         .exchange_authority(
             AuthorityScope::Cluster,

@@ -21,7 +21,6 @@ nozdormu-edge-proxy.workspace = true
 nozdormu-edge-rules.workspace = true
 nozdormu-edge-tls.workspace = true
 nozdormu-edge-upstream.workspace = true
-nozdormu-edge-waf.workspace = true
 nozdormu-node = { workspace = true, features = ["client"] }
 nozdormu-proto = { workspace = true, features = ["tls"] }
 parking_lot.workspace = true

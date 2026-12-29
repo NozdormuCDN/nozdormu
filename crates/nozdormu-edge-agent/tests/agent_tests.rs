@@ -14,10 +14,10 @@ use nozdormu_edge_agent::{
 use nozdormu_edge_cache::{CacheConfig, CacheEngine, CacheStatus};
 use nozdormu_edge_proxy::{
     IngressProtocol, ProxyPipeline, ProxyTelemetry as _, RequestOutcomeKind, RequestTelemetryEvent,
+    WafStore,
 };
 use nozdormu_edge_tls::{SniCertRouter, TlsIngressState};
 use nozdormu_edge_upstream::UpstreamPoolManager;
-use nozdormu_edge_waf::WafProfilePool;
 use nozdormu_proto::{
     CachePolicyConfig, CertId, CertSource, CompressionConfig, EdgeCertificateBundle,
     EdgeClusterSnapshot, EdgeConfigDeltaOp, EdgeRevisionEvent, EdgeSiteConfig,
@@ -297,19 +297,19 @@ async fn metrics_prometheus_endpoint_and_applier_roundtrip() {
 
     let tls_state = Arc::new(TlsIngressState::new(Arc::new(SniCertRouter::new())).unwrap());
     let upstreams = Arc::new(UpstreamPoolManager::new());
-    let waf_pool = Arc::new(WafProfilePool::new());
+    let waf_pool = WafStore::unsupported();
     let cache = Arc::new(CacheEngine::open(CacheConfig::default()).unwrap());
     let pipeline = Arc::new(
         ProxyPipeline::new(Arc::clone(&upstreams), tls_state.challenges().clone())
             .with_cache(Arc::clone(&cache))
-            .with_waf_pool(Arc::clone(&waf_pool)),
+            .with_waf_store(waf_pool.clone()),
     );
 
     let applier = ClusterStateApplier::new(
         Arc::clone(&tls_state),
         Arc::clone(&upstreams),
         Arc::clone(&pipeline),
-        Arc::clone(&waf_pool),
+        waf_pool.clone(),
         Arc::clone(&cache),
         None,
         Arc::clone(&cipher),
@@ -593,12 +593,12 @@ async fn cluster_pqc_enroll_watch_snapshot_v2_and_cert_rotation_e2e() {
     );
     let tls_state = Arc::new(TlsIngressState::new(Arc::new(SniCertRouter::new())).unwrap());
     let upstreams = Arc::new(UpstreamPoolManager::new());
-    let waf_pool = Arc::new(WafProfilePool::new());
+    let waf_pool = WafStore::unsupported();
     let cache = Arc::new(CacheEngine::open(CacheConfig::default()).unwrap());
     let pipeline = Arc::new(
         ProxyPipeline::new(Arc::clone(&upstreams), tls_state.challenges().clone())
             .with_cache(Arc::clone(&cache))
-            .with_waf_pool(Arc::clone(&waf_pool)),
+            .with_waf_store(waf_pool.clone()),
     );
     let metrics = Arc::new(MetricsRegistry::new());
     let (_audit_tx, audit_rx) = mpsc::channel(16);

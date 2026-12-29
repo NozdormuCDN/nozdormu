@@ -11,10 +11,10 @@ use std::sync::Arc;
 use aws_lc_rs::kem::{DecapsulationKey, ML_KEM_1024};
 use nozdormu_edge_agent::{AgentError, ClusterStateApplier, SnapshotCipher};
 use nozdormu_edge_cache::{CacheConfig, CacheEngine};
-use nozdormu_edge_proxy::ProxyPipeline;
+use nozdormu_edge_proxy::waf::mock::MockWafEngine;
+use nozdormu_edge_proxy::{ProxyPipeline, WafEngine as _};
 use nozdormu_edge_tls::{SniCertRouter, TlsIngressState};
 use nozdormu_edge_upstream::UpstreamPoolManager;
-use nozdormu_edge_waf::WafProfilePool;
 use nozdormu_proto::{
     CachePolicyConfig, CertId, CertSource, CompressionConfig, EdgeCertificateBundle,
     EdgeClusterSnapshot, EdgeConfigDeltaOp, EdgeRevisionEvent, EdgeSiteConfig,
@@ -73,12 +73,12 @@ fn make_applier(
 ) {
     let tls_state = Arc::new(TlsIngressState::new(Arc::new(SniCertRouter::new())).unwrap());
     let upstreams = Arc::new(UpstreamPoolManager::new());
-    let waf_pool = Arc::new(WafProfilePool::new());
+    let waf_pool = MockWafEngine.create_store().unwrap();
     let cache = Arc::new(CacheEngine::open(CacheConfig::default()).unwrap());
     let pipeline = Arc::new(
         ProxyPipeline::new(Arc::clone(&upstreams), tls_state.challenges().clone())
             .with_cache(Arc::clone(&cache))
-            .with_waf_pool(Arc::clone(&waf_pool)),
+            .with_waf_store(waf_pool.clone()),
     );
     let applier = ClusterStateApplier::new(
         Arc::clone(&tls_state),
@@ -255,7 +255,7 @@ async fn mixed_delta_publishes_only_after_save_and_can_retry() {
     assert_eq!(applier.current_revision().await, base);
     assert!(tls.sni_router().resolve_host(host).is_some());
     assert!(pipeline.upstreams().get(&pool).is_some());
-    assert!(pipeline.waf_pool().unwrap().get(&profile).is_some());
+    assert!(pipeline.waf_store().unwrap().has_profile(&profile));
     assert_eq!(cache.next_seq(), before + 1);
     assert_eq!(cache.enqueue_prefetch(&prefetch), 1);
     std::fs::remove_dir(&path).unwrap();
@@ -266,7 +266,7 @@ async fn mixed_delta_publishes_only_after_save_and_can_retry() {
     );
     assert!(tls.sni_router().resolve_host(host).is_none());
     assert!(pipeline.upstreams().get(&pool).is_none());
-    assert!(pipeline.waf_pool().unwrap().get(&profile).is_none());
+    assert!(!pipeline.waf_store().unwrap().has_profile(&profile));
     assert_eq!(cache.next_seq(), before + 3);
     let disk = cipher.load_snapshot(&path).unwrap().unwrap();
     assert_eq!(disk.revision, end);

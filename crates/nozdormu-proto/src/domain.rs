@@ -396,7 +396,7 @@ impl Default for CompressionConfig {
     }
 }
 
-/// Shared content-addressed WAF rule bundle for `zephrys::MemoryFs`.
+/// Shared content-addressed WAF rule bundle consumed by a pluggable `WafEngine` implementation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WafProfileConfig {
     /// Unique profile identifier.

@@ -25,7 +25,7 @@ members = [
     "crates/nozdormu-cli",
     "crates/nozdormu-edge-tls",
     "crates/nozdormu-edge-rules",
-    "crates/nozdormu-edge-waf",
+    "crates/nozdormu-edge-static",
     "crates/nozdormu-edge-cache",
     "crates/nozdormu-edge-upstream",
     "crates/nozdormu-edge-proxy",
@@ -71,7 +71,7 @@ nozdormu-ctrl = { path = "crates/nozdormu-ctrl" }
 nozdormu-cli = { path = "crates/nozdormu-cli" }
 nozdormu-edge-tls = { path = "crates/nozdormu-edge-tls" }
 nozdormu-edge-rules = { path = "crates/nozdormu-edge-rules" }
-nozdormu-edge-waf = { path = "crates/nozdormu-edge-waf" }
+nozdormu-edge-static = { path = "crates/nozdormu-edge-static" }
 nozdormu-edge-cache = { path = "crates/nozdormu-edge-cache" }
 nozdormu-edge-upstream = { path = "crates/nozdormu-edge-upstream" }
 nozdormu-edge-proxy = { path = "crates/nozdormu-edge-proxy" }
@@ -85,11 +85,8 @@ nozdormu-k8s-ctrl = { path = "crates/nozdormu-k8s-ctrl" }
 nozdormu-mesh-te = { path = "crates/nozdormu-mesh-te" }
 nozdormu-edge = { path = "crates/nozdormu-edge" }
 
-# External proprietary WAF repository (private SSH Git; zero `../` path coupling)
-zephrys = { git = "ssh://git@github.com/NozdormuCDN/zephrys.git", branch = "main" }
-
 # Open-source ecosystem single-crate packages managed via crates.io
-zilliax = { version = "0.9.0", default-features = false }
+zilliax = { version = "0.9.1", default-features = false }
 windlord = { version = "0.2.0", default-features = false, features = ["quinn"] }
 dredge = { package = "dredge-ng", version = "0.11.0", default-features = false, features = ["chimera"] }
 lers = { package = "lers-acme", version = "0.1.1", default-features = false }

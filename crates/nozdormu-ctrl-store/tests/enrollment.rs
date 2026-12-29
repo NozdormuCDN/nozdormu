@@ -1,4 +1,5 @@
 #![doc = "Transactional agent enrollment and rotation contracts."]
+#![allow(clippy::too_many_lines, clippy::similar_names)]
 use nozdormu_ctrl_store::{
     CreateJoinToken, CtrlStore, NodeRequest, NodeUpdate, RedbCtrlStore, StoreError, sha256_bytes,
 };

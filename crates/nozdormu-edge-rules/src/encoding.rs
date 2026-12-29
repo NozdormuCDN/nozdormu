@@ -88,62 +88,90 @@ impl AcceptedEncodings {
     }
 }
 
+/// Maximum comma-separated `Accept-Encoding` items parsed per header value to bound CPU cost.
+const MAX_ACCEPT_ENCODING_ITEMS: usize = 32;
+
+/// Parses a raw `Accept-Encoding` header value string into [`AcceptedEncodings`].
+#[must_use]
+pub fn parse_accept_encoding_str(raw: &str) -> AcceptedEncodings {
+    let mut acc = AcceptedEncodings::default();
+    let mut br_q: Option<u16> = None;
+    let mut gzip_q: Option<u16> = None;
+    let mut star_q: Option<u16> = None;
+    accumulate_accept_encoding(raw, &mut br_q, &mut gzip_q, &mut star_q);
+    finalize_accept_encoding(br_q, gzip_q, star_q, &mut acc);
+    acc
+}
+
 /// Parses one or more `Accept-Encoding` header values into [`AcceptedEncodings`].
 #[must_use]
 pub fn parse_accept_encoding(headers: &HeaderMap) -> AcceptedEncodings {
+    let mut acc = AcceptedEncodings::default();
     let mut br_q: Option<u16> = None;
     let mut gzip_q: Option<u16> = None;
     let mut star_q: Option<u16> = None;
 
-    for val in headers.get_all(ACCEPT_ENCODING) {
+    for val in headers.get_all(ACCEPT_ENCODING).iter().take(8) {
         let Ok(raw) = val.to_str() else {
             continue;
         };
-        for item in raw.split(',') {
-            let trimmed = item.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let mut parts = trimmed.split(';');
-            let token = parts.next().unwrap_or_default().trim();
-            let mut q: u16 = 1000;
-            for param in parts {
-                if let Some((k, v)) = param.split_once('=')
-                    && k.trim().eq_ignore_ascii_case("q")
-                    && let Some(parsed) = parse_qvalue(v.trim())
-                {
-                    q = parsed;
-                }
-            }
-            if token.eq_ignore_ascii_case("br") {
-                br_q = Some(br_q.map_or(q, |prev| prev.max(q)));
-            } else if token.eq_ignore_ascii_case("gzip") || token.eq_ignore_ascii_case("x-gzip") {
-                gzip_q = Some(gzip_q.map_or(q, |prev| prev.max(q)));
-            } else if token == "*" {
-                star_q = Some(star_q.map_or(q, |prev| prev.max(q)));
+        accumulate_accept_encoding(raw, &mut br_q, &mut gzip_q, &mut star_q);
+    }
+
+    finalize_accept_encoding(br_q, gzip_q, star_q, &mut acc);
+    acc
+}
+
+fn accumulate_accept_encoding(
+    raw: &str,
+    br_q: &mut Option<u16>,
+    gzip_q: &mut Option<u16>,
+    star_q: &mut Option<u16>,
+) {
+    for item in raw.split(',').take(MAX_ACCEPT_ENCODING_ITEMS) {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split(';');
+        let token = parts.next().unwrap_or_default().trim();
+        let mut q: u16 = 1000;
+        for param in parts.take(4) {
+            if let Some((k, v)) = param.split_once('=')
+                && k.trim().eq_ignore_ascii_case("q")
+                && let Some(parsed) = parse_qvalue(v.trim())
+            {
+                q = parsed;
             }
         }
+        if token.eq_ignore_ascii_case("br") {
+            *br_q = Some(br_q.map_or(q, |prev| prev.max(q)));
+        } else if token.eq_ignore_ascii_case("gzip") || token.eq_ignore_ascii_case("x-gzip") {
+            *gzip_q = Some(gzip_q.map_or(q, |prev| prev.max(q)));
+        } else if token == "*" {
+            *star_q = Some(star_q.map_or(q, |prev| prev.max(q)));
+        }
     }
+}
 
+fn finalize_accept_encoding(
+    br_q: Option<u16>,
+    gzip_q: Option<u16>,
+    star_q: Option<u16>,
+    out: &mut AcceptedEncodings,
+) {
     let eff_br = br_q.or(star_q).unwrap_or(0);
     let eff_gzip = gzip_q.or(star_q).unwrap_or(0);
-
-    AcceptedEncodings {
-        br: eff_br > 0,
-        gzip: eff_gzip > 0,
-        br_q: eff_br,
-        gzip_q: eff_gzip,
-    }
+    out.br = eff_br > 0;
+    out.gzip = eff_gzip > 0;
+    out.br_q = eff_br;
+    out.gzip_q = eff_gzip;
 }
 
 /// Canonicalizes a raw `Accept-Encoding` header string (`br` > `gzip` > `identity`).
 #[must_use]
 pub fn canonicalize_accept_encoding_str(raw: &str) -> CanonicalEncoding {
-    let mut map = HeaderMap::new();
-    if let Ok(val) = HeaderValue::from_str(raw) {
-        map.insert(ACCEPT_ENCODING, val);
-    }
-    parse_accept_encoding(&map).canonical()
+    parse_accept_encoding_str(raw).canonical()
 }
 
 /// Inspects `headers` for `Accept-Encoding`, returns the parsed [`AcceptedEncodings`], and

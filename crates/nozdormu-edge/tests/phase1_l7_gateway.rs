@@ -23,11 +23,13 @@ use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use nozdormu_edge_cache::{CacheConfig, CacheEngine};
-use nozdormu_edge_proxy::{ConnContext, IngressProtocol, ProxyPipeline};
+use nozdormu_edge_proxy::waf::mock::MockWafEngine;
+use nozdormu_edge_proxy::{
+    ConnContext, IngressProtocol, ProxyPipeline, WafEngine as _, compute_bundle_sha256,
+};
 use nozdormu_edge_upstream::{
     SendOptions, UpstreamPoolManager, current_endpoint_gc_epoch, empty_body, full_body,
 };
-use nozdormu_edge_waf::{WafProfilePool, compute_bundle_sha256};
 use nozdormu_gateway_ir::{
     CorsPolicy, EndpointStatus, FeatureOverride, GatewayEndpointSpec, GatewayHealthCheckSpec,
     GatewayLbPolicy, GlobalFeatureGates, HeaderOp, L7RouteSpec, PathMatch, PathRewrite,
@@ -238,6 +240,8 @@ fn base_route(id: &str, host: &str, path: PathMatch, pool: &str) -> L7RouteSpec 
             weight: 1,
             filters: Vec::new(),
         }],
+        static_dir: None,
+        module: None,
         timeouts: None,
         retry: None,
         policy: RouteFeaturePolicy {
@@ -339,7 +343,7 @@ async fn mixed_routes_filters_weighted_retry_timeout_and_h2c_trailers() {
         "/waf.conf".to_owned(),
         b"SecRuleEngine On\nSecResponseBodyAccess Off\nSecRule ARGS:q \"@contains evil\" \"id:9010,phase:1,deny,status:403\"\n".to_vec(),
     )];
-    let waf_pool = Arc::new(WafProfilePool::new());
+    let waf_pool = MockWafEngine.create_store().unwrap();
     waf_pool
         .reload_profiles(vec![WafProfileConfig {
             id: WafProfileId::new("strict"),
@@ -480,7 +484,7 @@ async fn mixed_routes_filters_weighted_retry_timeout_and_h2c_trailers() {
     )
     .with_global_features(GlobalFeatureGates::on_demand())
     .with_cache(cache)
-    .with_waf_pool(waf_pool);
+    .with_waf_store(waf_pool);
     pipeline
         .reload_gateway_routes(&[
             r_api, r_static, r_admin, r_redir, r_split, r_retry, r_slow, r_grpc,

@@ -13,7 +13,7 @@ use nozdormu_edge_proxy::{
     serve_http_stream_with_tuning,
 };
 use nozdormu_edge_rules::IpCidrAcl;
-use nozdormu_edge_tls::TlsIngressState;
+use nozdormu_edge_tls::{SniCertRouter, TlsIngressState};
 use nozdormu_edge_upstream::{IngressTransportTuning, UpstreamPoolManager, apply_tcp_tuning};
 use nozdormu_gateway_ir::{ClientMtlsSpec, TlsMode};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
@@ -30,6 +30,7 @@ use crate::router::{CompiledL4Route, L4RouteTable};
 
 const DEFAULT_PROXY_PROTO_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Hot-swappable per-listener runtime configuration updated by `ListenerManager` without dropping
 /// active connections.
@@ -48,6 +49,10 @@ pub struct ListenerRuntimeConfig {
     pub proxy_protocol: bool,
     /// Trusted proxy peer CIDR allowlist (fail-closed when empty).
     pub trusted_proxies: IpCidrAcl,
+    /// Optional listener-scoped certificate router (defaults to global `TlsIngressState` router).
+    pub sni_router: Option<Arc<SniCertRouter>>,
+    /// Optional pre-built reusable `rustls::ServerConfig` preserving TLS 1.3 ticket keys.
+    pub server_config: Option<Arc<rustls::ServerConfig>>,
 }
 
 /// Shared dependencies injected into L4 and shared-port L7 listeners.
@@ -410,6 +415,7 @@ pub(crate) async fn serve_tls_or_https_listener_with_tuning(
     drain_connections(drain_tx, drain.drain_timeout).await;
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_tls_or_https_conn(
     mut stream: TcpStream,
     peer_addr: SocketAddr,
@@ -419,6 +425,73 @@ async fn handle_tls_or_https_conn(
     conn_drain: watch::Receiver<bool>,
     tuning: &IngressTransportTuning,
 ) {
+    // 0. Fast direct TLS termination path when no PROXY protocol or L4 passthrough routes exist.
+    if !cfg.proxy_protocol
+        && cfg.tls_mode == TlsMode::Terminate
+        && !deps.l4_routes.load().has_tls_routes()
+    {
+        let router = cfg
+            .sni_router
+            .as_ref()
+            .unwrap_or_else(|| deps.tls_state.sni_router());
+        let tls_stream = if let Some(ref sc) = cfg.server_config {
+            match tokio::time::timeout(
+                DEFAULT_TLS_HANDSHAKE_TIMEOUT,
+                deps.tls_state.accept_tls_stream_with_server_config(
+                    stream,
+                    Some(local_addr.ip()),
+                    sc,
+                    router,
+                    cfg.pqc_strict,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(err)) => {
+                    tracing::debug!(error = %err, %peer_addr, "TLS termination handshake failed");
+                    return;
+                }
+                Err(_) => {
+                    tracing::debug!(%peer_addr, "TLS termination handshake timed out");
+                    return;
+                }
+            }
+        } else {
+            match tokio::time::timeout(
+                DEFAULT_TLS_HANDSHAKE_TIMEOUT,
+                deps.tls_state.accept_tls_stream_with_options(
+                    stream,
+                    Some(local_addr.ip()),
+                    cfg.pqc_strict,
+                    &cfg.client_mtls,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(err)) => {
+                    tracing::debug!(error = %err, %peer_addr, "TLS termination handshake failed");
+                    return;
+                }
+                Err(_) => {
+                    tracing::debug!(%peer_addr, "TLS termination handshake timed out");
+                    return;
+                }
+            }
+        };
+        serve_accepted_tls_stream_with_tuning(
+            tls_stream,
+            peer_addr,
+            local_addr,
+            deps.pipeline,
+            conn_drain,
+            tuning,
+        )
+        .await;
+        return;
+    }
+
     let (real_client, real_local) =
         match accept_with_proxy_protocol(&mut stream, peer_addr, local_addr, cfg).await {
             Ok(pair) => pair,
@@ -477,20 +550,54 @@ async fn handle_tls_or_https_conn(
     }
 
     // 2. Terminate TLS (with optional downstream client mTLS & PQC strict policy) and serve L7.
-    let tls_stream = match deps
-        .tls_state
-        .accept_tls_stream_with_options(
-            prefixed,
-            Some(real_local.ip()),
-            cfg.pqc_strict,
-            &cfg.client_mtls,
+    let router = cfg
+        .sni_router
+        .as_ref()
+        .unwrap_or_else(|| deps.tls_state.sni_router());
+    let tls_stream = if let Some(ref sc) = cfg.server_config {
+        match tokio::time::timeout(
+            DEFAULT_TLS_HANDSHAKE_TIMEOUT,
+            deps.tls_state.accept_tls_stream_with_server_config(
+                prefixed,
+                Some(real_local.ip()),
+                sc,
+                router,
+                cfg.pqc_strict,
+            ),
         )
         .await
-    {
-        Ok(s) => s,
-        Err(err) => {
-            tracing::debug!(error = %err, %real_client, "TLS termination handshake failed");
-            return;
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(err)) => {
+                tracing::debug!(error = %err, %real_client, "TLS termination handshake failed");
+                return;
+            }
+            Err(_) => {
+                tracing::debug!(%real_client, "TLS termination handshake timed out");
+                return;
+            }
+        }
+    } else {
+        match tokio::time::timeout(
+            DEFAULT_TLS_HANDSHAKE_TIMEOUT,
+            deps.tls_state.accept_tls_stream_with_options(
+                prefixed,
+                Some(real_local.ip()),
+                cfg.pqc_strict,
+                &cfg.client_mtls,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(err)) => {
+                tracing::debug!(error = %err, %real_client, "TLS termination handshake failed");
+                return;
+            }
+            Err(_) => {
+                tracing::debug!(%real_client, "TLS termination handshake timed out");
+                return;
+            }
         }
     };
     serve_accepted_tls_stream_with_tuning(

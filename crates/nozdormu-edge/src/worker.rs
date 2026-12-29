@@ -16,14 +16,14 @@ use nozdormu_edge_cache::CacheEngine;
 use nozdormu_edge_h3::generation::{serve_ipc_worker_endpoint, worker_endpoint_ipc};
 use nozdormu_edge_h3::{H3TransportOptions, build_quic_server_config_with_options};
 use nozdormu_edge_proxy::{
-    Http01FallbackClient, ProxyPipeline, ProxyTelemetry, ServerDrainConfig,
-    serve_http_stream_with_tuning, serve_https_stream_with_tuning,
+    ChannelWafAuditSink, Http01FallbackClient, ProxyPipeline, ProxyTelemetry, ServerDrainConfig,
+    WafAuditSink, WafError, noop_audit_sink, serve_http_stream_with_tuning,
+    serve_https_stream_with_tuning,
 };
 use nozdormu_edge_rules::SiteGovernanceTable;
 use nozdormu_edge_tls::{SniCertRouter, TlsIngressState};
 use nozdormu_edge_upstream::{UpstreamPoolManager, spawn_health_prober};
-use nozdormu_edge_waf::{ChannelWafAuditSink, WafAuditSink, WafProfilePool, noop_audit_sink};
-use nozdormu_proto::EdgeClusterSnapshotV2;
+use nozdormu_proto::{EdgeClusterSnapshotV2, WafMode};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader as TokioBufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, oneshot, watch};
@@ -141,6 +141,21 @@ impl WorkerRuntime {
     /// Returns [`EdgeError`] if config, socket setup, enrollment, or `Front` connection fails.
     #[allow(clippy::too_many_lines)]
     pub async fn start_async(config: &EdgeConfig) -> Result<WorkerHandle, EdgeError> {
+        Self::start_async_with_extensions(config, crate::extensions::EdgeExtensions::default())
+            .await
+    }
+
+    /// Starts a `--role worker` with the supplied [`EdgeExtensions`](crate::EdgeExtensions).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EdgeError`] if config, WAF availability, socket setup, enrollment, or `Front`
+    /// connection fails.
+    #[allow(clippy::too_many_lines)]
+    pub async fn start_async_with_extensions(
+        config: &EdgeConfig,
+        extensions: crate::extensions::EdgeExtensions,
+    ) -> Result<WorkerHandle, EdgeError> {
         let ipc_dir = config
             .front_ipc_dir
             .clone()
@@ -174,8 +189,31 @@ impl WorkerRuntime {
                         config.tls.pqc_strict,
                     )?);
                     let cache = Arc::new(CacheEngine::open(cache_cfg)?);
-                    let waf_pool = Arc::new(WafProfilePool::new());
-                    waf_pool.reload_profiles_sync(&compiled.waf_profiles)?;
+                    let sites_list = compiled.site_table.all_sites();
+                    let need_waf = config.features.waf.allows_activation()
+                        && (!compiled.waf_profiles.is_empty()
+                            || sites_list
+                                .iter()
+                                .any(|s| s.waf.mode != WafMode::Off && s.waf.profile_id.is_some()));
+                    let waf_subsystem = if need_waf {
+                        let engine = extensions.waf_engine();
+                        if !engine.is_available() {
+                            return Err(EdgeError::Waf(WafError::EngineUnavailable(
+                                "worker standalone configuration enables WAF or defines `[[waf_profiles]]`"
+                                    .to_owned(),
+                            )));
+                        }
+                        let waf_store = engine.create_store()?;
+                        waf_store.reload_profiles_sync(&compiled.waf_profiles)?;
+                        Arc::new(nozdormu_edge_proxy::WafSubsystem::from_engine_and_store(
+                            Arc::clone(engine),
+                            waf_store,
+                        ))
+                    } else {
+                        Arc::new(nozdormu_edge_proxy::WafSubsystem::dormant_with_engine(
+                            Arc::clone(extensions.waf_engine()),
+                        ))
+                    };
                     let metrics = Arc::new(MetricsRegistry::new());
                     metrics.set_h3_congestion_algo(config.h3_congestion.as_str());
                     let (writer, log_h) = match config.access_log.to_access_log_config()? {
@@ -187,15 +225,20 @@ impl WorkerRuntime {
                     };
                     let tel: Arc<dyn ProxyTelemetry> =
                         Arc::new(EdgeTelemetrySink::new(Arc::clone(&metrics), writer));
+                    let audit_sink = extensions
+                        .waf_audit_sink()
+                        .cloned()
+                        .unwrap_or_else(noop_audit_sink);
                     let pipeline = Arc::new(
                         ProxyPipeline::new(Arc::clone(&upstreams), tls_state.challenges().clone())
                             .with_tls_router(Arc::clone(tls_state.sni_router()))
                             .with_cache(Arc::clone(&cache))
                             .with_skip_waf_on_cache_hit(config.cache.skip_waf_on_cache_hit)
                             .with_governance(Arc::new(compiled.governance_table))
-                            .with_waf_pool(waf_pool)
-                            .with_waf_audit_sink(noop_audit_sink())
+                            .with_waf_subsystem(waf_subsystem)
+                            .with_waf_audit_sink(audit_sink)
                             .with_waf_spool_config(config.waf_spool.clone())
+                            .with_modules(Arc::clone(extensions.modules()))
                             .with_telemetry(tel),
                     );
                     pipeline.reload_sites(compiled.site_table);
@@ -224,7 +267,7 @@ impl WorkerRuntime {
                         config.tls.pqc_strict,
                     )?);
                     let cache = Arc::new(CacheEngine::open(cache_cfg)?);
-                    let waf_pool = Arc::new(WafProfilePool::new());
+                    let waf_store = extensions.waf_engine().create_store()?;
                     let governance = Arc::new(SiteGovernanceTable::new());
                     let metrics = Arc::new(MetricsRegistry::new());
                     metrics.set_h3_congestion_algo(config.h3_congestion.as_str());
@@ -239,15 +282,21 @@ impl WorkerRuntime {
                         Arc::new(EdgeTelemetrySink::new(Arc::clone(&metrics), writer));
                     let (waf_sink, waf_rx) = ChannelWafAuditSink::bounded(4096);
                     let waf_audit_sink: Arc<dyn WafAuditSink> = Arc::new(waf_sink);
+                    let waf_subsystem =
+                        Arc::new(nozdormu_edge_proxy::WafSubsystem::from_engine_and_store(
+                            Arc::clone(extensions.waf_engine()),
+                            waf_store.clone(),
+                        ));
                     let mut pb =
                         ProxyPipeline::new(Arc::clone(&upstreams), tls_state.challenges().clone())
                             .with_tls_router(Arc::clone(tls_state.sni_router()))
                             .with_cache(Arc::clone(&cache))
                             .with_skip_waf_on_cache_hit(config.cache.skip_waf_on_cache_hit)
                             .with_governance(governance)
-                            .with_waf_pool(Arc::clone(&waf_pool))
+                            .with_waf_subsystem(waf_subsystem)
                             .with_waf_audit_sink(waf_audit_sink)
                             .with_waf_spool_config(config.waf_spool.clone())
+                            .with_modules(Arc::clone(extensions.modules()))
                             .with_telemetry(tel);
                     if let Some(fb_url) = &cluster_cfg.http01_fallback_url {
                         let ca_pem = cluster_cfg.resolve_ctrl_ca_pem()?;
@@ -261,7 +310,7 @@ impl WorkerRuntime {
                         Arc::clone(&tls_state),
                         Arc::clone(&upstreams),
                         Arc::clone(&pipeline),
-                        waf_pool,
+                        waf_store,
                         Arc::clone(&cache),
                         Arc::clone(&metrics),
                         waf_rx,

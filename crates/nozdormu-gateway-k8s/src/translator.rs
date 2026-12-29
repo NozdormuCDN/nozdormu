@@ -476,6 +476,8 @@ impl GatewayTranslator {
                         client_mtls: ClientMtlsSpec::default(),
                         proxy_protocol: false,
                         trusted_proxy_cidrs: Vec::new(),
+                        cert_ids: Vec::new(),
+                        alpn_protocols: Vec::new(),
                         feature_defaults: GatewayFeatureDefaults::default(),
                     });
                 }
@@ -707,6 +709,8 @@ impl GatewayTranslator {
                                 matches,
                                 filters: filters.clone(),
                                 backends: backends.clone(),
+                                static_dir: None,
+                                module: None,
                                 timeouts: timeouts.clone(),
                                 retry: retry.clone(),
                                 policy: RouteFeaturePolicy::default(),
@@ -906,6 +910,8 @@ impl GatewayTranslator {
                                 matches,
                                 filters: filters.clone(),
                                 backends: backends.clone(),
+                                static_dir: None,
+                                module: None,
                                 timeouts: None,
                                 retry: None,
                                 policy: RouteFeaturePolicy::default(),

@@ -15,11 +15,12 @@ use hyper::body::{Body, Frame, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use nozdormu_edge_proxy::waf::mock::{MOCK_FAST_SEMANTIC_PROFILE_ID, MockWafEngine};
 use nozdormu_edge_proxy::{
-    ConnContext, IngressProtocol, ProxyPipeline, SiteTable, WafOverflowMode, WafSpoolConfig,
+    ConnContext, IngressProtocol, ProxyPipeline, SiteTable, WafEngine as _, WafOverflowMode,
+    WafSpoolConfig,
 };
 use nozdormu_edge_upstream::{BoxBody, UpstreamError, UpstreamPoolManager, full_body};
-use nozdormu_edge_waf::{BUILTIN_FAST_SEMANTIC_PROFILE_ID, WafProfilePool};
 use nozdormu_proto::{
     CachePolicyConfig, CompressionConfig, EdgeSiteConfig, EdgeUpstreamPoolConfig,
     HealthCheckConfig, IpAclConfig, LbPolicy, SiteId, SiteWafBinding, TenantId, UpstreamEndpoint,
@@ -167,10 +168,10 @@ fn build_waf_pipeline(origin: SocketAddr, spool_cfg: WafSpoolConfig) -> Arc<Prox
         pqc_strict: false,
     }];
     let upstreams = Arc::new(UpstreamPoolManager::from_configs(&pools).unwrap());
-    let waf_pool = Arc::new(WafProfilePool::new());
+    let waf_store = MockWafEngine.create_store().unwrap();
     let pipeline = Arc::new(
         ProxyPipeline::new(upstreams, zilliax::listener::Challenges::default())
-            .with_waf_pool(waf_pool)
+            .with_waf_store(waf_store)
             .with_waf_spool_config(spool_cfg),
     );
     let site = EdgeSiteConfig {
@@ -191,7 +192,7 @@ fn build_waf_pipeline(origin: SocketAddr, spool_cfg: WafSpoolConfig) -> Arc<Prox
             ..Default::default()
         },
         waf: SiteWafBinding {
-            profile_id: Some(WafProfileId::new(BUILTIN_FAST_SEMANTIC_PROFILE_ID)),
+            profile_id: Some(WafProfileId::new(MOCK_FAST_SEMANTIC_PROFILE_ID)),
             mode: WafMode::On,
             disabled_rule_ids: Vec::new(),
             disabled_rule_ranges: Vec::new(),

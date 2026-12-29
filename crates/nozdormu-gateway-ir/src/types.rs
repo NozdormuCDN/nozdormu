@@ -126,6 +126,12 @@ pub struct ListenerSpec {
     /// CIDR prefixes allowed to supply PROXY Protocol headers.
     #[serde(default)]
     pub trusted_proxy_cidrs: Vec<String>,
+    /// Optional listener-scoped certificate IDs (empty uses the global certificate table).
+    #[serde(default)]
+    pub cert_ids: Vec<CertId>,
+    /// Optional explicit ALPN protocol tokens (empty uses protocol defaults).
+    #[serde(default)]
+    pub alpn_protocols: Vec<String>,
     /// Gateway-tier default overrides for routes bound to this listener.
     #[serde(default)]
     pub feature_defaults: GatewayFeatureDefaults,
@@ -628,6 +634,22 @@ impl Default for RouteFeaturePolicy {
 /// kind, missing `ReferenceGrant`, or nonexistent `Service`/port) so the data plane returns `500`.
 pub const INVALID_BACKEND_POOL_ID: &str = "__nozdormu_invalid_backend__";
 
+/// Declarative native static directory serving target attached to an [`L7RouteSpec`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaticDirSpec {
+    /// Filesystem root directory from which static assets are served.
+    pub root: PathBuf,
+    /// Optional URL path prefix stripped on a segment boundary before resolving under `root`.
+    #[serde(default)]
+    pub strip_prefix: Option<String>,
+    /// Serve sibling `.br` / `.gz` pre-compressed assets according to `Accept-Encoding`.
+    #[serde(default = "default_true")]
+    pub precompressed: bool,
+    /// Optional bounded cache budget in bytes (`None` uses the server default of `64 MiB`).
+    #[serde(default)]
+    pub max_cache_bytes: Option<usize>,
+}
+
 /// Compiled L7 HTTP/gRPC route specification.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct L7RouteSpec {
@@ -662,6 +684,12 @@ pub struct L7RouteSpec {
     /// Target upstream backends with weights.
     #[serde(default)]
     pub backends: Vec<WeightedBackendRef>,
+    /// Optional native static file directory target (mutually exclusive with `backends`/`module`).
+    #[serde(default)]
+    pub static_dir: Option<StaticDirSpec>,
+    /// Optional registered in-process module name (mutually exclusive with `backends`/`static_dir`).
+    #[serde(default)]
+    pub module: Option<String>,
     /// Optional timeout policy.
     #[serde(default)]
     pub timeouts: Option<TimeoutPolicy>,
@@ -1023,11 +1051,16 @@ impl GatewaySnapshot {
                 flags = flags.with(RouteFeatureFlags::IS_GRPC);
             }
 
-            let has_invalid_backend = route.backends.is_empty()
-                || route
-                    .backends
-                    .iter()
-                    .any(|b| b.weight == 0 || b.pool_id.as_str() == INVALID_BACKEND_POOL_ID);
+            let is_local_target = route.static_dir.is_some() || route.module.is_some();
+            let has_invalid_backend = if is_local_target {
+                false
+            } else {
+                route.backends.is_empty()
+                    || route
+                        .backends
+                        .iter()
+                        .any(|b| b.weight == 0 || b.pool_id.as_str() == INVALID_BACKEND_POOL_ID)
+            };
             let waf_blocks_direct = flags.contains(RouteFeatureFlags::WAF_ACTIVE)
                 && !flags.contains(RouteFeatureFlags::WAF_INBOUND_ONLY);
             let direct_ok = route.policy.automatic_https.is_empty()

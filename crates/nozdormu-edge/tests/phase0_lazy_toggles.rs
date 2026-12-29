@@ -20,8 +20,8 @@ use nozdormu_edge::{
     StandaloneSiteGovernanceConfig, StandaloneUpstreamConfig, StandaloneWafProfileConfig,
     UpstreamEndpointConfig,
 };
-use nozdormu_edge_proxy::SiteTable;
-use nozdormu_edge_waf::compute_bundle_sha256;
+use nozdormu_edge_proxy::waf::mock::MockWafEngine;
+use nozdormu_edge_proxy::{SiteTable, compute_bundle_sha256};
 use nozdormu_proto::{
     CachePolicyConfig, CompressionConfig, EdgeSiteConfig, IpAclConfig, SiteId, SiteWafBinding,
     TenantId, UpstreamPoolId, WafMode, WafProfileConfig, WafProfileId,
@@ -171,7 +171,7 @@ async fn dormant_startup_has_zero_cache_waf_and_shield_overhead() {
     let http_addr = handle.http_addrs()[0];
 
     assert!(handle.try_cache().is_none());
-    assert!(handle.try_waf_pool().is_none());
+    assert!(handle.try_waf_store().is_none());
     assert!(!handle.pipeline().is_shield_enabled());
     assert!(!handle.pipeline().is_cache_active());
     assert!(!handle.pipeline().is_waf_active());
@@ -351,9 +351,14 @@ async fn runtime_hot_toggle_waf_dormant_active_dormant() {
 
     // Start with WAF kill-switch Off to verify dormant zero-overhead behavior.
     cfg.features.waf = GlobalFeatureMode::Off;
-    let handle = EdgeRuntime::start_async(&cfg).await.expect("start");
+    let handle = EdgeRuntime::start_async_with_extensions(
+        &cfg,
+        nozdormu_edge::EdgeExtensions::new().with_waf_engine(Arc::new(MockWafEngine)),
+    )
+    .await
+    .expect("start");
     let http_addr = handle.http_addrs()[0];
-    assert!(handle.try_waf_pool().is_none());
+    assert!(handle.try_waf_store().is_none());
 
     let (st1, _, _) = http_get(http_addr, "plain.local", "/search?q=blockme").await;
     assert_eq!(st1, StatusCode::OK);
@@ -419,7 +424,7 @@ async fn runtime_hot_toggle_waf_dormant_active_dormant() {
     // Deactivate immediately -> traffic returns to pure passthrough.
     handle.waf_subsystem().expect("waf sub").force_deactivate();
     handle.pipeline().refresh_feature_flags();
-    assert!(handle.try_waf_pool().is_none());
+    assert!(handle.try_waf_store().is_none());
     let (st4, _, _) = http_get(http_addr, "plain.local", "/search?q=blockme").await;
     assert_eq!(st4, StatusCode::OK);
 

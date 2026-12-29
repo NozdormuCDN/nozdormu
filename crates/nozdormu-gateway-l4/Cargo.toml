@@ -19,13 +19,13 @@ nozdormu-edge-upstream.workspace = true
 nozdormu-gateway-ir.workspace = true
 nozdormu-proto.workspace = true
 parking_lot.workspace = true
+rustls.workspace = true
 socket2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
-rustls.workspace = true
 rustls-pki-types.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-rustls.workspace = true

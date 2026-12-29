@@ -22,7 +22,7 @@ use tokio::sync::{Notify, watch};
 
 use crate::congestion::H3TransportOptions;
 use crate::error::H3Error;
-use crate::tls::build_quic_server_config_with_options;
+use crate::tls::{build_quic_server_config_with_options, build_quic_server_config_with_router};
 
 const KEEP_ALIVE_HEADER: HeaderName = HeaderName::from_static("keep-alive");
 const PROXY_CONNECTION_HEADER: HeaderName = HeaderName::from_static("proxy-connection");
@@ -69,6 +69,36 @@ pub fn bind_h3_endpoint_with_options(
     let local_ip = socket.local_addr().ok().map(|addr| addr.ip());
     let server_config =
         build_quic_server_config_with_options(tls_state, local_ip, pqc_strict, options)?;
+    let endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(server_config),
+        socket,
+        Arc::new(quinn::TokioRuntime),
+    )?;
+    Ok(endpoint)
+}
+
+/// Binds a `quinn::Endpoint` over a pre-configured non-blocking UDP socket using a
+/// listener-scoped [`nozdormu_edge_tls::SniCertRouter`] and optional explicit ALPN list.
+///
+/// # Errors
+///
+/// Returns [`H3Error`] if socket inspection, QUIC TLS configuration, or endpoint creation fails.
+pub fn bind_h3_endpoint_with_router(
+    socket: std::net::UdpSocket,
+    router: Arc<nozdormu_edge_tls::SniCertRouter>,
+    pqc_strict: bool,
+    options: H3TransportOptions,
+    alpn_protocols: &[String],
+) -> Result<quinn::Endpoint, H3Error> {
+    let local_ip = socket.local_addr().ok().map(|addr| addr.ip());
+    let server_config = build_quic_server_config_with_router(
+        router,
+        local_ip,
+        pqc_strict,
+        options,
+        alpn_protocols,
+    )?;
     let endpoint = quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
         Some(server_config),
@@ -349,8 +379,13 @@ async fn handle_h3_request(
         }
     };
 
-    let (mut send_stream, recv_stream) = req_stream.split();
+    let (mut send_stream, mut recv_stream) = req_stream.split();
     let (parts, ()) = req_head.into_parts();
+    if let Err(code) = validate_h3_request_headers(&parts) {
+        recv_stream.stop_sending(code);
+        send_stream.stop_stream(code);
+        return;
+    }
     let body: BoxBody = BoxBody::boxed(H3RecvBody::new(recv_stream));
     let req = Request::from_parts(parts, body);
 
@@ -389,6 +424,50 @@ async fn handle_h3_request(
     if let Err(err) = send_stream.finish().await {
         tracing::debug!(error = %err, "failed to finish HTTP/3 response stream");
     }
+}
+
+/// Validates incoming HTTP/3 request headers per RFC 9114 §4.2 / §4.3.
+fn validate_h3_request_headers(parts: &http::request::Parts) -> Result<(), Code> {
+    let headers = &parts.headers;
+    for forbidden in [
+        &CONNECTION,
+        &KEEP_ALIVE_HEADER,
+        &PROXY_CONNECTION_HEADER,
+        &TRANSFER_ENCODING,
+        &UPGRADE,
+    ] {
+        if headers.contains_key(forbidden) {
+            return Err(Code::H3_MESSAGE_ERROR);
+        }
+    }
+    for te_val in headers.get_all(http::header::TE) {
+        let Ok(s) = te_val.to_str() else {
+            return Err(Code::H3_MESSAGE_ERROR);
+        };
+        for tok in s.split(',') {
+            if tok.trim() != "trailers" {
+                return Err(Code::H3_MESSAGE_ERROR);
+            }
+        }
+    }
+    let mut host_iter = headers.get_all(http::header::HOST).iter();
+    if let Some(host_val) = host_iter.next() {
+        if host_iter.next().is_some() {
+            return Err(Code::H3_MESSAGE_ERROR);
+        }
+        let Ok(host_str) = host_val.to_str() else {
+            return Err(Code::H3_MESSAGE_ERROR);
+        };
+        if host_str.is_empty() {
+            return Err(Code::H3_MESSAGE_ERROR);
+        }
+        if let Some(auth) = parts.uri.authority()
+            && !auth.as_str().eq_ignore_ascii_case(host_str)
+        {
+            return Err(Code::H3_MESSAGE_ERROR);
+        }
+    }
+    Ok(())
 }
 
 fn strip_h3_forbidden_headers(headers: &mut HeaderMap) {

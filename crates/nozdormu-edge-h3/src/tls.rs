@@ -76,8 +76,30 @@ pub fn build_quic_server_config_with_options(
     pqc_strict: bool,
     options: H3TransportOptions,
 ) -> Result<quinn::ServerConfig, H3Error> {
+    build_quic_server_config_with_router(
+        Arc::clone(tls_state.sni_router()),
+        local_ip,
+        pqc_strict,
+        options,
+        &[],
+    )
+}
+
+/// Builds a `quinn::ServerConfig` bound to a listener-scoped [`SniCertRouter`] and optional
+/// explicit ALPN list (defaults to `["h3"]`).
+///
+/// # Errors
+///
+/// Returns [`H3Error`] if constructing the underlying `rustls` or QUIC server configuration fails.
+pub fn build_quic_server_config_with_router(
+    sni_router: Arc<SniCertRouter>,
+    local_ip: Option<IpAddr>,
+    pqc_strict: bool,
+    options: H3TransportOptions,
+    alpn_protocols: &[String],
+) -> Result<quinn::ServerConfig, H3Error> {
     let resolver = Arc::new(H3CertResolver {
-        sni_router: Arc::clone(tls_state.sni_router()),
+        sni_router,
         local_ip,
     });
 
@@ -86,7 +108,14 @@ pub fn build_quic_server_config_with_options(
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_no_client_auth()
             .with_cert_resolver(resolver);
-    tls_config.alpn_protocols = vec![b"h3".to_vec()];
+    tls_config.alpn_protocols = if alpn_protocols.is_empty() {
+        vec![b"h3".to_vec()]
+    } else {
+        alpn_protocols
+            .iter()
+            .map(|p| p.as_bytes().to_vec())
+            .collect()
+    };
     tls_config.max_early_data_size = 0;
 
     let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls_config)?;
@@ -97,7 +126,11 @@ pub fn build_quic_server_config_with_options(
         .clamp(65_536, MAX_H3_MAX_WINDOW_BYTES);
     let stream_rwnd = (max_window / 4).clamp(1_250_000, MAX_SAFE_QUINN_STREAM_RWND);
     let mut transport = quinn::TransportConfig::default();
-    transport.max_concurrent_bidi_streams(256u32.into());
+    transport.max_concurrent_bidi_streams(128u32.into());
+    transport.max_concurrent_uni_streams(32u32.into());
+    if let Ok(idle) = quinn::IdleTimeout::try_from(std::time::Duration::from_secs(30)) {
+        transport.max_idle_timeout(Some(idle));
+    }
     if let Ok(v) = quinn::VarInt::from_u64(stream_rwnd) {
         transport.stream_receive_window(v);
     }

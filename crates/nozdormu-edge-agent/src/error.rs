@@ -60,9 +60,9 @@ pub enum AgentError {
     #[error("edge rules error: {0}")]
     EdgeRules(#[from] nozdormu_edge_rules::RulesError),
 
-    /// WAF compilation error.
+    /// WAF engine or compilation error.
     #[error("edge WAF error: {0}")]
-    EdgeWaf(#[from] nozdormu_edge_waf::WafError),
+    EdgeWaf(#[from] nozdormu_edge_proxy::WafError),
 
     /// Cache engine error.
     #[error("edge cache error: {0}")]

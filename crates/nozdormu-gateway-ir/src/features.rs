@@ -39,7 +39,7 @@ pub enum FeatureOverride {
 /// Global master switches for all optional zero-overhead gateway subsystems.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GlobalFeatureGates {
-    /// Master toggle for the `zephrys` WAF subsystem.
+    /// Master toggle for the pluggable WAF subsystem.
     #[serde(default)]
     pub waf: GlobalFeatureMode,
     /// Master toggle for L1 in-memory `S3-FIFO` caching.

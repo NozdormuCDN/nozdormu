@@ -20,10 +20,9 @@ use nozdormu_edge_cache::{
     CacheConfig, CacheEngine, CacheKey, ChunkKey, InvalidationState, L2AdmissionPolicy, PrimaryKey,
     VarianceKey, X_CACHE_HEADER, build_object_meta, unix_now_ms,
 };
-use nozdormu_edge_proxy::{ConnContext, IngressProtocol, ProxyPipeline};
+use nozdormu_edge_proxy::{ConnContext, IngressProtocol, ProxyPipeline, WafStore};
 use nozdormu_edge_tls::{SniCertRouter, TlsIngressState};
 use nozdormu_edge_upstream::{UpstreamPoolManager, empty_body};
-use nozdormu_edge_waf::WafProfilePool;
 use nozdormu_proto::{
     CachePolicyConfig, CompressionConfig, EdgeClusterSnapshot, EdgeConfigDeltaOp,
     EdgeRevisionEvent, EdgeSiteConfig, EdgeUpstreamPoolConfig, HealthCheckConfig, IpAclConfig,
@@ -220,11 +219,11 @@ impl Fixture {
         );
         let tls = Arc::new(TlsIngressState::new(Arc::new(SniCertRouter::new())).unwrap());
         let pools = Arc::new(UpstreamPoolManager::new());
-        let waf = Arc::new(WafProfilePool::new());
+        let waf = WafStore::unsupported();
         let proxy = Arc::new(
             ProxyPipeline::new(pools.clone(), tls.challenges().clone())
                 .with_cache(cache.clone())
-                .with_waf_pool(waf.clone()),
+                .with_waf_store(waf.clone()),
         );
         let agent = ClusterStateApplier::new(
             tls.clone(),

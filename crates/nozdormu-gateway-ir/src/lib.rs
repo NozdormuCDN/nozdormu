@@ -18,7 +18,7 @@ pub use types::{
     L4RouteKind, L4RouteSpec, L7RouteSpec, ListenerId, ListenerProtocol, ListenerSpec,
     OutlierDetectionSpec, PathMatch, PathRewrite, QueryParamMatch, RetryPolicy, RouteFeaturePolicy,
     RouteFilter, RouteId, RouteMatch, SessionAffinityPolicy, ShieldMode, ShieldRingSpec,
-    TimeoutPolicy, TlsMode, UpstreamPoolSpec, UpstreamProtocol, WeightedBackendRef,
+    StaticDirSpec, TimeoutPolicy, TlsMode, UpstreamPoolSpec, UpstreamProtocol, WeightedBackendRef,
     hostname_precedence_rank,
 };
 
@@ -254,6 +254,8 @@ mod tests {
                 weight: 1,
                 filters: Vec::new(),
             }],
+            static_dir: None,
+            module: None,
             timeouts: None,
             retry: None,
             policy: RouteFeaturePolicy {

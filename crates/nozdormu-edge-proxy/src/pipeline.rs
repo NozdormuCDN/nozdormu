@@ -7,11 +7,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
+use crate::waf::{WafAuditSink, WafConnInfo, WafStore, WafSubsystem, noop_audit_sink};
 use arc_swap::ArcSwap;
 use http::header::{
     ALT_SVC, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue, LOCATION, RETRY_AFTER,
 };
 use http::{Method, Request, Response, StatusCode};
+use http_body_util::BodyExt as _;
 use hyper::body::Body as _;
 use hyper_util::rt::TokioIo;
 use nozdormu_edge_cache::{
@@ -21,12 +23,14 @@ use nozdormu_edge_rules::{
     AcceptedEncodings, RateLimitDecision, SiteGovernanceTable,
     canonicalize_request_accept_encoding, parse_accept_encoding,
 };
+use nozdormu_edge_static::{StaticFileServer, StaticServerConfig};
 use nozdormu_edge_upstream::{
     BoxBody, SendOptions, UpstreamError, UpstreamPoolManager, empty_body, full_body,
 };
-use nozdormu_edge_waf::{WafAuditSink, WafConnInfo, WafProfilePool, WafSubsystem, noop_audit_sink};
-use nozdormu_gateway_ir::{GlobalFeatureGates, L7RouteSpec, RouteFeatureFlags};
+use nozdormu_gateway_ir::{GlobalFeatureGates, L7RouteSpec, RouteFeatureFlags, RouteId};
 use nozdormu_proto::{EdgeSiteConfig, SiteId, UpstreamPoolId, WafMode};
+use rustc_hash::FxHashMap;
+use tokio::sync::Notify;
 use zilliax::listener::Challenges;
 
 use crate::body_spool::{WafSpoolConfig, WafSpoolGovernor};
@@ -48,6 +52,7 @@ use crate::hooks::{
     HookDecision, Http01FallbackClient, PipelineContext, ProxyHooks, ProxyTelemetry,
     RequestOutcomeKind, RequestTelemetryEvent,
 };
+use crate::module::{ModuleRegistry, ModuleRequest, ModuleResponse};
 use crate::site_table::SiteTable;
 use crate::waf_hook::{
     Phase34SyncOutcome, finish_waf_phase5, run_waf_phase2, run_waf_phase2_no_body, run_waf_phase4,
@@ -123,12 +128,16 @@ pub struct ProxyPipeline {
     ctrl_http01_fallback: Option<Arc<dyn Http01FallbackClient>>,
     self_endpoints: ArcSwap<HashSet<String>>,
     hooks: Option<Arc<dyn ProxyHooks>>,
+    modules: Arc<ModuleRegistry>,
+    static_servers: ArcSwap<FxHashMap<RouteId, Arc<StaticFileServer>>>,
     cache_subsystem: Arc<CacheSubsystem>,
     swr_tracker: Arc<SwrTracker>,
     global_features: ArcSwap<GlobalFeatureGates>,
     h3_alt_svc_port: ArcSwap<Option<u16>>,
     telemetry: Option<Arc<dyn ProxyTelemetry>>,
     active_conns: AtomicU64,
+    max_client_conns: u64,
+    idle_evict_notify: Arc<Notify>,
     data_plane_ready: AtomicBool,
     skip_waf_on_cache_hit: AtomicBool,
     pure_passthrough_mode: AtomicBool,
@@ -173,6 +182,8 @@ impl ProxyPipeline {
             tls_router: None,
             self_endpoints: ArcSwap::from_pointee(HashSet::new()),
             hooks: None,
+            modules: Arc::new(ModuleRegistry::new()),
+            static_servers: ArcSwap::from_pointee(FxHashMap::default()),
             cache_subsystem: Arc::new(CacheSubsystem::dormant(CacheConfig {
                 enabled: false,
                 ..CacheConfig::default()
@@ -182,6 +193,8 @@ impl ProxyPipeline {
             h3_alt_svc_port: ArcSwap::from_pointee(None),
             telemetry: None,
             active_conns: AtomicU64::new(0),
+            max_client_conns: detect_max_client_conns(),
+            idle_evict_notify: Arc::new(Notify::new()),
             data_plane_ready: AtomicBool::new(true),
             skip_waf_on_cache_hit: AtomicBool::new(false),
             pure_passthrough_mode: AtomicBool::new(false),
@@ -304,6 +317,42 @@ impl ProxyPipeline {
         self.data_plane_ready.load(Ordering::Acquire)
     }
 
+    /// Attaches an in-process [`ModuleRegistry`] to serve `module` routes through this pipeline.
+    #[must_use]
+    pub fn with_modules(mut self, modules: Arc<ModuleRegistry>) -> Self {
+        self.modules = modules;
+        self
+    }
+
+    /// Returns the registered in-process [`ModuleRegistry`].
+    #[must_use]
+    pub fn modules(&self) -> &Arc<ModuleRegistry> {
+        &self.modules
+    }
+
+    /// Looks up the compiled [`StaticFileServer`] for `route_id`.
+    #[must_use]
+    pub fn static_server_for_route(&self, route_id: &RouteId) -> Option<Arc<StaticFileServer>> {
+        self.static_servers.load().get(route_id).cloned()
+    }
+
+    /// Returns the dynamic client connection soft limit derived from `RLIMIT_NOFILE`.
+    #[must_use]
+    pub const fn max_client_conns(&self) -> u64 {
+        self.max_client_conns
+    }
+
+    /// Wakes idle keep-alive connections so they close promptly under descriptor pressure.
+    pub fn evict_idle_connections(&self) {
+        self.idle_evict_notify.notify_waiters();
+    }
+
+    /// Returns the shared notifier used to wake idle connections under descriptor pressure.
+    #[must_use]
+    pub fn idle_evict_notifier(&self) -> &Arc<Notify> {
+        &self.idle_evict_notify
+    }
+
     /// Attaches a pre-built [`SiteGovernanceTable`] to this pipeline (Stage 3).
     #[must_use]
     pub fn with_governance(mut self, governance: Arc<SiteGovernanceTable>) -> Self {
@@ -340,10 +389,10 @@ impl ProxyPipeline {
         self.global_features.load_full()
     }
 
-    /// Attaches a shared content-hashed [`WafProfilePool`] to this pipeline (Stage 3).
+    /// Attaches a shared [`WafStore`] to this pipeline (Stage 3).
     #[must_use]
-    pub fn with_waf_pool(mut self, waf_pool: Arc<WafProfilePool>) -> Self {
-        self.waf_subsystem = Arc::new(WafSubsystem::from_pool(waf_pool));
+    pub fn with_waf_store(mut self, waf_store: WafStore) -> Self {
+        self.waf_subsystem = Arc::new(WafSubsystem::from_store(waf_store));
         let t = self.sites.load();
         self.recompute_pure_passthrough(&t);
         self
@@ -364,9 +413,9 @@ impl ProxyPipeline {
         &self.waf_subsystem
     }
 
-    /// Returns the active [`WafProfilePool`], if activated and permitted by global gates.
+    /// Returns the active [`WafStore`], if activated and permitted by global gates.
     #[must_use]
-    pub fn waf_pool(&self) -> Option<Arc<WafProfilePool>> {
+    pub fn waf_store(&self) -> Option<WafStore> {
         if !self.global_features.load().waf.allows_activation() {
             return None;
         }
@@ -582,6 +631,28 @@ impl ProxyPipeline {
         listeners: &[nozdormu_gateway_ir::ListenerSpec],
     ) -> Result<(), String> {
         let compiled_router = GatewayRouter::from_routes_and_listeners(routes, listeners)?;
+        let prev_statics = self.static_servers.load();
+        let mut next_statics = FxHashMap::default();
+        for route in routes {
+            if let Some(ref sd) = route.static_dir {
+                let desired = StaticServerConfig {
+                    root_dir: sd.root.clone(),
+                    strip_prefix: sd.strip_prefix.clone(),
+                    precompressed: sd.precompressed,
+                    max_cache_bytes: sd
+                        .max_cache_bytes
+                        .unwrap_or(nozdormu_edge_static::DEFAULT_MAX_CACHE_BYTES),
+                    max_entry_bytes: nozdormu_edge_static::DEFAULT_MAX_ENTRY_BYTES,
+                };
+                let server = prev_statics
+                    .get(&route.id)
+                    .filter(|existing| existing.config() == &desired)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(StaticFileServer::new(desired)));
+                next_statics.insert(route.id.clone(), server);
+            }
+        }
+        self.static_servers.store(Arc::new(next_statics));
         let sites = compiled_router.all_sites();
         let table = SiteTable::from_sites(&sites);
         let table_arc = Arc::new(table);
@@ -917,6 +988,57 @@ impl ProxyPipeline {
             );
             return resp;
         };
+
+        // 2b. Local static directory and in-process module route targets (H1/H2/H3 uniform path).
+        if let Some(ref m) = matched_route {
+            if m.route.spec.static_dir.is_some() {
+                let Some(server) = self.static_server_for_route(&m.route.spec.id) else {
+                    return plain_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "static file server not initialized",
+                    );
+                };
+                let mut resp = server
+                    .serve(req.method(), req.uri().path(), req.headers())
+                    .map(full_body);
+                self.maybe_inject_alt_svc(site, conn_ctx, &mut resp);
+                self.emit_borrowed_or_full_telemetry(
+                    &site.id,
+                    conn_ctx,
+                    req.method(),
+                    &norm_host_lookup,
+                    orig_path,
+                    &resp,
+                    RequestOutcomeKind::Normal,
+                    bytes_in,
+                    start,
+                );
+                return resp;
+            }
+            if let Some(ref mod_name) = m.route.spec.module {
+                let Some(module) = self.modules.get(mod_name).cloned() else {
+                    return plain_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "route module not registered",
+                    );
+                };
+                let req_method = req.method().clone();
+                let mut resp = execute_module_request(module.as_ref(), req, conn_ctx).await;
+                self.maybe_inject_alt_svc(site, conn_ctx, &mut resp);
+                self.emit_borrowed_or_full_telemetry(
+                    &site.id,
+                    conn_ctx,
+                    &req_method,
+                    &norm_host_lookup,
+                    orig_path,
+                    &resp,
+                    RequestOutcomeKind::Normal,
+                    bytes_in,
+                    start,
+                );
+                return resp;
+            }
+        }
 
         // 3. Origin Shield loop detection (zero-overhead skip when Shield disabled)
         if !site.automatic_https.is_empty()
@@ -1470,10 +1592,10 @@ impl ProxyPipeline {
             }
         }
 
-        // 4b. Zephrys WAF Phase 1 (request line + headers + per-site exemption overlay)
+        // 4b. Pluggable WAF Phase 1 (request line + headers + per-site exemption overlay)
         if let Some(pool) = &waf_pool_active
             && let Some(mut waf_tx) =
-                pool.begin_transaction(&site.id, &site.waf, Arc::clone(&self.waf_audit_sink))
+                pool.begin_session(&site.id, &site.waf, Arc::clone(&self.waf_audit_sink))
         {
             let waf_conn = WafConnInfo {
                 client_addr: conn_ctx.client_addr,
@@ -1565,8 +1687,8 @@ impl ProxyPipeline {
             };
             let waf_interrupted = ctx
                 .waf_tx
-                .as_ref()
-                .is_some_and(nozdormu_edge_waf::WafTransaction::is_interrupted);
+                .as_deref()
+                .is_some_and(crate::waf::WafSession::is_interrupted);
             apply_extra_response_headers(&mut resp, &ctx.extra_response_headers);
             if !waf_interrupted {
                 if !active_backend_filters.is_empty() {
@@ -2243,6 +2365,100 @@ fn map_upstream_error(err: &UpstreamError) -> StatusCode {
         UpstreamError::Timeout => StatusCode::GATEWAY_TIMEOUT,
         _ => StatusCode::BAD_GATEWAY,
     }
+}
+
+fn detect_max_client_conns() -> u64 {
+    const RESERVE_FDS: u64 = 512;
+    const MIN_CLIENT_CONNS: u64 = 256;
+    const FALLBACK_NOFILE: u64 = 65_536;
+
+    let soft = std::fs::read_to_string("/proc/self/limits")
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                let rest = line.strip_prefix("Max open files")?;
+                let token = rest.split_whitespace().next()?;
+                if token == "unlimited" {
+                    Some(1_048_576)
+                } else {
+                    token.parse::<u64>().ok()
+                }
+            })
+        })
+        .unwrap_or(FALLBACK_NOFILE);
+    soft.saturating_sub(RESERVE_FDS).max(MIN_CLIENT_CONNS)
+}
+
+async fn execute_module_request(
+    module: &dyn crate::module::EdgeModule,
+    req: Request<BoxBody>,
+    conn_ctx: &ConnContext,
+) -> Response<BoxBody> {
+    let caps = module.capabilities();
+    let (parts, mut body) = req.into_parts();
+    let is_head = parts.method == Method::HEAD;
+
+    // Never preallocate from Content-Length; enforce max_body_bytes upfront and incrementally.
+    if let Some(cl_val) = parts.headers.get(CONTENT_LENGTH) {
+        let Ok(cl_str) = cl_val.to_str() else {
+            return plain_error(StatusCode::BAD_REQUEST, "invalid content-length");
+        };
+        let Ok(cl) = cl_str.trim().parse::<u64>() else {
+            return plain_error(StatusCode::BAD_REQUEST, "invalid content-length");
+        };
+        if cl > caps.max_body_bytes as u64 {
+            return plain_error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+        }
+    }
+
+    let mut body_bytes = Vec::new();
+    if caps.accepts_body {
+        let max_bytes = caps.max_body_bytes;
+        let read_res = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while let Some(frame_res) = body.frame().await {
+                let frame = frame_res.map_err(|_| StatusCode::BAD_REQUEST)?;
+                if let Ok(chunk) = frame.into_data() {
+                    if body_bytes.len().saturating_add(chunk.len()) > max_bytes {
+                        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+                    }
+                    body_bytes.extend_from_slice(&chunk);
+                }
+            }
+            Ok::<(), StatusCode>(())
+        })
+        .await;
+        match read_res {
+            Ok(Ok(())) => {}
+            Ok(Err(StatusCode::PAYLOAD_TOO_LARGE)) => {
+                return plain_error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+            }
+            Ok(Err(_)) => return plain_error(StatusCode::BAD_REQUEST, "malformed request body"),
+            Err(_) => return plain_error(StatusCode::REQUEST_TIMEOUT, "request body timeout"),
+        }
+    }
+
+    let header_pairs: Vec<(&[u8], &[u8])> = if caps.needs_headers {
+        parts
+            .headers
+            .iter()
+            .map(|(k, v)| (k.as_str().as_bytes(), v.as_bytes()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mreq = ModuleRequest {
+        method: parts.method.as_str().as_bytes(),
+        path: parts.uri.path().as_bytes(),
+        query: parts.uri.query().map_or(b"", str::as_bytes),
+        headers: &header_pairs,
+        body: &body_bytes,
+        protocol: conn_ctx.protocol,
+        is_tls: conn_ctx.is_tls,
+    };
+    let mut mresp = ModuleResponse::new();
+    module.handle(&mreq, &mut mresp);
+    mresp.into_http_response(is_head)
 }
 
 fn plain_error(status: StatusCode, msg: &str) -> Response<BoxBody> {

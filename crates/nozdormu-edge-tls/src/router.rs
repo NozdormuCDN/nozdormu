@@ -77,7 +77,28 @@ impl CertRoutingTable {
     #[doc = "# Errors"]
     #[doc = "Rejects incorrect key material before publishing the revision."]
     pub fn from_gateway(snapshot: &nozdormu_gateway_ir::GatewaySnapshot) -> Result<Self, TlsError> {
-        Self::build(&snapshot.certificates, None, Some(&snapshot.https.verified))
+        Self::from_gateway_scoped(snapshot, None)
+    }
+
+    #[doc = "Build an SNI table from one gateway revision, optionally restricted to `cert_ids`."]
+    #[doc = "# Errors"]
+    #[doc = "Rejects incorrect key material before publishing the revision."]
+    pub fn from_gateway_scoped(
+        snapshot: &nozdormu_gateway_ir::GatewaySnapshot,
+        cert_ids: Option<&[CertId]>,
+    ) -> Result<Self, TlsError> {
+        match cert_ids {
+            Some(ids) if !ids.is_empty() => {
+                let filtered: Vec<EdgeCertificateBundle> = snapshot
+                    .certificates
+                    .iter()
+                    .filter(|bundle| ids.contains(&bundle.id))
+                    .cloned()
+                    .collect();
+                Self::build(&filtered, None, Some(&snapshot.https.verified))
+            }
+            _ => Self::build(&snapshot.certificates, None, Some(&snapshot.https.verified)),
+        }
     }
 
     #[doc = "Authorized projections installed with this revision."]

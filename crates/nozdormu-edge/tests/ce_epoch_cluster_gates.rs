@@ -37,10 +37,9 @@ use nozdormu_edge::{
     StandaloneCacheConfig,
 };
 use nozdormu_edge_cache::{CacheConfig, CacheEngine, L2AdmissionPolicy, X_CACHE_HEADER};
-use nozdormu_edge_proxy::{ConnContext, IngressProtocol, ProxyPipeline, SiteTable};
+use nozdormu_edge_proxy::{ConnContext, IngressProtocol, ProxyPipeline, SiteTable, WafStore};
 use nozdormu_edge_tls::{SniCertRouter, TlsIngressState};
 use nozdormu_edge_upstream::{UpstreamPoolManager, empty_body};
-use nozdormu_edge_waf::WafProfilePool;
 use nozdormu_proto::{
     CachePolicyConfig, CompressionConfig, EdgeSiteConfig, EdgeUpstreamPoolConfig,
     HealthCheckConfig, IpAclConfig, LbPolicy, NodeId, PurgeKind, PurgeMode, PurgeRequest, Revision,
@@ -165,7 +164,7 @@ async fn ce05_proxy_pipeline_range_sharing_epoch_isolation() {
     let pipeline = Arc::new(
         ProxyPipeline::new(upstreams, tls_state.challenges().clone())
             .with_cache(Arc::clone(&cache))
-            .with_waf_pool(Arc::new(WafProfilePool::new())),
+            .with_waf_store(WafStore::unsupported()),
     );
     pipeline.reload_sites(SiteTable::from_sites(&[EdgeSiteConfig {
         automatic_https: std::collections::BTreeMap::new(),

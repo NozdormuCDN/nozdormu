@@ -48,9 +48,9 @@ pub enum EdgeError {
     #[error("rules error: {0}")]
     Rules(#[from] nozdormu_edge_rules::RulesError),
 
-    /// WAF profile compilation error.
+    /// WAF engine or profile compilation error.
     #[error("WAF error: {0}")]
-    Waf(#[from] nozdormu_edge_waf::WafError),
+    Waf(#[from] nozdormu_edge_proxy::WafError),
 
     /// Cluster agent, enrollment, snapshot, or telemetry error.
     #[error("cluster agent error: {0}")]

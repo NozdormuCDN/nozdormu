@@ -7,10 +7,9 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use nozdormu_edge_cache::CacheEngine;
-use nozdormu_edge_proxy::ProxyPipeline;
+use nozdormu_edge_proxy::{ProxyPipeline, WafStore};
 use nozdormu_edge_tls::TlsIngressState;
 use nozdormu_edge_upstream::UpstreamPoolManager;
-use nozdormu_edge_waf::WafProfilePool;
 use nozdormu_node::send_frame;
 use nozdormu_proto::{CAP_MESH_ROUTE_V1, CtrlToEdgeFrame, EdgeToCtrlFrame, Revision, SiteId};
 use tokio::sync::{mpsc, watch};
@@ -86,7 +85,7 @@ impl EdgeAgent {
         tls_state: Arc<TlsIngressState>,
         upstreams: Arc<UpstreamPoolManager>,
         pipeline: Arc<ProxyPipeline>,
-        waf_pool: Arc<WafProfilePool>,
+        waf_pool: WafStore,
         cache: Arc<CacheEngine>,
         metrics: Arc<MetricsRegistry>,
         waf_audit_rx: mpsc::Receiver<(SiteId, Vec<u8>)>,

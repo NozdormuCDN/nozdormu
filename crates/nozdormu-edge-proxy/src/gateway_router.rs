@@ -1173,6 +1173,8 @@ fn site_to_l7_route(site: &EdgeSiteConfig) -> L7RouteSpec {
             weight: 100,
             filters: Vec::new(),
         }],
+        static_dir: None,
+        module: None,
         timeouts: None,
         retry: None,
         policy: nozdormu_gateway_ir::RouteFeaturePolicy {
@@ -1262,6 +1264,8 @@ mod tests {
                 weight: 1,
                 filters: Vec::new(),
             }],
+            static_dir: None,
+            module: None,
             timeouts: None,
             retry: None,
             policy: nozdormu_gateway_ir::RouteFeaturePolicy::default(),
@@ -1510,6 +1514,8 @@ mod tests {
             client_mtls: nozdormu_gateway_ir::ClientMtlsSpec::default(),
             proxy_protocol: false,
             trusted_proxy_cidrs: Vec::new(),
+            cert_ids: Vec::new(),
+            alpn_protocols: Vec::new(),
             feature_defaults: nozdormu_gateway_ir::GatewayFeatureDefaults::default(),
         };
         let listeners = vec![
@@ -1734,6 +1740,8 @@ mod tests {
             client_mtls: nozdormu_gateway_ir::ClientMtlsSpec::default(),
             proxy_protocol: false,
             trusted_proxy_cidrs: Vec::new(),
+            cert_ids: Vec::new(),
+            alpn_protocols: Vec::new(),
             feature_defaults: nozdormu_gateway_ir::GatewayFeatureDefaults::default(),
         };
         let https_listener = ListenerSpec {

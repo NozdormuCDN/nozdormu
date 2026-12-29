@@ -29,12 +29,13 @@ use mimalloc::MiMalloc;
 static GLOBAL: MiMalloc = MiMalloc;
 use hyper_util::server::conn::auto;
 use nozdormu_edge::{
-    EdgeConfig, EdgeMode, EdgeRuntime, EdgeServerHandle, ListenersConfig, StandaloneCacheConfig,
-    StandaloneCertConfig, StandaloneHealthCheckConfig, StandaloneLbPolicy,
+    EdgeConfig, EdgeExtensions, EdgeMode, EdgeRuntime, EdgeServerHandle, ListenersConfig,
+    StandaloneCacheConfig, StandaloneCertConfig, StandaloneHealthCheckConfig, StandaloneLbPolicy,
     StandaloneSiteCachePolicy, StandaloneSiteConfig, StandaloneSiteGovernanceConfig,
     StandaloneUpstreamConfig, StandaloneWafProfileConfig, TlsConfig, UpstreamEndpointConfig,
 };
-use nozdormu_edge_waf::compute_bundle_sha256;
+use nozdormu_edge_proxy::compute_bundle_sha256;
+use nozdormu_edge_proxy::waf::mock::MockWafEngine;
 use nozdormu_proto::tls::pqc_priority_provider;
 use nozdormu_proto::{
     CompressionConfig, EdgeRuleAction, EdgeRuleConfig, IpAclConfig, RateLimitConfig, RateLimitKey,
@@ -467,7 +468,10 @@ SecRule REQUEST_URI "@contains /blocked-attack" "id:7001,phase:1,deny,status:403
         ..Default::default()
     };
 
-    Ok(EdgeRuntime::start(&cfg)?)
+    Ok(EdgeRuntime::start_with_extensions(
+        &cfg,
+        EdgeExtensions::new().with_waf_engine(Arc::new(MockWafEngine)),
+    )?)
 }
 
 #[allow(clippy::too_many_arguments)]

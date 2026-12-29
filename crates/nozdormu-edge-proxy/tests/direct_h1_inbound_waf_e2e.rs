@@ -15,11 +15,12 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use nozdormu_edge_proxy::waf::mock::{MOCK_SEMANTIC_PROFILE_ID, MockWafEngine};
 use nozdormu_edge_proxy::{
-    ProxyPipeline, ServerDrainConfig, SiteTable, WafSpoolConfig, serve_http_listener,
+    ProxyPipeline, ServerDrainConfig, SiteTable, WafEngine as _, WafSpoolConfig, WafStore,
+    compute_bundle_sha256, serve_http_listener,
 };
 use nozdormu_edge_upstream::{UpstreamPoolManager, full_body};
-use nozdormu_edge_waf::{BUILTIN_SEMANTIC_PROFILE_ID, WafProfilePool, compute_bundle_sha256};
 use nozdormu_proto::{
     CachePolicyConfig, CompressionConfig, EdgeSiteConfig, EdgeUpstreamPoolConfig,
     HealthCheckConfig, IpAclConfig, LbPolicy, SiteId, SiteWafBinding, TenantId, UpstreamEndpoint,
@@ -105,7 +106,7 @@ async fn setup_edge(
 ) -> (
     SocketAddr,
     Arc<ProxyPipeline>,
-    Arc<WafProfilePool>,
+    WafStore,
     watch::Sender<bool>,
 ) {
     let pools = vec![EdgeUpstreamPoolConfig {
@@ -125,10 +126,10 @@ async fn setup_edge(
         pqc_strict: false,
     }];
     let upstreams = Arc::new(UpstreamPoolManager::from_configs(&pools).unwrap());
-    let waf_pool = Arc::new(WafProfilePool::new());
+    let waf_pool = MockWafEngine.create_store().unwrap();
     let pipeline = Arc::new(
         ProxyPipeline::new(upstreams, zilliax::listener::Challenges::default())
-            .with_waf_pool(Arc::clone(&waf_pool))
+            .with_waf_store(waf_pool.clone())
             .with_waf_spool_config(WafSpoolConfig {
                 in_memory_limit_bytes: 1024 * 1024,
                 spool_dir,
@@ -136,7 +137,7 @@ async fn setup_edge(
             }),
     );
     pipeline.reload_sites(SiteTable::from_sites(&[make_site(
-        BUILTIN_SEMANTIC_PROFILE_ID,
+        MOCK_SEMANTIC_PROFILE_ID,
     )]));
     assert!(pipeline.is_direct_h1_eligible());
     assert!(!pipeline.is_pure_passthrough_mode());

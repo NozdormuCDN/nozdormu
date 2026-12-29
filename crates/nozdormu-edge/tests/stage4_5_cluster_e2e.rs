@@ -45,11 +45,13 @@ use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig};
 use nozdormu_ctrl_store::UpstreamPoolConfig;
 use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore, sha256_bytes};
 use nozdormu_edge::{
-    AdminConfig, ClusterConfig, EdgeAccessLogConfig, EdgeConfig, EdgeMode, EdgeRuntime,
-    ListenersConfig, StandaloneCacheConfig,
+    AdminConfig, ClusterConfig, EdgeAccessLogConfig, EdgeConfig, EdgeExtensions, EdgeMode,
+    EdgeRuntime, ListenersConfig, StandaloneCacheConfig,
 };
 use nozdormu_edge_agent::AccessLogEntry;
 use nozdormu_edge_cache::X_CACHE_HEADER;
+use nozdormu_edge_proxy::compute_bundle_sha256;
+use nozdormu_edge_proxy::waf::mock::MockWafEngine;
 use nozdormu_proto::tls::{CLASSICAL_KX_GROUPS, pqc_priority_provider};
 use nozdormu_proto::{
     ApiTokenDto, ApiTokenRole, CachePolicyConfig, CompressionConfig, HealthCheckConfig,
@@ -572,7 +574,7 @@ async fn cluster_enroll_sync_purge_prefetch_cert_rotation_offline_autonomy_and_t
         .upsert_waf_profile(WafProfileConfig {
             id: WafProfileId::new("waf-strict"),
             tenant_id: Some(TenantId::new("t1")),
-            content_sha256: nozdormu_edge_waf::compute_bundle_sha256(&waf_bundle),
+            content_sha256: compute_bundle_sha256(&waf_bundle),
             directives_bundle: waf_bundle,
         })
         .await
@@ -632,7 +634,12 @@ async fn cluster_enroll_sync_purge_prefetch_cert_rotation_offline_autonomy_and_t
         Some(access_log_path.clone()),
     );
 
-    let edge = EdgeRuntime::start_async(&cfg).await.unwrap();
+    let edge = EdgeRuntime::start_async_with_extensions(
+        &cfg,
+        EdgeExtensions::new().with_waf_engine(Arc::new(MockWafEngine)),
+    )
+    .await
+    .unwrap();
     let http_addr = edge.http_addrs()[0];
     let admin_addr = edge.admin_addr().unwrap();
 
@@ -852,7 +859,12 @@ async fn cluster_enroll_sync_purge_prefetch_cert_rotation_offline_autonomy_and_t
         None,
         None,
     );
-    let offline_edge = EdgeRuntime::start_async(&offline_cfg).await.unwrap();
+    let offline_edge = EdgeRuntime::start_async_with_extensions(
+        &offline_cfg,
+        EdgeExtensions::new().with_waf_engine(Arc::new(MockWafEngine)),
+    )
+    .await
+    .unwrap();
     assert!(offline_edge.agent().unwrap().applied_rev() >= expected_init_rev);
 
     let offline_http = offline_edge.http_addrs()[0];
@@ -1496,7 +1508,12 @@ async fn distributed_acme_http01_ctrl_fallback_tls_alpn01_and_live_https_cert_pu
         None,
     );
     cfg.h3_listen_addrs.push("127.0.0.1:0".parse().unwrap());
-    let edge = EdgeRuntime::start_async(&cfg).await.unwrap();
+    let edge = EdgeRuntime::start_async_with_extensions(
+        &cfg,
+        EdgeExtensions::new().with_waf_engine(Arc::new(MockWafEngine)),
+    )
+    .await
+    .unwrap();
     let edge_http_addr = edge.http_addrs()[0];
     let edge_https_addr = edge.https_addrs()[0];
 
@@ -2024,7 +2041,12 @@ async fn pqc_cluster_mtls_nozkemk1_acme_mldsa_and_dual_cert_h2_negotiation() {
         None,
         None,
     );
-    let edge = EdgeRuntime::start_async(&cfg).await.unwrap();
+    let edge = EdgeRuntime::start_async_with_extensions(
+        &cfg,
+        EdgeExtensions::new().with_waf_engine(Arc::new(MockWafEngine)),
+    )
+    .await
+    .unwrap();
     let edge_http_addr = edge.http_addrs()[0];
     let edge_https_addr = edge.https_addrs()[0];
 
@@ -2248,7 +2270,12 @@ async fn pqc_cluster_mtls_nozkemk1_acme_mldsa_and_dual_cert_h2_negotiation() {
         None,
         None,
     );
-    let offline_edge = EdgeRuntime::start_async(&offline_cfg).await.unwrap();
+    let offline_edge = EdgeRuntime::start_async_with_extensions(
+        &offline_cfg,
+        EdgeExtensions::new().with_waf_engine(Arc::new(MockWafEngine)),
+    )
+    .await
+    .unwrap();
     let offline_https = offline_edge.https_addrs()[0];
 
     let (off_status, off_certs, off_kx) = send_https_h2_with_provider(

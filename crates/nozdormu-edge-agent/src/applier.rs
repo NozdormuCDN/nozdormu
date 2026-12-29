@@ -1,6 +1,6 @@
 //! Data-plane state applier for `FullSnapshot`, `DeltaBatch`, and offline `snapshot.enc`
 //! recovery across `TlsIngressState`, `UpstreamPoolManager`, `SiteTable`, `SiteGovernanceTable`,
-//! `WafProfilePool`, and `CacheEngine`.
+//! `WafStore`, and `CacheEngine`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,13 +9,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use aws_lc_rs::digest::{SHA256, digest};
 use futures_util::{StreamExt, stream};
 use nozdormu_edge_cache::CacheEngine;
-use nozdormu_edge_proxy::{ProxyPipeline, SiteTable};
+use nozdormu_edge_proxy::{ProxyPipeline, SiteTable, WafError, WafStore};
 use nozdormu_edge_tls::{CertRoutingTable, ServingListeners, TlsIngressState};
 use nozdormu_edge_upstream::UpstreamPoolManager;
-use nozdormu_edge_waf::WafProfilePool;
 use nozdormu_proto::{
     CertificateReceiptV1, EdgeClusterSnapshot, EdgeClusterSnapshotV2, EdgeConfigDeltaOp,
-    EdgeRevisionEvent, PrefetchRequest, PurgeRequest, Revision,
+    EdgeRevisionEvent, PrefetchRequest, PurgeRequest, Revision, WafMode,
 };
 use rustls::sign::CertifiedKey;
 use serde::{Deserialize, Serialize};
@@ -55,7 +54,7 @@ pub struct ClusterStateApplier {
     tls_state: Arc<TlsIngressState>,
     upstreams: Arc<UpstreamPoolManager>,
     pipeline: Arc<ProxyPipeline>,
-    waf_pool: Arc<WafProfilePool>,
+    waf_pool: WafStore,
     cache: Arc<CacheEngine>,
     fallback_cert: Option<Arc<CertifiedKey>>,
     snapshot_cipher: Arc<SnapshotCipher>,
@@ -171,7 +170,7 @@ impl ClusterStateApplier {
         tls_state: Arc<TlsIngressState>,
         upstreams: Arc<UpstreamPoolManager>,
         pipeline: Arc<ProxyPipeline>,
-        waf_pool: Arc<WafProfilePool>,
+        waf_pool: WafStore,
         cache: Arc<CacheEngine>,
         fallback_cert: Option<Arc<CertifiedKey>>,
         snapshot_cipher: Arc<SnapshotCipher>,
@@ -419,10 +418,21 @@ impl ClusterStateApplier {
                 "snapshot revision moved backwards".into(),
             ));
         }
+        if !self.waf_pool.is_available()
+            && (!snapshot.waf_profiles.is_empty()
+                || snapshot
+                    .sites
+                    .iter()
+                    .any(|s| s.waf.mode != WafMode::Off && s.waf.profile_id.is_some()))
+        {
+            return Err(AgentError::EdgeWaf(WafError::EngineUnavailable(
+                "cluster snapshot enables WAF or includes WAF profiles".to_owned(),
+            )));
+        }
         let upstreams = UpstreamPoolManager::from_configs(&snapshot.upstreams)?;
         let certs =
             CertRoutingTable::from_bundles(&snapshot.certificates, self.fallback_cert.clone())?;
-        let profiles = self.waf_pool.staged_copy();
+        let mut profiles = self.waf_pool.stage();
         profiles
             .reload_profiles(snapshot.waf_profiles.clone())
             .await?;
@@ -440,7 +450,7 @@ impl ClusterStateApplier {
                     .save_snapshot(&self.snapshot_enc_path, &snapshot)?;
             }
         }
-        self.waf_pool.publish(profiles);
+        self.waf_pool.publish(profiles)?;
         self.upstreams.publish(upstreams);
         self.tls_state.reload_table(certs);
         self.listeners.send_modify(|_| {});
@@ -555,7 +565,7 @@ impl ClusterStateApplier {
                 EdgeConfigDeltaOp::UpsertWafProfile(profile) => {
                     let profile = *profile;
                     profiles
-                        .get_or_insert_with(|| self.waf_pool.staged_copy())
+                        .get_or_insert_with(|| self.waf_pool.stage())
                         .upsert_profile(profile.clone())
                         .await?;
                     if let Some(existing) =
@@ -568,7 +578,7 @@ impl ClusterStateApplier {
                 }
                 EdgeConfigDeltaOp::DeleteWafProfile(profile_id) => {
                     profiles
-                        .get_or_insert_with(|| self.waf_pool.staged_copy())
+                        .get_or_insert_with(|| self.waf_pool.stage())
                         .remove_profile(&profile_id);
                     snap.waf_profiles.retain(|p| p.id != profile_id);
                 }
@@ -599,6 +609,18 @@ impl ClusterStateApplier {
             }
         }
 
+        if !self.waf_pool.is_available()
+            && (sites_dirty
+                && snap
+                    .sites
+                    .iter()
+                    .any(|s| s.waf.mode != WafMode::Off && s.waf.profile_id.is_some())
+                || !snap.waf_profiles.is_empty())
+        {
+            return Err(AgentError::EdgeWaf(WafError::EngineUnavailable(
+                "cluster delta enables WAF or retains WAF profiles".to_owned(),
+            )));
+        }
         let certs = certs_dirty
             .then(|| CertRoutingTable::from_bundles(&snap.certificates, self.fallback_cert.clone()))
             .transpose()?;
@@ -621,7 +643,7 @@ impl ClusterStateApplier {
             return Err(error);
         }
         if let Some(profiles) = profiles {
-            self.waf_pool.publish(profiles);
+            self.waf_pool.publish(profiles)?;
         }
         let deployments_changed = upstreams.is_some() || certs.is_some();
         if let Some(upstreams) = upstreams {

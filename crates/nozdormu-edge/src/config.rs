@@ -13,10 +13,9 @@ use nozdormu_edge_cache::{
     CacheConfig, DEFAULT_CHUNK_SIZE, DEFAULT_REGION_SIZE_BYTES, L2AdmissionPolicy,
 };
 use nozdormu_edge_h3::{DEFAULT_H3_MAX_WINDOW_BYTES, H3CongestionAlgo, H3TransportOptions};
-use nozdormu_edge_proxy::{SiteTable, WafSpoolConfig};
+use nozdormu_edge_proxy::{SiteTable, WafError, WafSpoolConfig, compute_bundle_sha256};
 use nozdormu_edge_rules::SiteGovernanceTable;
 use nozdormu_edge_tls::{CertRoutingTable, SniCertRouter, certified_key_from_pem_strs};
-use nozdormu_edge_waf::compute_bundle_sha256;
 use nozdormu_gateway_ir::GlobalFeatureGates;
 use nozdormu_proto::{
     CachePolicyConfig, CompressionConfig, EdgeOriginMtls, EdgeRuleConfig, EdgeSiteConfig,
@@ -934,7 +933,7 @@ impl From<StandaloneSiteCachePolicy> for CachePolicyConfig {
 /// Standalone WAF virtual-filesystem entry inside [`StandaloneWafProfileConfig`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct StandaloneWafFile {
-    /// Virtual path inside `zephrys::MemoryFs` (e.g. `"/waf/rules.conf"`).
+    /// Virtual path inside the WAF engine virtual filesystem (e.g. `"/waf/rules.conf"`).
     pub path: String,
     /// Inline `SecLang`/data file contents.
     #[serde(default)]
@@ -955,7 +954,7 @@ pub struct StandaloneWafProfileConfig {
     /// Convenience inline `SecLang` directives string (mounted at `"/waf.conf"`).
     #[serde(default)]
     pub directives: Option<String>,
-    /// Virtual filesystem `.conf` / `.data` files mounted in `zephrys::MemoryFs`.
+    /// Virtual filesystem `.conf` / `.data` files passed to the registered WAF engine.
     #[serde(default)]
     pub files: Vec<StandaloneWafFile>,
     /// When `true`, appends `SecResponseBodyAccess Off` to skip Phase 4 response body buffering.
@@ -1119,6 +1118,20 @@ impl EdgeConfig {
     ///
     /// Returns [`EdgeError`] if configuration validation fails.
     pub fn validate_check(&self) -> Result<Option<nozdormu_gateway_ir::AutoTlsSpec>, EdgeError> {
+        self.validate_check_with_extensions(&crate::extensions::EdgeExtensions::default())
+    }
+
+    /// Validates this configuration (including fail-closed WAF availability and profile
+    /// compilation against `extensions.waf_engine()`) without binding listeners.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EdgeError`] when validation fails or WAF is requested without an available
+    /// [`WafEngine`](nozdormu_edge_proxy::WafEngine).
+    pub fn validate_check_with_extensions(
+        &self,
+        extensions: &crate::extensions::EdgeExtensions,
+    ) -> Result<Option<nozdormu_gateway_ir::AutoTlsSpec>, EdgeError> {
         if self.h3_max_window_bytes < 65_536
             || self.h3_max_window_bytes > nozdormu_edge_h3::MAX_H3_MAX_WINDOW_BYTES
         {
@@ -1145,6 +1158,23 @@ impl EdgeConfig {
                 nozdormu_edge_upstream::UpstreamPoolManager::from_configs(
                     &compiled.upstream_configs,
                 )?;
+                let sites_list = compiled.site_table.all_sites();
+                let need_waf = self.features.waf.allows_activation()
+                    && (!compiled.waf_profiles.is_empty()
+                        || sites_list.iter().any(|s| {
+                            s.waf.mode != nozdormu_proto::WafMode::Off && s.waf.profile_id.is_some()
+                        }));
+                if need_waf {
+                    let engine = extensions.waf_engine();
+                    if !engine.is_available() {
+                        return Err(EdgeError::Waf(WafError::EngineUnavailable(
+                            "standalone configuration enables WAF or defines `[[waf_profiles]]`"
+                                .to_owned(),
+                        )));
+                    }
+                    let store = engine.create_store()?;
+                    store.reload_profiles_sync(&compiled.waf_profiles)?;
+                }
                 Ok(compiled.auto_tls)
             }
             EdgeMode::Cluster => {
@@ -1161,9 +1191,19 @@ impl EdgeConfig {
                 })?;
                 let mut opts = nozdormu_gateway_file::FileWatchOptions::new(path);
                 opts.allow_automatic_https = self.features.auto_tls.allows_activation();
-                Ok(nozdormu_gateway_file::FileWatchProvider::new(opts)
-                    .load_initial()?
-                    .auto_tls)
+                let snapshot =
+                    nozdormu_gateway_file::FileWatchProvider::new(opts).load_initial()?;
+                if snapshot.any_waf_active() {
+                    let engine = extensions.waf_engine();
+                    if !engine.is_available() {
+                        return Err(EdgeError::Waf(WafError::EngineUnavailable(
+                            "file-watch gateway configuration enables WAF".to_owned(),
+                        )));
+                    }
+                    let store = engine.create_store()?;
+                    store.reload_profiles_sync(&snapshot.waf_profiles)?;
+                }
+                Ok(snapshot.auto_tls)
             }
             EdgeMode::Kubernetes => {
                 self.tls.managed_router()?;
@@ -1481,7 +1521,7 @@ pub struct CompiledStandaloneConfig {
     pub cert_table: CertRoutingTable,
     /// Pre-compiled per-site governance table.
     pub governance_table: SiteGovernanceTable,
-    /// Shared WAF profile bundles ready to compile into [`WafProfilePool`](nozdormu_edge_waf::WafProfilePool).
+    /// Shared WAF profile bundles ready to compile into a [`WafStore`](nozdormu_edge_proxy::WafStore).
     pub waf_profiles: Vec<WafProfileConfig>,
 }
 

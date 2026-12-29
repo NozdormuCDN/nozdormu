@@ -31,16 +31,18 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use nozdormu_edge::{
-    EdgeConfig, EdgeMode, EdgeRuntime, ListenersConfig, StandaloneCacheConfig,
+    EdgeConfig, EdgeExtensions, EdgeMode, EdgeRuntime, ListenersConfig, StandaloneCacheConfig,
     StandaloneHealthCheckConfig, StandaloneLbPolicy, StandaloneSiteCachePolicy,
     StandaloneSiteConfig, StandaloneSiteGovernanceConfig, StandaloneUpstreamConfig,
     StandaloneUrlAuthConfig, StandaloneWafProfileConfig, UpstreamEndpointConfig,
 };
 use nozdormu_edge_cache::X_CACHE_HEADER;
-use nozdormu_edge_proxy::{ConnContext, IngressProtocol};
+use nozdormu_edge_proxy::waf::mock::MockWafEngine;
+use nozdormu_edge_proxy::{
+    ConnContext, IngressProtocol, MemoryWafAuditSink, WafAuditSink, compute_bundle_sha256,
+};
 use nozdormu_edge_rules::build_signed_path;
 use nozdormu_edge_upstream::empty_body;
-use nozdormu_edge_waf::{MemoryWafAuditSink, WafAuditSink, compute_bundle_sha256};
 use nozdormu_proto::{
     CompressionConfig, EdgeRuleAction, EdgeRuleConfig, IpAclConfig, RateLimitConfig, RateLimitKey,
     SiteWafBinding, UrlAuthMode, WafMode, WafProfileId,
@@ -386,7 +388,11 @@ async fn stage3_acl_gcra_url_auth_rules_and_compression() {
         ..Default::default()
     };
 
-    let handle = EdgeRuntime::start(&cfg).unwrap();
+    let handle = EdgeRuntime::start_with_extensions(
+        &cfg,
+        EdgeExtensions::new().with_waf_engine(Arc::new(MockWafEngine)),
+    )
+    .unwrap();
     let edge_addr = handle.http_addrs()[0];
 
     // 1. IPv4 & IPv6 CIDR ACL longest-prefix test directly through ProxyPipeline
@@ -725,16 +731,22 @@ SecRule RESPONSE_BODY "@rx forbidden-leak" "id:9401,phase:4,deny,log,status:502,
     };
 
     let audit_sink = Arc::new(MemoryWafAuditSink::new(128));
-    let handle =
-        EdgeRuntime::start_with_waf_sink(&cfg, Arc::clone(&audit_sink) as Arc<dyn WafAuditSink>)
-            .unwrap();
+    let handle = EdgeRuntime::start_with_extensions(
+        &cfg,
+        EdgeExtensions::new()
+            .with_waf_engine(Arc::new(MockWafEngine))
+            .with_waf_audit_sink(Arc::clone(&audit_sink) as Arc<dyn WafAuditSink>),
+    )
+    .unwrap();
     let edge_addr = handle.http_addrs()[0];
 
-    // 1. Verify content-hashed WafProfilePool deduplicated `waf-a` and `waf-b` to 1 compiled instance!
-    assert_eq!(handle.waf_pool().unique_compiled_count(), 1);
-    let inst_a = handle.waf_pool().get(&WafProfileId::new("waf-a")).unwrap();
-    let inst_b = handle.waf_pool().get(&WafProfileId::new("waf-b")).unwrap();
-    assert!(Arc::ptr_eq(&inst_a, &inst_b));
+    // 1. Verify content-hashed WafStore deduplicated `waf-a` and `waf-b` to 1 compiled instance!
+    assert_eq!(handle.waf_store().unique_compiled_count(), 1);
+    assert!(
+        handle
+            .waf_store()
+            .shares_compiled_instance(&WafProfileId::new("waf-a"), &WafProfileId::new("waf-b"))
+    );
 
     // 2. Site A blocks Phase 1 header attack (403) + emits OCSF JSON (`class_uid: 4002`)
     let (st_a1, _, _) = send_h1_empty(
@@ -953,7 +965,11 @@ SecRule ARGS|REQUEST_BODY "@contains union select" "id:9202,phase:2,deny,status:
         ..Default::default()
     };
 
-    let handle = EdgeRuntime::start(&cfg).unwrap();
+    let handle = EdgeRuntime::start_with_extensions(
+        &cfg,
+        EdgeExtensions::new().with_waf_engine(Arc::new(MockWafEngine)),
+    )
+    .unwrap();
     let edge_addr = handle.http_addrs()[0];
 
     // 1. Prime L1 cache with a benign GET (MISS -> 200 OK).
@@ -1014,5 +1030,133 @@ SecRule ARGS|REQUEST_BODY "@contains union select" "id:9202,phase:2,deny,status:
     .await;
     assert_eq!(st_post_block, StatusCode::FORBIDDEN);
 
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn accept_encoding_payload_is_not_stripped_before_waf_phase1() {
+    let (origin_addr, _hits) = spawn_echo_origin().await;
+    let rules = r#"
+SecRuleEngine On
+SecRequestBodyAccess On
+SecRule REQUEST_HEADERS:Accept-Encoding "@rx \(\)\s*\{\s*:\s*;\s*\}" "id:991001,phase:1,deny,log,status:403,msg:'Shellshock in Accept-Encoding'"
+"#;
+    let cfg = EdgeConfig {
+        mode: EdgeMode::Standalone,
+        reuse_port: false,
+        listeners_per_addr: 1,
+        listeners: ListenersConfig {
+            http: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
+            ..Default::default()
+        },
+        upstreams: vec![base_upstream(origin_addr)],
+        waf_profiles: vec![StandaloneWafProfileConfig {
+            id: "ae-guard".to_owned(),
+            directives: Some(rules.to_owned()),
+            ..Default::default()
+        }],
+        sites: vec![StandaloneSiteConfig {
+            id: "s1".to_owned(),
+            hosts: vec!["ae.example.test".to_owned()],
+            upstream_pool: "origin".to_owned(),
+            ..Default::default()
+        }],
+        site_governance: vec![StandaloneSiteGovernanceConfig {
+            site_id: "s1".to_owned(),
+            compression: CompressionConfig {
+                gzip: true,
+                brotli: true,
+                ..Default::default()
+            },
+            waf: SiteWafBinding {
+                profile_id: Some(WafProfileId::new("ae-guard")),
+                mode: WafMode::On,
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let handle = EdgeRuntime::start_with_extensions(
+        &cfg,
+        EdgeExtensions::new().with_waf_engine(Arc::new(MockWafEngine)),
+    )
+    .unwrap();
+    let edge_addr = handle.http_addrs()[0];
+
+    let (st, _, _) = send_h1_empty(
+        edge_addr,
+        Request::builder()
+            .uri("/test")
+            .header(HOST, "ae.example.test")
+            .header("accept-encoding", "() { :; }; echo pwned")
+            .body(Empty::new())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn get_request_with_body_is_inspected_by_waf_phase2() {
+    let (origin_addr, _hits) = spawn_echo_origin().await;
+    let rules = r#"
+SecRuleEngine On
+SecRequestBodyAccess On
+SecRule REQUEST_BODY|ARGS_POST "@rx ;\+cat" "id:992001,phase:2,deny,log,status:403,msg:'RCE in GET body'"
+"#;
+    let cfg = EdgeConfig {
+        mode: EdgeMode::Standalone,
+        reuse_port: false,
+        listeners_per_addr: 1,
+        listeners: ListenersConfig {
+            http: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
+            ..Default::default()
+        },
+        upstreams: vec![base_upstream(origin_addr)],
+        waf_profiles: vec![StandaloneWafProfileConfig {
+            id: "get-body-guard".to_owned(),
+            directives: Some(rules.to_owned()),
+            ..Default::default()
+        }],
+        sites: vec![StandaloneSiteConfig {
+            id: "s1".to_owned(),
+            hosts: vec!["gb.example.test".to_owned()],
+            upstream_pool: "origin".to_owned(),
+            ..Default::default()
+        }],
+        site_governance: vec![StandaloneSiteGovernanceConfig {
+            site_id: "s1".to_owned(),
+            waf: SiteWafBinding {
+                profile_id: Some(WafProfileId::new("get-body-guard")),
+                mode: WafMode::On,
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let handle = EdgeRuntime::start_with_extensions(
+        &cfg,
+        EdgeExtensions::new().with_waf_engine(Arc::new(MockWafEngine)),
+    )
+    .unwrap();
+    let edge_addr = handle.http_addrs()[0];
+
+    let (st, _, _) = send_h1_full(
+        edge_addr,
+        Request::builder()
+            .method("GET")
+            .uri("/search")
+            .header(HOST, "gb.example.test")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(
+                b"{\"cmd\":\";+cat /etc/passwd\"}",
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
     handle.shutdown().await;
 }

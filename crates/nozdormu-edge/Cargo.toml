@@ -23,7 +23,6 @@ nozdormu-edge-proxy.workspace = true
 nozdormu-edge-rules.workspace = true
 nozdormu-edge-tls.workspace = true
 nozdormu-edge-upstream.workspace = true
-nozdormu-edge-waf.workspace = true
 nozdormu-gateway-file.workspace = true
 nozdormu-gateway-ir.workspace = true
 nozdormu-gateway-k8s.workspace = true

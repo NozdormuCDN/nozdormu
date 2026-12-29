@@ -1,7 +1,7 @@
 //! 3-tier adaptive request-body spooling and cut-through streaming for full-payload WAF Phase 2.
 //!
 //! - **Tier 1 (`<= 64 KiB`)** & **Tier 2 (`64 KiB ..= in_memory_limit_bytes`)**:
-//!   zero extra copy in `Vec<Bytes>` while feeding chunks incrementally into `zephrys`.
+//!   zero extra copy in `Vec<Bytes>` while feeding chunks incrementally into the WAF engine.
 //! - **Tier 3a (`> in_memory_limit_bytes`, [`WafOverflowMode::TempFile`], default)**:
 //!   flushes to an unlinked temporary file inside `spool_dir` via `spawn_blocking`, immediately
 //!   drops the in-memory `Vec<Bytes>`, continues streaming WAF inspection over the rest of the
@@ -19,10 +19,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
+use crate::waf::WafSession;
 use bytes::Bytes;
 use hyper::body::{Body, Frame};
 use nozdormu_edge_upstream::{BoxBody, UpstreamError};
-use nozdormu_edge_waf::WafTransaction;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
@@ -385,7 +385,7 @@ impl CutThroughWafBody {
     pub(crate) fn spawn(
         prefix: Vec<Bytes>,
         mut downstream: BoxBody,
-        mut waf_tx: WafTransaction,
+        mut waf_tx: Box<dyn WafSession>,
         initial_bytes: usize,
         limit: usize,
     ) -> Self {

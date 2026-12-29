@@ -190,6 +190,8 @@ impl GatewayFileConfig {
                             weight: 1,
                             filters: Vec::new(),
                         }],
+                        static_dir: None,
+                        module: None,
                         policy: RouteFeaturePolicy {
                             h3_alt_svc: secure,
                             ..RouteFeaturePolicy::default()
@@ -284,6 +286,22 @@ impl GatewayFileConfig {
         generation: u64,
         revision: u64,
     ) -> Result<GatewaySnapshot, FileProviderError> {
+        let mut cert_ids_defined = HashSet::new();
+        for cert in &self.certificates {
+            if cert.id.trim().is_empty() {
+                return Err(FileProviderError::Validation(
+                    "certificate `id` must not be empty".to_owned(),
+                ));
+            }
+            if !cert_ids_defined.insert(cert.id.as_str()) {
+                return Err(FileProviderError::Validation(format!(
+                    "duplicate certificate id `{}`",
+                    cert.id
+                )));
+            }
+        }
+
+        let mut scoped_cert_ids = HashSet::new();
         let mut listener_ids = HashSet::new();
         for l in &self.listeners {
             if l.id.as_str().trim().is_empty() {
@@ -304,6 +322,24 @@ impl GatewayFileConfig {
                     l.bind_addr
                 ))
             })?;
+            for cid in &l.cert_ids {
+                if !cert_ids_defined.contains(cid.as_str()) {
+                    return Err(FileProviderError::Validation(format!(
+                        "listener `{}` references unknown certificate `{}`",
+                        l.id.as_str(),
+                        cid.as_str()
+                    )));
+                }
+                scoped_cert_ids.insert(cid.as_str());
+            }
+            for alpn in &l.alpn_protocols {
+                if alpn.trim().is_empty() {
+                    return Err(FileProviderError::Validation(format!(
+                        "listener `{}` contains an empty ALPN protocol token",
+                        l.id.as_str()
+                    )));
+                }
+            }
         }
 
         let mut pool_ids = HashSet::new();
@@ -328,6 +364,29 @@ impl GatewayFileConfig {
         }
 
         for r in &self.http_routes {
+            let target_count = usize::from(!r.backends.is_empty())
+                + usize::from(r.static_dir.is_some())
+                + usize::from(r.module.is_some());
+            if target_count > 1 {
+                return Err(FileProviderError::Validation(format!(
+                    "http route `{}` must specify at most one of `backends`, `static_dir`, or `module`",
+                    r.id.as_str()
+                )));
+            }
+            if r.module.as_deref().is_some_and(|m| m.trim().is_empty()) {
+                return Err(FileProviderError::Validation(format!(
+                    "http route `{}` module name must not be empty",
+                    r.id.as_str()
+                )));
+            }
+            if let Some(ref sd) = r.static_dir
+                && sd.root.as_os_str().is_empty()
+            {
+                return Err(FileProviderError::Validation(format!(
+                    "http route `{}` static_dir.root must not be empty",
+                    r.id.as_str()
+                )));
+            }
             for b in &r.backends {
                 if !pool_ids.contains(b.pool_id.as_str()) {
                     return Err(FileProviderError::Validation(format!(
@@ -360,8 +419,9 @@ impl GatewayFileConfig {
             }
         }
 
-        let mut bindings =
+        let mut global_bindings =
             std::collections::HashMap::<String, zilliax::listener::CertificateSet>::new();
+        let mut loaded_keys = std::collections::HashMap::new();
         let mut certificates = Vec::with_capacity(self.certificates.len());
         for cert in &self.certificates {
             let chain_pem = read_inline_or_path(
@@ -391,12 +451,13 @@ impl GatewayFileConfig {
                 } else {
                     zilliax::normalize_name(subject).map_err(invalid)?
                 };
-                if bindings
-                    .entry(name.clone())
-                    .or_default()
-                    .insert(key.clone())
-                    .map_err(invalid)?
-                    .is_some()
+                if !scoped_cert_ids.contains(cert.id.as_str())
+                    && global_bindings
+                        .entry(name.clone())
+                        .or_default()
+                        .insert(key.clone())
+                        .map_err(invalid)?
+                        .is_some()
                 {
                     return Err(FileProviderError::Validation(format!(
                         "ambiguous certificate for {name}"
@@ -404,6 +465,7 @@ impl GatewayFileConfig {
                 }
                 subjects.push(name);
             }
+            loaded_keys.insert(cert.id.clone(), (key, subjects.clone()));
             certificates.push(EdgeCertificateBundle {
                 delivery: None,
                 id: CertId::new(cert.id.clone()),
@@ -418,6 +480,39 @@ impl GatewayFileConfig {
                 not_after_unix: server.info.not_after,
                 source: CertSource::Custom,
             });
+        }
+
+        // Check subject ambiguity inside each listener that binds explicit `cert_ids`.
+        for l in &self.listeners {
+            if l.cert_ids.is_empty() {
+                continue;
+            }
+            let mut listener_bindings =
+                std::collections::HashMap::<String, zilliax::listener::CertificateSet>::new();
+            for cid in &l.cert_ids {
+                if let Some((key, subjects)) = loaded_keys.get(cid.as_str()) {
+                    for name in subjects {
+                        if listener_bindings
+                            .entry(name.clone())
+                            .or_default()
+                            .insert(key.clone())
+                            .map_err(|err| {
+                                FileProviderError::Validation(format!(
+                                    "listener `{}` certificate `{}`: {err}",
+                                    l.id.as_str(),
+                                    cid.as_str()
+                                ))
+                            })?
+                            .is_some()
+                        {
+                            return Err(FileProviderError::Validation(format!(
+                                "listener `{}` has ambiguous certificate for {name}",
+                                l.id.as_str()
+                            )));
+                        }
+                    }
+                }
+            }
         }
 
         let mut waf_profiles = Vec::with_capacity(self.waf_profiles.len());

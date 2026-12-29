@@ -7,13 +7,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use nozdormu_edge_h3::{H3TransportOptions, bind_h3_endpoint_with_options, serve_h3_endpoint};
+use nozdormu_edge_h3::{H3TransportOptions, bind_h3_endpoint_with_router, serve_h3_endpoint};
 use nozdormu_edge_proxy::{ProxyPipeline, ServerDrainConfig};
-use nozdormu_edge_tls::{ServingListeners, TlsIngressState};
+use nozdormu_edge_tls::{CertRoutingTable, ServingListeners, SniCertRouter, TlsIngressState};
 use nozdormu_edge_upstream::{
     IngressTransportTuning, UpstreamPoolManager, tune_udp_socket_buffers,
 };
-use nozdormu_gateway_ir::{GatewaySnapshot, ListenerId, ListenerProtocol, ListenerSpec};
+use nozdormu_gateway_ir::{
+    ClientMtlsSpec, GatewaySnapshot, ListenerId, ListenerProtocol, ListenerSpec,
+};
+use nozdormu_proto::CertId;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{Mutex, watch};
@@ -44,6 +47,13 @@ struct ActiveListener {
     protocol: ListenerProtocol,
     bound_addr: SocketAddr,
     runtime_cfg: Arc<ArcSwap<ListenerRuntimeConfig>>,
+    scoped_router: Arc<SniCertRouter>,
+    uses_scoped_router: bool,
+    cert_ids: Vec<CertId>,
+    alpn_protocols: Vec<String>,
+    client_mtls: ClientMtlsSpec,
+    pqc_strict: bool,
+    server_config: Option<Arc<rustls::ServerConfig>>,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -122,6 +132,7 @@ impl ListenerManager {
     /// # Errors
     ///
     /// Returns [`L4Error`] if route ACLs, bind addresses, or socket bindings fail.
+    #[allow(clippy::too_many_lines)]
     pub async fn reconcile(
         &self,
         snapshot: &GatewaySnapshot,
@@ -165,8 +176,61 @@ impl ListenerManager {
         // Start new listeners and hot-swap unchanged ones.
         let mut h3_port: Option<u16> = None;
         for spec in &desired_groups {
-            let rt_cfg = build_runtime_config(spec)?;
-            if let Some(existing) = guard.get(&spec.id) {
+            let is_tls_listener = matches!(
+                spec.protocol,
+                ListenerProtocol::Https | ListenerProtocol::Tls | ListenerProtocol::H3
+            );
+            let want_scoped = is_tls_listener && !spec.cert_ids.is_empty();
+            if let Some(existing) = guard.get_mut(&spec.id) {
+                if want_scoped && existing.uses_scoped_router {
+                    let table =
+                        CertRoutingTable::from_gateway_scoped(snapshot, Some(&spec.cert_ids))
+                            .map_err(|e| L4Error::Bind {
+                                addr: existing.bound_addr,
+                                source: std::io::Error::other(e.to_string()),
+                            })?;
+                    existing.scoped_router.reload(table);
+                    existing.cert_ids.clone_from(&spec.cert_ids);
+                }
+                let need_cfg_rebuild = is_tls_listener
+                    && (existing.uses_scoped_router != want_scoped
+                        || existing.pqc_strict != spec.pqc_strict
+                        || existing.alpn_protocols != spec.alpn_protocols
+                        || existing.client_mtls != spec.client_mtls);
+                let server_config = if matches!(
+                    spec.protocol,
+                    ListenerProtocol::Https | ListenerProtocol::Tls
+                ) {
+                    if need_cfg_rebuild || existing.server_config.is_none() {
+                        let sc = self
+                            .deps
+                            .tls_state
+                            .build_scoped_server_config(
+                                Arc::clone(&existing.scoped_router),
+                                spec.pqc_strict,
+                                &spec.client_mtls,
+                                &spec.alpn_protocols,
+                            )
+                            .map_err(|e| L4Error::Bind {
+                                addr: existing.bound_addr,
+                                source: std::io::Error::other(e.to_string()),
+                            })?;
+                        existing.server_config = Some(Arc::clone(&sc));
+                        existing.alpn_protocols.clone_from(&spec.alpn_protocols);
+                        existing.client_mtls = spec.client_mtls.clone();
+                        existing.pqc_strict = spec.pqc_strict;
+                        Some(sc)
+                    } else {
+                        existing.server_config.clone()
+                    }
+                } else {
+                    None
+                };
+                let rt_cfg = build_runtime_config(
+                    spec,
+                    is_tls_listener.then(|| Arc::clone(&existing.scoped_router)),
+                    server_config,
+                )?;
                 existing.runtime_cfg.store(Arc::new(rt_cfg));
                 if spec.protocol == ListenerProtocol::H3 && h3_port.is_none() {
                     h3_port = Some(existing.bound_addr.port());
@@ -174,7 +238,44 @@ impl ListenerManager {
                 stats.updated += 1;
                 continue;
             }
-            let active = self.spawn_listener(spec, rt_cfg)?;
+            let scoped_router = if want_scoped {
+                let table = CertRoutingTable::from_gateway_scoped(snapshot, Some(&spec.cert_ids))
+                    .map_err(|e| L4Error::Bind {
+                    addr: SocketAddr::from(([0, 0, 0, 0], spec.port)),
+                    source: std::io::Error::other(e.to_string()),
+                })?;
+                Arc::new(SniCertRouter::with_table(table))
+            } else {
+                Arc::clone(self.deps.tls_state.sni_router())
+            };
+            let server_config = if matches!(
+                spec.protocol,
+                ListenerProtocol::Https | ListenerProtocol::Tls
+            ) {
+                Some(
+                    self.deps
+                        .tls_state
+                        .build_scoped_server_config(
+                            Arc::clone(&scoped_router),
+                            spec.pqc_strict,
+                            &spec.client_mtls,
+                            &spec.alpn_protocols,
+                        )
+                        .map_err(|e| L4Error::Bind {
+                            addr: SocketAddr::from(([0, 0, 0, 0], spec.port)),
+                            source: std::io::Error::other(e.to_string()),
+                        })?,
+                )
+            } else {
+                None
+            };
+            let rt_cfg = build_runtime_config(
+                spec,
+                is_tls_listener.then(|| Arc::clone(&scoped_router)),
+                server_config.clone(),
+            )?;
+            let active =
+                self.spawn_listener(spec, rt_cfg, scoped_router, want_scoped, server_config)?;
             if spec.protocol == ListenerProtocol::H3 && h3_port.is_none() {
                 h3_port = Some(active.bound_addr.port());
             }
@@ -241,6 +342,9 @@ impl ListenerManager {
         &self,
         spec: &ListenerSpec,
         rt_cfg: ListenerRuntimeConfig,
+        scoped_router: Arc<SniCertRouter>,
+        uses_scoped_router: bool,
+        server_config: Option<Arc<rustls::ServerConfig>>,
     ) -> Result<ActiveListener, L4Error> {
         let ip: IpAddr = spec
             .bind_addr
@@ -328,11 +432,12 @@ impl ListenerManager {
                     }
                 }
                 for socket in sockets {
-                    let endpoint = bind_h3_endpoint_with_options(
+                    let endpoint = bind_h3_endpoint_with_router(
                         socket,
-                        &self.deps.tls_state,
+                        Arc::clone(&scoped_router),
                         spec.pqc_strict,
                         self.h3_options,
+                        &spec.alpn_protocols,
                     )?;
                     let pipeline = Arc::clone(&self.deps.pipeline);
                     let rx = shutdown_rx.clone();
@@ -379,6 +484,13 @@ impl ListenerManager {
             protocol: spec.protocol,
             bound_addr,
             runtime_cfg,
+            scoped_router,
+            uses_scoped_router,
+            cert_ids: spec.cert_ids.clone(),
+            alpn_protocols: spec.alpn_protocols.clone(),
+            client_mtls: spec.client_mtls.clone(),
+            pqc_strict: spec.pqc_strict,
+            server_config,
             shutdown_tx,
             tasks,
         })
@@ -434,6 +546,14 @@ fn merge_listener_groups(listeners: &[ListenerSpec]) -> Vec<ListenerSpec> {
             if spec.pqc_strict {
                 entry.pqc_strict = true;
             }
+            for cid in &spec.cert_ids {
+                if !entry.cert_ids.contains(cid) {
+                    entry.cert_ids.push(cid.clone());
+                }
+            }
+            if entry.alpn_protocols.is_empty() && !spec.alpn_protocols.is_empty() {
+                entry.alpn_protocols.clone_from(&spec.alpn_protocols);
+            }
             if spec.proxy_protocol {
                 entry.proxy_protocol = true;
                 for cidr in &spec.trusted_proxy_cidrs {
@@ -451,7 +571,11 @@ fn merge_listener_groups(listeners: &[ListenerSpec]) -> Vec<ListenerSpec> {
     out
 }
 
-fn build_runtime_config(spec: &ListenerSpec) -> Result<ListenerRuntimeConfig, L4Error> {
+fn build_runtime_config(
+    spec: &ListenerSpec,
+    sni_router: Option<Arc<SniCertRouter>>,
+    server_config: Option<Arc<rustls::ServerConfig>>,
+) -> Result<ListenerRuntimeConfig, L4Error> {
     let trusted_proxies = compile_trusted_proxy_acl(&spec.trusted_proxy_cidrs)?;
     Ok(ListenerRuntimeConfig {
         declared_port: spec.port,
@@ -460,6 +584,8 @@ fn build_runtime_config(spec: &ListenerSpec) -> Result<ListenerRuntimeConfig, L4
         client_mtls: spec.client_mtls.clone(),
         proxy_protocol: spec.proxy_protocol,
         trusted_proxies,
+        sni_router,
+        server_config,
     })
 }
 

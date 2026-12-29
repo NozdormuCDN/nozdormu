@@ -1,16 +1,16 @@
-//! 5-phase WAF orchestration helpers bridging [`ProxyPipeline`](crate::ProxyPipeline) and
-//! `nozdormu-edge-waf`.
+//! 5-phase WAF orchestration helpers bridging [`ProxyPipeline`](crate::ProxyPipeline) and the
+//! pluggable [`crate::waf`] SPI.
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use crate::waf::{WafInterruption, WafInterruptionAction};
 use bytes::Bytes;
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, LOCATION, TRANSFER_ENCODING};
 use http::{HeaderValue, Request, Response, StatusCode};
 use http_body_util::BodyExt as _;
 use hyper::body::{Body, Frame};
 use nozdormu_edge_upstream::{BoxBody, UpstreamError, empty_body, full_body};
-use nozdormu_edge_waf::{WafInterruption, WafInterruptionAction};
 
 use crate::body_spool::{
     CutThroughWafBody, SPOOL_IO_BATCH_BYTES, SpooledFileBody, WafOverflowMode,
@@ -496,7 +496,7 @@ pub(crate) async fn run_waf_phase3_and_4(
     run_waf_phase4(ctx, resp).await
 }
 
-/// Executes WAF Phase 5 OCSF logging if a [`WafTransaction`] is active on `ctx`.
+/// Executes WAF Phase 5 OCSF logging if a [`WafSession`](crate::waf::WafSession) is active on `ctx`.
 pub(crate) fn finish_waf_phase5(ctx: &mut PipelineContext<'_>) {
     if let Some(waf_tx) = ctx.waf_tx.as_mut() {
         waf_tx.finish_logging();

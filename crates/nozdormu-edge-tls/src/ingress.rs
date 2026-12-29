@@ -112,14 +112,35 @@ impl TlsIngressState {
         pqc_strict: bool,
         client_mtls: &ClientMtlsSpec,
     ) -> Result<Arc<ServerConfig>, TlsError> {
+        self.build_scoped_server_config(Arc::clone(&self.sni_router), pqc_strict, client_mtls, &[])
+    }
+
+    /// Builds a reusable `rustls::ServerConfig` bound to a listener-scoped [`SniCertRouter`] and
+    /// optional explicit ALPN protocol list.
+    ///
+    /// Keeping this `Arc<ServerConfig>` alive across certificate reloads preserves TLS 1.3 session
+    /// ticket keys while [`SniCertRouter`] swaps certificate tables atomically via `ArcSwap`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TlsError`] if building the client verifier or `rustls::ServerConfig` fails.
+    pub fn build_scoped_server_config(
+        &self,
+        router: Arc<SniCertRouter>,
+        pqc_strict: bool,
+        client_mtls: &ClientMtlsSpec,
+        alpn_protocols: &[String],
+    ) -> Result<Arc<ServerConfig>, TlsError> {
         let provider = provider_for_pqc_strict(pqc_strict);
         let client_verifier = build_client_verifier(client_mtls, &provider)?;
-        Ok(Arc::new(build_alpn_server_config(
-            Arc::clone(&self.sni_router),
-            provider,
-            pqc_strict,
-            client_verifier,
-        )?))
+        let mut cfg = build_alpn_server_config(router, provider, pqc_strict, client_verifier)?;
+        if !alpn_protocols.is_empty() {
+            cfg.alpn_protocols = alpn_protocols
+                .iter()
+                .map(|p| p.as_bytes().to_vec())
+                .collect();
+        }
+        Ok(Arc::new(cfg))
     }
 
     /// Returns whether strict post-quantum key exchange (`pqc_strict`) is enforced.
@@ -226,13 +247,20 @@ impl TlsIngressState {
             .await
     }
 
-    async fn accept_tls_stream_with_config<S: AsyncRead + AsyncWrite + Unpin>(
+    /// Accepts a TLS handshake using a pre-built listener `server_config` and scoped
+    /// [`SniCertRouter`], preserving TLS 1.3 session ticket resumption for both SNI and no-SNI
+    /// clients.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TlsError`] if the TLS handshake fails.
+    pub async fn accept_tls_stream_with_server_config<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
         stream: S,
         local_ip: Option<IpAddr>,
+        server_config: &Arc<ServerConfig>,
+        router: &Arc<SniCertRouter>,
         pqc_strict: bool,
-        default_config: &Arc<ServerConfig>,
-        client_mtls: Option<&ClientMtlsSpec>,
     ) -> Result<TlsStream<S>, TlsError> {
         let start = LazyConfigAcceptor::new(Acceptor::default(), stream).await?;
         let hello = start.client_hello();
@@ -243,8 +271,7 @@ impl TlsIngressState {
 
         let config = if offers_only_acme_tls
             && let Some(sni) = hello.server_name()
-            && let Some(key) = self
-                .sni_router
+            && let Some(key) = router
                 .automatic_https()
                 .and_then(|view| view.tls_alpn(sni))
                 .or_else(|| self.challenges.tls_alpn(&sni.to_ascii_lowercase()))
@@ -260,25 +287,37 @@ impl TlsIngressState {
         } else if !offers_only_acme_tls
             && hello.server_name().is_none()
             && let Some(ip) = local_ip
-            && self.sni_router.lookup_exact_ip(ip).is_some()
+            && router.lookup_exact_ip(ip).is_some()
         {
-            let ip_cert = self
-                .sni_router
-                .lookup_exact_ip_for_schemes(ip, hello.signature_schemes());
-            let provider = provider_for_pqc_strict(pqc_strict);
-            let verifier = match client_mtls {
-                Some(spec) => build_client_verifier(spec, &provider)?,
-                None => None,
-            };
-            Arc::new(build_fixed_cert_config(
-                ip_cert, provider, pqc_strict, verifier,
-            )?)
+            let ip_cert = router.lookup_exact_ip_for_schemes(ip, hello.signature_schemes());
+            let mut config = (**server_config).clone();
+            config.cert_resolver = fixed_cert_resolver(ip_cert);
+            Arc::new(config)
         } else {
-            Arc::clone(default_config)
+            Arc::clone(server_config)
         };
 
         let tls_stream = start.into_stream(config).await?;
         Ok(tls_stream)
+    }
+
+    async fn accept_tls_stream_with_config<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: S,
+        local_ip: Option<IpAddr>,
+        pqc_strict: bool,
+        default_config: &Arc<ServerConfig>,
+        client_mtls: Option<&ClientMtlsSpec>,
+    ) -> Result<TlsStream<S>, TlsError> {
+        let _ = client_mtls;
+        self.accept_tls_stream_with_server_config(
+            stream,
+            local_ip,
+            default_config,
+            &self.sni_router,
+            pqc_strict,
+        )
+        .await
     }
 
     #[doc = "Apply a host-scoped listener proof and probe each configured serving address before acknowledging it."]
@@ -437,12 +476,9 @@ fn build_alpn_server_config(
     Ok(cfg)
 }
 
-fn build_fixed_cert_config(
+fn fixed_cert_resolver(
     cert: Option<Arc<CertifiedKey>>,
-    provider: Arc<CryptoProvider>,
-    pqc_strict: bool,
-    client_verifier: Option<Arc<dyn ClientCertVerifier>>,
-) -> Result<ServerConfig, TlsError> {
+) -> Arc<dyn rustls::server::ResolvesServerCert> {
     #[derive(Debug)]
     struct FixedCert(Option<Arc<CertifiedKey>>);
 
@@ -455,19 +491,27 @@ fn build_fixed_cert_config(
         }
     }
 
+    Arc::new(FixedCert(cert))
+}
+
+fn build_fixed_cert_config(
+    cert: Option<Arc<CertifiedKey>>,
+    provider: Arc<CryptoProvider>,
+    pqc_strict: bool,
+    client_verifier: Option<Arc<dyn ClientCertVerifier>>,
+) -> Result<ServerConfig, TlsError> {
     let builder = ServerConfig::builder_with_provider(provider);
     let builder = if pqc_strict {
         builder.with_protocol_versions(&[&rustls::version::TLS13])?
     } else {
         builder.with_safe_default_protocol_versions()?
     };
+    let resolver = fixed_cert_resolver(cert);
     let mut cfg = match client_verifier {
         Some(verifier) => builder
             .with_client_cert_verifier(verifier)
-            .with_cert_resolver(Arc::new(FixedCert(cert))),
-        None => builder
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(FixedCert(cert))),
+            .with_cert_resolver(resolver),
+        None => builder.with_no_client_auth().with_cert_resolver(resolver),
     };
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(cfg)

@@ -1,0 +1,23 @@
+[package]
+name = "nozdormu-edge-static"
+description = "Safe native static file server with traversal defense, precompressed sidecars, and bounded metadata-revalidating cache."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+http.workspace = true
+nozdormu-edge-rules.workspace = true
+parking_lot.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -136,6 +136,8 @@ fn mk_http_route(id: &str, host: &str, prefix: &str, pool: &str) -> L7RouteSpec 
             weight: 1,
             filters: Vec::new(),
         }],
+        static_dir: None,
+        module: None,
         timeouts: None,
         retry: None,
         policy: RouteFeaturePolicy::default(),
@@ -155,6 +157,8 @@ fn mk_listener(id: &str, proto: ListenerProtocol) -> ListenerSpec {
         client_mtls: ClientMtlsSpec::default(),
         proxy_protocol: false,
         trusted_proxy_cidrs: Vec::new(),
+        cert_ids: Vec::new(),
+        alpn_protocols: Vec::new(),
         feature_defaults: nozdormu_gateway_ir::GatewayFeatureDefaults::default(),
     }
 }

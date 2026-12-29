@@ -34,14 +34,16 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use nozdormu_edge::{
-    AdminConfig, EdgeAccessLogConfig, EdgeConfig, EdgeMode, EdgeRuntime, ListenersConfig,
-    StandaloneCacheConfig, StandaloneCertConfig, StandaloneHealthCheckConfig, StandaloneLbPolicy,
-    StandaloneSiteCachePolicy, StandaloneSiteConfig, StandaloneSiteGovernanceConfig,
-    StandaloneUpstreamConfig, StandaloneWafProfileConfig, TlsConfig, UpstreamEndpointConfig,
+    AdminConfig, EdgeAccessLogConfig, EdgeConfig, EdgeExtensions, EdgeMode, EdgeRuntime,
+    ListenersConfig, StandaloneCacheConfig, StandaloneCertConfig, StandaloneHealthCheckConfig,
+    StandaloneLbPolicy, StandaloneSiteCachePolicy, StandaloneSiteConfig,
+    StandaloneSiteGovernanceConfig, StandaloneUpstreamConfig, StandaloneWafProfileConfig,
+    TlsConfig, UpstreamEndpointConfig,
 };
 use nozdormu_edge_cache::X_CACHE_HEADER;
+use nozdormu_edge_proxy::waf::mock::MockWafEngine;
+use nozdormu_edge_proxy::{MemoryWafAuditSink, WafAuditSink, compute_bundle_sha256};
 use nozdormu_edge_tls::certified_key_from_pem_strs;
-use nozdormu_edge_waf::{MemoryWafAuditSink, WafAuditSink, compute_bundle_sha256};
 use nozdormu_proto::tls::{CLASSICAL_KX_GROUPS, pqc_priority_provider};
 use nozdormu_proto::{
     CompressionConfig, EdgeRuleAction, EdgeRuleConfig, SiteWafBinding, WafMode, WafProfileId,
@@ -525,9 +527,13 @@ SecRule REQUEST_URI "@contains /admin/sql" "id:6001,phase:1,deny,status:403,log,
         ..Default::default()
     };
 
-    let handle =
-        EdgeRuntime::start_with_waf_sink(&cfg, Arc::clone(&waf_sink) as Arc<dyn WafAuditSink>)
-            .expect("start edge with h3");
+    let handle = EdgeRuntime::start_with_extensions(
+        &cfg,
+        EdgeExtensions::new()
+            .with_waf_engine(Arc::new(MockWafEngine))
+            .with_waf_audit_sink(Arc::clone(&waf_sink) as Arc<dyn WafAuditSink>),
+    )
+    .expect("start edge with h3");
     let admin_handle = nozdormu_edge_agent::spawn_admin_server(
         cfg.admin.to_admin_server_config().unwrap(),
         Arc::clone(handle.metrics()),

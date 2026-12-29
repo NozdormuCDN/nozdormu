@@ -20,9 +20,10 @@ pub use congestion::{
 };
 pub use error::H3Error;
 pub use server::{
-    bind_h3_endpoint, bind_h3_endpoint_with_options, bind_h3_endpoint_with_pqc, serve_h3_endpoint,
+    bind_h3_endpoint, bind_h3_endpoint_with_options, bind_h3_endpoint_with_pqc,
+    bind_h3_endpoint_with_router, serve_h3_endpoint,
 };
 pub use tls::{
     build_quic_server_config, build_quic_server_config_with_options,
-    build_quic_server_config_with_pqc,
+    build_quic_server_config_with_pqc, build_quic_server_config_with_router,
 };

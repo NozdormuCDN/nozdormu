@@ -8,7 +8,7 @@
 //! - Body coalescing for requests `<= 128 KiB` (and in-memory WAF-inspected bodies up to
 //!   `in_memory_limit_bytes`) so headers + body ship in one single `writev` syscall.
 //! - Single-pass `httparse` header slicing into `DirectH1Lease::write_buf_mut()` and direct
-//!   byte-slice feeding into `zephrys` Phase 1/2 (zero `HeaderMap` allocations, zero `Vec<Bytes>`
+//!   byte-slice feeding into WAF Phase 1/2 (zero `HeaderMap` allocations, zero `Vec<Bytes>`
 //!   buffering, zero extra `req_body_buf` copy on `<= 128 KiB` POSTs).
 //! - Zero-copy raw byte splice for clean upstream HTTP/1.1 responses carrying `Date:` and no
 //!   hop-by-hop headers.
@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::waf::{InboundWafFastHandle, WafInterruption, WafInterruptionAction};
 use bytes::{Buf as _, BytesMut};
 use http::Method;
 use http::StatusCode;
@@ -34,8 +35,8 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
+use nozdormu_edge_static::StaticFileServer;
 use nozdormu_edge_upstream::{BoxBody, UpstreamError, UpstreamPool};
-use nozdormu_edge_waf::{InboundWafHandle, WafInterruption, WafInterruptionAction};
 use nozdormu_proto::{SiteId, UpstreamPoolId, WafMode};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::net::TcpStream;
@@ -43,6 +44,7 @@ use tokio::sync::watch;
 
 use crate::headers::format_ip_header_value;
 use crate::hooks::RequestOutcomeKind;
+use crate::module::{EdgeModule, ModuleCapabilities, ModuleRequest, ModuleResponse};
 use crate::pipeline::{ConnContext, IngressProtocol, ProxyPipeline, should_sample_latency};
 
 const INITIAL_READ_BUF_CAP: usize = 16 * 1024;
@@ -51,12 +53,20 @@ const STREAM_READ_BUF_CAP: usize = 128 * 1024;
 const MAX_RETAINED_BUF_CAP: usize = 256 * 1024;
 const MAX_COALESCE_BODY_BYTES: usize = 128 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
-const MAX_TRAILER_BYTES: usize = 64 * 1024;
+const MAX_TRAILER_BYTES: usize = 16 * 1024;
+const MAX_TRAILER_LINES: usize = 64;
+const MAX_CHUNK_EXT_BYTES: usize = 4 * 1024;
 const MAX_STACK_HEADERS: usize = 128;
 const MAX_SPAN_CACHE: usize = 64;
 const MAX_HEAP_HEADERS: usize = 256;
 const CLIENT_WRITE_BUF_CAP: usize = 4 * 1024;
 const FALLBACK_IDLE_IO_TIMEOUT: Duration = Duration::from_secs(120);
+const IDLE_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(15);
+const PRESSURE_KEEPALIVE_TIMEOUT: Duration = Duration::from_millis(200);
+const HEADER_READ_DEADLINE: Duration = Duration::from_secs(10);
+const BODY_READ_DEADLINE: Duration = Duration::from_secs(15);
+const BODY_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const WELL_KNOWN_PREFIX: &[u8] = b"/.well-known/acme-challenge/";
 const SHIELD_HOP_HEADER_LOWER: &[u8] = b"x-nozdormu-shield-hop";
@@ -64,11 +74,33 @@ const MESH_HEADER_PREFIX_LOWER: &[u8] = b"x-nozdormu-mesh-";
 
 const BAD_REQUEST_RESP: &[u8] =
     b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad request";
+const HEADERS_TOO_LARGE_RESP: &[u8] =
+    b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 31\r\nConnection: close\r\n\r\nrequest header fields too large";
+const VERSION_NOT_SUPPORTED_RESP: &[u8] =
+    b"HTTP/1.1 505 HTTP Version Not Supported\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 26\r\nConnection: close\r\n\r\nhttp version not supported";
+const NOT_IMPLEMENTED_RESP: &[u8] =
+    b"HTTP/1.1 501 Not Implemented\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 15\r\nConnection: close\r\n\r\nnot implemented";
+const EXPECTATION_FAILED_RESP: &[u8] =
+    b"HTTP/1.1 417 Expectation Failed\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 18\r\nConnection: close\r\n\r\nexpectation failed";
+const PAYLOAD_TOO_LARGE_RESP: &[u8] =
+    b"HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 22\r\nConnection: close\r\n\r\nrequest body too large";
+const REQUEST_TIMEOUT_RESP: &[u8] =
+    b"HTTP/1.1 408 Request Timeout\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 15\r\nConnection: close\r\n\r\nrequest timeout";
+const CONTINUE_100_RESP: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 const UNKNOWN_SITE_RESP: &[u8] =
     b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 12\r\n\r\nunknown site";
 const UNKNOWN_SITE_CLOSE_RESP: &[u8] =
     b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 12\r\nConnection: close\r\n\r\nunknown site";
 const NOT_READY_CLOSE_RESP: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nRetry-After: 5\r\nContent-Length: 59\r\nConnection: close\r\n\r\nedge data plane isolated pending compacted snapshot recovery";
+
+enum DirectRouteTarget {
+    Upstream(Arc<UpstreamPool>),
+    Static(Arc<StaticFileServer>),
+    Module {
+        module: Arc<dyn EdgeModule>,
+        caps: ModuleCapabilities,
+    },
+}
 
 /// Connection-local cached route eliminating per-request `SiteId`/`UpstreamPoolId` String clones,
 /// `SiteTable` lookups, `Arc<UpstreamPool>` atomic refcount bumps, and WAF profile lookups on
@@ -81,8 +113,8 @@ struct CachedRoute {
     host: String,
     matched_path: Option<String>,
     site_id: SiteId,
-    pool: Arc<UpstreamPool>,
-    inbound_waf: Option<InboundWafHandle>,
+    target: DirectRouteTarget,
+    inbound_waf: Option<Arc<dyn InboundWafFastHandle>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -141,6 +173,8 @@ pub(crate) async fn serve_direct_h1_connection<G>(
 
     let mut cached_route: Option<CachedRoute> = None;
     let mut retain_large_buf = false;
+    let mut mod_resp = ModuleResponse::new();
+    let mut local_body_buf = Vec::<u8>::new();
 
     loop {
         if *drain_rx.borrow() {
@@ -158,13 +192,22 @@ pub(crate) async fn serve_direct_h1_connection<G>(
             &mut read_buf,
             target_read_cap,
             &mut drain_rx,
+            &pipeline,
         )
         .await;
         let hdr_len = match head_res {
             ReadReqHeadOutcome::Ready(len) => len,
             ReadReqHeadOutcome::Eof | ReadReqHeadOutcome::Drained => return,
             ReadReqHeadOutcome::BadRequest => {
-                let _ = client_stream.write_all(BAD_REQUEST_RESP).await;
+                let _ = write_with_timeout(&mut client_stream, BAD_REQUEST_RESP).await;
+                return;
+            }
+            ReadReqHeadOutcome::HeadersTooLarge => {
+                let _ = write_with_timeout(&mut client_stream, HEADERS_TOO_LARGE_RESP).await;
+                return;
+            }
+            ReadReqHeadOutcome::Timeout => {
+                let _ = write_with_timeout(&mut client_stream, REQUEST_TIMEOUT_RESP).await;
                 return;
             }
         };
@@ -173,7 +216,23 @@ pub(crate) async fn serve_direct_h1_connection<G>(
         let parsed = match parse_and_classify_request(&read_buf[..hdr_len]) {
             Ok(p) => p,
             Err(ClassifyError::BadRequest) => {
-                let _ = client_stream.write_all(BAD_REQUEST_RESP).await;
+                let _ = write_with_timeout(&mut client_stream, BAD_REQUEST_RESP).await;
+                return;
+            }
+            Err(ClassifyError::HeadersTooLarge) => {
+                let _ = write_with_timeout(&mut client_stream, HEADERS_TOO_LARGE_RESP).await;
+                return;
+            }
+            Err(ClassifyError::VersionNotSupported) => {
+                let _ = write_with_timeout(&mut client_stream, VERSION_NOT_SUPPORTED_RESP).await;
+                return;
+            }
+            Err(ClassifyError::NotImplemented) => {
+                let _ = write_with_timeout(&mut client_stream, NOT_IMPLEMENTED_RESP).await;
+                return;
+            }
+            Err(ClassifyError::ExpectationFailed) => {
+                let _ = write_with_timeout(&mut client_stream, EXPECTATION_FAILED_RESP).await;
                 return;
             }
             Err(ClassifyError::FallbackToHyper) => {
@@ -263,6 +322,7 @@ pub(crate) async fn serve_direct_h1_connection<G>(
         let span_count = parsed.span_count;
         let spans_overflow = parsed.spans_overflow;
         let has_dynamic_connection_hops = parsed.has_dynamic_connection_hops;
+        let has_expect_continue = parsed.has_expect_continue;
 
         // Fast zero-alloc route cache lookup (0 String clones, 0 Arc clones on steady state).
         let upstreams_mgr = pipeline.upstreams();
@@ -290,6 +350,7 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                 Unknown,
                 FallbackToHyper,
                 PoolMissing(SiteId, UpstreamPoolId),
+                ModuleMissing(SiteId, String),
             }
             let refresh = pipeline.with_router_snapshot(|router| {
                 if !router.is_single_catchall_host_only() {
@@ -309,6 +370,43 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                     if !pipeline.is_site_direct_h1_eligible(site) {
                         return RouteRefresh::FallbackToHyper;
                     }
+                    if m.route.spec.static_dir.is_some() {
+                        let Some(server) = pipeline.static_server_for_route(&m.route.spec.id)
+                        else {
+                            return RouteRefresh::ModuleMissing(
+                                site.id.clone(),
+                                "static-dir".to_owned(),
+                            );
+                        };
+                        return RouteRefresh::Ok(CachedRoute {
+                            sites_epoch: cur_sites_epoch,
+                            pools_epoch: cur_pools_epoch,
+                            waf_epoch: cur_waf_epoch,
+                            is_wildcard_only: false,
+                            host: host_str.to_owned(),
+                            matched_path: Some(req_path_slice.to_owned()),
+                            site_id: site.id.clone(),
+                            target: DirectRouteTarget::Static(server),
+                            inbound_waf: None,
+                        });
+                    }
+                    if let Some(ref mod_name) = m.route.spec.module {
+                        let Some(module) = pipeline.modules().get(mod_name).cloned() else {
+                            return RouteRefresh::ModuleMissing(site.id.clone(), mod_name.clone());
+                        };
+                        let caps = module.capabilities();
+                        return RouteRefresh::Ok(CachedRoute {
+                            sites_epoch: cur_sites_epoch,
+                            pools_epoch: cur_pools_epoch,
+                            waf_epoch: cur_waf_epoch,
+                            is_wildcard_only: false,
+                            host: host_str.to_owned(),
+                            matched_path: Some(req_path_slice.to_owned()),
+                            site_id: site.id.clone(),
+                            target: DirectRouteTarget::Module { module, caps },
+                            inbound_waf: None,
+                        });
+                    }
                     let inbound_waf = if pipeline.global_features().waf.allows_activation()
                         && m.route
                             .flags
@@ -316,7 +414,7 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                         && site.waf.mode != WafMode::Off
                         && site.waf.profile_id.is_some()
                     {
-                        let Some(waf_pool) = pipeline.waf_pool() else {
+                        let Some(waf_pool) = pipeline.waf_store() else {
                             return RouteRefresh::FallbackToHyper;
                         };
                         let Some(handle) = waf_pool.resolve_inbound_fast_handle(
@@ -345,7 +443,7 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                         host: host_str.to_owned(),
                         matched_path: Some(req_path_slice.to_owned()),
                         site_id: site.id.clone(),
-                        pool,
+                        target: DirectRouteTarget::Upstream(pool),
                         inbound_waf,
                     });
                 }
@@ -367,7 +465,7 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                         && site.waf.mode != WafMode::Off
                         && site.waf.profile_id.is_some()
                     {
-                        let Some(waf_pool) = pipeline.waf_pool() else {
+                        let Some(waf_pool) = pipeline.waf_store() else {
                             return RouteRefresh::FallbackToHyper;
                         };
                         let Some(handle) = waf_pool.resolve_inbound_fast_handle(
@@ -400,7 +498,7 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                         },
                         matched_path: None,
                         site_id: site.id.clone(),
-                        pool,
+                        target: DirectRouteTarget::Upstream(pool),
                         inbound_waf,
                     })
                 })
@@ -416,7 +514,7 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                     } else {
                         UNKNOWN_SITE_CLOSE_RESP
                     };
-                    let _ = client_stream.write_all(bytes).await;
+                    let _ = write_with_timeout(&mut client_stream, bytes).await;
                     emit_direct_telemetry(
                         &pipeline,
                         &SiteId::new("_unknown"),
@@ -454,6 +552,29 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                         drain_rx,
                     )
                     .await;
+                    return;
+                }
+                RouteRefresh::ModuleMissing(site_id, mod_name) => {
+                    let msg = format!("route target not available: {mod_name}");
+                    let _ = write_plain_error(
+                        &mut client_stream,
+                        &mut write_buf,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &msg,
+                        true,
+                    )
+                    .await;
+                    emit_direct_telemetry(
+                        &pipeline,
+                        &site_id,
+                        client_addr,
+                        method_bytes,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        RequestOutcomeKind::UpstreamError,
+                        req_cl.unwrap_or(0),
+                        msg.len() as u64,
+                        start,
+                    );
                     return;
                 }
                 RouteRefresh::PoolMissing(site_id, pool_id) => {
@@ -496,7 +617,238 @@ pub(crate) async fn serve_direct_h1_connection<G>(
             return;
         };
         let site_id = &route_ref.site_id;
-        let pool_arc = &route_ref.pool;
+        let pool_arc = match &route_ref.target {
+            DirectRouteTarget::Upstream(pool) => {
+                if has_expect_continue {
+                    handoff_to_hyper(
+                        client_stream,
+                        read_buf,
+                        client_addr,
+                        local_addr,
+                        pipeline,
+                        drain_rx,
+                    )
+                    .await;
+                    return;
+                }
+                pool
+            }
+            DirectRouteTarget::Static(static_server) => {
+                let mut accept_enc: Option<&str> = None;
+                let mut range_hdr: Option<&str> = None;
+                for hs in &header_spans[..span_count] {
+                    let name = &read_buf[hs.name.start..hs.name.end];
+                    if name.len() == 15 && name.eq_ignore_ascii_case(b"accept-encoding") {
+                        accept_enc =
+                            std::str::from_utf8(trim_ascii(&read_buf[hs.val.start..hs.val.end]))
+                                .ok();
+                    } else if name.len() == 5 && name.eq_ignore_ascii_case(b"range") {
+                        range_hdr =
+                            std::str::from_utf8(trim_ascii(&read_buf[hs.val.start..hs.val.end]))
+                                .ok();
+                    }
+                }
+                let sresp =
+                    static_server.serve_raw(method_bytes, req_path_slice, accept_enc, range_hdr);
+                let status = sresp.status;
+                let body_len = sresp.content_length as u64;
+                if has_expect_continue && (req_cl.is_some_and(|n| n > 0) || req_chunked) {
+                    let _ = write_with_timeout(&mut client_stream, CONTINUE_100_RESP).await;
+                }
+                let drained = discard_request_body_after_early_reply(
+                    &mut client_stream,
+                    &mut read_buf,
+                    hdr_len,
+                    req_cl,
+                    req_chunked,
+                )
+                .await;
+                let close = !client_keep_alive || !drained;
+                if write_static_response(
+                    &mut client_stream,
+                    &mut write_buf,
+                    &sresp,
+                    client_ver_11,
+                    close,
+                )
+                .await
+                .is_err()
+                {
+                    return;
+                }
+                emit_direct_telemetry(
+                    &pipeline,
+                    site_id,
+                    client_addr,
+                    method_bytes,
+                    status,
+                    RequestOutcomeKind::Normal,
+                    req_cl.unwrap_or(0),
+                    body_len,
+                    start,
+                );
+                if close {
+                    return;
+                }
+                continue;
+            }
+            DirectRouteTarget::Module { module, caps } => {
+                if let Some(cl) = req_cl
+                    && cl > caps.max_body_bytes as u64
+                {
+                    let _ = write_with_timeout(&mut client_stream, PAYLOAD_TOO_LARGE_RESP).await;
+                    return;
+                }
+                if has_expect_continue
+                    && client_ver_11
+                    && (req_cl.is_some_and(|n| n > 0) || req_chunked)
+                    && write_with_timeout(&mut client_stream, CONTINUE_100_RESP)
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+                // Copy path/query into small stack/local slices before advancing read_buf.
+                let mut pq_stack = [0u8; 512];
+                let pq_overflow: Option<Vec<u8>>;
+                let raw_pq = &read_buf[origin_path_span.start..origin_path_span.end];
+                let pq_bytes: &[u8] = if raw_pq.len() <= pq_stack.len() {
+                    pq_stack[..raw_pq.len()].copy_from_slice(raw_pq);
+                    &pq_stack[..raw_pq.len()]
+                } else {
+                    pq_overflow = Some(raw_pq.to_vec());
+                    pq_overflow.as_deref().unwrap_or(b"/")
+                };
+                let (m_path, m_query) = pq_bytes
+                    .iter()
+                    .position(|&b| b == b'?')
+                    .map_or((pq_bytes, &[][..]), |i| {
+                        (&pq_bytes[..i], &pq_bytes[i + 1..])
+                    });
+
+                // Collect header bytes into a temporary buffer only when module requests headers.
+                let raw_hdr_copy: Option<Vec<u8>> = if caps.needs_headers {
+                    Some(read_buf[..hdr_len].to_vec())
+                } else {
+                    None
+                };
+                let mut overflow_headers = [httparse::EMPTY_HEADER; MAX_STACK_HEADERS];
+                let mut hdr_pairs: Vec<(&[u8], &[u8])> = Vec::new();
+                if let Some(ref copy) = raw_hdr_copy {
+                    if spans_overflow {
+                        let mut hreq = httparse::Request::new(&mut overflow_headers);
+                        if hreq.parse(copy).is_ok() {
+                            hdr_pairs.reserve(hreq.headers.len());
+                            for h in hreq.headers {
+                                hdr_pairs.push((h.name.as_bytes(), h.value));
+                            }
+                        }
+                    } else {
+                        hdr_pairs.reserve(span_count);
+                        for hs in &header_spans[..span_count] {
+                            hdr_pairs.push((
+                                &copy[hs.name.start..hs.name.end],
+                                &copy[hs.val.start..hs.val.end],
+                            ));
+                        }
+                    }
+                }
+
+                // Read body (CL or chunked) using hardened incremental decoder.
+                read_buf.advance(hdr_len);
+                local_body_buf.clear();
+                if caps.accepts_body {
+                    match read_local_request_body(
+                        &mut client_stream,
+                        &mut read_buf,
+                        req_cl,
+                        req_chunked,
+                        caps.max_body_bytes,
+                        &mut local_body_buf,
+                    )
+                    .await
+                    {
+                        LocalBodyOutcome::Complete => {}
+                        LocalBodyOutcome::TooLarge => {
+                            let _ = write_with_timeout(&mut client_stream, PAYLOAD_TOO_LARGE_RESP)
+                                .await;
+                            return;
+                        }
+                        LocalBodyOutcome::BadRequest => {
+                            let _ = write_with_timeout(&mut client_stream, BAD_REQUEST_RESP).await;
+                            return;
+                        }
+                        LocalBodyOutcome::HeadersTooLarge => {
+                            let _ = write_with_timeout(&mut client_stream, HEADERS_TOO_LARGE_RESP)
+                                .await;
+                            return;
+                        }
+                        LocalBodyOutcome::Timeout => {
+                            let _ =
+                                write_with_timeout(&mut client_stream, REQUEST_TIMEOUT_RESP).await;
+                            return;
+                        }
+                        LocalBodyOutcome::Eof => return,
+                    }
+                } else if !discard_request_body_after_early_reply(
+                    &mut client_stream,
+                    &mut read_buf,
+                    0,
+                    req_cl,
+                    req_chunked,
+                )
+                .await
+                {
+                    return;
+                }
+
+                let mreq = ModuleRequest {
+                    method: method_bytes,
+                    path: m_path,
+                    query: m_query,
+                    headers: &hdr_pairs,
+                    body: &local_body_buf,
+                    protocol: IngressProtocol::Http1,
+                    is_tls: false,
+                };
+                mod_resp.clear();
+                module.handle(&mreq, &mut mod_resp);
+                let close = !client_keep_alive;
+                let resp_status = mod_resp.status;
+                let resp_len = mod_resp.body.len() as u64;
+                if write_module_response(
+                    &mut client_stream,
+                    &mut write_buf,
+                    &mod_resp,
+                    req_is_head,
+                    client_ver_11,
+                    close,
+                )
+                .await
+                .is_err()
+                {
+                    return;
+                }
+                if local_body_buf.capacity() > MAX_RETAINED_BUF_CAP {
+                    local_body_buf = Vec::new();
+                }
+                emit_direct_telemetry(
+                    &pipeline,
+                    site_id,
+                    client_addr,
+                    method_bytes,
+                    resp_status,
+                    RequestOutcomeKind::Normal,
+                    req_cl.unwrap_or(local_body_buf.len() as u64),
+                    resp_len,
+                    start,
+                );
+                if close {
+                    return;
+                }
+                continue;
+            }
+        };
 
         let mut coalesce_cl = if req_chunked {
             None
@@ -538,7 +890,7 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                 retain_large_buf = false;
             }
             let waf_outcome = run_direct_inbound_waf(
-                waf_handle,
+                waf_handle.as_ref(),
                 &mut client_stream,
                 &mut read_buf,
                 &mut write_buf,
@@ -921,6 +1273,8 @@ enum ReadReqHeadOutcome {
     Eof,
     Drained,
     BadRequest,
+    HeadersTooLarge,
+    Timeout,
 }
 
 async fn read_next_request_head(
@@ -928,16 +1282,27 @@ async fn read_next_request_head(
     buf: &mut BytesMut,
     target_cap: usize,
     drain_rx: &mut watch::Receiver<bool>,
+    pipeline: &ProxyPipeline,
 ) -> ReadReqHeadOutcome {
+    let mut head_deadline: Option<tokio::time::Instant> = if buf.is_empty() {
+        None
+    } else {
+        Some(tokio::time::Instant::now() + HEADER_READ_DEADLINE)
+    };
+    let evict_notify = pipeline.idle_evict_notifier();
+
     loop {
         if !buf.is_empty() {
-            if buf.len() >= 4
-                && let Some(pos) = find_header_end(buf)
-            {
-                return ReadReqHeadOutcome::Ready(pos);
+            match find_crlf_header_end(buf) {
+                HeaderScanOutcome::Ready(len) => return ReadReqHeadOutcome::Ready(len),
+                HeaderScanOutcome::BadLine => return ReadReqHeadOutcome::BadRequest,
+                HeaderScanOutcome::Incomplete => {}
+            }
+            if buf.len() > 64 && memchr::memchr(b' ', &buf[..64]).is_none() {
+                return ReadReqHeadOutcome::BadRequest;
             }
             if buf.len() > MAX_HEADER_BYTES {
-                return ReadReqHeadOutcome::BadRequest;
+                return ReadReqHeadOutcome::HeadersTooLarge;
             }
         }
 
@@ -947,12 +1312,21 @@ async fn read_next_request_head(
         }
 
         if buf.is_empty() {
+            let max_conns = pipeline.max_client_conns();
+            let idle_timeout = if pipeline.active_connections() >= max_conns.saturating_mul(3) / 4 {
+                PRESSURE_KEEPALIVE_TIMEOUT
+            } else {
+                IDLE_KEEPALIVE_TIMEOUT
+            };
             tokio::select! {
                 biased;
-                res = stream.read_buf(buf) => match res {
-                    Ok(0) | Err(_) => return ReadReqHeadOutcome::Eof,
-                    Ok(_) => {}
+                res = tokio::time::timeout(idle_timeout, stream.read_buf(buf)) => match res {
+                    Ok(Ok(0) | Err(_)) | Err(_) => return ReadReqHeadOutcome::Eof,
+                    Ok(Ok(_)) => {
+                        head_deadline = Some(tokio::time::Instant::now() + HEADER_READ_DEADLINE);
+                    }
                 },
+                () = evict_notify.notified() => return ReadReqHeadOutcome::Eof,
                 changed = drain_rx.changed() => {
                     if changed.is_err() || *drain_rx.borrow() {
                         return ReadReqHeadOutcome::Drained;
@@ -960,32 +1334,71 @@ async fn read_next_request_head(
                 }
             }
         } else {
-            match tokio::time::timeout(FALLBACK_IDLE_IO_TIMEOUT, stream.read_buf(buf)).await {
-                Ok(Ok(0) | Err(_)) | Err(_) => return ReadReqHeadOutcome::Eof,
+            let deadline =
+                head_deadline.unwrap_or_else(|| tokio::time::Instant::now() + HEADER_READ_DEADLINE);
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return ReadReqHeadOutcome::Timeout;
+            }
+            match tokio::time::timeout(deadline - now, stream.read_buf(buf)).await {
+                Ok(Ok(0) | Err(_)) => return ReadReqHeadOutcome::Eof,
+                Err(_) => return ReadReqHeadOutcome::Timeout,
                 Ok(Ok(_)) => {}
             }
         }
     }
 }
 
-#[inline]
-fn find_header_end(buf: &[u8]) -> Option<usize> {
+enum HeaderScanOutcome {
+    Ready(usize),
+    Incomplete,
+    BadLine,
+}
+
+/// Strict RFC 9112 CRLF header-end scanner rejecting bare `LF` and bare `CR` bytes.
+fn find_crlf_header_end(buf: &[u8]) -> HeaderScanOutcome {
     let mut i = 0usize;
-    while let Some(pos) = memchr::memchr(b'\n', &buf[i..]) {
-        let idx = i + pos;
-        if idx >= 1 && buf[idx - 1] == b'\n' {
-            return Some(idx + 1);
+    while i < buf.len() {
+        let b = buf[i];
+        if b == b'\n' {
+            return HeaderScanOutcome::BadLine;
         }
-        if idx >= 2 && buf[idx - 1] == b'\r' && buf[idx - 2] == b'\n' {
-            return Some(idx + 1);
+        if b == b'\r' {
+            if i + 1 >= buf.len() {
+                return HeaderScanOutcome::Incomplete;
+            }
+            if buf[i + 1] != b'\n' {
+                return HeaderScanOutcome::BadLine;
+            }
+            if i + 2 >= buf.len() {
+                return HeaderScanOutcome::Incomplete;
+            }
+            if buf[i + 2] == b'\r' {
+                if i + 3 >= buf.len() {
+                    return HeaderScanOutcome::Incomplete;
+                }
+                if buf[i + 3] == b'\n' {
+                    return HeaderScanOutcome::Ready(i + 4);
+                }
+                return HeaderScanOutcome::BadLine;
+            }
+            if buf[i + 2] == b'\n' {
+                return HeaderScanOutcome::BadLine;
+            }
+            i += 2;
+            continue;
         }
-        i = idx + 1;
+        i += 1;
     }
-    None
+    HeaderScanOutcome::Incomplete
 }
 
 enum ClassifyError {
     BadRequest,
+    HeadersTooLarge,
+    VersionNotSupported,
+    NotImplemented,
+    ExpectationFailed,
     FallbackToHyper,
 }
 
@@ -999,6 +1412,7 @@ struct ClassifiedRequest {
     content_length: Option<u64>,
     is_chunked: bool,
     client_keep_alive: bool,
+    has_expect_continue: bool,
     needs_hyper_fallback: bool,
     has_dynamic_connection_hops: bool,
     header_spans: [HeaderSpan; MAX_SPAN_CACHE],
@@ -1010,13 +1424,154 @@ fn parse_and_classify_request(head_bytes: &[u8]) -> Result<ClassifiedRequest, Cl
     if head_bytes.starts_with(b"PRI * HTTP/2.0\r\n\r\n") {
         return Err(ClassifyError::FallbackToHyper);
     }
+    // Pre-screen request-line version and header lines for strict RFC 9112 compliance before
+    // handing bytes to `httparse` (which permits some edge cases like spaces before `:`).
+    prevalidate_request_head(head_bytes)?;
+
     let mut stack_headers = [httparse::EMPTY_HEADER; MAX_STACK_HEADERS];
     let mut req = httparse::Request::new(&mut stack_headers);
     match req.parse(head_bytes) {
         Ok(httparse::Status::Complete(_)) => classify_parsed_req(head_bytes, req),
-        Err(httparse::Error::TooManyHeaders) => Err(ClassifyError::FallbackToHyper),
+        Err(httparse::Error::TooManyHeaders) => Err(ClassifyError::HeadersTooLarge),
         Ok(httparse::Status::Partial) | Err(_) => Err(ClassifyError::BadRequest),
     }
+}
+
+fn prevalidate_request_head(head_bytes: &[u8]) -> Result<(), ClassifyError> {
+    let Some(req_line_end) = memchr::memchr(b'\r', head_bytes) else {
+        return Err(ClassifyError::BadRequest);
+    };
+    let req_line = &head_bytes[..req_line_end];
+    if req_line_end + 1 >= head_bytes.len() || head_bytes[req_line_end + 1] != b'\n' {
+        return Err(ClassifyError::BadRequest);
+    }
+
+    // Request-line must have exactly two single SP delimiters: `METHOD SP target SP HTTP/x.y`.
+    let mut sp_positions = req_line
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &b)| (b == b' ').then_some(i));
+    let Some(sp1) = sp_positions.next() else {
+        return Err(ClassifyError::BadRequest);
+    };
+    let Some(sp2) = sp_positions.next() else {
+        return Err(ClassifyError::BadRequest);
+    };
+    if sp_positions.next().is_some() {
+        return Err(ClassifyError::BadRequest);
+    }
+    let method = &req_line[..sp1];
+    let target = &req_line[sp1 + 1..sp2];
+    let ver = &req_line[sp2 + 1..];
+
+    if method.is_empty() || method.len() > 32 || !method.iter().all(|&b| is_tchar(b)) {
+        return Err(ClassifyError::BadRequest);
+    }
+    if target.is_empty() || target.iter().any(|&b| b <= 0x20 || b >= 0x7f || b == b'#') {
+        return Err(ClassifyError::BadRequest);
+    }
+    if ver.len() == 8
+        && ver.starts_with(b"HTTP/")
+        && ver[5].is_ascii_digit()
+        && ver[6] == b'.'
+        && ver[7].is_ascii_digit()
+    {
+        if ver != b"HTTP/1.0" && ver != b"HTTP/1.1" {
+            return Err(ClassifyError::VersionNotSupported);
+        }
+    } else {
+        return Err(ClassifyError::BadRequest);
+    }
+
+    // Validate header line syntax: no obs-fold, strict tchar names, no whitespace before `:`.
+    let mut pos = req_line_end + 2;
+    while pos + 1 < head_bytes.len() {
+        if head_bytes[pos] == b'\r' && head_bytes[pos + 1] == b'\n' {
+            break;
+        }
+        let Some(rel_end) = memchr::memchr(b'\r', &head_bytes[pos..]) else {
+            return Err(ClassifyError::BadRequest);
+        };
+        let line = &head_bytes[pos..pos + rel_end];
+        if pos + rel_end + 1 >= head_bytes.len() || head_bytes[pos + rel_end + 1] != b'\n' {
+            return Err(ClassifyError::BadRequest);
+        }
+        if line.is_empty() || line[0] == b' ' || line[0] == b'\t' {
+            return Err(ClassifyError::BadRequest);
+        }
+        let Some(colon) = memchr::memchr(b':', line) else {
+            return Err(ClassifyError::BadRequest);
+        };
+        let name = &line[..colon];
+        let val = &line[colon + 1..];
+        if name.is_empty() || !name.iter().all(|&b| is_tchar(b)) {
+            return Err(ClassifyError::BadRequest);
+        }
+        if val.iter().any(|&b| b == 0 || b == b'\r' || b == b'\n') {
+            return Err(ClassifyError::BadRequest);
+        }
+        pos += rel_end + 2;
+    }
+    Ok(())
+}
+
+const fn is_tchar(b: u8) -> bool {
+    matches!(
+        b,
+        b'0'..=b'9'
+            | b'a'..=b'z'
+            | b'A'..=b'Z'
+            | b'!'
+            | b'#'
+            | b'$'
+            | b'%'
+            | b'&'
+            | b'\''
+            | b'*'
+            | b'+'
+            | b'-'
+            | b'.'
+            | b'^'
+            | b'_'
+            | b'`'
+            | b'|'
+            | b'~'
+    )
+}
+
+fn is_valid_host_header(val: &[u8]) -> bool {
+    let trimmed = trim_ascii(val);
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed
+        .iter()
+        .any(|&b| b <= 0x20 || b == 0x7f || b == b'@' || b == b'/' || b == b'?' || b == b'#')
+    {
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix(b"[") {
+        let Some(close) = memchr::memchr(b']', rest) else {
+            return false;
+        };
+        let after = &rest[close + 1..];
+        if !after.is_empty() {
+            let Some(port) = after.strip_prefix(b":") else {
+                return false;
+            };
+            if port.is_empty() || !port.iter().all(u8::is_ascii_digit) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if let Some(colon) = memchr::memchr(b':', trimmed) {
+        let port = &trimmed[colon + 1..];
+        if port.is_empty() || !port.iter().all(u8::is_ascii_digit) {
+            return false;
+        }
+    }
+    true
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1040,6 +1595,7 @@ fn classify_parsed_req(
             content_length: None,
             is_chunked: false,
             client_keep_alive: false,
+            has_expect_continue: false,
             needs_hyper_fallback: true,
             has_dynamic_connection_hops: false,
             header_spans: [HeaderSpan::default(); MAX_SPAN_CACHE],
@@ -1061,6 +1617,7 @@ fn classify_parsed_req(
             content_length: None,
             is_chunked: false,
             client_keep_alive: false,
+            has_expect_continue: false,
             needs_hyper_fallback: true,
             has_dynamic_connection_hops: false,
             header_spans: [HeaderSpan::default(); MAX_SPAN_CACHE],
@@ -1076,7 +1633,7 @@ fn classify_parsed_req(
     let mut conn_close = false;
     let mut conn_keep_alive = false;
     let mut has_upgrade = false;
-    let mut has_expect = false;
+    let mut has_expect_continue = false;
     let mut has_shield_hop = false;
     let mut has_traceparent = false;
     let mut has_dynamic_connection_hops = false;
@@ -1096,13 +1653,18 @@ fn classify_parsed_req(
         }
         match name.len() {
             4 if name.eq_ignore_ascii_case(b"host") => {
-                if host_span.is_some() {
+                if host_span.is_some() || !is_valid_host_header(val) {
                     return Err(ClassifyError::BadRequest);
                 }
                 host_span = Some(span_of(base, val));
             }
             6 if name.eq_ignore_ascii_case(b"expect") => {
-                has_expect = true;
+                let trimmed = trim_ascii(val);
+                if trimmed.eq_ignore_ascii_case(b"100-continue") {
+                    has_expect_continue = true;
+                } else {
+                    return Err(ClassifyError::ExpectationFailed);
+                }
             }
             7 if name.eq_ignore_ascii_case(b"upgrade") => {
                 has_upgrade = true;
@@ -1128,21 +1690,40 @@ fn classify_parsed_req(
                 has_traceparent = true;
             }
             14 if name.eq_ignore_ascii_case(b"content-length") => {
-                let trimmed = trim_ascii(val);
-                let s = std::str::from_utf8(trimmed).map_err(|_| ClassifyError::BadRequest)?;
-                let parsed = s.parse::<u64>().map_err(|_| ClassifyError::BadRequest)?;
-                if let Some(prev) = content_length
-                    && prev != parsed
-                {
+                if content_length.is_some() {
                     return Err(ClassifyError::BadRequest);
                 }
+                let trimmed = trim_ascii(val);
+                if trimmed.is_empty() || !trimmed.iter().all(u8::is_ascii_digit) {
+                    return Err(ClassifyError::BadRequest);
+                }
+                let s = std::str::from_utf8(trimmed).map_err(|_| ClassifyError::BadRequest)?;
+                let parsed = s.parse::<u64>().map_err(|_| ClassifyError::BadRequest)?;
                 content_length = Some(parsed);
             }
             17 if name.eq_ignore_ascii_case(b"transfer-encoding") => {
+                if version == 0 || has_te {
+                    return Err(ClassifyError::BadRequest);
+                }
                 has_te = true;
-                let last = val.rsplit(|&b| b == b',').next().map(trim_ascii);
-                if last.is_some_and(|t| t.eq_ignore_ascii_case(b"chunked")) {
-                    is_chunked = true;
+                let mut saw_coding = false;
+                for tok in val.split(|&b| b == b',') {
+                    let t = trim_ascii(tok);
+                    if t.is_empty() {
+                        return Err(ClassifyError::BadRequest);
+                    }
+                    if t.eq_ignore_ascii_case(b"chunked") {
+                        if saw_coding || is_chunked {
+                            return Err(ClassifyError::BadRequest);
+                        }
+                        is_chunked = true;
+                        saw_coding = true;
+                    } else {
+                        return Err(ClassifyError::NotImplemented);
+                    }
+                }
+                if !is_chunked {
+                    return Err(ClassifyError::BadRequest);
                 }
             }
             21 if name.eq_ignore_ascii_case(SHIELD_HOP_HEADER_LOWER) => {
@@ -1170,7 +1751,7 @@ fn classify_parsed_req(
 
     let effective_host = uri_auth_span.or(host_span);
     let client_keep_alive = !conn_close && (version == 1 || conn_keep_alive);
-    let needs_hyper_fallback = has_upgrade || has_expect || has_shield_hop || has_traceparent;
+    let needs_hyper_fallback = has_upgrade || has_shield_hop || has_traceparent;
 
     Ok(ClassifiedRequest {
         method_span,
@@ -1181,6 +1762,7 @@ fn classify_parsed_req(
         content_length,
         is_chunked,
         client_keep_alive,
+        has_expect_continue,
         needs_hyper_fallback,
         has_dynamic_connection_hops,
         header_spans,
@@ -2217,7 +2799,7 @@ enum DirectWafOutcome {
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn run_direct_inbound_waf(
-    waf_handle: &InboundWafHandle,
+    waf_handle: &dyn InboundWafFastHandle,
     client_stream: &mut TcpStream,
     read_buf: &mut BytesMut,
     write_buf: &mut BytesMut,
@@ -2237,23 +2819,28 @@ async fn run_direct_inbound_waf(
     start: Option<Instant>,
     retain_large_buf: &mut bool,
 ) -> DirectWafOutcome {
-    let mut waf_tx = waf_handle.begin_transaction();
-    let head = &read_buf[..hdr_len];
-    let phase1_intr = waf_tx.eval_phase1_raw(
-        client_ip_str,
-        client_addr.port(),
-        local_ip_str,
-        local_port,
-        &head[origin_path_span.start..origin_path_span.end],
-        method_bytes,
-        http_ver_bytes,
-        header_spans.iter().map(|hs| {
-            (
+    let mut waf_tx = waf_handle.begin_session();
+    let phase1_intr = {
+        let head = &read_buf[..hdr_len];
+        let mut raw_headers: smallvec::SmallVec<[(&[u8], &[u8]); 32]> =
+            smallvec::SmallVec::with_capacity(header_spans.len());
+        for hs in header_spans {
+            raw_headers.push((
                 &head[hs.name.start..hs.name.end],
                 &head[hs.val.start..hs.val.end],
-            )
-        }),
-    );
+            ));
+        }
+        waf_tx.eval_phase1_raw(
+            client_ip_str,
+            client_addr.port(),
+            local_ip_str,
+            local_port,
+            &head[origin_path_span.start..origin_path_span.end],
+            method_bytes,
+            http_ver_bytes,
+            &raw_headers,
+        )
+    };
     if let Some(intr) = phase1_intr {
         let req_bytes_in = req_cl.unwrap_or(0);
         let can_keep_alive = client_keep_alive
@@ -2291,7 +2878,6 @@ async fn run_direct_inbound_waf(
     }
 
     let has_inspectable_body = waf_tx.is_request_body_accessible()
-        && method_bytes != b"GET"
         && method_bytes != b"HEAD"
         && req_cl.is_some_and(|n| n > 0);
 
@@ -2481,7 +3067,7 @@ async fn run_direct_inbound_waf(
 
     // Subcase B2: `128 KiB < cl <= in_memory_limit_bytes` (e.g. `body_1m_allow`).
     // Retain the allocated buffer across keep-alive requests during large-body bursts,
-    // streaming each `128 KiB` batch incrementally into `zephrys` (0 bytes to origin on block).
+    // streaming each `128 KiB` batch incrementally into the WAF engine (0 bytes to origin on block).
     *retain_large_buf = true;
     if read_buf.capacity() < needed {
         read_buf.reserve(needed.saturating_sub(read_buf.len()));
@@ -2717,6 +3303,390 @@ async fn read_until_len(stream: &mut TcpStream, buf: &mut BytesMut, needed: usiz
         }
     }
     true
+}
+
+async fn write_with_timeout(stream: &mut TcpStream, data: &[u8]) -> io::Result<()> {
+    match tokio::time::timeout(CLIENT_WRITE_TIMEOUT, stream.write_all(data)).await {
+        Ok(res) => res,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "client write timed out",
+        )),
+    }
+}
+
+enum LocalBodyOutcome {
+    Complete,
+    TooLarge,
+    BadRequest,
+    HeadersTooLarge,
+    Timeout,
+    Eof,
+}
+
+/// Hardened incremental HTTP/1.1 request body reader for local `Static`/`Module` targets.
+/// Never preallocates from `Content-Length`, strictly validates chunked framing, bounds
+/// chunk-extensions, trailers, and micro-chunk floods, and enforces total/stall timeouts.
+#[allow(clippy::too_many_lines)]
+async fn read_local_request_body(
+    stream: &mut TcpStream,
+    buf: &mut BytesMut,
+    content_length: Option<u64>,
+    is_chunked: bool,
+    max_body_bytes: usize,
+    out: &mut Vec<u8>,
+) -> LocalBodyOutcome {
+    let deadline = tokio::time::Instant::now() + BODY_READ_DEADLINE;
+    if is_chunked {
+        let mut chunk_count: usize = 0;
+        loop {
+            // Read chunk-size line ending strictly with `\r\n`.
+            let (line_end, semi_or_end) = loop {
+                let mut found = None;
+                let mut i = 0;
+                while i < buf.len() {
+                    let b = buf[i];
+                    if b == b'\n' {
+                        return LocalBodyOutcome::BadRequest;
+                    }
+                    if b == b'\r' {
+                        if i + 1 < buf.len() {
+                            if buf[i + 1] != b'\n' {
+                                return LocalBodyOutcome::BadRequest;
+                            }
+                            let semi = memchr::memchr(b';', &buf[..i]).unwrap_or(i);
+                            found = Some((i, semi));
+                            break;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+                if let Some(pair) = found {
+                    break pair;
+                }
+                if buf.len() > MAX_CHUNK_EXT_BYTES + 32 {
+                    return LocalBodyOutcome::BadRequest;
+                }
+                match read_buf_with_deadlines(stream, buf, deadline).await {
+                    ReadStep::Ok => {}
+                    ReadStep::Eof => return LocalBodyOutcome::Eof,
+                    ReadStep::Timeout => return LocalBodyOutcome::Timeout,
+                }
+            };
+            if line_end.saturating_sub(semi_or_end) > MAX_CHUNK_EXT_BYTES {
+                return LocalBodyOutcome::BadRequest;
+            }
+            let raw_size = &buf[..semi_or_end];
+            let size_slice = if semi_or_end < line_end {
+                trim_trailing_ows(raw_size)
+            } else {
+                raw_size
+            };
+            if size_slice.is_empty() || !size_slice.iter().all(u8::is_ascii_hexdigit) {
+                return LocalBodyOutcome::BadRequest;
+            }
+            let Some(chunk_len) = parse_hex_usize(size_slice) else {
+                return LocalBodyOutcome::BadRequest;
+            };
+            buf.advance(line_end + 2);
+
+            if chunk_len == 0 {
+                // Parse optional trailer section strictly up to `\r\n`.
+                let mut trailer_lines = 0usize;
+                let mut trailer_bytes = 0usize;
+                loop {
+                    let line_len = loop {
+                        let mut found = None;
+                        let mut i = 0;
+                        while i < buf.len() {
+                            let b = buf[i];
+                            if b == b'\n' {
+                                return LocalBodyOutcome::BadRequest;
+                            }
+                            if b == b'\r' {
+                                if i + 1 < buf.len() {
+                                    if buf[i + 1] != b'\n' {
+                                        return LocalBodyOutcome::BadRequest;
+                                    }
+                                    found = Some(i);
+                                    break;
+                                }
+                                break;
+                            }
+                            i += 1;
+                        }
+                        if let Some(len) = found {
+                            break len;
+                        }
+                        if trailer_bytes.saturating_add(buf.len()) > MAX_TRAILER_BYTES {
+                            return LocalBodyOutcome::HeadersTooLarge;
+                        }
+                        match read_buf_with_deadlines(stream, buf, deadline).await {
+                            ReadStep::Ok => {}
+                            ReadStep::Eof => return LocalBodyOutcome::Eof,
+                            ReadStep::Timeout => return LocalBodyOutcome::Timeout,
+                        }
+                    };
+                    if line_len == 0 {
+                        buf.advance(2);
+                        return LocalBodyOutcome::Complete;
+                    }
+                    trailer_lines += 1;
+                    trailer_bytes = trailer_bytes.saturating_add(line_len + 2);
+                    if trailer_lines > MAX_TRAILER_LINES || trailer_bytes > MAX_TRAILER_BYTES {
+                        return LocalBodyOutcome::HeadersTooLarge;
+                    }
+                    let line = &buf[..line_len];
+                    if line[0] == b' ' || line[0] == b'\t' {
+                        return LocalBodyOutcome::BadRequest;
+                    }
+                    let Some(colon) = memchr::memchr(b':', line) else {
+                        return LocalBodyOutcome::BadRequest;
+                    };
+                    if colon == 0 || !line[..colon].iter().all(|&b| is_tchar(b)) {
+                        return LocalBodyOutcome::BadRequest;
+                    }
+                    buf.advance(line_len + 2);
+                }
+            }
+
+            chunk_count += 1;
+            if chunk_count > 4096
+                && out.len().saturating_add(chunk_len) < chunk_count.saturating_mul(8)
+            {
+                return LocalBodyOutcome::BadRequest;
+            }
+            let Some(new_total) = out.len().checked_add(chunk_len) else {
+                return LocalBodyOutcome::TooLarge;
+            };
+            if new_total > max_body_bytes {
+                return LocalBodyOutcome::TooLarge;
+            }
+
+            let mut rem = chunk_len;
+            while rem > 0 {
+                if !buf.is_empty() {
+                    let take = rem.min(buf.len());
+                    out.extend_from_slice(&buf[..take]);
+                    buf.advance(take);
+                    rem -= take;
+                    continue;
+                }
+                match read_buf_with_deadlines(stream, buf, deadline).await {
+                    ReadStep::Ok => {}
+                    ReadStep::Eof => return LocalBodyOutcome::Eof,
+                    ReadStep::Timeout => return LocalBodyOutcome::Timeout,
+                }
+            }
+
+            // Require exact trailing CRLF after each chunk payload.
+            while buf.len() < 2 {
+                match read_buf_with_deadlines(stream, buf, deadline).await {
+                    ReadStep::Ok => {}
+                    ReadStep::Eof => return LocalBodyOutcome::Eof,
+                    ReadStep::Timeout => return LocalBodyOutcome::Timeout,
+                }
+            }
+            if buf[0] != b'\r' || buf[1] != b'\n' {
+                return LocalBodyOutcome::BadRequest;
+            }
+            buf.advance(2);
+        }
+    }
+
+    let Some(cl) = content_length else {
+        return LocalBodyOutcome::Complete;
+    };
+    if cl > max_body_bytes as u64 {
+        return LocalBodyOutcome::TooLarge;
+    }
+    let Ok(mut rem) = usize::try_from(cl) else {
+        return LocalBodyOutcome::TooLarge;
+    };
+    // Deliberately cap initial reservation to 16 KiB so a lying Content-Length cannot OOM us.
+    let reserve_init = rem.min(16 * 1024);
+    if out.capacity() < reserve_init {
+        out.reserve(reserve_init - out.capacity());
+    }
+    while rem > 0 {
+        if !buf.is_empty() {
+            let take = rem.min(buf.len());
+            out.extend_from_slice(&buf[..take]);
+            buf.advance(take);
+            rem -= take;
+            continue;
+        }
+        match read_buf_with_deadlines(stream, buf, deadline).await {
+            ReadStep::Ok => {}
+            ReadStep::Eof => return LocalBodyOutcome::Eof,
+            ReadStep::Timeout => return LocalBodyOutcome::Timeout,
+        }
+    }
+    LocalBodyOutcome::Complete
+}
+
+enum ReadStep {
+    Ok,
+    Eof,
+    Timeout,
+}
+
+async fn read_buf_with_deadlines(
+    stream: &mut TcpStream,
+    buf: &mut BytesMut,
+    deadline: tokio::time::Instant,
+) -> ReadStep {
+    let now = tokio::time::Instant::now();
+    if now >= deadline {
+        return ReadStep::Timeout;
+    }
+    let wait = (deadline - now).min(BODY_STALL_TIMEOUT);
+    if buf.capacity() - buf.len() < 4096 {
+        buf.reserve(INITIAL_READ_BUF_CAP);
+    }
+    match tokio::time::timeout(wait, stream.read_buf(buf)).await {
+        Ok(Ok(0) | Err(_)) => ReadStep::Eof,
+        Err(_) => ReadStep::Timeout,
+        Ok(Ok(_)) => ReadStep::Ok,
+    }
+}
+
+fn parse_hex_usize(bytes: &[u8]) -> Option<usize> {
+    let mut acc: usize = 0;
+    for &b in bytes {
+        let d = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        acc = acc.checked_mul(16)?.checked_add(usize::from(d))?;
+    }
+    Some(acc)
+}
+
+fn trim_trailing_ows(mut s: &[u8]) -> &[u8] {
+    while let Some((&last, rest)) = s.split_last() {
+        if last == b' ' || last == b'\t' {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+async fn write_static_response(
+    stream: &mut TcpStream,
+    hdr_buf: &mut BytesMut,
+    sresp: &nozdormu_edge_static::StaticResponse,
+    ver_11: bool,
+    close: bool,
+) -> io::Result<()> {
+    hdr_buf.clear();
+    hdr_buf.extend_from_slice(if ver_11 { b"HTTP/1.1 " } else { b"HTTP/1.0 " });
+    push_decimal_u64(hdr_buf, u64::from(sresp.status.as_u16()));
+    hdr_buf.extend_from_slice(b" ");
+    hdr_buf.extend_from_slice(sresp.status.canonical_reason().unwrap_or("OK").as_bytes());
+    hdr_buf.extend_from_slice(b"\r\ncontent-type: ");
+    hdr_buf.extend_from_slice(sresp.content_type.as_bytes());
+    hdr_buf.extend_from_slice(b"\r\ncontent-length: ");
+    push_decimal_u64(hdr_buf, sresp.content_length as u64);
+    hdr_buf.extend_from_slice(b"\r\n");
+    write_cached_http_date_header(hdr_buf);
+    if matches!(sresp.status, StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
+        hdr_buf.extend_from_slice(b"accept-ranges: bytes\r\n");
+    }
+    if let Some(enc) = sresp.content_encoding {
+        hdr_buf.extend_from_slice(b"content-encoding: ");
+        hdr_buf.extend_from_slice(enc.as_bytes());
+        hdr_buf.extend_from_slice(b"\r\n");
+    }
+    if sresp.vary_accept_encoding {
+        hdr_buf.extend_from_slice(b"vary: Accept-Encoding\r\n");
+    }
+    if let Some(ref cr) = sresp.content_range {
+        hdr_buf.extend_from_slice(b"content-range: ");
+        hdr_buf.extend_from_slice(cr.as_bytes());
+        hdr_buf.extend_from_slice(b"\r\n");
+    }
+    if let Some(allow) = sresp.allow {
+        hdr_buf.extend_from_slice(b"allow: ");
+        hdr_buf.extend_from_slice(allow.as_bytes());
+        hdr_buf.extend_from_slice(b"\r\n");
+    }
+    if close {
+        hdr_buf.extend_from_slice(b"connection: close\r\n\r\n");
+    } else if !ver_11 {
+        hdr_buf.extend_from_slice(b"connection: keep-alive\r\n\r\n");
+    } else {
+        hdr_buf.extend_from_slice(b"\r\n");
+    }
+
+    match tokio::time::timeout(
+        CLIENT_WRITE_TIMEOUT,
+        write_vectored_pair(stream, hdr_buf, &sresp.body),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "client write timed out",
+        )),
+    }
+}
+
+async fn write_module_response(
+    stream: &mut TcpStream,
+    hdr_buf: &mut BytesMut,
+    mresp: &ModuleResponse,
+    is_head: bool,
+    ver_11: bool,
+    close: bool,
+) -> io::Result<()> {
+    hdr_buf.clear();
+    hdr_buf.extend_from_slice(if ver_11 { b"HTTP/1.1 " } else { b"HTTP/1.0 " });
+    push_decimal_u64(hdr_buf, u64::from(mresp.status.as_u16()));
+    hdr_buf.extend_from_slice(b" ");
+    hdr_buf.extend_from_slice(mresp.status.canonical_reason().unwrap_or("OK").as_bytes());
+    hdr_buf.extend_from_slice(b"\r\n");
+    if let Some(ref ct) = mresp.content_type {
+        hdr_buf.extend_from_slice(b"content-type: ");
+        hdr_buf.extend_from_slice(ct.as_bytes());
+        hdr_buf.extend_from_slice(b"\r\n");
+    }
+    hdr_buf.extend_from_slice(b"content-length: ");
+    push_decimal_u64(hdr_buf, mresp.body.len() as u64);
+    hdr_buf.extend_from_slice(b"\r\n");
+    write_cached_http_date_header(hdr_buf);
+    for (name, val) in &mresp.headers {
+        hdr_buf.extend_from_slice(name.as_str().as_bytes());
+        hdr_buf.extend_from_slice(b": ");
+        hdr_buf.extend_from_slice(val.as_bytes());
+        hdr_buf.extend_from_slice(b"\r\n");
+    }
+    if close {
+        hdr_buf.extend_from_slice(b"connection: close\r\n\r\n");
+    } else if !ver_11 {
+        hdr_buf.extend_from_slice(b"connection: keep-alive\r\n\r\n");
+    } else {
+        hdr_buf.extend_from_slice(b"\r\n");
+    }
+    let body: &[u8] = if is_head { b"" } else { &mresp.body };
+    match tokio::time::timeout(
+        CLIENT_WRITE_TIMEOUT,
+        write_vectored_pair(stream, hdr_buf, body),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "client write timed out",
+        )),
+    }
 }
 
 async fn write_plain_error(

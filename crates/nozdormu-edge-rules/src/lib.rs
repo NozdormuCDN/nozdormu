@@ -20,7 +20,7 @@ pub mod url_auth;
 pub use acl::{AclAction, IpCidrAcl};
 pub use encoding::{
     AcceptedEncodings, CanonicalEncoding, canonicalize_accept_encoding_str,
-    canonicalize_request_accept_encoding, parse_accept_encoding,
+    canonicalize_request_accept_encoding, parse_accept_encoding, parse_accept_encoding_str,
 };
 pub use error::RulesError;
 pub use rate_limit::{

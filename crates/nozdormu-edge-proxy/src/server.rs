@@ -2,25 +2,39 @@
 //! builders with graceful connection draining.
 
 use std::convert::Infallible;
+use std::io::{self, IoSlice};
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use http::Request;
 use hyper::body::Incoming;
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use nozdormu_edge_tls::TlsIngressState;
 use nozdormu_edge_upstream::{BoxBody, IngressTransportTuning, apply_tcp_tuning};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use crate::direct_ingress_h1::serve_direct_h1_connection;
 use crate::headers::format_ip_header_value;
 use crate::pipeline::{ConnContext, IngressProtocol, ProxyPipeline};
+
+const H1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const H1_MAX_BUF_SIZE: usize = 64 * 1024;
+const H2_MAX_CONCURRENT_STREAMS: u32 = 256;
+const H2_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
+const H2_MAX_SEND_BUF_SIZE: usize = 256 * 1024;
+const H2_MAX_LOCAL_ERROR_RESET_STREAMS: usize = 128;
+const H2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const H2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const TLS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Configuration for graceful listener drain on shutdown.
 #[derive(Debug, Clone, Copy)]
@@ -38,7 +52,154 @@ impl Default for ServerDrainConfig {
 }
 
 fn plain_h1_builder() -> http1::Builder {
-    http1::Builder::new()
+    let mut b = http1::Builder::new();
+    b.timer(TokioTimer::new())
+        .header_read_timeout(H1_HEADER_READ_TIMEOUT)
+        .max_buf_size(H1_MAX_BUF_SIZE);
+    b
+}
+
+fn configure_h2_builder(b: &mut http2::Builder<TokioExecutor>, tuning: &IngressTransportTuning) {
+    b.timer(TokioTimer::new())
+        .adaptive_window(tuning.h2.adaptive_window)
+        .initial_stream_window_size(tuning.h2.effective_stream_window())
+        .initial_connection_window_size(tuning.h2.effective_connection_window())
+        .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS)
+        .max_header_list_size(H2_MAX_HEADER_LIST_SIZE)
+        .max_send_buf_size(H2_MAX_SEND_BUF_SIZE)
+        .max_local_error_reset_streams(Some(H2_MAX_LOCAL_ERROR_RESET_STREAMS))
+        .keep_alive_interval(Some(H2_KEEPALIVE_INTERVAL))
+        .keep_alive_timeout(H2_KEEPALIVE_TIMEOUT);
+}
+
+fn configure_auto_builder(b: &mut auto::Builder<TokioExecutor>, tuning: &IngressTransportTuning) {
+    b.http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(H1_HEADER_READ_TIMEOUT)
+        .max_buf_size(H1_MAX_BUF_SIZE);
+    b.http2()
+        .timer(TokioTimer::new())
+        .adaptive_window(tuning.h2.adaptive_window)
+        .initial_stream_window_size(tuning.h2.effective_stream_window())
+        .initial_connection_window_size(tuning.h2.effective_connection_window())
+        .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS)
+        .max_header_list_size(H2_MAX_HEADER_LIST_SIZE)
+        .max_send_buf_size(H2_MAX_SEND_BUF_SIZE)
+        .max_local_error_reset_streams(Some(H2_MAX_LOCAL_ERROR_RESET_STREAMS))
+        .keep_alive_interval(Some(H2_KEEPALIVE_INTERVAL))
+        .keep_alive_timeout(H2_KEEPALIVE_TIMEOUT);
+}
+
+/// Tracks whether `AsyncWrite::poll_shutdown` completed and reclaims the inner TLS stream on
+/// drop if `hyper` finished serving without shutting down, so clean closes always emit
+/// `close_notify`.
+struct ReclaimableTlsIo<S> {
+    inner: Option<S>,
+    shutdown_done: bool,
+    reclaim: Arc<parking_lot::Mutex<Option<S>>>,
+}
+
+impl<S> ReclaimableTlsIo<S> {
+    fn new(inner: S) -> (Self, Arc<parking_lot::Mutex<Option<S>>>) {
+        let reclaim = Arc::new(parking_lot::Mutex::new(None));
+        (
+            Self {
+                inner: Some(inner),
+                shutdown_done: false,
+                reclaim: Arc::clone(&reclaim),
+            },
+            reclaim,
+        )
+    }
+}
+
+impl<S> Drop for ReclaimableTlsIo<S> {
+    fn drop(&mut self) {
+        if !self.shutdown_done
+            && Arc::strong_count(&self.reclaim) > 1
+            && let Some(s) = self.inner.take()
+        {
+            *self.reclaim.lock() = Some(s);
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ReclaimableTlsIo<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let Some(inner) = self.inner.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        Pin::new(inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ReclaimableTlsIo<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let Some(inner) = self.inner.as_mut() else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "tls stream reclaimed",
+            )));
+        };
+        Pin::new(inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let Some(inner) = self.inner.as_mut() else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "tls stream reclaimed",
+            )));
+        };
+        Pin::new(inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(AsyncWrite::is_write_vectored)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Some(inner) = self.inner.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        Pin::new(inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Some(inner) = self.inner.as_mut() else {
+            self.shutdown_done = true;
+            return Poll::Ready(Ok(()));
+        };
+        let poll = Pin::new(inner).poll_shutdown(cx);
+        if poll.is_ready() {
+            self.shutdown_done = true;
+        }
+        poll
+    }
+}
+
+async fn finish_reclaimed_tls_shutdown<S: AsyncWrite + Unpin>(
+    reclaim: Arc<parking_lot::Mutex<Option<S>>>,
+) {
+    let pending = reclaim.lock().take();
+    drop(reclaim);
+    if let Some(mut tls) = pending {
+        let _ = tokio::time::timeout(TLS_SHUTDOWN_TIMEOUT, tls.shutdown()).await;
+    }
 }
 
 /// Serves plain TCP HTTP/1.1 traffic from `listener` through `pipeline` using default
@@ -74,11 +235,7 @@ pub async fn serve_http_listener_with_tuning(
         .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
     let need_per_conn_local = local_addr.ip().is_unspecified();
     let mut auto_builder = auto::Builder::new(TokioExecutor::new());
-    auto_builder
-        .http2()
-        .adaptive_window(tuning.h2.adaptive_window)
-        .initial_stream_window_size(tuning.h2.effective_stream_window())
-        .initial_connection_window_size(tuning.h2.effective_connection_window());
+    configure_auto_builder(&mut auto_builder, &tuning);
     let (drain_tx, drain_rx) = watch::channel(false);
 
     loop {
@@ -89,6 +246,9 @@ pub async fn serve_http_listener_with_tuning(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, client_addr)) => {
+                        if pipeline.active_connections() >= pipeline.max_client_conns() {
+                            pipeline.evict_idle_connections();
+                        }
                         apply_tcp_tuning(&stream, &tuning.tcp);
                         let conn_local = if need_per_conn_local {
                             stream.local_addr().unwrap_or(local_addr)
@@ -215,11 +375,7 @@ pub async fn serve_http_stream_with_tuning<S>(
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut builder = auto::Builder::new(TokioExecutor::new());
-    builder
-        .http2()
-        .adaptive_window(tuning.h2.adaptive_window)
-        .initial_stream_window_size(tuning.h2.effective_stream_window())
-        .initial_connection_window_size(tuning.h2.effective_connection_window());
+    configure_auto_builder(&mut builder, tuning);
     let _guard = ConnGuard::new(Arc::clone(&pipeline));
     let client_xff = format_ip_header_value(client_addr.ip());
     let pipeline_svc = Arc::clone(&pipeline);
@@ -383,42 +539,48 @@ pub async fn serve_accepted_tls_stream_with_tuning<S>(
     });
     if is_h2 {
         let mut h2 = http2::Builder::new(TokioExecutor::new());
-        h2.adaptive_window(tuning.h2.adaptive_window)
-            .initial_stream_window_size(tuning.h2.effective_stream_window())
-            .initial_connection_window_size(tuning.h2.effective_connection_window());
-        let mut conn = std::pin::pin!(h2.serve_connection(TokioIo::new(tls_stream), svc));
-        tokio::select! {
-            res = &mut conn => {
-                if let Err(err) = res {
-                    tracing::debug!(error = %err, %client_addr, "handed-over HTTPS h2 stream ended");
+        configure_h2_builder(&mut h2, tuning);
+        let (tracked, reclaim) = ReclaimableTlsIo::new(tls_stream);
+        {
+            let mut conn = std::pin::pin!(h2.serve_connection(TokioIo::new(tracked), svc));
+            tokio::select! {
+                res = &mut conn => {
+                    if let Err(err) = res {
+                        tracing::debug!(error = %err, %client_addr, "handed-over HTTPS h2 stream ended");
+                    }
                 }
-            }
-            changed = shutdown.changed() => {
-                if changed.is_ok() && *shutdown.borrow() {
-                    conn.as_mut().graceful_shutdown();
-                    let _ = conn.await;
+                changed = shutdown.changed() => {
+                    if changed.is_ok() && *shutdown.borrow() {
+                        conn.as_mut().graceful_shutdown();
+                        let _ = conn.await;
+                    }
                 }
             }
         }
+        finish_reclaimed_tls_shutdown(reclaim).await;
     } else {
         let h1 = plain_h1_builder();
-        let mut conn = std::pin::pin!(
-            h1.serve_connection(TokioIo::new(tls_stream), svc)
-                .with_upgrades()
-        );
-        tokio::select! {
-            res = &mut conn => {
-                if let Err(err) = res {
-                    tracing::debug!(error = %err, %client_addr, "handed-over HTTPS h1 stream ended");
+        let (tracked, reclaim) = ReclaimableTlsIo::new(tls_stream);
+        {
+            let mut conn = std::pin::pin!(
+                h1.serve_connection(TokioIo::new(tracked), svc)
+                    .with_upgrades()
+            );
+            tokio::select! {
+                res = &mut conn => {
+                    if let Err(err) = res {
+                        tracing::debug!(error = %err, %client_addr, "handed-over HTTPS h1 stream ended");
+                    }
                 }
-            }
-            changed = shutdown.changed() => {
-                if changed.is_ok() && *shutdown.borrow() {
-                    conn.as_mut().graceful_shutdown();
-                    let _ = conn.await;
+                changed = shutdown.changed() => {
+                    if changed.is_ok() && *shutdown.borrow() {
+                        conn.as_mut().graceful_shutdown();
+                        let _ = conn.await;
+                    }
                 }
             }
         }
+        finish_reclaimed_tls_shutdown(reclaim).await;
     }
 }
 
@@ -457,9 +619,7 @@ pub async fn serve_https_listener_with_tuning(
     let need_per_conn_local = local_addr.ip().is_unspecified();
     let h1 = plain_h1_builder();
     let mut h2 = http2::Builder::new(TokioExecutor::new());
-    h2.adaptive_window(tuning.h2.adaptive_window)
-        .initial_stream_window_size(tuning.h2.effective_stream_window())
-        .initial_connection_window_size(tuning.h2.effective_connection_window());
+    configure_h2_builder(&mut h2, &tuning);
     let (drain_tx, drain_rx) = watch::channel(false);
 
     loop {
@@ -470,6 +630,9 @@ pub async fn serve_https_listener_with_tuning(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((tcp_stream, client_addr)) => {
+                        if pipeline.active_connections() >= pipeline.max_client_conns() {
+                            pipeline.evict_idle_connections();
+                        }
                         apply_tcp_tuning(&tcp_stream, &tuning.tcp);
                         let conn_local = if need_per_conn_local {
                             tcp_stream.local_addr().unwrap_or(local_addr)
@@ -484,10 +647,19 @@ pub async fn serve_https_listener_with_tuning(
 
                         tokio::spawn(async move {
                             let _guard = ConnGuard::new(Arc::clone(&pipeline));
-                            let tls_stream = match tls_state.accept_tls(tcp_stream).await {
-                                Ok(stream) => stream,
-                                Err(err) => {
+                            let tls_stream = match tokio::time::timeout(
+                                TLS_HANDSHAKE_TIMEOUT,
+                                tls_state.accept_tls(tcp_stream),
+                            )
+                            .await
+                            {
+                                Ok(Ok(stream)) => stream,
+                                Ok(Err(err)) => {
                                     tracing::debug!(error = %err, %client_addr, "TLS accept error");
+                                    return;
+                                }
+                                Err(_) => {
+                                    tracing::debug!(%client_addr, "TLS handshake timed out");
                                     return;
                                 }
                             };
@@ -527,43 +699,51 @@ pub async fn serve_https_listener_with_tuning(
                             });
 
                             if is_h2 {
-                                let mut conn =
-                                    std::pin::pin!(h2.serve_connection(TokioIo::new(tls_stream), svc));
-                                tokio::select! {
-                                    res = &mut conn => {
-                                        if let Err(err) = res {
-                                            tracing::debug!(error = %err, %client_addr, "HTTPS h2 connection ended");
+                                let (tracked, reclaim) = ReclaimableTlsIo::new(tls_stream);
+                                {
+                                    let mut conn =
+                                        std::pin::pin!(h2.serve_connection(TokioIo::new(tracked), svc));
+                                    tokio::select! {
+                                        res = &mut conn => {
+                                            if let Err(err) = res {
+                                                tracing::debug!(error = %err, %client_addr, "HTTPS h2 connection ended");
+                                            }
                                         }
-                                    }
-                                    changed = conn_drain_rx.changed() => {
-                                        if changed.is_ok() && *conn_drain_rx.borrow() {
-                                            conn.as_mut().graceful_shutdown();
-                                            if let Err(err) = conn.await {
-                                                tracing::debug!(error = %err, %client_addr, "HTTPS h2 connection ended during drain");
+                                        changed = conn_drain_rx.changed() => {
+                                            if changed.is_ok() && *conn_drain_rx.borrow() {
+                                                conn.as_mut().graceful_shutdown();
+                                                if let Err(err) = conn.await {
+                                                    tracing::debug!(error = %err, %client_addr, "HTTPS h2 connection ended during drain");
+                                                }
                                             }
                                         }
                                     }
                                 }
+                                finish_reclaimed_tls_shutdown(reclaim).await;
                             } else {
-                                let mut conn = std::pin::pin!(
-                                    h1.serve_connection(TokioIo::new(tls_stream), svc)
-                                        .with_upgrades()
-                                );
-                                tokio::select! {
-                                    res = &mut conn => {
-                                        if let Err(err) = res {
-                                            tracing::debug!(error = %err, %client_addr, "HTTPS h1 connection ended");
+                                let (tracked, reclaim) = ReclaimableTlsIo::new(tls_stream);
+                                {
+                                    let mut conn = std::pin::pin!(
+                                        h1.serve_connection(TokioIo::new(tracked), svc)
+                                            .with_upgrades()
+                                    );
+                                    tokio::select! {
+                                        res = &mut conn => {
+                                            if let Err(err) = res {
+                                                tracing::debug!(error = %err, %client_addr, "HTTPS h1 connection ended");
+                                            }
                                         }
-                                    }
-                                    changed = conn_drain_rx.changed() => {
-                                        if changed.is_ok() && *conn_drain_rx.borrow() {
-                                            conn.as_mut().graceful_shutdown();
-                                            if let Err(err) = conn.await {
-                                                tracing::debug!(error = %err, %client_addr, "HTTPS h1 connection ended during drain");
+                                        changed = conn_drain_rx.changed() => {
+                                            if changed.is_ok() && *conn_drain_rx.borrow() {
+                                                conn.as_mut().graceful_shutdown();
+                                                if let Err(err) = conn.await {
+                                                    tracing::debug!(error = %err, %client_addr, "HTTPS h1 connection ended during drain");
+                                                }
                                             }
                                         }
                                     }
                                 }
+                                finish_reclaimed_tls_shutdown(reclaim).await;
                             }
                         });
                     }

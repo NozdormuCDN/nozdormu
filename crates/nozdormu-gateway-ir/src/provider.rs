@@ -118,6 +118,8 @@ impl LegacyCdnAdapter {
                         weight: 100,
                         filters: Vec::new(),
                     }],
+                    static_dir: None,
+                    module: None,
                     timeouts: None,
                     retry: None,
                     policy: RouteFeaturePolicy {

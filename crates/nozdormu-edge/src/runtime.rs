@@ -16,15 +16,13 @@ use nozdormu_edge_agent::{
 use nozdormu_edge_cache::{CacheEngine, CacheSubsystem};
 use nozdormu_edge_h3::{bind_h3_endpoint_with_options, serve_h3_endpoint};
 use nozdormu_edge_proxy::{
-    Http01FallbackClient, ProxyPipeline, ProxyTelemetry, ServerDrainConfig,
+    ChannelWafAuditSink, Http01FallbackClient, ModuleRegistry, ProxyPipeline, ProxyTelemetry,
+    ServerDrainConfig, WafAuditSink, WafError, WafStore, WafSubsystem, noop_audit_sink,
     serve_http_listener_with_tuning, serve_https_listener_with_tuning,
 };
 use nozdormu_edge_rules::SiteGovernanceTable;
 use nozdormu_edge_tls::{SniCertRouter, TlsIngressState};
 use nozdormu_edge_upstream::{UpstreamPoolManager, spawn_health_prober};
-use nozdormu_edge_waf::{
-    ChannelWafAuditSink, WafAuditSink, WafProfilePool, WafSubsystem, noop_audit_sink,
-};
 use nozdormu_gateway_file::{FileWatchHandle, FileWatchOptions, FileWatchProvider};
 use nozdormu_gateway_ir::{
     ClientMtlsSpec, GatewayFeatureDefaults, GlobalFeatureMode, ListenerId, ListenerProtocol,
@@ -43,6 +41,7 @@ use crate::applier::GatewayApplier;
 
 use crate::config::{EdgeConfig, EdgeMode, EdgeRole, KubernetesSource};
 use crate::error::EdgeError;
+use crate::extensions::EdgeExtensions;
 use crate::front::{FrontHandle, FrontRuntime};
 use crate::socket::{bind_std_tcp_listener, bind_tcp_listener, bind_udp_socket_with_buf};
 use crate::worker::{WorkerHandle, WorkerRuntime};
@@ -147,21 +146,21 @@ impl EdgeServerHandle {
         self.cache_subsystem.as_ref()
     }
 
-    /// Returns the shared content-hashed [`WafProfilePool`].
+    /// Returns the active [`WafStore`].
     ///
     /// # Panics
     ///
     /// Panics if called on a `--role front` handle or when the WAF subsystem is dormant.
     #[must_use]
     #[allow(clippy::expect_used)]
-    pub fn waf_pool(&self) -> Arc<WafProfilePool> {
-        self.try_waf_pool()
-            .expect("WAF pool is dormant or handle has no local WafProfilePool")
+    pub fn waf_store(&self) -> WafStore {
+        self.try_waf_store()
+            .expect("WAF store is dormant or handle has no local WafStore")
     }
 
-    /// Returns the active [`WafProfilePool`] if initialized, or `None` when dormant / front role.
+    /// Returns the active [`WafStore`] if initialized, or `None` when dormant / front role.
     #[must_use]
-    pub fn try_waf_pool(&self) -> Option<Arc<WafProfilePool>> {
+    pub fn try_waf_store(&self) -> Option<WafStore> {
         self.waf_subsystem.as_ref().and_then(|s| s.current())
     }
 
@@ -343,11 +342,51 @@ impl EdgeRuntime {
     ///
     /// Returns [`EdgeError`] if config validation, WAF compilation, TLS setup, or socket binding
     /// fails.
-    #[allow(clippy::too_many_lines)]
     pub fn start_with_waf_sink(
         config: &EdgeConfig,
         waf_audit_sink: Arc<dyn WafAuditSink>,
     ) -> Result<EdgeServerHandle, EdgeError> {
+        Self::start_with_modules(config, waf_audit_sink, Arc::new(ModuleRegistry::new()))
+    }
+
+    /// Starts a standalone `nozdormu-edge` instance with an explicit [`WafAuditSink`] and
+    /// in-process [`ModuleRegistry`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EdgeError`] if config validation, WAF compilation, TLS setup, or socket binding
+    /// fails.
+    pub fn start_with_modules(
+        config: &EdgeConfig,
+        waf_audit_sink: Arc<dyn WafAuditSink>,
+        modules: Arc<ModuleRegistry>,
+    ) -> Result<EdgeServerHandle, EdgeError> {
+        Self::start_with_extensions(
+            config,
+            EdgeExtensions::new()
+                .with_modules(modules)
+                .with_waf_audit_sink(waf_audit_sink),
+        )
+    }
+
+    /// Starts a standalone `nozdormu-edge` instance with full [`EdgeExtensions`] (custom
+    /// [`ModuleRegistry`], pluggable [`WafEngine`](nozdormu_edge_proxy::WafEngine), and optional
+    /// [`WafAuditSink`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EdgeError`] if config validation, fail-closed WAF availability check, WAF
+    /// compilation, TLS setup, or socket binding fails.
+    #[allow(clippy::too_many_lines, clippy::needless_pass_by_value)]
+    pub fn start_with_extensions(
+        config: &EdgeConfig,
+        extensions: EdgeExtensions,
+    ) -> Result<EdgeServerHandle, EdgeError> {
+        let waf_audit_sink = extensions
+            .waf_audit_sink()
+            .cloned()
+            .unwrap_or_else(noop_audit_sink);
+        let modules = Arc::clone(extensions.modules());
         let compiled = config.validate_and_compile()?;
         let upstreams = Arc::new(UpstreamPoolManager::from_configs(
             &compiled.upstream_configs,
@@ -386,11 +425,22 @@ impl EdgeRuntime {
                     .iter()
                     .any(|s| s.waf.mode != WafMode::Off && s.waf.profile_id.is_some()));
         let waf_subsystem = if need_waf {
-            let waf_pool = Arc::new(WafProfilePool::new());
-            waf_pool.reload_profiles_sync(&compiled.waf_profiles)?;
-            Arc::new(WafSubsystem::from_pool(waf_pool))
+            let engine = extensions.waf_engine();
+            if !engine.is_available() {
+                return Err(EdgeError::Waf(WafError::EngineUnavailable(
+                    "standalone configuration enables WAF or defines `[[waf_profiles]]`".to_owned(),
+                )));
+            }
+            let waf_store = engine.create_store()?;
+            waf_store.reload_profiles_sync(&compiled.waf_profiles)?;
+            Arc::new(WafSubsystem::from_engine_and_store(
+                Arc::clone(engine),
+                waf_store,
+            ))
         } else {
-            Arc::new(WafSubsystem::dormant())
+            Arc::new(WafSubsystem::dormant_with_engine(Arc::clone(
+                extensions.waf_engine(),
+            )))
         };
 
         let metrics = Arc::new(MetricsRegistry::new());
@@ -418,6 +468,7 @@ impl EdgeRuntime {
                 .with_waf_subsystem(Arc::clone(&waf_subsystem))
                 .with_waf_audit_sink(waf_audit_sink)
                 .with_waf_spool_config(config.waf_spool.clone())
+                .with_modules(modules)
                 .with_telemetry(telemetry),
         );
         pipeline.reload_sites(compiled.site_table);
@@ -493,8 +544,36 @@ impl EdgeRuntime {
     ///
     /// Returns [`EdgeError`] if configuration, enrollment, encrypted snapshot recovery, TLS, or
     /// listener setup fails.
-    #[allow(clippy::too_many_lines)]
     pub async fn start_async(config: &EdgeConfig) -> Result<EdgeServerHandle, EdgeError> {
+        Self::start_async_with_modules(config, Arc::new(ModuleRegistry::new())).await
+    }
+
+    /// Starts `nozdormu-edge` asynchronously with an in-process [`ModuleRegistry`] wired into
+    /// `Standalone`, `FileWatch`, and `Kubernetes` pipelines.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EdgeError`] if configuration, enrollment, encrypted snapshot recovery, TLS, or
+    /// listener setup fails.
+    pub async fn start_async_with_modules(
+        config: &EdgeConfig,
+        modules: Arc<ModuleRegistry>,
+    ) -> Result<EdgeServerHandle, EdgeError> {
+        Self::start_async_with_extensions(config, EdgeExtensions::new().with_modules(modules)).await
+    }
+
+    /// Starts `nozdormu-edge` asynchronously with full [`EdgeExtensions`] wired into every mode
+    /// (`Standalone`, `Cluster`, `FileWatch`, `Kubernetes`, and `--role worker`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EdgeError`] if configuration, fail-closed WAF availability, enrollment,
+    /// encrypted snapshot recovery, TLS, or listener setup fails.
+    #[allow(clippy::too_many_lines)]
+    pub async fn start_async_with_extensions(
+        config: &EdgeConfig,
+        extensions: EdgeExtensions,
+    ) -> Result<EdgeServerHandle, EdgeError> {
         match config.role {
             EdgeRole::Front => {
                 let front = FrontRuntime::start_async(config).await?;
@@ -526,7 +605,7 @@ impl EdgeRuntime {
                 });
             }
             EdgeRole::Worker => {
-                let worker = WorkerRuntime::start_async(config).await?;
+                let worker = WorkerRuntime::start_async_with_extensions(config, extensions).await?;
                 let (shutdown_tx, _) = watch::channel(false);
                 return Ok(EdgeServerHandle {
                     http_addrs: Vec::new(),
@@ -559,7 +638,7 @@ impl EdgeRuntime {
 
         match config.mode {
             EdgeMode::Standalone => {
-                let mut handle = Self::start(config)?;
+                let mut handle = Self::start_with_extensions(config, extensions)?;
                 if config.mesh.enabled
                     && let (Some(pipeline), Some(upstreams)) =
                         (handle.pipeline.as_ref(), handle.upstreams.as_ref())
@@ -587,14 +666,19 @@ impl EdgeRuntime {
                 }
                 Ok(handle)
             }
-            EdgeMode::Cluster => Self::start_cluster(config).await,
-            EdgeMode::FileWatch => Self::start_file_watch(config).await,
-            EdgeMode::Kubernetes => Self::start_kubernetes(config).await,
+            EdgeMode::Cluster => Self::start_cluster_with_extensions(config, extensions).await,
+            EdgeMode::FileWatch => Self::start_file_watch_with_extensions(config, extensions).await,
+            EdgeMode::Kubernetes => {
+                Self::start_kubernetes_with_extensions(config, extensions).await
+            }
         }
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn start_kubernetes(config: &EdgeConfig) -> Result<EdgeServerHandle, EdgeError> {
+    async fn start_kubernetes_with_extensions(
+        config: &EdgeConfig,
+        extensions: EdgeExtensions,
+    ) -> Result<EdgeServerHandle, EdgeError> {
         let source = config.validate_kubernetes()?;
         let upstreams = Arc::new(UpstreamPoolManager::new());
         upstreams.set_transport_tuning(config.ingress_transport_tuning());
@@ -606,7 +690,9 @@ impl EdgeRuntime {
         let base_cache_cfg = config.cache.to_cache_config();
         let cache_l2_dir = base_cache_cfg.cache_dir.clone();
         let cache_subsystem = Arc::new(CacheSubsystem::dormant(base_cache_cfg));
-        let waf_subsystem = Arc::new(WafSubsystem::dormant());
+        let waf_subsystem = Arc::new(WafSubsystem::dormant_with_engine(Arc::clone(
+            extensions.waf_engine(),
+        )));
         let auto_tls = Arc::new(AutoTlsSubsystem::dormant());
         let metrics = Arc::new(MetricsRegistry::new());
         metrics.set_h3_congestion_algo(config.h3_congestion.as_str());
@@ -622,6 +708,10 @@ impl EdgeRuntime {
             Arc::clone(&metrics),
             access_log_writer,
         ));
+        let audit_sink = extensions
+            .waf_audit_sink()
+            .cloned()
+            .unwrap_or_else(noop_audit_sink);
         let pipeline = Arc::new(
             ProxyPipeline::new(Arc::clone(&upstreams), tls_state.challenges().clone())
                 .with_tls_router(Arc::clone(tls_state.sni_router()))
@@ -629,8 +719,9 @@ impl EdgeRuntime {
                 .with_cache_subsystem(Arc::clone(&cache_subsystem))
                 .with_skip_waf_on_cache_hit(config.cache.skip_waf_on_cache_hit)
                 .with_waf_subsystem(Arc::clone(&waf_subsystem))
-                .with_waf_audit_sink(noop_audit_sink())
+                .with_waf_audit_sink(audit_sink)
                 .with_waf_spool_config(config.waf_spool.clone())
+                .with_modules(Arc::clone(extensions.modules()))
                 .with_telemetry(telemetry),
         );
         let listener_manager = Arc::new(
@@ -777,7 +868,10 @@ impl EdgeRuntime {
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn start_file_watch(config: &EdgeConfig) -> Result<EdgeServerHandle, EdgeError> {
+    async fn start_file_watch_with_extensions(
+        config: &EdgeConfig,
+        extensions: EdgeExtensions,
+    ) -> Result<EdgeServerHandle, EdgeError> {
         let gw_path = config.gateway_file.clone().ok_or_else(|| {
             EdgeError::Config(
                 "`file-watch` mode requires `gateway_file` (or `--gateway-file`)".to_owned(),
@@ -799,7 +893,9 @@ impl EdgeRuntime {
         let base_cache_cfg = config.cache.to_cache_config();
         let cache_l2_dir = base_cache_cfg.cache_dir.clone();
         let cache_subsystem = Arc::new(CacheSubsystem::dormant(base_cache_cfg));
-        let waf_subsystem = Arc::new(WafSubsystem::dormant());
+        let waf_subsystem = Arc::new(WafSubsystem::dormant_with_engine(Arc::clone(
+            extensions.waf_engine(),
+        )));
         let auto_tls = Arc::new(AutoTlsSubsystem::dormant());
         let metrics = Arc::new(MetricsRegistry::new());
         metrics.set_h3_congestion_algo(config.h3_congestion.as_str());
@@ -815,6 +911,10 @@ impl EdgeRuntime {
             Arc::clone(&metrics),
             access_log_writer,
         ));
+        let audit_sink = extensions
+            .waf_audit_sink()
+            .cloned()
+            .unwrap_or_else(noop_audit_sink);
         let pipeline = Arc::new(
             ProxyPipeline::new(Arc::clone(&upstreams), tls_state.challenges().clone())
                 .with_tls_router(Arc::clone(tls_state.sni_router()))
@@ -822,8 +922,9 @@ impl EdgeRuntime {
                 .with_cache_subsystem(Arc::clone(&cache_subsystem))
                 .with_skip_waf_on_cache_hit(config.cache.skip_waf_on_cache_hit)
                 .with_waf_subsystem(Arc::clone(&waf_subsystem))
-                .with_waf_audit_sink(noop_audit_sink())
+                .with_waf_audit_sink(audit_sink)
                 .with_waf_spool_config(config.waf_spool.clone())
+                .with_modules(Arc::clone(extensions.modules()))
                 .with_telemetry(telemetry),
         );
         let listener_manager = Arc::new(
@@ -941,7 +1042,10 @@ impl EdgeRuntime {
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn start_cluster(config: &EdgeConfig) -> Result<EdgeServerHandle, EdgeError> {
+    async fn start_cluster_with_extensions(
+        config: &EdgeConfig,
+        extensions: EdgeExtensions,
+    ) -> Result<EdgeServerHandle, EdgeError> {
         let (mut agent_cfg, sni_router) = config.validate_cluster()?;
         let cluster_cfg = config
             .cluster
@@ -957,7 +1061,7 @@ impl EdgeRuntime {
         let mut cache_cfg = config.cache.to_cache_config();
         cache_cfg.enforce_l2_epoch_proof = true;
         let cache = Arc::new(CacheEngine::open(cache_cfg)?);
-        let waf_pool = Arc::new(WafProfilePool::new());
+        let waf_store = extensions.waf_engine().create_store()?;
         let governance = Arc::new(SiteGovernanceTable::new());
 
         let metrics = Arc::new(MetricsRegistry::new());
@@ -977,6 +1081,10 @@ impl EdgeRuntime {
 
         let (waf_sink, waf_audit_rx) = ChannelWafAuditSink::bounded(4096);
         let waf_audit_sink: Arc<dyn WafAuditSink> = Arc::new(waf_sink);
+        let waf_subsystem = Arc::new(WafSubsystem::from_engine_and_store(
+            Arc::clone(extensions.waf_engine()),
+            waf_store.clone(),
+        ));
 
         let mut pipeline_builder =
             ProxyPipeline::new(Arc::clone(&upstreams), tls_state.challenges().clone())
@@ -984,9 +1092,10 @@ impl EdgeRuntime {
                 .with_cache(Arc::clone(&cache))
                 .with_skip_waf_on_cache_hit(config.cache.skip_waf_on_cache_hit)
                 .with_governance(governance)
-                .with_waf_pool(Arc::clone(&waf_pool))
+                .with_waf_subsystem(Arc::clone(&waf_subsystem))
                 .with_waf_audit_sink(waf_audit_sink)
                 .with_waf_spool_config(config.waf_spool.clone())
+                .with_modules(Arc::clone(extensions.modules()))
                 .with_telemetry(telemetry);
 
         if let Some(fallback_url) = &cluster_cfg.http01_fallback_url {
@@ -1021,7 +1130,7 @@ impl EdgeRuntime {
             Arc::clone(&tls_state),
             Arc::clone(&upstreams),
             Arc::clone(&pipeline),
-            Arc::clone(&waf_pool),
+            waf_store,
             Arc::clone(&cache),
             Arc::clone(&metrics),
             waf_audit_rx,
@@ -1046,7 +1155,6 @@ impl EdgeRuntime {
         };
 
         let cache_subsystem = Arc::new(CacheSubsystem::from_active(Arc::clone(&cache)));
-        let waf_subsystem = Arc::new(WafSubsystem::from_pool(Arc::clone(&waf_pool)));
         let admin_status = Arc::clone(agent_handle.status());
         sync_status_feature_flags(&admin_status, &pipeline, &cache_subsystem, &waf_subsystem);
 
@@ -1408,6 +1516,8 @@ fn build_static_h3_listeners(config: &EdgeConfig) -> Vec<ListenerSpec> {
             client_mtls: ClientMtlsSpec::default(),
             proxy_protocol: false,
             trusted_proxy_cidrs: Vec::new(),
+            cert_ids: Vec::new(),
+            alpn_protocols: Vec::new(),
             feature_defaults: GatewayFeatureDefaults::default(),
         })
         .collect()

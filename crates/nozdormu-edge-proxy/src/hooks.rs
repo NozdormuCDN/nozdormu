@@ -5,11 +5,11 @@ use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
 
+use crate::waf::WafSession;
 use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use nozdormu_edge_cache::CacheStatus;
 use nozdormu_edge_rules::AcceptedEncodings;
 use nozdormu_edge_upstream::BoxBody;
-use nozdormu_edge_waf::WafTransaction;
 use nozdormu_proto::{EdgeSiteConfig, SiteId};
 
 use crate::body_spool::WafSpoolGovernor;
@@ -31,9 +31,9 @@ pub enum RequestOutcomeKind {
     UrlAuthDenied,
     /// Short-circuited by an edge rule redirect.
     RuleRedirect,
-    /// Blocked by `zephrys` WAF.
+    /// Blocked by WAF.
     WafBlocked,
-    /// Allowed by `zephrys` WAF in `DetectionOnly` mode after rule match.
+    /// Allowed by WAF in `DetectionOnly` mode after rule match.
     WafDetected,
     /// Upstream connection or pool selection failure.
     UpstreamError,
@@ -182,8 +182,8 @@ pub struct PipelineContext<'a> {
     pub(crate) req_method: Method,
     /// Client `Accept-Encoding` preferences captured prior to canonicalization.
     pub(crate) accepted_encodings: AcceptedEncodings,
-    /// Active per-request `zephrys` WAF transaction (when WAF mode is `On` or `DetectionOnly`).
-    pub(crate) waf_tx: Option<WafTransaction>,
+    /// Active per-request WAF session (when WAF mode is `On` or `DetectionOnly`).
+    pub(crate) waf_tx: Option<Box<dyn WafSession>>,
     /// Shared 3-tier WAF Phase 2 request-body spooling governor.
     pub(crate) waf_spool: &'a std::sync::Arc<WafSpoolGovernor>,
     /// Set to `true` when conditional `304 Not Modified` cache revalidation occurred.

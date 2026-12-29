@@ -19,10 +19,9 @@ use nozdormu_edge_agent::{
     SnapshotCipher, spawn_admin_server,
 };
 use nozdormu_edge_cache::{CacheConfig, CacheEngine};
-use nozdormu_edge_proxy::{ConnContext, IngressProtocol, ProxyPipeline};
+use nozdormu_edge_proxy::{ConnContext, IngressProtocol, ProxyPipeline, WafStore};
 use nozdormu_edge_tls::{SniCertRouter, TlsIngressState};
 use nozdormu_edge_upstream::{UpstreamPoolManager, empty_body};
-use nozdormu_edge_waf::WafProfilePool;
 use nozdormu_proto::{
     CachePolicyConfig, CompressionConfig, EdgeClusterSnapshot, EdgeClusterSnapshotV2,
     EdgeSiteConfig, EdgeUpstreamPoolConfig, HealthCheckConfig, IpAclConfig, LbPolicy,
@@ -84,12 +83,12 @@ fn make_applier(
         Arc::new(SnapshotCipher::load_or_generate_for_snapshot(&key_path, &snap_path).unwrap());
     let upstreams = Arc::new(UpstreamPoolManager::new());
     let tls_state = Arc::new(TlsIngressState::new(Arc::new(SniCertRouter::new())).unwrap());
-    let waf_pool = Arc::new(WafProfilePool::new());
+    let waf_pool = WafStore::unsupported();
     let cache = Arc::new(CacheEngine::open(CacheConfig::default()).unwrap());
     let pipeline = Arc::new(
         ProxyPipeline::new(Arc::clone(&upstreams), tls_state.challenges().clone())
             .with_cache(Arc::clone(&cache))
-            .with_waf_pool(Arc::clone(&waf_pool)),
+            .with_waf_store(waf_pool.clone()),
     );
     let applier = Arc::new(ClusterStateApplier::new(
         tls_state,

@@ -20,10 +20,12 @@ mod filters;
 mod gateway_router;
 mod headers;
 mod hooks;
+mod module;
 mod pipeline;
 mod server;
 mod site_table;
 mod trace;
+pub mod waf;
 mod waf_hook;
 
 pub use body_spool::{
@@ -45,6 +47,15 @@ pub use hooks::{
     BoxFuture, HookDecision, Http01FallbackClient, NoopProxyHooks, PipelineContext, ProxyHooks,
     ProxyTelemetry, RequestOutcomeKind, RequestTelemetryEvent,
 };
+pub use module::{
+    DEFAULT_MODULE_MAX_BODY_BYTES, EdgeModule, ModuleCapabilities, ModuleRegistry, ModuleRequest,
+    ModuleResponse,
+};
+pub use nozdormu_edge_static::{
+    DEFAULT_MAX_CACHE_BYTES as DEFAULT_STATIC_MAX_CACHE_BYTES,
+    DEFAULT_MAX_ENTRY_BYTES as DEFAULT_STATIC_MAX_ENTRY_BYTES, StaticError, StaticFileServer,
+    StaticResponse, StaticServerConfig,
+};
 pub use nozdormu_edge_upstream::{
     H2WindowTuning, IngressTransportTuning, TcpTransportTuning, apply_tcp_tuning,
 };
@@ -57,3 +68,9 @@ pub use server::{
 };
 pub use site_table::SiteTable;
 pub use trace::{TRACEPARENT, parse_traceparent, propagate_traceparent};
+pub use waf::{
+    ChannelWafAuditSink, DEFAULT_WAF_GRACE_PERIOD, InboundWafFastHandle, MemoryWafAuditSink,
+    NoopWafAuditSink, StagedWafStore, UnsupportedWafEngine, WafAuditSink, WafConnInfo, WafEngine,
+    WafError, WafInterruption, WafInterruptionAction, WafProfileStore, WafSession, WafStore,
+    WafSubsystem, compute_bundle_sha256, noop_audit_sink,
+};

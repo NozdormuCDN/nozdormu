@@ -31,7 +31,7 @@
 - **闭源专有软件**：版权归 NozdormuCDN 所有，保留所有权利（见 [LICENSE](LICENSE)），全工作区强制 `publish = false`。
 - **零外部运维底座依赖**：不依赖 `bob`、`cho`、`hearthstone` 等外部组件；支持独立文件热更、Cluster WatchHub 集群模式及标准 Kubernetes Gateway API v1.2+。
 - **单一无环工作区**：合并了原 `nozdormu-edge`、`nozdormu-ctrl`、`nozdormu-dns` 三个仓库并保留完整 Git 历史，彻底消除跨仓三角路径依赖。
-- [Edge dependencies](docs/edge-dependencies-261229.md) use private SSH Git for Zephrys and crates.io for the MITNC-1.0 packages `windlord`, `dredge-ng`, `lers-acme` and `zilliax`.
+- [Edge dependencies](docs/edge-dependencies-261229.md) use crates.io exclusively for the MITNC-1.0 packages `windlord`, `dredge-ng`, `lers-acme` and `zilliax`, with zero private Git dependencies. Proprietary WAF engines (such as `zephrys`) plug in out-of-tree via the Pingora-style `WafEngine` SPI in downstream distributions (e.g. `nozdormu-pro`).
 
 ---
 
@@ -50,7 +50,7 @@
 ### 共享与分层库 Crate
 
 - **共享协议与 K8s 基础**：`nozdormu-proto`、`nozdormu-k8s-client`、`nozdormu-gateway-ir`
-- **边缘数据面层**：`nozdormu-edge-tls`、`nozdormu-edge-rules`、`nozdormu-edge-waf`、`nozdormu-edge-cache`、`nozdormu-edge-upstream`、`nozdormu-edge-proxy`、`nozdormu-edge-agent`、`nozdormu-edge-h3`、`nozdormu-edge-acme`、`nozdormu-gateway-l4`、`nozdormu-gateway-file`、`nozdormu-gateway-k8s`、`nozdormu-mesh-te`
+- **边缘数据面层**：`nozdormu-edge-tls`、`nozdormu-edge-rules`、`nozdormu-edge-static`、`nozdormu-edge-cache`、`nozdormu-edge-upstream`、`nozdormu-edge-proxy`（含可插拔 `waf` SPI）、`nozdormu-edge-agent`、`nozdormu-edge-h3`、`nozdormu-edge-acme`、`nozdormu-gateway-l4`、`nozdormu-gateway-file`、`nozdormu-gateway-k8s`、`nozdormu-mesh-te`
 - **控制面层**：`nozdormu-ctrl-store`、`nozdormu-ctrl-pki`、`nozdormu-ctrl-hub`、`nozdormu-ctrl-acme`、`nozdormu-ctrl-api`
 - **权威 DNS / GSLB 层**：`nozdormu-dns-wire`、`nozdormu-dns-geo`、`nozdormu-dns-dnssec`、`nozdormu-dns-gslb`、`nozdormu-dns-server`、`nozdormu-dns-agent`、`nozdormu-dns-k8s`
 - **自动化门禁**：`xtask`（`fmt`、`lint`、`test`、`doc`、`deny`、`ci`）
@@ -59,7 +59,7 @@
 
 ## 构建与质量门禁
 
-要求 Rust `1.99.0+`（Edition `2024`），并具备访问私有 `ssh://git@github.com/NozdormuCDN/zephrys.git` 的 SSH 密钥：
+要求 Rust `1.99.0+`（Edition `2024`），全部依赖来自 `crates.io`，无需任何私有 SSH 密钥：
 
 ```bash
 # 运行完整 CI 门禁（格式、Clippy、全工作区单测/E2E/文档测试、Rustdoc、闭源/依赖/Git来源/DNS纯净度审计）

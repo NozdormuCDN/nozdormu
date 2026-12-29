@@ -167,7 +167,7 @@ pub struct WafProfileApplySpec {
 /// Single directive file inside [`WafProfileApplySpec`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WafDirectiveSpec {
-    /// Virtual path inside `zephrys::MemoryFs` (e.g. `"/main.conf"`).
+    /// Virtual path inside the WAF engine virtual filesystem (e.g. `"/main.conf"`).
     pub path: String,
     /// Inline directive file content.
     #[serde(default)]
