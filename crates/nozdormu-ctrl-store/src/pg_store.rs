@@ -798,7 +798,7 @@ async fn validate_pg_edge_commit(
     let mut upstreams = Vec::with_capacity(upstream_rows.len());
     for row in upstream_rows {
         let u: UpstreamPoolConfig = serde_json::from_str(row.get::<_, &str>(0))?;
-        upstreams.push(project_upstream_for_limit(&u));
+        upstreams.extend(project_upstream_for_limit(&u));
     }
 
     let waf_rows = txn
@@ -2035,7 +2035,7 @@ impl CtrlStore for PgCtrlStore {
             let mut upstreams = Vec::with_capacity(upstream_rows.len());
             for row in upstream_rows {
                 let u: UpstreamPoolConfig = serde_json::from_str(row.get::<_, &str>(0))?;
-                upstreams.push(project_upstream(&u, cipher)?);
+                upstreams.extend(project_upstream(&u, cipher)?);
             }
 
             let mut waf_profiles = Vec::with_capacity(waf_rows.len());

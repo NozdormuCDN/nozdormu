@@ -785,7 +785,7 @@ async fn ml_kem_1024_same_key_id_legacy_compat_and_redb_pqc_projection() {
     let mut strict_pool = sample_pool(&upgraded).unwrap();
     strict_pool.pqc_strict = true;
 
-    let projected = project_upstream(&strict_pool, &upgraded).unwrap();
+    let projected = project_upstream(&strict_pool, &upgraded).unwrap().unwrap();
     assert!(projected.pqc_strict);
     assert!(matches!(
         &projected.origin_mtls,

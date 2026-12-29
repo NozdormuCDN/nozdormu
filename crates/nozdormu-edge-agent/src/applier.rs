@@ -98,22 +98,34 @@ impl ClusterStateApplier {
         loop {
             let listeners = changes.borrow_and_update().clone();
             let router = self.tls_state.sni_router();
-            let (revision, table) = {
+            let (revision, table, mut origins) = {
                 let current = self.current.lock().await;
                 (
                     current.as_ref().map_or(Revision::ZERO, |s| s.revision),
                     router.snapshot_table(),
+                    self.upstreams
+                        .list_pools()
+                        .iter()
+                        .filter_map(|pool| pool.origin_deployment().cloned())
+                        .collect::<Vec<_>>(),
                 )
             };
 
             let publish = async {
                 let mut pending: Vec<_> = table.deployments().cloned().collect();
                 let mut verified = Vec::new();
-                if pending.is_empty() || listeners.https.is_empty() && listeners.h3.is_empty() {
-                    self.receipts.send_replace(Arc::default());
-                    return;
+                if listeners.https.is_empty() && listeners.h3.is_empty() {
+                    pending.clear();
                 }
-                while !pending.is_empty() {
+                let mut sent = None;
+                loop {
+                    origins.retain(|origin| {
+                        if let Some(receipt) = origin.receipt(revision) {
+                            verified.push(receipt);
+                            return false;
+                        }
+                        true
+                    });
                     let probes = stream::iter(std::mem::take(&mut pending))
                         .map(|entry| {
                             let listeners = &listeners;
@@ -133,10 +145,14 @@ impl ClusterStateApplier {
                             }
                         }
                     }
-                    self.receipts.send_replace(Arc::from(verified.as_slice()));
-                    if !pending.is_empty() {
-                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    if sent != Some(verified.len()) {
+                        self.receipts.send_replace(Arc::from(verified.as_slice()));
+                        sent = Some(verified.len());
                     }
+                    if pending.is_empty() && origins.is_empty() {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 }
             };
             tokio::select! {

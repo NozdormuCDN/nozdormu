@@ -12,6 +12,7 @@ mod manager;
 mod mesh_hook;
 mod pool;
 mod prober;
+mod tls;
 mod tuning;
 
 pub use body::{BoxBody, EdgeBody, empty_body, full_body};
@@ -30,6 +31,7 @@ pub use mesh_hook::{
 };
 pub use pool::{SendOptions, UpstreamPool, UpstreamResponse};
 pub use prober::spawn_health_prober;
+pub use tls::OriginDeployment;
 pub use tuning::{
     DEFAULT_H2_INITIAL_CONNECTION_WINDOW_BYTES, DEFAULT_H2_INITIAL_STREAM_WINDOW_BYTES,
     DEFAULT_TCP_NOTSENT_LOWAT_BYTES, H2WindowTuning, IngressTransportTuning,

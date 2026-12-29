@@ -92,6 +92,20 @@ impl NodeId {
 }
 
 string_id!(CertId, "Unique identifier for a TLS certificate bundle.");
+impl CertId {
+    #[doc = "Stable identifier for an origin client in the tenant's private trust domain."]
+    #[must_use]
+    pub fn origin(tenant: &TenantId, pool: &UpstreamPoolId) -> Self {
+        Self::new(format!("origin:{tenant}:{pool}"))
+    }
+
+    #[doc = "Client SAN required for a managed upstream binding."]
+    #[must_use]
+    pub fn origin_uri(tenant: &TenantId, pool: &UpstreamPoolId) -> String {
+        format!("urn:nozdormu:{}", Self::origin(tenant, pool))
+    }
+}
+
 string_id!(WafProfileId, "Unique identifier for a WAF rule profile.");
 string_id!(
     UpstreamPoolId,

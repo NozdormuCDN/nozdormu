@@ -1,6 +1,8 @@
 //! Integration tests for `nozdormu-edge-upstream`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 
+mod common;
+
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -351,7 +353,7 @@ async fn origin_sni_override_and_origin_mtls_h1_h2_rotation() {
         let issuer = nozdormu_test_pki::issuer();
         let identity = zilliax::Identity::client("edge-client")
             .unwrap()
-            .with_uri("urn:nozdormu:origin:customer:pool")
+            .with_uri("urn:nozdormu:origin:customer:origin-mtls")
             .unwrap();
         let client = issuer
             .issue(&identity, time::OffsetDateTime::now_utc())
@@ -389,7 +391,7 @@ async fn origin_sni_override_and_origin_mtls_h1_h2_rotation() {
                     let leaf = &tls_session.peer_certificates().unwrap()[0];
                     assert_eq!(
                         zilliax::principal_uri(leaf, zilliax::Profile::Client).unwrap(),
-                        "urn:nozdormu:origin:customer:pool"
+                        "urn:nozdormu:origin:customer:origin-mtls"
                     );
                     let fingerprint = Bytes::from(zilliax::fingerprint(leaf));
                     let svc = service_fn(move |_req| {
@@ -468,15 +470,23 @@ async fn origin_sni_override_and_origin_mtls_h1_h2_rotation() {
         let new_client = issuer
             .issue(&identity, time::OffsetDateTime::now_utc())
             .unwrap();
-        cfg.origin_mtls = Some(EdgeOriginMtls::Mutual {
-            client_cert_pem: new_client.chain.pem().to_owned(),
-            client_key_pem: SecretText::new(new_client.key_pem()),
-            ca_pem: Some(root),
-        });
+        cfg.origin_mtls = Some(common::managed(&new_client, &root, "other"));
+        assert!(mgr.reload(std::slice::from_ref(&cfg)).is_err());
+        cfg.origin_mtls = Some(common::managed(&new_client, &root, "origin-mtls"));
         mgr.reload(&[cfg]).unwrap();
         let second = new_client.chain.info().unwrap().fingerprint;
         assert_ne!(first, second);
+        let deployed = mgr.get(&UpstreamPoolId::new("origin-mtls")).unwrap();
+        let deployment = deployed.origin_deployment().unwrap();
+        let revision = nozdormu_proto::Revision::new(42);
+        assert!(deployment.receipt(revision).is_none());
         assert_eq!(request().await, second);
+        let evidence = deployment.receipt(revision).unwrap();
+        assert_eq!(evidence.fingerprint, second);
+        assert_eq!(evidence.listener, addr);
+        assert_eq!(evidence.protocol.as_bytes(), protocol);
+        assert_eq!(evidence.revision, revision);
+        assert_eq!(evidence.deployment, 2);
         serving.abort();
     }
 }
@@ -560,6 +570,30 @@ async fn upstream_pqc_strict_rejects_classical_only_origin_and_permissive_falls_
         make_pool_cfg("cls-origin-strict", cls_addr, true),
     ])
     .expect("mgr");
+
+    let mut mutual = make_pool_cfg("required", pqc_addr, false);
+    let client = nozdormu_test_pki::issuer()
+        .issue(
+            &zilliax::Identity::new(zilliax::Profile::Client)
+                .with_uri("urn:nozdormu:origin:customer:required")
+                .unwrap(),
+            time::OffsetDateTime::now_utc(),
+        )
+        .unwrap();
+    mutual.origin_mtls = Some(common::managed(&client, &root, "required"));
+    let pool = UpstreamPool::from_config(&mutual).unwrap();
+    let req = Request::builder().uri("/").body(empty_body()).unwrap();
+    assert!(
+        pool.send_request("k", req, SendOptions::default())
+            .await
+            .is_err()
+    );
+    assert!(
+        pool.origin_deployment()
+            .unwrap()
+            .receipt(nozdormu_proto::Revision::new(1))
+            .is_none()
+    );
 
     // 1. Permissive pool -> PQC origin negotiates X25519MLKEM768
     let r = mgr

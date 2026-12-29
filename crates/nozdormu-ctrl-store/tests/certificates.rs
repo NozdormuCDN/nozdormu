@@ -1,8 +1,9 @@
 #![doc = "Lifecycle and projection contracts for both control stores."]
 use nozdormu_ctrl_store::{
-    CtrlStore, DeltaResult, EnvelopeCipher, RedbCtrlStore, SecretAad, StoreError,
+    CtrlStore, DeltaResult, EncryptedOriginMtls, EnvelopeCipher, RedbCtrlStore, SecretAad,
+    StoreError,
 };
-use nozdormu_proto::{CertId, EdgeConfigDeltaOp, Revision, SiteConfig};
+use nozdormu_proto::{CertId, EdgeConfigDeltaOp, EdgeOriginMtls, Revision, SiteConfig};
 use time::OffsetDateTime;
 use zilliax::{
     Algorithm, Authority, Challenge, Identity, Plan, Slot, Source, Trust,
@@ -300,17 +301,14 @@ async fn exercise(
             .chain_pem,
         legacy.chain_pem
     );
+    Box::pin(managed_origin(store, second, &cipher)).await?;
     origin_scope(store, second).await
 }
 
-async fn origin_scope(
-    store: &dyn CtrlStore,
-    second: &dyn CtrlStore,
-) -> Result<(), Box<dyn std::error::Error>> {
-    use nozdormu_ctrl_store::UpstreamPoolConfig;
+fn origin_pool(name: &str) -> nozdormu_ctrl_store::UpstreamPoolConfig {
     use nozdormu_proto::{HealthCheckConfig, LbPolicy, UpstreamEndpoint};
-    let pool = UpstreamPoolConfig {
-        id: "pool".into(),
+    nozdormu_ctrl_store::UpstreamPoolConfig {
+        id: name.into(),
         tenant_id: "tenant".into(),
         endpoints: vec![UpstreamEndpoint {
             addr: "origin.internal:443".into(),
@@ -322,7 +320,128 @@ async fn origin_scope(
         origin_sni: None,
         origin_mtls: None,
         pqc_strict: false,
+    }
+}
+
+async fn binding(
+    store: &dyn CtrlStore,
+    id: &CertId,
+) -> Result<nozdormu_ctrl_store::CertificateLifecycle, StoreError> {
+    store
+        .get_certificate_lifecycle(id)
+        .await?
+        .ok_or(StoreError::Conflict)
+}
+
+async fn managed_origin(
+    store: &dyn CtrlStore,
+    second: &dyn CtrlStore,
+    cipher: &EnvelopeCipher,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let id = CertId::new("origin:tenant:secure");
+    let mut pool = origin_pool("secure");
+    pool.origin_mtls = Some(EncryptedOriginMtls::Managed {
+        managed: id.clone(),
+        ca_pem: None,
+        client: None,
+    });
+    let mut invalid = pool.clone();
+    invalid.tenant_id = "foreign".into();
+    assert!(second.upsert_upstream_pool(invalid).await.is_err());
+    let mut plain = pool.clone();
+    plain.endpoints[0].tls = false;
+    assert!(second.upsert_upstream_pool(plain).await.is_err());
+    let ready = store.upsert_upstream_pool(pool.clone()).await?;
+    let pending = second.build_edge_snapshot(cipher).await?;
+    assert!(!pending.upstreams.iter().any(|entry| entry.id == pool.id));
+    let mut record = binding(second, &id).await?;
+    assert_eq!(
+        record.state.intent.plan.identity.uri.as_deref(),
+        Some("urn:nozdormu:origin:tenant:secure")
+    );
+    let mut wrong = record.clone();
+    wrong.state.intent.plan.identity.uri = Some("urn:nozdormu:origin:tenant:other".into());
+    assert!(store.commit_certificate_lifecycle(wrong).await.is_err());
+    let now = OffsetDateTime::now_utc();
+    let clock = now.unix_timestamp();
+    let ca = Authority::generate("origin clients", Algorithm::P256, now)?;
+    let epoch = record.state.claim("origin", clock, 60)?;
+    let key = Algorithm::P256.private_key_pem()?;
+    let sealed = cipher.seal(
+        SecretAad::upstream_origin_mtls("tenant", "secure"),
+        key.as_bytes(),
+    )?;
+    record.state.prepare(epoch, sealed, clock)?;
+    let mut intent = record.state.intent.clone();
+    intent.plan.targets.insert("pop-a".to_owned());
+    record.state.reconcile(intent)?;
+    record
+        .state
+        .issue_private(epoch, &ca.issuer, key.clone(), now)?;
+    let mut record = store.commit_certificate_lifecycle(record).await?;
+    assert_eq!(record.revision, ready.next());
+    assert!(record.projection().is_none());
+    assert!(second.get_certificate(&id).await?.is_none());
+    let snap = second.build_edge_snapshot(cipher).await?;
+    let edge = snap
+        .upstreams
+        .iter()
+        .find(|p| p.id == pool.id)
+        .ok_or("missing pool")?;
+    let Some(EdgeOriginMtls::Managed { certificate, .. }) = &edge.origin_mtls else {
+        return Err("missing client".into());
     };
+    assert_eq!(certificate.key_pem.expose_secret(), key.as_str());
+    let version = &record.state.serving().ok_or("missing material")?.version;
+    let ack = Observation {
+        operation: version.operation.clone(),
+        deployment: record.state.deployment,
+        target: "pop-a".into(),
+        fingerprint: version.info.fingerprint.clone(),
+        protocol: "h2".into(),
+        listener: "127.0.0.1:443".into(),
+    };
+    let mut invalid = record.clone();
+    invalid.state.observe(
+        Observation {
+            listener: "127.0.0.1:8443".into(),
+            ..ack.clone()
+        },
+        clock,
+    )?;
+    assert!(store.commit_certificate_lifecycle(invalid).await.is_err());
+    record.state.observe(ack.clone(), clock)?;
+    let stale = store.commit_certificate_lifecycle(record).await?;
+    assert_eq!(second.current_revision().await?, snap.revision);
+    let mut changed = pool.clone();
+    changed.origin_sni = Some("new.example.org".into());
+    let edited = second.upsert_upstream_pool(changed).await?;
+    let mut current = binding(store, &id).await?;
+    assert_eq!(current.state.generation, 1);
+    assert!(current.state.observe(ack, clock).is_err());
+    assert_eq!(current.revision, edited);
+    let loaded = store
+        .get_upstream_pool(&pool.id)
+        .await?
+        .ok_or("lost origin")?;
+    let client = loaded
+        .origin_mtls
+        .as_ref()
+        .and_then(EncryptedOriginMtls::client);
+    assert!(client.is_some());
+    second.exchange_upstream_pool(Some(loaded), None).await?;
+    assert!(store.commit_certificate_lifecycle(stale).await.is_err());
+    assert!(store.commit_certificate_lifecycle(current).await.is_err());
+    let removed = binding(store, &id).await?;
+    assert!(removed.state.withdrawn && removed.state.serving().is_none());
+    Ok(())
+}
+
+async fn origin_scope(
+    store: &dyn CtrlStore,
+    second: &dyn CtrlStore,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let pool = origin_pool("pool");
     let mut other = pool.clone();
     other.tenant_id = "foreign".into();
     store.upsert_upstream_pool(pool.clone()).await?;
@@ -376,7 +495,7 @@ async fn origin_scope(
 async fn redb_site_ownership_and_atomic_publication() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let store = RedbCtrlStore::open(dir.path().join("state.redb")).await?;
-    exercise(&store, &store).await
+    Box::pin(exercise(&store, &store)).await
 }
 
 #[cfg(feature = "postgres")]
@@ -389,7 +508,7 @@ async fn pg_site_ownership_and_atomic_publication() -> Result<(), Box<dyn std::e
     };
     let first = PgCtrlStore::connect(PgStoreConfig::new(url.clone(), PgTlsMode::Disable)).await?;
     let second = PgCtrlStore::connect(PgStoreConfig::new(url, PgTlsMode::Disable)).await?;
-    exercise(&first, &second).await
+    Box::pin(exercise(&first, &second)).await
 }
 
 #[test]
@@ -444,7 +563,8 @@ fn stored_pool_tls_policy_and_legacy_client_key_roundtrip() -> Result<(), Box<dy
         ca_pem: "roots".into(),
     });
     let cipher = EnvelopeCipher::generate_random(1)?;
-    let edge = nozdormu_ctrl_store::project_upstream(&server_auth, &cipher)?;
+    let edge =
+        nozdormu_ctrl_store::project_upstream(&server_auth, &cipher)?.ok_or("missing pool")?;
     assert_eq!(
         edge.origin_mtls,
         Some(nozdormu_proto::EdgeOriginMtls::ServerAuth("roots".into()))

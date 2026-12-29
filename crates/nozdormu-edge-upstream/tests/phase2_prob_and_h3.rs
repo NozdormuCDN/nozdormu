@@ -3,6 +3,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -302,17 +304,23 @@ async fn upstream_h3_mtls_reload_replaces_the_quic_session() {
         None,
     );
     let manager = UpstreamPoolManager::new();
-    for _ in 0..2 {
+    for managed in [false, true] {
         let client = issuer
             .issue(
-                &zilliax::Identity::client("edge").unwrap(),
+                &zilliax::Identity::new(zilliax::Profile::Client)
+                    .with_uri("urn:nozdormu:origin:customer:rotating")
+                    .unwrap(),
                 time::OffsetDateTime::now_utc(),
             )
             .unwrap();
-        spec.origin_mtls = Some(EdgeOriginMtls::Mutual {
-            client_cert_pem: client.chain.pem().to_owned(),
-            client_key_pem: SecretText::new(client.key_pem()),
-            ca_pem: Some(root.clone()),
+        spec.origin_mtls = Some(if managed {
+            common::managed(&client, &root, "rotating")
+        } else {
+            EdgeOriginMtls::Mutual {
+                client_cert_pem: client.chain.pem().to_owned(),
+                client_key_pem: SecretText::new(client.key_pem()),
+                ca_pem: Some(root.clone()),
+            }
         });
         manager
             .reload_gateway_specs(std::slice::from_ref(&spec))
@@ -326,6 +334,17 @@ async fn upstream_h3_mtls_reload_replaces_the_quic_session() {
             resp.response.headers()["x-client"],
             client.chain.info().unwrap().fingerprint
         );
+        if managed {
+            let pool = manager.get(&spec.id).unwrap();
+            let evidence = pool
+                .origin_deployment()
+                .unwrap()
+                .receipt(nozdormu_proto::Revision::new(8))
+                .unwrap();
+            assert_eq!(evidence.listener, addr);
+            assert_eq!(evidence.protocol, "h3");
+            assert_eq!(evidence.fingerprint, resp.response.headers()["x-client"]);
+        }
         resp.response.into_body().collect().await.unwrap();
     }
     task.abort();

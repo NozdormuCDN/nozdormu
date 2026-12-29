@@ -10,7 +10,7 @@ use zilliax::{
     hosted::{Intent, Managed},
 };
 
-use crate::{StoreError, types::CtrlDeltaOp};
+use crate::{StoreError, UpstreamPoolConfig, types::CtrlDeltaOp};
 
 #[doc = "A sealed Zilliax record and its durable projection cursor."]
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +49,9 @@ impl CertificateLifecycle {
     #[doc = "Return the persisted certificate identifier."]
     #[must_use]
     pub fn id(&self) -> CertId {
+        if let Some(pool) = self.origin_pool() {
+            return CertId::origin(&self.tenant(), &pool);
+        }
         CertId::from(self.state.intent.plan.slot.name.as_str())
     }
 
@@ -56,6 +59,22 @@ impl CertificateLifecycle {
     #[must_use]
     pub fn tenant(&self) -> TenantId {
         TenantId::from(self.state.intent.plan.slot.tenant.as_str())
+    }
+
+    fn validate_write(&self, old: Option<&Self>) -> Result<(), StoreError> {
+        if self.version != old.map_or(0, |r| r.version)
+            || old.is_some_and(|r| {
+                r.state.intent.plan.slot != self.state.intent.plan.slot
+                    || r.owners != self.owners
+                    || self.state.epoch < r.state.epoch
+                    || self.state.generation < r.state.generation
+                    || self.state.deployment < r.state.deployment
+            })
+            || (old.is_none() && !self.owners.is_empty())
+        {
+            return Err(StoreError::Conflict);
+        }
+        Ok(())
     }
 
     fn source(&self) -> CertSource {
@@ -70,11 +89,23 @@ impl CertificateLifecycle {
         &self,
         tenant: Option<&nozdormu_proto::TenantConfig>,
     ) -> Result<(), StoreError> {
-        let policy = tenant
-            .filter(|t| t.enabled)
-            .and_then(|t| t.certificates.as_ref())
-            .ok_or(StoreError::Conflict)?;
+        let tenant = tenant.filter(|t| t.enabled).ok_or(StoreError::Conflict)?;
         let plan = &self.state.intent.plan;
+        if let Some(pool) = self.origin_pool() {
+            if !self.owners.is_empty()
+                || self.state.intent
+                    != Self::origin_intent(&tenant.id, &pool, plan.targets.clone())?
+                || tenant
+                    .certificates
+                    .as_ref()
+                    .and_then(|p| p.targets.as_ref())
+                    .is_some_and(|grant| !plan.targets.is_subset(grant))
+            {
+                return Err(StoreError::Conflict);
+            }
+            return Ok(());
+        }
+        let policy = tenant.certificates.as_ref().ok_or(StoreError::Conflict)?;
         if plan.identity.names.iter().any(|host| !policy.allows(host)) {
             return Err(StoreError::Conflict);
         }
@@ -108,7 +139,9 @@ impl CertificateLifecycle {
         for intent in intents {
             let plan = &intent.plan;
             let count = bindings.len();
-            if plan.slot.tenant != site.tenant_id.as_str() || plan.slot.domain == Self::RESOLVER {
+            if plan.slot.tenant != site.tenant_id.as_str()
+                || matches!(plan.slot.domain.as_str(), Self::RESOLVER | Self::ORIGIN)
+            {
                 return Err(StoreError::Conflict);
             }
             for name in plan
@@ -134,9 +167,13 @@ impl CertificateLifecycle {
     #[doc = "Derive the encrypted WatchHub projection from the serving generation."]
     #[must_use]
     pub fn projection(&self) -> Option<CertificateBundleDto> {
-        if self.is_resolver() {
+        if self.is_resolver() || self.origin_pool().is_some() {
             return None;
         }
+        self.bundle()
+    }
+
+    pub(crate) fn bundle(&self) -> Option<CertificateBundleDto> {
         let serving = self.state.serving()?;
         let plan = &self.state.intent.plan;
         Some(CertificateBundleDto {
@@ -160,6 +197,10 @@ pub(crate) enum Change {
     Save(Box<CertificateLifecycle>),
     Adopt(Box<CertificateLifecycle>, Box<CertificateBundleDto>),
     Site(SiteId, Option<Box<Intent>>),
+    Pool {
+        next: Option<Box<UpstreamPoolConfig>>,
+        redeploy: bool,
+    },
     External(Option<Box<CertificateBundleDto>>),
 }
 
@@ -174,9 +215,16 @@ impl Change {
         id: &CertId,
         old: Option<&CertificateLifecycle>,
         current: Option<CertificateBundleDto>,
+        origin: Option<UpstreamPoolConfig>,
     ) -> Result<Publication, StoreError> {
         let adopting = matches!(self, Self::Adopt(..));
+        let mut pool_event = None;
         let mut record = match self {
+            Self::Pool { next, redeploy } => {
+                let (record, event) = CertificateLifecycle::edit_pool(old, next, redeploy)?;
+                pool_event = Some(event);
+                record
+            }
             Self::External(value) => return Publication::external(id, value, old, current),
             Self::Adopt(record, mut expected) => {
                 if old.is_some()
@@ -196,16 +244,14 @@ impl Change {
                 *record
             }
             Self::Save(record) => {
-                if record.version != old.map_or(0, |r| r.version)
-                    || old.is_some_and(|r| {
-                        r.state.intent.plan.slot != record.state.intent.plan.slot
-                            || r.owners != record.owners
-                            || record.state.epoch < r.state.epoch
-                            || record.state.generation < r.state.generation
-                            || record.state.deployment < r.state.deployment
-                    })
-                    || (old.is_none() && !record.owners.is_empty())
-                {
+                record.validate_write(old)?;
+                if let Some(mut pool) = origin {
+                    let original = pool.clone();
+                    pool.bind_origin(&record)?;
+                    if original != pool {
+                        pool_event = Some(CtrlDeltaOp::UpsertUpstream(Box::new(pool)));
+                    }
+                } else if record.origin_pool().is_some() {
                     return Err(StoreError::Conflict);
                 }
                 *record
@@ -255,7 +301,9 @@ impl Change {
                 .ok_or(StoreError::RevisionOverflow)?;
         }
         let projected = record.projection();
-        let event = if projected == current {
+        let event = if record.origin_pool().is_some() {
+            pool_event
+        } else if projected == current {
             None
         } else {
             Some(match projected {
@@ -384,7 +432,7 @@ impl Reservation {
 
     pub(crate) fn check_managed(&self, payload: &[u8]) -> Result<(), StoreError> {
         let record: CertificateLifecycle = serde_json::from_slice(payload)?;
-        if !record.state.withdrawn && !record.is_resolver() {
+        if !record.state.withdrawn && !record.is_resolver() && record.origin_pool().is_none() {
             self.check(&Self::managed(&record))?;
         }
         Ok(())
@@ -444,6 +492,7 @@ impl Publication {
     pub(crate) fn reservation(&self, prior: Option<&CertificateLifecycle>) -> Option<Reservation> {
         if let Some(entry) = &self.record {
             if entry.is_resolver()
+                || entry.origin_pool().is_some()
                 || entry.state.withdrawn
                 || prior.is_some_and(|old| {
                     !old.state.withdrawn && old.state.intent.same_issuance(&entry.state.intent)

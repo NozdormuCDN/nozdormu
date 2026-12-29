@@ -1,6 +1,5 @@
 use super::{
-    CtrlDeltaOp, PgCtrlStore, Revision, StoreError, UpstreamPoolConfig, UpstreamPoolId,
-    append_pg_changelog, validate_pg_edge_commit,
+    Change, CtrlDeltaOp, PgCtrlStore, Revision, StoreError, UpstreamPoolConfig, UpstreamPoolId,
 };
 use crate::upstreams::upstream_id;
 use tokio_postgres::Transaction;
@@ -17,6 +16,20 @@ pub(super) async fn lock_pool(
     Ok(())
 }
 
+pub(super) async fn get_pool(
+    txn: &Transaction<'_>,
+    id: &UpstreamPoolId,
+) -> Result<Option<UpstreamPoolConfig>, StoreError> {
+    Ok(txn
+        .query_opt(
+            "SELECT payload_json FROM ctrl_upstreams WHERE id=$1",
+            &[&id.as_str()],
+        )
+        .await?
+        .map(|r| serde_json::from_str(r.get(0)))
+        .transpose()?)
+}
+
 impl PgCtrlStore {
     pub(super) async fn change_upstream(
         &self,
@@ -28,51 +41,38 @@ impl PgCtrlStore {
         let mut conn = self.pool.checkout().await?;
         let txn = conn.client_mut()?.transaction().await?;
         lock_pool(&txn, &id).await?;
-        let current: Option<UpstreamPoolConfig> = txn
-            .query_opt(
-                "SELECT payload_json FROM ctrl_upstreams WHERE id=$1",
-                &[&id.as_str()],
-            )
-            .await?
-            .map(|r| serde_json::from_str(r.get(0)))
-            .transpose()?;
-        if current != previous {
+        if get_pool(&txn, &id).await? != previous {
             return Err(StoreError::Conflict);
         }
-        let op = if let Some(pool) = next {
-            if previous.is_none()
-                && txn
-                    .query_opt(
-                        "SELECT 1 FROM ctrl_sites WHERE tenant_id<>$1 AND
+        if let Some(pool) = &next
+            && previous.is_none()
+            && txn
+                .query_opt(
+                    "SELECT 1 FROM ctrl_sites WHERE tenant_id<>$1 AND
                             ($2=payload_json::jsonb->>'upstream_pool' OR
                              $2=payload_json::jsonb->>'origin_shield') LIMIT 1",
-                        &[&pool.tenant_id.as_str(), &id.as_str()],
-                    )
+                    &[&pool.tenant_id.as_str(), &id.as_str()],
+                )
+                .await?
+                .is_some()
+        {
+            return Err(StoreError::Conflict);
+        }
+        let revision =
+            if let Some((cert, change)) = Change::for_pool(previous.as_ref(), next.as_ref()) {
+                super::certificates::lock_slot(&txn, &cert).await?;
+                super::certificates::change_in_txn(&txn, &cert, change)
                     .await?
-                    .is_some()
-            {
-                return Err(StoreError::Conflict);
-            }
-            txn.execute(
-                "INSERT INTO ctrl_upstreams (id, tenant_id, payload_json) VALUES ($1,$2,$3)
-                         ON CONFLICT(id) DO UPDATE SET payload_json=EXCLUDED.payload_json",
-                &[
-                    &id.as_str(),
-                    &pool.tenant_id.as_str(),
-                    &serde_json::to_string(&pool)?,
-                ],
-            )
-            .await?;
-            CtrlDeltaOp::UpsertUpstream(Box::new(pool))
-        } else {
-            txn.execute("DELETE FROM ctrl_upstreams WHERE id=$1", &[&id.as_str()])
-                .await?;
-            CtrlDeltaOp::DeleteUpstream(id)
-        };
-        let event = append_pg_changelog(&txn, op).await?;
-        validate_pg_edge_commit(&txn, &event).await?;
+                    .1
+                    .ok_or(StoreError::Conflict)?
+            } else {
+                let op = next.map_or(CtrlDeltaOp::DeleteUpstream(id), |pool| {
+                    CtrlDeltaOp::UpsertUpstream(Box::new(pool))
+                });
+                super::certificates::publish(&txn, op).await?
+            };
         txn.commit().await?;
-        self.notify_local(event.revision);
-        Ok(event.revision)
+        self.notify_local(revision);
+        Ok(revision)
     }
 }

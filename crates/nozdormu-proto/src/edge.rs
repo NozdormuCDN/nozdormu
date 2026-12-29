@@ -28,6 +28,13 @@ pub enum EdgeOriginMtls {
         #[doc = "Custom server roots. Omission selects public trust."]
         ca_pem: Option<String>,
     },
+    #[doc = "Present the client identity bound to this pool and report its deployment."]
+    Managed {
+        #[doc = "The tenant's authorized client certificate and delivery metadata."]
+        certificate: Box<EdgeCertificateBundle>,
+        #[doc = "Custom trust for the origin server."]
+        ca_pem: Option<String>,
+    },
 }
 
 /// Edge-ready upstream pool configuration.

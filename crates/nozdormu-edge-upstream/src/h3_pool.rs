@@ -22,6 +22,7 @@ use windlord::quinn::{
 use crate::body::BoxBody;
 use crate::error::UpstreamError;
 use crate::pool::EndpointState;
+use crate::tls::{OriginDeployment, OriginTls};
 use crate::tuning::tune_udp_socket_buffers;
 
 /// Default handshake timeout (`500 ms`) for `AutoH3` UDP blackhole probing.
@@ -34,6 +35,7 @@ pub const DEFAULT_AUTO_H3_COOLDOWN: Duration = Duration::from_secs(60);
 pub(crate) struct H3ConnHandle {
     pub(crate) send: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
     pub(crate) conn: quinn::Connection,
+    deployment: Option<Arc<OriginDeployment>>,
 }
 
 impl std::fmt::Debug for H3ConnHandle {
@@ -55,6 +57,7 @@ impl H3ConnHandle {
 pub(crate) struct H3ClientState {
     endpoint: AsyncMutex<Option<Endpoint>>,
     client_config: ClientConfig,
+    transport: Arc<TransportConfig>,
     telemetry: Arc<ProbTelemetryCollector>,
     is_v6: bool,
     max_window_bytes: u64,
@@ -82,8 +85,6 @@ impl H3ClientState {
         let mut tls_cfg = tls.clone();
         tls_cfg.alpn_protocols = vec![b"h3".to_vec()];
         tls_cfg.resumption = rustls::client::Resumption::default();
-        let quic_crypto = QuicClientConfig::try_from(tls_cfg)
-            .map_err(|err| UpstreamError::TlsConfig(format!("invalid QUIC TLS config: {err}")))?;
 
         let telemetry = Arc::new(ProbTelemetryCollector::new());
         let mut transport = TransportConfig::default();
@@ -100,12 +101,13 @@ impl H3ClientState {
         transport.send_window(clamped_win);
         transport.keep_alive_interval(Some(Duration::from_secs(15)));
 
-        let mut client_config = ClientConfig::new(Arc::new(quic_crypto));
-        client_config.transport_config(Arc::new(transport));
+        let transport = Arc::new(transport);
+        let client_config = Self::quic_config(Arc::new(tls_cfg), Arc::clone(&transport))?;
 
         Ok(Self {
             endpoint: AsyncMutex::new(None),
             client_config,
+            transport,
             telemetry,
             is_v6,
             max_window_bytes: clamped_win,
@@ -147,22 +149,44 @@ impl H3ClientState {
 
     /// Resolves `addr`, opens a QUIC + `h3` connection within `handshake_timeout`, and spawns its
     /// background H3 driver task.
+    fn quic_config(
+        tls: Arc<rustls::ClientConfig>,
+        transport: Arc<TransportConfig>,
+    ) -> Result<ClientConfig, UpstreamError> {
+        let quic_crypto = QuicClientConfig::try_from(tls)
+            .map_err(|err| UpstreamError::TlsConfig(format!("invalid QUIC TLS config: {err}")))?;
+        let mut client = ClientConfig::new(Arc::new(quic_crypto));
+        client.transport_config(transport);
+        Ok(client)
+    }
+
     pub(crate) async fn connect(
         &self,
+        tls: &OriginTls,
         addr: &str,
         sni: &str,
         handshake_timeout: Duration,
     ) -> Result<H3ConnHandle, UpstreamError> {
         let remote = resolve_first_addr(addr, handshake_timeout).await?;
         let endpoint = self.get_or_bind_endpoint().await?;
+        let (mut config, request) = tls.handshake_config();
+        let client = if request.is_some() {
+            Arc::make_mut(&mut config).alpn_protocols = vec![b"h3".to_vec()];
+            Self::quic_config(config, Arc::clone(&self.transport))?
+        } else {
+            self.client_config.clone()
+        };
         let connecting = endpoint
-            .connect_with(self.client_config.clone(), remote, sni)
+            .connect_with(client, remote, sni)
             .map_err(|err| UpstreamError::Protocol(format!("QUIC connect error: {err}")))?;
         let conn = tokio::time::timeout(handshake_timeout, connecting)
             .await
             .map_err(|_| UpstreamError::Timeout)?
             .map_err(|err| UpstreamError::Protocol(format!("QUIC handshake failed: {err}")))?;
 
+        if let Some(request) = request {
+            request.verify()?;
+        }
         let quinn_conn = h3_quinn::Connection::new(conn.clone());
         let (mut driver, send) = tokio::time::timeout(
             handshake_timeout,
@@ -177,7 +201,11 @@ impl H3ClientState {
             tracing::debug!(error = %err, "upstream H3 connection driver closed");
         });
 
-        Ok(H3ConnHandle { send, conn })
+        Ok(H3ConnHandle {
+            send,
+            conn,
+            deployment: tls.deployment.clone(),
+        })
     }
 }
 
@@ -237,6 +265,9 @@ pub(crate) async fn send_on_h3_handle(
         .recv_response()
         .await
         .map_err(|err| UpstreamError::Protocol(format!("H3 recv_response failed: {err}")))?;
+    if let Some(deployment) = handle.deployment {
+        deployment.confirm(handle.conn.remote_address(), "h3");
+    }
     let (resp_parts, ()) = resp.into_parts();
     Ok(Response::from_parts(
         resp_parts,

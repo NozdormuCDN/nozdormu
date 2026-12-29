@@ -5,7 +5,31 @@ use super::{
 };
 use crate::certificates::{Publication, site_changes};
 
-fn change_in_txn(
+pub(super) fn publish(txn: &WriteTransaction, op: CtrlDeltaOp) -> Result<Revision, StoreError> {
+    match &op {
+        CtrlDeltaOp::UpsertCert(cert) => {
+            txn.open_table(CERTS)?
+                .insert(cert.id.as_str(), serde_json::to_vec(cert)?.as_slice())?;
+        }
+        CtrlDeltaOp::DeleteCert(id) => {
+            txn.open_table(CERTS)?.remove(id.as_str())?;
+        }
+
+        CtrlDeltaOp::UpsertUpstream(pool) => {
+            txn.open_table(super::UPSTREAMS)?
+                .insert(pool.id.as_str(), serde_json::to_vec(pool)?.as_slice())?;
+        }
+        CtrlDeltaOp::DeleteUpstream(id) => {
+            txn.open_table(super::UPSTREAMS)?.remove(id.as_str())?;
+        }
+        _ => return Err(StoreError::Conflict),
+    }
+    let event = append_changelog_in_txn(txn, op)?;
+    validate_edge_commit_in_txn(txn, &event)?;
+    Ok(event.revision)
+}
+
+pub(super) fn change_in_txn(
     txn: &WriteTransaction,
     id: &CertId,
     change: Change,
@@ -21,7 +45,11 @@ fn change_in_txn(
         .map(|v| serde_json::from_slice(v.value()))
         .transpose()?;
     let adopting = matches!(change, Change::Adopt(..));
-    let publication = change.prepare(id, prior.as_ref(), current)?;
+    let origin = match change.origin_write() {
+        Some(pool) => super::upstreams::get_pool(txn, &pool)?,
+        None => None,
+    };
+    let publication = change.prepare(id, prior.as_ref(), current, origin)?;
     if let Some(record) = publication.record.as_ref().filter(|r| !r.state.withdrawn) {
         let tenant = txn
             .open_table(TENANTS)?
@@ -45,21 +73,10 @@ fn change_in_txn(
     let Publication { mut record, event } = publication;
     let mut revision = None;
     if let Some(op) = event {
-        match &op {
-            CtrlDeltaOp::UpsertCert(cert) => {
-                txn.open_table(CERTS)?
-                    .insert(id.as_str(), serde_json::to_vec(&cert)?.as_slice())?;
-            }
-            CtrlDeltaOp::DeleteCert(_) => {
-                txn.open_table(CERTS)?.remove(id.as_str())?;
-            }
-            _ => return Err(StoreError::Conflict),
-        }
-        let event = append_changelog_in_txn(txn, op)?;
-        validate_edge_commit_in_txn(txn, &event)?;
-        revision = Some(event.revision);
+        let published = publish(txn, op)?;
+        revision = Some(published);
         if let Some(entry) = &mut record {
-            entry.revision = event.revision;
+            entry.revision = published;
         }
     }
     if let Some(entry) = &record {

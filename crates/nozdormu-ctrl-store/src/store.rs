@@ -567,16 +567,13 @@ pub fn project_site(
     })
 }
 
-/// Projects a control-plane [`UpstreamPoolConfig`] into an edge-ready
-/// [`EdgeUpstreamPoolConfig`] by decrypting any sealed origin client mTLS key with `cipher`.
-///
-/// # Errors
-///
-/// Returns [`StoreError`] if decrypting `origin_mtls.encrypted_client_key` fails.
+#[doc = "Open a pool's sealed origin key, withholding pools pending a managed identity."]
+#[doc = "# Errors"]
+#[doc = "Fails if the key does not authenticate under this tenant and pool."]
 pub fn project_upstream(
     pool: &UpstreamPoolConfig,
     cipher: &EnvelopeCipher,
-) -> Result<EdgeUpstreamPoolConfig, StoreError> {
+) -> Result<Option<EdgeUpstreamPoolConfig>, StoreError> {
     let aad = SecretAad::upstream_origin_mtls(pool.tenant_id.as_str(), pool.id.as_str());
     pool.project(|key| cipher.open_text(aad, key))
 }
@@ -593,7 +590,14 @@ pub fn project_certificate(
 ) -> Result<EdgeCertificateBundle, StoreError> {
     let aad = SecretAad::certificate_key(cert.tenant_id.as_str(), cert.id.as_str());
     let key_pem = cipher.open_text(aad, &cert.encrypted_key)?;
-    Ok(EdgeCertificateBundle {
+    Ok(edge_certificate(cert, key_pem))
+}
+
+pub(crate) fn edge_certificate(
+    cert: &CertificateBundleDto,
+    key_pem: SecretText,
+) -> EdgeCertificateBundle {
+    EdgeCertificateBundle {
         id: cert.id.clone(),
         tenant_id: cert.tenant_id.clone(),
         subjects: cert.subjects.clone(),
@@ -602,7 +606,17 @@ pub fn project_certificate(
         not_after_unix: cert.not_after_unix,
         source: cert.source,
         delivery: cert.delivery.clone(),
-    })
+    }
+}
+
+fn upstream_event(
+    pool: &UpstreamPoolConfig,
+    projection: Option<EdgeUpstreamPoolConfig>,
+) -> EdgeConfigDeltaOp {
+    match projection {
+        Some(ready) => EdgeConfigDeltaOp::UpsertUpstream(Box::new(ready)),
+        None => EdgeConfigDeltaOp::DeleteUpstream(pool.id.clone()),
+    }
 }
 
 pub(crate) fn project_revision_event(
@@ -614,9 +628,7 @@ pub(crate) fn project_revision_event(
             EdgeConfigDeltaOp::UpsertSite(Box::new(project_site(site, cipher)?))
         }
         CtrlDeltaOp::DeleteSite(id) => EdgeConfigDeltaOp::DeleteSite(id.clone()),
-        CtrlDeltaOp::UpsertUpstream(pool) => {
-            EdgeConfigDeltaOp::UpsertUpstream(Box::new(project_upstream(pool, cipher)?))
-        }
+        CtrlDeltaOp::UpsertUpstream(pool) => upstream_event(pool, project_upstream(pool, cipher)?),
         CtrlDeltaOp::DeleteUpstream(id) => EdgeConfigDeltaOp::DeleteUpstream(id.clone()),
         CtrlDeltaOp::UpsertWafProfile(profile) => {
             EdgeConfigDeltaOp::UpsertWafProfile(profile.clone())
@@ -728,7 +740,9 @@ pub(crate) fn project_site_for_limit(site: &SiteConfig) -> EdgeSiteConfig {
 /// Projects an [`UpstreamPoolConfig`] into an [`EdgeUpstreamPoolConfig`] with exact plaintext
 /// secret length for capacity-gate validation.
 #[must_use]
-pub(crate) fn project_upstream_for_limit(pool: &UpstreamPoolConfig) -> EdgeUpstreamPoolConfig {
+pub(crate) fn project_upstream_for_limit(
+    pool: &UpstreamPoolConfig,
+) -> Option<EdgeUpstreamPoolConfig> {
     let Ok(projected) = pool.project(|key| {
         Ok::<_, std::convert::Infallible>(SecretText::new(
             "x".repeat(key.ciphertext.len().saturating_sub(16)),
@@ -742,16 +756,7 @@ pub(crate) fn project_upstream_for_limit(pool: &UpstreamPoolConfig) -> EdgeUpstr
 #[must_use]
 pub(crate) fn project_certificate_for_limit(cert: &CertificateBundleDto) -> EdgeCertificateBundle {
     let key_len = cert.encrypted_key.ciphertext.len().saturating_sub(16);
-    EdgeCertificateBundle {
-        id: cert.id.clone(),
-        tenant_id: cert.tenant_id.clone(),
-        subjects: cert.subjects.clone(),
-        chain_pem: cert.chain_pem.clone(),
-        key_pem: SecretText::new("x".repeat(key_len)),
-        not_after_unix: cert.not_after_unix,
-        source: cert.source,
-        delivery: cert.delivery.clone(),
-    }
+    edge_certificate(cert, SecretText::new("x".repeat(key_len)))
 }
 
 /// Projects a [`StoredRevisionEvent`] into an [`EdgeRevisionEvent`] with exact plaintext
@@ -763,9 +768,7 @@ pub(crate) fn project_event_for_limit(event: &StoredRevisionEvent) -> EdgeRevisi
             EdgeConfigDeltaOp::UpsertSite(Box::new(project_site_for_limit(site)))
         }
         CtrlDeltaOp::DeleteSite(id) => EdgeConfigDeltaOp::DeleteSite(id.clone()),
-        CtrlDeltaOp::UpsertUpstream(pool) => {
-            EdgeConfigDeltaOp::UpsertUpstream(Box::new(project_upstream_for_limit(pool)))
-        }
+        CtrlDeltaOp::UpsertUpstream(pool) => upstream_event(pool, project_upstream_for_limit(pool)),
         CtrlDeltaOp::DeleteUpstream(id) => EdgeConfigDeltaOp::DeleteUpstream(id.clone()),
         CtrlDeltaOp::UpsertWafProfile(profile) => {
             EdgeConfigDeltaOp::UpsertWafProfile(profile.clone())

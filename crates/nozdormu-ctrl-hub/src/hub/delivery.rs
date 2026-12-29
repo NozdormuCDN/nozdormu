@@ -30,6 +30,14 @@ impl Distribution {
     }
 
     fn permits_origin(&self, node: &NodeId, pool: &EdgeUpstreamPoolConfig) -> bool {
+        if let Some(nozdormu_proto::EdgeOriginMtls::Managed { certificate, .. }) = &pool.origin_mtls
+            && certificate
+                .delivery
+                .as_ref()
+                .is_none_or(|d| !d.targets.contains(node.as_str()))
+        {
+            return false;
+        }
         if pool.origin_mtls.is_none() {
             return true;
         }
@@ -160,8 +168,9 @@ impl WatchHub {
         let mut origins = HashMap::new();
         if origins_changed {
             for pool in self.store.list_upstream_pools(None).await? {
-                if pool.origin_mtls.is_some() {
-                    let projected = project_upstream(&pool, &self.cipher)?;
+                if pool.origin_mtls.is_some()
+                    && let Some(projected) = project_upstream(&pool, &self.cipher)?
+                {
                     origins.insert(pool.id, (pool.tenant_id, projected));
                 }
             }

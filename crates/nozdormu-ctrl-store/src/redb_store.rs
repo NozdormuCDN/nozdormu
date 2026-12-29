@@ -230,7 +230,7 @@ fn validate_edge_commit_in_txn(
     for entry in upstreams_tbl.iter()? {
         let (_, v) = entry?;
         let u = serde_json::from_slice::<UpstreamPoolConfig>(v.value())?;
-        upstreams.push(project_upstream_for_limit(&u));
+        upstreams.extend(project_upstream_for_limit(&u));
     }
 
     let waf_tbl = txn.open_table(WAF_PROFILES)?;
@@ -1327,7 +1327,7 @@ impl CtrlStore for RedbCtrlStore {
             }
             let mut upstreams = Vec::with_capacity(raw_upstreams.len());
             for u in &raw_upstreams {
-                upstreams.push(project_upstream(u, cipher)?);
+                upstreams.extend(project_upstream(u, cipher)?);
             }
             let mut certificates = Vec::with_capacity(raw_certs.len());
             for c in &raw_certs {
