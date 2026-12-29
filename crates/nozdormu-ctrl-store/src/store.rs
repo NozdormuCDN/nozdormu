@@ -128,7 +128,19 @@ pub trait CtrlStore: Send + Sync {
     // ── Upstream Pools ───────────────────────────────────────────────────────
 
     /// Atomically upserts an upstream pool and appends an `UpsertUpstream` changelog entry.
-    fn upsert_upstream_pool(&self, pool: UpstreamPoolConfig) -> StoreFuture<'_, Revision>;
+    fn upsert_upstream_pool(&self, pool: UpstreamPoolConfig) -> StoreFuture<'_, Revision> {
+        Box::pin(async move {
+            let previous = self.get_upstream_pool(&pool.id).await?;
+            self.exchange_upstream_pool(previous, Some(pool)).await
+        })
+    }
+
+    #[doc = "Publish, replace or withdraw an origin only if its prior configuration still matches."]
+    fn exchange_upstream_pool(
+        &self,
+        previous: Option<UpstreamPoolConfig>,
+        next: Option<UpstreamPoolConfig>,
+    ) -> StoreFuture<'_, Revision>;
 
     /// Fetches an upstream pool by identifier.
     fn get_upstream_pool(&self, id: &UpstreamPoolId)
@@ -139,9 +151,6 @@ pub trait CtrlStore: Send + Sync {
         &self,
         tenant_id: Option<&TenantId>,
     ) -> StoreFuture<'_, Vec<UpstreamPoolConfig>>;
-
-    /// Atomically deletes an upstream pool and appends `DeleteUpstream` if it existed.
-    fn delete_upstream_pool(&self, id: &UpstreamPoolId) -> StoreFuture<'_, Option<Revision>>;
 
     // ── WAF Profiles ─────────────────────────────────────────────────────────
 

@@ -12,6 +12,7 @@
 //! - Atomic `ctrl_leases` leader election via `INSERT ... ON CONFLICT ... WHERE`.
 
 mod certificates;
+mod upstreams;
 use crate::nodes::{NodeCertificate, NodeRecord, NodeUpdate};
 
 use crate::certificates::{CertificateLifecycle, Change};
@@ -1191,32 +1192,12 @@ impl CtrlStore for PgCtrlStore {
         Box::pin(self.change_site(id.clone(), None, Vec::new()))
     }
 
-    fn upsert_upstream_pool(&self, pool_cfg: UpstreamPoolConfig) -> StoreFuture<'_, Revision> {
-        Box::pin(async move {
-            let _commit_guard = self.edge_commit_lock.lock().await;
-            let payload_json = serde_json::to_string(&pool_cfg)?;
-            let pool_id = pool_cfg.id.as_str().to_owned();
-            let tenant_id = pool_cfg.tenant_id.as_str().to_owned();
-            let rev = {
-                let mut conn = self.pool.checkout().await?;
-                let txn = conn.client_mut()?.transaction().await?;
-                txn.execute(
-                    "INSERT INTO ctrl_upstreams (id, tenant_id, payload_json) VALUES ($1, $2, $3)
-                     ON CONFLICT (id) DO UPDATE
-                     SET tenant_id = EXCLUDED.tenant_id, payload_json = EXCLUDED.payload_json",
-                    &[&pool_id, &tenant_id, &payload_json],
-                )
-                .await?;
-                let event =
-                    append_pg_changelog(&txn, CtrlDeltaOp::UpsertUpstream(Box::new(pool_cfg)))
-                        .await?;
-                validate_pg_edge_commit(&txn, &event).await?;
-                txn.commit().await?;
-                event.revision
-            };
-            self.notify_local(rev);
-            Ok(rev)
-        })
+    fn exchange_upstream_pool(
+        &self,
+        previous: Option<UpstreamPoolConfig>,
+        next: Option<UpstreamPoolConfig>,
+    ) -> StoreFuture<'_, Revision> {
+        Box::pin(self.change_upstream(previous, next))
     }
 
     fn get_upstream_pool(
@@ -1264,30 +1245,6 @@ impl CtrlStore for PgCtrlStore {
             rows.into_iter()
                 .map(|r| serde_json::from_str(r.get::<_, &str>(0)).map_err(StoreError::from))
                 .collect()
-        })
-    }
-
-    fn delete_upstream_pool(&self, id: &UpstreamPoolId) -> StoreFuture<'_, Option<Revision>> {
-        let id = id.clone();
-        Box::pin(async move {
-            let _commit_guard = self.edge_commit_lock.lock().await;
-            let rev = {
-                let mut conn = self.pool.checkout().await?;
-                let txn = conn.client_mut()?.transaction().await?;
-                let deleted = txn
-                    .execute("DELETE FROM ctrl_upstreams WHERE id = $1", &[&id.as_str()])
-                    .await?;
-                if deleted == 0 {
-                    txn.commit().await?;
-                    return Ok(None);
-                }
-                let event = append_pg_changelog(&txn, CtrlDeltaOp::DeleteUpstream(id)).await?;
-                validate_pg_edge_commit(&txn, &event).await?;
-                txn.commit().await?;
-                event.revision
-            };
-            self.notify_local(rev);
-            Ok(Some(rev))
         })
     }
 

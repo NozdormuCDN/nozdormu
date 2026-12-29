@@ -5,6 +5,7 @@
 //! changelog event inside a single `redb::WriteTransaction`.
 
 mod certificates;
+mod upstreams;
 use crate::nodes::{NodeCertificate, NodeRecord, NodeUpdate};
 
 use crate::certificates::{CertificateLifecycle, Change};
@@ -590,25 +591,12 @@ impl CtrlStore for RedbCtrlStore {
         Box::pin(self.change_site(id.clone(), None, Vec::new()))
     }
 
-    fn upsert_upstream_pool(&self, pool: UpstreamPoolConfig) -> StoreFuture<'_, Revision> {
-        Box::pin(async move {
-            let _commit_guard = self.edge_commit_lock.lock().await;
-            let rev = self
-                .write_task(move |txn| {
-                    let bytes = serde_json::to_vec(&pool)?;
-                    {
-                        let mut tbl = txn.open_table(UPSTREAMS)?;
-                        tbl.insert(pool.id.as_str(), bytes.as_slice())?;
-                    }
-                    let event =
-                        append_changelog_in_txn(txn, CtrlDeltaOp::UpsertUpstream(Box::new(pool)))?;
-                    validate_edge_commit_in_txn(txn, &event)?;
-                    Ok(event.revision)
-                })
-                .await?;
-            self.notify_revision(rev);
-            Ok(rev)
-        })
+    fn exchange_upstream_pool(
+        &self,
+        previous: Option<UpstreamPoolConfig>,
+        next: Option<UpstreamPoolConfig>,
+    ) -> StoreFuture<'_, Revision> {
+        Box::pin(self.change_upstream(previous, next))
     }
 
     fn get_upstream_pool(
@@ -647,31 +635,6 @@ impl CtrlStore for RedbCtrlStore {
                 Ok(out)
             })
             .await
-        })
-    }
-
-    fn delete_upstream_pool(&self, id: &UpstreamPoolId) -> StoreFuture<'_, Option<Revision>> {
-        let id = id.clone();
-        Box::pin(async move {
-            let _commit_guard = self.edge_commit_lock.lock().await;
-            let rev = self
-                .write_task(move |txn| {
-                    let existed = {
-                        let mut tbl = txn.open_table(UPSTREAMS)?;
-                        tbl.remove(id.as_str())?.is_some()
-                    };
-                    if !existed {
-                        return Ok(None);
-                    }
-                    let event = append_changelog_in_txn(txn, CtrlDeltaOp::DeleteUpstream(id))?;
-                    validate_edge_commit_in_txn(txn, &event)?;
-                    Ok(Some(event.revision))
-                })
-                .await?;
-            if let Some(r) = rev {
-                self.notify_revision(r);
-            }
-            Ok(rev)
         })
     }
 

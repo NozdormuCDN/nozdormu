@@ -1019,6 +1019,10 @@ async fn api_mutations_push_watchhub_deltas_and_scope_telemetry_by_tenant() {
     let req = http::Request::builder()
         .method(http::Method::POST)
         .uri("https://127.0.0.1/hub/v1/stream")
+        .header(
+            http::header::CONTENT_TYPE,
+            nozdormu_proto::framing::WATCH_CONTENT_TYPE,
+        )
         .body(ChannelBody { rx: edge_rx })
         .unwrap();
     let resp = sender.send_request(req).await.unwrap();

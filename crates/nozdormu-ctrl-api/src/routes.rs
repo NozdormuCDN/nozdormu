@@ -623,7 +623,8 @@ async fn upsert_upstream(
         ));
     }
     let tenant_id = auth.resolve_write_tenant(req.tenant_id.as_ref())?;
-    if let Some(existing) = state.hub.store().get_upstream_pool(&req.id).await? {
+    let previous = state.hub.store().get_upstream_pool(&req.id).await?;
+    if let Some(existing) = &previous {
         auth.require_existing_write_tenant(Some(&existing.tenant_id))?;
         if existing.tenant_id != tenant_id {
             return Err(ApiError::Forbidden(
@@ -655,7 +656,11 @@ async fn upsert_upstream(
         origin_mtls,
         pqc_strict: req.pqc_strict,
     };
-    let revision = state.hub.store().upsert_upstream_pool(pool.clone()).await?;
+    let revision = state
+        .hub
+        .store()
+        .exchange_upstream_pool(previous, Some(pool.clone()))
+        .await?;
     state.hub.notify_revision();
 
     Ok(Json(UpsertRevisionResponse {
@@ -679,12 +684,11 @@ async fn delete_upstream(
         .ok_or_else(|| ApiError::NotFound(format!("upstream pool `{id}` not found")))?;
     auth.require_existing_write_tenant(Some(&existing.tenant_id))?;
 
-    let revision = state.hub.store().delete_upstream_pool(&pid).await?;
-    let Some(rev) = revision else {
-        return Err(ApiError::NotFound(format!(
-            "upstream pool `{id}` not found"
-        )));
-    };
+    let rev = state
+        .hub
+        .store()
+        .exchange_upstream_pool(Some(existing), None)
+        .await?;
     state.hub.notify_revision();
     Ok(Json(DeleteRevisionResponse {
         deleted: true,

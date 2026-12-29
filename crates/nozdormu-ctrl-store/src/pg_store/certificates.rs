@@ -145,19 +145,35 @@ impl PgCtrlStore {
         }
         let mut revision = None;
         if crate::certificates::access_changed(old.as_ref(), tenant.as_ref()) {
-            for row in txn
+            let certificates = txn
                 .query(
-                    "SELECT payload_json FROM ctrl_certs WHERE tenant_id=$1 ORDER BY id",
+                    "SELECT payload_json FROM ctrl_certs WHERE tenant_id=$1 ORDER BY id FOR SHARE",
                     &[&id.as_str()],
                 )
-                .await?
-            {
+                .await?;
+            let pools = txn
+                .query(
+                    "SELECT payload_json FROM ctrl_upstreams WHERE tenant_id=$1 ORDER BY id FOR SHARE",
+                    &[&id.as_str()],
+                )
+                .await?;
+            for row in certificates {
                 let cert = serde_json::from_str(row.get(0))?;
                 revision = Some(
                     append_pg_changelog(&txn, CtrlDeltaOp::UpsertCert(cert))
                         .await?
                         .revision,
                 );
+            }
+            for row in pools {
+                let pool: super::UpstreamPoolConfig = serde_json::from_str(row.get(0))?;
+                if pool.origin_mtls.is_some() {
+                    revision = Some(
+                        append_pg_changelog(&txn, CtrlDeltaOp::UpsertUpstream(Box::new(pool)))
+                            .await?
+                            .revision,
+                    );
+                }
             }
         }
         txn.commit().await?;
@@ -208,6 +224,21 @@ impl PgCtrlStore {
             .transpose()?;
         if site.is_none() && old.is_none() {
             return Ok(None);
+        }
+        if let Some(candidate) = &site {
+            for key in crate::upstreams::site_pools(candidate) {
+                super::upstreams::lock_pool(&txn, key).await?;
+                if txn
+                    .query_opt(
+                        "SELECT 1 FROM ctrl_upstreams WHERE id=$1 AND tenant_id<>$2",
+                        &[&key.as_str(), &candidate.tenant_id.as_str()],
+                    )
+                    .await?
+                    .is_some()
+                {
+                    return Err(StoreError::Conflict);
+                }
+            }
         }
         let changes = site_changes(old.as_ref(), site.as_mut(), intents)?;
         for cert in changes.keys() {

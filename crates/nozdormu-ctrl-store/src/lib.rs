@@ -5,6 +5,7 @@ mod authority;
 mod nodes;
 pub use nodes::{NodeCertificate, NodeRequest, NodeUpdate};
 mod certificates;
+mod upstreams;
 pub use certificates::{CertificateLifecycle, detect_cert_key_algorithm_from_pem};
 pub mod cipher;
 pub mod error;

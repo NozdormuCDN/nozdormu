@@ -300,6 +300,74 @@ async fn exercise(
             .chain_pem,
         legacy.chain_pem
     );
+    origin_scope(store, second).await
+}
+
+async fn origin_scope(
+    store: &dyn CtrlStore,
+    second: &dyn CtrlStore,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use nozdormu_proto::{HealthCheckConfig, LbPolicy, UpstreamEndpoint, UpstreamPoolConfig};
+    let pool = UpstreamPoolConfig {
+        id: "pool".into(),
+        tenant_id: "tenant".into(),
+        endpoints: vec![UpstreamEndpoint {
+            addr: "origin.internal:443".into(),
+            weight: 1,
+            tls: true,
+        }],
+        lb_policy: LbPolicy::P2cEwma,
+        health_check: HealthCheckConfig::default(),
+        origin_sni: None,
+        origin_mtls: None,
+        pqc_strict: false,
+    };
+    let mut other = pool.clone();
+    other.tenant_id = "foreign".into();
+    store.upsert_upstream_pool(pool.clone()).await?;
+    let initial = store.current_revision().await?;
+    assert!(matches!(
+        second.upsert_upstream_pool(other.clone()).await,
+        Err(StoreError::Conflict)
+    ));
+    let mut foreign = site("foreign");
+    foreign.tenant_id = other.tenant_id.clone();
+    assert!(second.upsert_site(foreign.clone()).await.is_err());
+    foreign.upstream_pool = "unassigned".into();
+    foreign.origin_shield = Some(pool.id.clone());
+    assert!(second.upsert_site(foreign.clone()).await.is_err());
+    assert_eq!(store.current_revision().await?, initial);
+    let mut edited = pool.clone();
+    edited.endpoints[0].weight = 3;
+    second
+        .exchange_upstream_pool(Some(pool.clone()), Some(edited.clone()))
+        .await?;
+    assert!(matches!(
+        store.exchange_upstream_pool(Some(pool.clone()), None).await,
+        Err(StoreError::Conflict)
+    ));
+    assert!(matches!(
+        store
+            .exchange_upstream_pool(Some(pool.clone()), Some(pool.clone()))
+            .await,
+        Err(StoreError::Conflict)
+    ));
+    assert_eq!(
+        store.get_upstream_pool(&pool.id).await?,
+        Some(edited.clone())
+    );
+    store.upsert_site(site("bound")).await?;
+    store.exchange_upstream_pool(Some(edited), None).await?;
+    assert!(matches!(
+        second.upsert_upstream_pool(other).await,
+        Err(StoreError::Conflict)
+    ));
+    assert!(store.get_upstream_pool(&pool.id).await?.is_none());
+    let (site_result, pool_result) = tokio::join!(
+        store.upsert_site(foreign),
+        second.upsert_upstream_pool(pool)
+    );
+    assert_ne!(site_result.is_ok(), pool_result.is_ok());
     Ok(())
 }
 

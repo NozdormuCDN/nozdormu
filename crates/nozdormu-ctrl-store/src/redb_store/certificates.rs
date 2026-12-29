@@ -101,6 +101,19 @@ impl RedbCtrlStore {
                             );
                         }
                     }
+                    for entry in txn.open_table(super::UPSTREAMS)?.iter()? {
+                        let pool: super::UpstreamPoolConfig =
+                            serde_json::from_slice(entry?.1.value())?;
+                        if pool.tenant_id == id && pool.origin_mtls.is_some() {
+                            revision = Some(
+                                append_changelog_in_txn(
+                                    txn,
+                                    CtrlDeltaOp::UpsertUpstream(Box::new(pool)),
+                                )?
+                                .revision,
+                            );
+                        }
+                    }
                 }
                 Ok((old.is_some(), revision))
             })
@@ -142,6 +155,18 @@ impl RedbCtrlStore {
                     .transpose()?;
                 if site.is_none() && old.is_none() {
                     return Ok(None);
+                }
+                if let Some(candidate) = &site {
+                    let pools = txn.open_table(super::UPSTREAMS)?;
+                    for key in crate::upstreams::site_pools(candidate) {
+                        if let Some(row) = pools.get(key.as_str())? {
+                            let pool: super::UpstreamPoolConfig =
+                                serde_json::from_slice(row.value())?;
+                            if pool.tenant_id != candidate.tenant_id {
+                                return Err(StoreError::Conflict);
+                            }
+                        }
+                    }
                 }
                 let mut changes: Vec<_> = site_changes(old.as_ref(), site.as_mut(), intents)?
                     .into_iter()
