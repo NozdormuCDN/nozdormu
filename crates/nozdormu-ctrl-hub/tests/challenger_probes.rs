@@ -17,23 +17,22 @@ use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::{Body, Frame};
 use hyper_util::rt::TokioIo;
-use nozdormu_ctrl_hub::{HubServer, HubServerConfig, HubTlsIdentity, WatchHub, WatchHubConfig};
+use nozdormu_ctrl_hub::{HubServer, HubServerConfig, WatchHub, WatchHubConfig};
 use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig, verify_edge_peer_san};
 use nozdormu_ctrl_store::{
     CreateJoinToken, CtrlStore, EnvelopeCipher, RedbCtrlStore, sha256_bytes,
 };
 use nozdormu_proto::{
-    CtrlToEdgeFrame, EdgeToCtrlFrame, EnrollRequest, EnrollResponse, NodeId, Revision, encode_frame,
+    CtrlToEdgeFrame, EdgeToCtrlFrame, EnrollResponse, NodeId, Revision, encode_frame,
 };
 use rcgen::{
     CertificateParams, ExtendedKeyUsagePurpose, Issuer, KeyPair, PKCS_ECDSA_P256_SHA256, SanType,
     string::Ia5String,
 };
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::{ClientConfig, RootCertStore};
 use tempfile::TempDir;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -59,79 +58,11 @@ impl Body for ChannelBody {
     }
 }
 
-#[derive(Debug)]
-struct TrustSpecificCert {
-    expected_der: Vec<u8>,
-}
-
-impl ServerCertVerifier for TrustSpecificCert {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        if end_entity.as_ref() == self.expected_der.as_slice() {
-            Ok(ServerCertVerified::assertion())
-        } else {
-            Err(rustls::Error::General(
-                "unexpected server cert DER".to_owned(),
-            ))
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        aws_lc_rs::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
-fn generate_server_identity() -> (HubTlsIdentity, Vec<u8>) {
-    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let mut params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
-    params
-        .subject_alt_names
-        .push(SanType::IpAddress(std::net::IpAddr::V4(
-            std::net::Ipv4Addr::LOCALHOST,
-        )));
-    let cert = params.self_signed(&key).unwrap();
-    let der = cert.der().to_vec();
-    (
-        HubTlsIdentity {
-            cert_chain_pem: cert.pem(),
-            key_pem: nozdormu_proto::SecretText::new(key.serialize_pem()),
-        },
-        der,
-    )
-}
-
 async fn setup_hub() -> (
     TempDir,
     Arc<dyn CtrlStore>,
     Arc<ClusterCa>,
     WatchHub,
-    Vec<u8>,
     nozdormu_ctrl_hub::HubServerHandle,
 ) {
     let dir = TempDir::new().unwrap();
@@ -156,12 +87,18 @@ async fn setup_hub() -> (
         Arc::clone(&ca),
         WatchHubConfig {
             revision_poll_interval: Duration::from_millis(50),
-            max_enroll_body_bytes: 4096,
+            max_enroll_body_bytes: 16384,
             ..WatchHubConfig::default()
         },
     );
 
-    let (tls_identity, server_der) = generate_server_identity();
+    let tls_identity = ca
+        .service(
+            nozdormu_ctrl_pki::Service::WatchHub,
+            ["localhost", "127.0.0.1"],
+        )
+        .await
+        .unwrap();
     let server = HubServer::new(
         hub.clone(),
         HubServerConfig {
@@ -174,22 +111,19 @@ async fn setup_hub() -> (
         },
     );
     let handle = server.serve().await.unwrap();
-    (dir, store, ca, hub, server_der, handle)
+    (dir, store, ca, hub, handle)
 }
 
 async fn post_enroll_raw(
     addr: SocketAddr,
-    server_der: Vec<u8>,
+    roots: RootCertStore,
     body: Bytes,
 ) -> (StatusCode, Bytes) {
     let mut client_cfg =
         ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions()
             .unwrap()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(TrustSpecificCert {
-                expected_der: server_der,
-            }))
+            .with_root_certificates(roots)
             .with_no_client_auth();
     client_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     let connector = TlsConnector::from(Arc::new(client_cfg));
@@ -239,27 +173,33 @@ fn mtls_client_config(ca_pem: &str, node_cert_pem: &str, node_key_pem: &str) -> 
 
 #[tokio::test]
 async fn enroll_rejects_malformed_oversized_expired_and_concurrent_join_token_race() {
-    let (_dir, store, ca, _hub, server_der, handle) = setup_hub().await;
+    let (_dir, store, ca, _hub, handle) = setup_hub().await;
     let enroll_addr = handle.enroll_addr();
 
     // 1. Malformed JSON -> 400 Bad Request
     let (st, _) = post_enroll_raw(
         enroll_addr,
-        server_der.clone(),
+        ca.root_cert_store().unwrap(),
         Bytes::from_static(b"{not-valid-json"),
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
     // 2. Oversized enrollment body (> 4096 bytes) -> 413 Payload Too Large
-    let huge = vec![b'a'; 8192];
-    let (st, _) = post_enroll_raw(enroll_addr, server_der.clone(), Bytes::from(huge)).await;
+    let huge = vec![b'a'; 16385];
+    let (st, _) = post_enroll_raw(
+        enroll_addr,
+        ca.root_cert_store().unwrap(),
+        Bytes::from(huge),
+    )
+    .await;
     assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
 
     // 3. Expired JoinToken -> 401 Unauthorized
     let expired_secret = "noz_join_expired_probe_token";
     store
         .create_join_token(CreateJoinToken {
+            role: nozdormu_proto::NodeRole::Edge,
             token_id: "jt_expired".to_owned(),
             token_sha256: sha256_bytes(expired_secret.as_bytes()),
             node_id: None,
@@ -268,27 +208,41 @@ async fn enroll_rejects_malformed_oversized_expired_and_concurrent_join_token_ra
         })
         .await
         .unwrap();
-    let expired_body = serde_json::to_vec(&EnrollRequest {
-        node_id: NodeId::new("edge-expired"),
-        join_token: expired_secret.to_owned(),
-    })
-    .unwrap();
-    let (st, _) = post_enroll_raw(enroll_addr, server_der.clone(), Bytes::from(expired_body)).await;
+    let expired = nozdormu_test_pki::enrollment(
+        ca.node_algorithm(),
+        &NodeId::new("edge-expired"),
+        nozdormu_proto::NodeRole::Edge,
+        expired_secret,
+    )
+    .0;
+    let expired_body = serde_json::to_vec(&expired).unwrap();
+    let (st, _) = post_enroll_raw(
+        enroll_addr,
+        ca.root_cert_store().unwrap(),
+        Bytes::from(expired_body),
+    )
+    .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
     // 4. 16-way concurrent single-use JoinToken race -> strictly 1 succeeds, 15 fail with 401
-    let issued = ca.issue_join_token(None, 300).await.unwrap();
+    let issued = ca
+        .issue_join_token(None, nozdormu_proto::NodeRole::Edge, 300)
+        .await
+        .unwrap();
     let token = issued.raw_token.expose_secret().to_owned();
     let mut futs = Vec::with_capacity(16);
     for i in 0..16usize {
-        let body = serde_json::to_vec(&EnrollRequest {
-            node_id: NodeId::new(format!("edge-race-{i:02}")),
-            join_token: token.clone(),
-        })
-        .unwrap();
-        let der = server_der.clone();
+        let req = nozdormu_test_pki::enrollment(
+            ca.node_algorithm(),
+            &NodeId::new(format!("edge-race-{i:02}")),
+            nozdormu_proto::NodeRole::Edge,
+            &token,
+        )
+        .0;
+        let body = serde_json::to_vec(&req).unwrap();
+        let roots = ca.root_cert_store().unwrap();
         futs.push(tokio::spawn(async move {
-            post_enroll_raw(enroll_addr, der, Bytes::from(body)).await
+            post_enroll_raw(enroll_addr, roots, Bytes::from(body)).await
         }));
     }
 
@@ -310,38 +264,42 @@ async fn enroll_rejects_malformed_oversized_expired_and_concurrent_join_token_ra
 
 #[tokio::test]
 async fn watchhub_h2_stream_rejects_oversized_truncated_corrupt_and_spoofed_frames_cleanly() {
-    let (_dir, _store, ca, hub, server_der, handle) = setup_hub().await;
+    let (_dir, _store, ca, hub, handle) = setup_hub().await;
     let mtls_addr = handle.mtls_addr();
     let enroll_addr = handle.enroll_addr();
 
     // Enroll a valid edge node
     let jt = ca
-        .issue_join_token(Some(NodeId::new("edge-probe-1")), 300)
+        .issue_join_token(
+            Some(NodeId::new("edge-probe-1")),
+            nozdormu_proto::NodeRole::Edge,
+            300,
+        )
         .await
         .unwrap();
-    let enroll_body = serde_json::to_vec(&EnrollRequest {
-        node_id: NodeId::new("edge-probe-1"),
-        join_token: jt.raw_token.expose_secret().to_owned(),
-    })
-    .unwrap();
-    let (st, resp_bytes) =
-        post_enroll_raw(enroll_addr, server_der.clone(), Bytes::from(enroll_body)).await;
+    let (req, enrolled_key) = nozdormu_test_pki::enrollment(
+        ca.node_algorithm(),
+        &NodeId::new("edge-probe-1"),
+        nozdormu_proto::NodeRole::Edge,
+        jt.raw_token.expose_secret(),
+    );
+    let enroll_body = serde_json::to_vec(&req).unwrap();
+    let (st, resp_bytes) = post_enroll_raw(
+        enroll_addr,
+        ca.root_cert_store().unwrap(),
+        Bytes::from(enroll_body),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let enrolled: EnrollResponse = serde_json::from_slice(&resp_bytes).unwrap();
 
     // Trust server cert + present valid enrolled client cert
-    let mut client_cfg = (*mtls_client_config(
+    let client_cfg = mtls_client_config(
         &enrolled.cluster_ca_pem,
         &enrolled.node_cert_pem,
-        &enrolled.node_key_pem,
-    ))
-    .clone();
-    client_cfg
-        .dangerous()
-        .set_certificate_verifier(Arc::new(TrustSpecificCert {
-            expected_der: server_der.clone(),
-        }));
-    let connector = TlsConnector::from(Arc::new(client_cfg));
+        enrolled_key.expose_secret(),
+    );
+    let connector = TlsConnector::from(client_cfg);
 
     // Probe A: Oversized declared frame length (0x7fff_ffff > 64 MiB) -> rejected without OOM
     {
@@ -363,6 +321,7 @@ async fn watchhub_h2_stream_rejects_oversized_truncated_corrupt_and_spoofed_fram
         let req = Request::builder()
             .method(Method::POST)
             .uri("/hub/v1/stream")
+            .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
             .body(ChannelBody { rx })
             .unwrap();
         let resp = sender.send_request(req).await.unwrap();
@@ -403,6 +362,7 @@ async fn watchhub_h2_stream_rejects_oversized_truncated_corrupt_and_spoofed_fram
         let req = Request::builder()
             .method(Method::POST)
             .uri("/hub/v1/stream")
+            .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
             .body(ChannelBody { rx })
             .unwrap();
         let resp = sender.send_request(req).await.unwrap();
@@ -471,6 +431,7 @@ async fn watchhub_h2_stream_rejects_oversized_truncated_corrupt_and_spoofed_fram
         let req = Request::builder()
             .method(Method::POST)
             .uri("/hub/v1/stream")
+            .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
             .body(ChannelBody { rx })
             .unwrap();
         let resp = sender.send_request(req).await.unwrap();
@@ -502,18 +463,12 @@ async fn watchhub_h2_stream_rejects_oversized_truncated_corrupt_and_spoofed_fram
             Ia5String::try_from("urn:nozdormu:node:edge-probe-1").unwrap(),
         )];
         let rogue_cert = rogue_params.self_signed(&rogue_key).unwrap();
-        let mut rogue_cfg = (*mtls_client_config(
+        let rogue_cfg = mtls_client_config(
             &enrolled.cluster_ca_pem,
             &rogue_cert.pem(),
             &rogue_key.serialize_pem(),
-        ))
-        .clone();
-        rogue_cfg
-            .dangerous()
-            .set_certificate_verifier(Arc::new(TrustSpecificCert {
-                expected_der: server_der.clone(),
-            }));
-        let rogue_conn = TlsConnector::from(Arc::new(rogue_cfg));
+        );
+        let rogue_conn = TlsConnector::from(rogue_cfg);
         let tcp = TcpStream::connect(mtls_addr).await.unwrap();
         let res = rogue_conn
             .connect(ServerName::try_from("localhost").unwrap(), tcp)
@@ -530,6 +485,7 @@ async fn watchhub_h2_stream_rejects_oversized_truncated_corrupt_and_spoofed_fram
             let req = Request::builder()
                 .method(Method::POST)
                 .uri("/hub/v1/stream")
+                .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
                 .body(Full::new(Bytes::new()))
                 .unwrap();
             let send_res = sender.send_request(req).await;
@@ -557,6 +513,7 @@ async fn watchhub_h2_stream_rejects_oversized_truncated_corrupt_and_spoofed_fram
         let req = Request::builder()
             .method(Method::POST)
             .uri("/hub/v1/stream")
+            .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
             .body(ChannelBody { rx })
             .unwrap();
         let mut resp = sender.send_request(req).await.unwrap();
@@ -625,14 +582,13 @@ async fn hub_mtls_rejects_downgraded_cipher_suites_even_with_pqc_kx_and_secp384r
         .await
         .unwrap(),
     );
-    let signed_hub = ca
-        .sign_server_cert(
-            "nozdormu-ctrl-hub",
-            &["localhost".to_owned(), "127.0.0.1".to_owned()],
-            90,
+    let hub_identity = ca
+        .service(
+            nozdormu_ctrl_pki::Service::WatchHub,
+            ["localhost", "127.0.0.1"],
         )
+        .await
         .unwrap();
-    let hub_identity = HubTlsIdentity::from_pem(signed_hub.chain_pem, signed_hub.key_pem);
     let hub = WatchHub::new(
         Arc::clone(&store),
         Arc::clone(&cipher),
@@ -656,13 +612,16 @@ async fn hub_mtls_rejects_downgraded_cipher_suites_even_with_pqc_kx_and_secp384r
 
     let node_id = NodeId::new("edge-downgrade-01");
     let jt = ca
-        .issue_join_token(Some(node_id.clone()), 300)
+        .issue_join_token(Some(node_id.clone()), nozdormu_proto::NodeRole::Edge, 300)
         .await
         .unwrap();
-    let enrolled = ca
-        .enroll_node(&node_id, jt.raw_token.expose_secret())
-        .await
-        .unwrap();
+    let (request, enrolled_key) = nozdormu_test_pki::enrollment(
+        ca.node_algorithm(),
+        &node_id,
+        nozdormu_proto::NodeRole::Edge,
+        jt.raw_token.expose_secret(),
+    );
+    let enrolled = ca.enroll_node(request).await.unwrap();
     let node_certs: Vec<CertificateDer<'static>> =
         CertificateDer::pem_slice_iter(enrolled.node_cert_pem.as_bytes())
             .collect::<Result<Vec<_>, _>>()
@@ -671,7 +630,7 @@ async fn hub_mtls_rejects_downgraded_cipher_suites_even_with_pqc_kx_and_secp384r
         detect_cert_algorithm(node_certs[0].as_ref()).unwrap(),
         ClusterCertAlgorithm::MlDsa65
     );
-    let node_key = PrivateKeyDer::from_pem_slice(enrolled.node_key_pem.as_bytes()).unwrap();
+    let node_key = PrivateKeyDer::from_pem_slice(enrolled_key.as_bytes()).unwrap();
 
     // 1. Negative probes: PQC KX paired with weaker TLS 1.3 cipher suites MUST be rejected,
     // and SECP384R1 / X25519 with any cipher suite MUST be rejected on both mtls & enroll listeners.

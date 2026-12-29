@@ -183,6 +183,12 @@ impl DnsServer {
         };
 
         let mut tasks: Vec<JoinHandle<()>> = Vec::new();
+        if let Some(task) = tls_resolver
+            .as_ref()
+            .and_then(|r| r.watch_files(shutdown_rx.clone()))
+        {
+            tasks.push(task);
+        }
         let udp_addrs = if let Some(group) = udp_group {
             for worker in group.workers {
                 tasks.push(spawn_udp_worker(

@@ -11,17 +11,23 @@
 //! - Dedicated `LISTEN nozdormu_ctrl_events` background task broadcasting committed revisions.
 //! - Atomic `ctrl_leases` leader election via `INSERT ... ON CONFLICT ... WHERE`.
 
+mod certificates;
+mod upstreams;
+use crate::nodes::{NodeCertificate, NodeRecord, NodeUpdate};
+
+use crate::certificates::{CertificateLifecycle, CertificateMetrics, Change};
 use std::fmt;
 use std::future::poll_fn;
 use std::sync::Arc;
+use zilliax::hosted::Intent;
 
+use crate::UpstreamPoolConfig;
 use nozdormu_proto::{
     ApiTokenDto, ApiTokenRole, CertId, CertificateBundleDto, DnsClusterSnapshot,
     DnsClusterSnapshotV2, DnsRecordConfig, DnsRecordId, DnsZoneConfig, DnsZoneId,
     DnssecKeyMaterial, EdgeClusterSnapshot, EdgeClusterSnapshotV2, GeoOverrideRule, GslbPoolConfig,
     GslbPoolId, JoinTokenInfo, NodeId, NodeStatusDto, PrefetchRequest, PurgeRequest, Revision,
-    SiteConfig, SiteId, TenantConfig, TenantId, UpstreamPoolConfig, UpstreamPoolId,
-    WafProfileConfig, WafProfileId,
+    SiteConfig, SiteId, TenantConfig, TenantId, UpstreamPoolId, WafProfileConfig, WafProfileId,
 };
 use rustls::ClientConfig;
 use rustls_pki_types::CertificateDer;
@@ -40,7 +46,7 @@ use crate::store::{
     project_upstream_for_limit, validate_edge_commit_limits,
 };
 use crate::types::{
-    ClusterCaState, CreateJoinToken, CtrlDeltaOp, DeltaResult, DnsDeltaResult, MigrationState,
+    CreateJoinToken, CtrlDeltaOp, DeltaResult, DnsDeltaResult, MigrationState,
     StoredAcmeAccountRecord, StoredAcmeCertRecord, StoredDnsDeltaOp, StoredDnsRevisionEvent,
     StoredRevisionEvent, now_unix_ms,
 };
@@ -60,6 +66,8 @@ pub const MIGRATION_STATEMENTS: &[&str] = &[
     "INSERT INTO ctrl_cluster_meta (id, current_revision, earliest_retained_revision, node_auth_epoch)
      VALUES (1, 0, 1, 1)
      ON CONFLICT (id) DO NOTHING",
+    "CREATE TABLE IF NOT EXISTS ctrl_authorities(id TEXT PRIMARY KEY,payload_json TEXT NOT NULL)",
+    "INSERT INTO ctrl_authorities(id,payload_json) SELECT 'cluster_ca',ca_state_json FROM ctrl_cluster_meta WHERE id=1 AND ca_state_json IS NOT NULL ON CONFLICT(id) DO NOTHING",
     "CREATE TABLE IF NOT EXISTS ctrl_tenants (
         id TEXT PRIMARY KEY,
         payload_json TEXT NOT NULL
@@ -91,6 +99,12 @@ pub const MIGRATION_STATEMENTS: &[&str] = &[
         tenant_id TEXT,
         payload_json TEXT NOT NULL
     )",
+    "CREATE TABLE IF NOT EXISTS ctrl_certificate_lifecycles (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_ctrl_lifecycles_tenant ON ctrl_certificate_lifecycles (tenant_id)",
     "CREATE TABLE IF NOT EXISTS ctrl_certs (
         id TEXT PRIMARY KEY,
         tenant_id TEXT NOT NULL,
@@ -117,6 +131,7 @@ pub const MIGRATION_STATEMENTS: &[&str] = &[
         expires_at_ms BIGINT NOT NULL,
         consumed BOOLEAN NOT NULL DEFAULT FALSE
     )",
+    "ALTER TABLE ctrl_join_tokens ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'edge' CHECK (role IN ('edge','dns'))",
     "CREATE TABLE IF NOT EXISTS ctrl_nodes (
         node_id TEXT PRIMARY KEY,
         payload_json TEXT NOT NULL
@@ -432,16 +447,23 @@ impl Drop for ListenerHandle {
     }
 }
 
+#[derive(Clone)]
+struct PgEvents {
+    edge: broadcast::Sender<Revision>,
+    remote_edge: broadcast::Sender<Revision>,
+    dns: broadcast::Sender<Revision>,
+    remote_dns: broadcast::Sender<Revision>,
+    nodes: broadcast::Sender<NodeId>,
+}
+
 /// PostgreSQL-backed [`CtrlStore`] using pure-Rust `tokio-postgres` + `tokio-postgres-rustls`.
 #[derive(Clone)]
 pub struct PgCtrlStore {
     pool: Arc<PgPool>,
-    rev_tx: broadcast::Sender<Revision>,
-    pg_notify_tx: broadcast::Sender<Revision>,
-    dns_rev_tx: broadcast::Sender<Revision>,
-    pg_dns_notify_tx: broadcast::Sender<Revision>,
+    events: PgEvents,
     listener: Option<Arc<ListenerHandle>>,
     edge_commit_lock: Arc<Mutex<()>>,
+    certificate_metrics: Arc<CertificateMetrics>,
 }
 
 impl fmt::Debug for PgCtrlStore {
@@ -483,23 +505,17 @@ impl PgCtrlStore {
                 .await?;
         }
 
-        let (rev_tx, _) = broadcast::channel(256);
-        let (pg_notify_tx, _) = broadcast::channel(256);
-        let (dns_rev_tx, _) = broadcast::channel(256);
-        let (pg_dns_notify_tx, _) = broadcast::channel(256);
-
+        let events = PgEvents {
+            edge: broadcast::channel(256).0,
+            remote_edge: broadcast::channel(256).0,
+            dns: broadcast::channel(256).0,
+            remote_dns: broadcast::channel(256).0,
+            nodes: broadcast::channel(256).0,
+        };
         let listener = if config.enable_listen_notify {
             Some(Arc::new(
-                Self::spawn_listener(
-                    config.dsn,
-                    config.tls,
-                    config.pqc_strict,
-                    rev_tx.clone(),
-                    pg_notify_tx.clone(),
-                    dns_rev_tx.clone(),
-                    pg_dns_notify_tx.clone(),
-                )
-                .await?,
+                Self::spawn_listener(config.dsn, config.tls, config.pqc_strict, events.clone())
+                    .await?,
             ))
         } else {
             None
@@ -507,36 +523,30 @@ impl PgCtrlStore {
 
         Ok(Self {
             pool,
-            rev_tx,
-            pg_notify_tx,
-            dns_rev_tx,
-            pg_dns_notify_tx,
+            events,
             listener,
             edge_commit_lock: Arc::new(Mutex::new(())),
+            certificate_metrics: Arc::default(),
         })
     }
 
     /// Subscribes exclusively to revisions delivered via PostgreSQL `LISTEN/NOTIFY`.
     #[must_use]
     pub fn subscribe_pg_notifications(&self) -> broadcast::Receiver<Revision> {
-        self.pg_notify_tx.subscribe()
+        self.events.remote_edge.subscribe()
     }
 
     /// Subscribes exclusively to DNS revisions (`"dns:<rev>"`) delivered via PostgreSQL `LISTEN/NOTIFY`.
     #[must_use]
     pub fn subscribe_pg_dns_notifications(&self) -> broadcast::Receiver<Revision> {
-        self.pg_dns_notify_tx.subscribe()
+        self.events.remote_dns.subscribe()
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn spawn_listener(
         dsn: String,
         tls: PgTlsMode,
         pqc_strict: bool,
-        rev_tx: broadcast::Sender<Revision>,
-        pg_notify_tx: broadcast::Sender<Revision>,
-        dns_rev_tx: broadcast::Sender<Revision>,
-        pg_dns_notify_tx: broadcast::Sender<Revision>,
+        events: PgEvents,
     ) -> Result<ListenerHandle, StoreError> {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), StoreError>>();
@@ -551,10 +561,7 @@ impl PgCtrlStore {
                     &dsn,
                     &tls,
                     pqc_strict,
-                    &rev_tx,
-                    &pg_notify_tx,
-                    &dns_rev_tx,
-                    &pg_dns_notify_tx,
+                    &events,
                     &mut shutdown_rx,
                     &mut ready_tx,
                 )
@@ -585,11 +592,11 @@ impl PgCtrlStore {
     }
 
     fn notify_local(&self, rev: Revision) {
-        let _ = self.rev_tx.send(rev);
+        let _ = self.events.edge.send(rev);
     }
 
     fn notify_dns_local(&self, rev: Revision) {
-        let _ = self.dns_rev_tx.send(rev);
+        let _ = self.events.dns.send(rev);
     }
 }
 
@@ -613,75 +620,37 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_listen_loop(
     dsn: &str,
     tls: &PgTlsMode,
     pqc_strict: bool,
-    rev_tx: &broadcast::Sender<Revision>,
-    pg_notify_tx: &broadcast::Sender<Revision>,
-    dns_rev_tx: &broadcast::Sender<Revision>,
-    pg_dns_notify_tx: &broadcast::Sender<Revision>,
+    events: &PgEvents,
     shutdown_rx: &mut watch::Receiver<bool>,
     ready_tx: &mut Option<tokio::sync::oneshot::Sender<Result<(), StoreError>>>,
 ) -> Result<(), StoreError> {
     match tls {
         PgTlsMode::Disable => {
             let (client, mut connection) = tokio_postgres::connect(dsn, NoTls).await?;
-            drive_listener(
-                client,
-                &mut connection,
-                rev_tx,
-                pg_notify_tx,
-                dns_rev_tx,
-                pg_dns_notify_tx,
-                shutdown_rx,
-                ready_tx,
-            )
-            .await
+            drive_listener(client, &mut connection, events, shutdown_rx, ready_tx).await
         }
         PgTlsMode::RustlsCaPem(pem) => {
             let cfg = build_rustls_client_config_with_pqc(pem, pqc_strict)?;
             let tls_conn = MakeRustlsConnect::new((*cfg).clone());
             let (client, mut connection) = tokio_postgres::connect(dsn, tls_conn).await?;
-            drive_listener(
-                client,
-                &mut connection,
-                rev_tx,
-                pg_notify_tx,
-                dns_rev_tx,
-                pg_dns_notify_tx,
-                shutdown_rx,
-                ready_tx,
-            )
-            .await
+            drive_listener(client, &mut connection, events, shutdown_rx, ready_tx).await
         }
         PgTlsMode::RustlsConfig(cfg) => {
             let tls_conn = MakeRustlsConnect::new((**cfg).clone());
             let (client, mut connection) = tokio_postgres::connect(dsn, tls_conn).await?;
-            drive_listener(
-                client,
-                &mut connection,
-                rev_tx,
-                pg_notify_tx,
-                dns_rev_tx,
-                pg_dns_notify_tx,
-                shutdown_rx,
-                ready_tx,
-            )
-            .await
+            drive_listener(client, &mut connection, events, shutdown_rx, ready_tx).await
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn drive_listener<C: PgConnectionPoll>(
     client: Client,
     connection: &mut C,
-    rev_tx: &broadcast::Sender<Revision>,
-    pg_notify_tx: &broadcast::Sender<Revision>,
-    dns_rev_tx: &broadcast::Sender<Revision>,
-    pg_dns_notify_tx: &broadcast::Sender<Revision>,
+    events: &PgEvents,
     shutdown_rx: &mut watch::Receiver<bool>,
     ready_tx: &mut Option<tokio::sync::oneshot::Sender<Result<(), StoreError>>>,
 ) -> Result<(), StoreError> {
@@ -704,16 +673,18 @@ async fn drive_listener<C: PgConnectionPoll>(
                     Some(Ok(AsyncMessage::Notification(notif))) => {
                         if notif.channel() == PG_NOTIFY_CHANNEL {
                             let payload = notif.payload();
-                            if let Some(dns_rev_str) = payload.strip_prefix("dns:") {
+                            if let Some(id) = payload.strip_prefix("node:") {
+                                let _ = events.nodes.send(NodeId::new(id));
+                            } else if let Some(dns_rev_str) = payload.strip_prefix("dns:") {
                                 if let Ok(rev) = dns_rev_str.parse::<u64>() {
                                     let revision = Revision::new(rev);
-                                    let _ = pg_dns_notify_tx.send(revision);
-                                    let _ = dns_rev_tx.send(revision);
+                                    let _ = events.remote_dns.send(revision);
+                                    let _ = events.dns.send(revision);
                                 }
                             } else if let Ok(rev) = payload.parse::<u64>() {
                                 let revision = Revision::new(rev);
-                                let _ = pg_notify_tx.send(revision);
-                                let _ = rev_tx.send(revision);
+                                let _ = events.remote_edge.send(revision);
+                                let _ = events.edge.send(revision);
                             }
                         }
                     }
@@ -744,6 +715,20 @@ fn to_pg_i64(val: u64, field: &str) -> Result<i64, StoreError> {
 fn from_pg_u64(val: i64, field: &str) -> Result<u64, StoreError> {
     u64::try_from(val)
         .map_err(|_| StoreError::PostgresConfig(format!("negative BIGINT `{val}` in `{field}`")))
+}
+
+fn join_token_info(row: &tokio_postgres::Row) -> Result<JoinTokenInfo, StoreError> {
+    Ok(JoinTokenInfo {
+        role: row
+            .get::<_, &str>(5)
+            .parse()
+            .map_err(|e: &str| StoreError::InvalidInput(e.into()))?,
+        token_id: row.get(0),
+        node_id: row.get::<_, Option<String>>(1).map(NodeId::new),
+        created_at_ms: from_pg_u64(row.get(2), "created_at_ms")?,
+        expires_at_ms: from_pg_u64(row.get(3), "expires_at_ms")?,
+        consumed: row.get(4),
+    })
 }
 
 fn role_str(role: ApiTokenRole) -> &'static str {
@@ -815,7 +800,7 @@ async fn validate_pg_edge_commit(
     let mut upstreams = Vec::with_capacity(upstream_rows.len());
     for row in upstream_rows {
         let u: UpstreamPoolConfig = serde_json::from_str(row.get::<_, &str>(0))?;
-        upstreams.push(project_upstream_for_limit(&u));
+        upstreams.extend(project_upstream_for_limit(&u));
     }
 
     let waf_rows = txn
@@ -940,16 +925,9 @@ async fn append_pg_dns_changelog(
 impl CtrlStore for PgCtrlStore {
     fn upsert_tenant(&self, tenant: TenantConfig) -> StoreFuture<'_, ()> {
         Box::pin(async move {
-            let payload_json = serde_json::to_string(&tenant)?;
-            let conn = self.pool.checkout().await?;
-            conn.client()?
-                .execute(
-                    "INSERT INTO ctrl_tenants (id, payload_json) VALUES ($1, $2)
-                     ON CONFLICT (id) DO UPDATE SET payload_json = EXCLUDED.payload_json",
-                    &[&tenant.id.as_str(), &payload_json],
-                )
-                .await?;
-            Ok(())
+            self.change_tenant(tenant.id.clone(), Some(tenant))
+                .await
+                .map(|_| ())
         })
     }
 
@@ -984,15 +962,7 @@ impl CtrlStore for PgCtrlStore {
     }
 
     fn delete_tenant(&self, id: &TenantId) -> StoreFuture<'_, bool> {
-        let id = id.clone();
-        Box::pin(async move {
-            let conn = self.pool.checkout().await?;
-            let affected = conn
-                .client()?
-                .execute("DELETE FROM ctrl_tenants WHERE id = $1", &[&id.as_str()])
-                .await?;
-            Ok(affected > 0)
-        })
+        Box::pin(self.change_tenant(id.clone(), None))
     }
 
     fn create_token(
@@ -1167,30 +1137,15 @@ impl CtrlStore for PgCtrlStore {
         })
     }
 
-    fn upsert_site(&self, site: SiteConfig) -> StoreFuture<'_, Revision> {
+    fn upsert_site_with_intents(
+        &self,
+        site: SiteConfig,
+        intents: Vec<Intent>,
+    ) -> StoreFuture<'_, Revision> {
         Box::pin(async move {
-            let _commit_guard = self.edge_commit_lock.lock().await;
-            let payload_json = serde_json::to_string(&site)?;
-            let site_id = site.id.as_str().to_owned();
-            let tenant_id = site.tenant_id.as_str().to_owned();
-            let rev = {
-                let mut conn = self.pool.checkout().await?;
-                let txn = conn.client_mut()?.transaction().await?;
-                txn.execute(
-                    "INSERT INTO ctrl_sites (id, tenant_id, payload_json) VALUES ($1, $2, $3)
-                     ON CONFLICT (id) DO UPDATE
-                     SET tenant_id = EXCLUDED.tenant_id, payload_json = EXCLUDED.payload_json",
-                    &[&site_id, &tenant_id, &payload_json],
-                )
-                .await?;
-                let event =
-                    append_pg_changelog(&txn, CtrlDeltaOp::UpsertSite(Box::new(site))).await?;
-                validate_pg_edge_commit(&txn, &event).await?;
-                txn.commit().await?;
-                event.revision
-            };
-            self.notify_local(rev);
-            Ok(rev)
+            self.change_site(site.id.clone(), Some(site), intents)
+                .await?
+                .ok_or(StoreError::Conflict)
         })
     }
 
@@ -1236,55 +1191,15 @@ impl CtrlStore for PgCtrlStore {
     }
 
     fn delete_site(&self, id: &SiteId) -> StoreFuture<'_, Option<Revision>> {
-        let id = id.clone();
-        Box::pin(async move {
-            let _commit_guard = self.edge_commit_lock.lock().await;
-            let rev = {
-                let mut conn = self.pool.checkout().await?;
-                let txn = conn.client_mut()?.transaction().await?;
-                let deleted = txn
-                    .execute("DELETE FROM ctrl_sites WHERE id = $1", &[&id.as_str()])
-                    .await?;
-                if deleted == 0 {
-                    txn.commit().await?;
-                    return Ok(None);
-                }
-                let event = append_pg_changelog(&txn, CtrlDeltaOp::DeleteSite(id)).await?;
-                validate_pg_edge_commit(&txn, &event).await?;
-                txn.commit().await?;
-                event.revision
-            };
-            self.notify_local(rev);
-            Ok(Some(rev))
-        })
+        Box::pin(self.change_site(id.clone(), None, Vec::new()))
     }
 
-    fn upsert_upstream_pool(&self, pool_cfg: UpstreamPoolConfig) -> StoreFuture<'_, Revision> {
-        Box::pin(async move {
-            let _commit_guard = self.edge_commit_lock.lock().await;
-            let payload_json = serde_json::to_string(&pool_cfg)?;
-            let pool_id = pool_cfg.id.as_str().to_owned();
-            let tenant_id = pool_cfg.tenant_id.as_str().to_owned();
-            let rev = {
-                let mut conn = self.pool.checkout().await?;
-                let txn = conn.client_mut()?.transaction().await?;
-                txn.execute(
-                    "INSERT INTO ctrl_upstreams (id, tenant_id, payload_json) VALUES ($1, $2, $3)
-                     ON CONFLICT (id) DO UPDATE
-                     SET tenant_id = EXCLUDED.tenant_id, payload_json = EXCLUDED.payload_json",
-                    &[&pool_id, &tenant_id, &payload_json],
-                )
-                .await?;
-                let event =
-                    append_pg_changelog(&txn, CtrlDeltaOp::UpsertUpstream(Box::new(pool_cfg)))
-                        .await?;
-                validate_pg_edge_commit(&txn, &event).await?;
-                txn.commit().await?;
-                event.revision
-            };
-            self.notify_local(rev);
-            Ok(rev)
-        })
+    fn exchange_upstream_pool(
+        &self,
+        previous: Option<UpstreamPoolConfig>,
+        next: Option<UpstreamPoolConfig>,
+    ) -> StoreFuture<'_, Revision> {
+        Box::pin(self.change_upstream(previous, next))
     }
 
     fn get_upstream_pool(
@@ -1332,30 +1247,6 @@ impl CtrlStore for PgCtrlStore {
             rows.into_iter()
                 .map(|r| serde_json::from_str(r.get::<_, &str>(0)).map_err(StoreError::from))
                 .collect()
-        })
-    }
-
-    fn delete_upstream_pool(&self, id: &UpstreamPoolId) -> StoreFuture<'_, Option<Revision>> {
-        let id = id.clone();
-        Box::pin(async move {
-            let _commit_guard = self.edge_commit_lock.lock().await;
-            let rev = {
-                let mut conn = self.pool.checkout().await?;
-                let txn = conn.client_mut()?.transaction().await?;
-                let deleted = txn
-                    .execute("DELETE FROM ctrl_upstreams WHERE id = $1", &[&id.as_str()])
-                    .await?;
-                if deleted == 0 {
-                    txn.commit().await?;
-                    return Ok(None);
-                }
-                let event = append_pg_changelog(&txn, CtrlDeltaOp::DeleteUpstream(id)).await?;
-                validate_pg_edge_commit(&txn, &event).await?;
-                txn.commit().await?;
-                event.revision
-            };
-            self.notify_local(rev);
-            Ok(Some(rev))
         })
     }
 
@@ -1462,30 +1353,98 @@ impl CtrlStore for PgCtrlStore {
         })
     }
 
-    fn upsert_certificate(&self, cert: CertificateBundleDto) -> StoreFuture<'_, Revision> {
+    fn get_certificate_lifecycle(
+        &self,
+        id: &CertId,
+    ) -> StoreFuture<'_, Option<CertificateLifecycle>> {
+        let id = id.clone();
         Box::pin(async move {
-            let _commit_guard = self.edge_commit_lock.lock().await;
-            let payload_json = serde_json::to_string(&cert)?;
-            let cert_id = cert.id.as_str().to_owned();
-            let tenant_id = cert.tenant_id.as_str().to_owned();
-            let rev = {
-                let mut conn = self.pool.checkout().await?;
-                let txn = conn.client_mut()?.transaction().await?;
-                txn.execute(
-                    "INSERT INTO ctrl_certs (id, tenant_id, payload_json) VALUES ($1, $2, $3)
-                     ON CONFLICT (id) DO UPDATE
-                     SET tenant_id = EXCLUDED.tenant_id, payload_json = EXCLUDED.payload_json",
-                    &[&cert_id, &tenant_id, &payload_json],
+            let conn = self.pool.checkout().await?;
+            let row = conn
+                .client()?
+                .query_opt(
+                    "SELECT payload_json FROM ctrl_certificate_lifecycles WHERE id = $1",
+                    &[&id.as_str()],
                 )
                 .await?;
-                let event =
-                    append_pg_changelog(&txn, CtrlDeltaOp::UpsertCert(Box::new(cert))).await?;
-                validate_pg_edge_commit(&txn, &event).await?;
-                txn.commit().await?;
-                event.revision
+            row.map(|r| serde_json::from_str(r.get::<_, &str>(0)))
+                .transpose()
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_certificate_lifecycles(
+        &self,
+        tenant_id: Option<&TenantId>,
+    ) -> StoreFuture<'_, Vec<CertificateLifecycle>> {
+        let tenant_id = tenant_id.map(|t| t.as_str().to_owned());
+        Box::pin(async move {
+            let conn = self.pool.checkout().await?;
+            let rows = match tenant_id {
+                Some(ref tid) => conn
+                    .client()?
+                    .query(
+                        "SELECT payload_json FROM ctrl_certificate_lifecycles WHERE tenant_id = $1 ORDER BY id ASC",
+                        &[tid],
+                    )
+                    .await?,
+                None => {
+                    conn.client()?
+                        .query("SELECT payload_json FROM ctrl_certificate_lifecycles ORDER BY id ASC", &[])
+                        .await?
+                }
             };
-            self.notify_local(rev);
-            Ok(rev)
+            rows.into_iter()
+                .map(|r| serde_json::from_str(r.get::<_, &str>(0)).map_err(StoreError::from))
+                .collect()
+        })
+    }
+
+    fn certificate_metrics(&self) -> crate::CertificateSamples {
+        self.certificate_metrics.snapshot()
+    }
+
+    fn commit_certificate_lifecycle(
+        &self,
+        record: CertificateLifecycle,
+    ) -> StoreFuture<'_, CertificateLifecycle> {
+        Box::pin(async move {
+            let before = record.activity;
+            let saved = self
+                .change_certificate(
+                    record.id(),
+                    Change::Save(Box::new(record), Arc::clone(&self.certificate_metrics)),
+                )
+                .await?
+                .0
+                .ok_or(StoreError::Conflict)?;
+            self.certificate_metrics.committed(before, saved.activity);
+            Ok(saved)
+        })
+    }
+
+    fn adopt_certificate(
+        &self,
+        record: CertificateLifecycle,
+        prior: CertificateBundleDto,
+    ) -> StoreFuture<'_, CertificateLifecycle> {
+        Box::pin(async move {
+            self.change_certificate(
+                record.id(),
+                Change::Adopt(Box::new(record), Box::new(prior)),
+            )
+            .await?
+            .0
+            .ok_or(StoreError::Conflict)
+        })
+    }
+
+    fn upsert_certificate(&self, cert: CertificateBundleDto) -> StoreFuture<'_, Revision> {
+        Box::pin(async move {
+            self.change_certificate(cert.id.clone(), Change::External(Some(Box::new(cert))))
+                .await?
+                .1
+                .ok_or(StoreError::Conflict)
         })
     }
 
@@ -1535,26 +1494,7 @@ impl CtrlStore for PgCtrlStore {
 
     fn delete_certificate(&self, id: &CertId) -> StoreFuture<'_, Option<Revision>> {
         let id = id.clone();
-        Box::pin(async move {
-            let _commit_guard = self.edge_commit_lock.lock().await;
-            let rev = {
-                let mut conn = self.pool.checkout().await?;
-                let txn = conn.client_mut()?.transaction().await?;
-                let deleted = txn
-                    .execute("DELETE FROM ctrl_certs WHERE id = $1", &[&id.as_str()])
-                    .await?;
-                if deleted == 0 {
-                    txn.commit().await?;
-                    return Ok(None);
-                }
-                let event = append_pg_changelog(&txn, CtrlDeltaOp::DeleteCert(id)).await?;
-                validate_pg_edge_commit(&txn, &event).await?;
-                txn.commit().await?;
-                event.revision
-            };
-            self.notify_local(rev);
-            Ok(Some(rev))
-        })
+        Box::pin(async move { Ok(self.change_certificate(id, Change::External(None)).await?.1) })
     }
 
     fn record_purge(&self, purge: PurgeRequest) -> StoreFuture<'_, Revision> {
@@ -1682,18 +1622,20 @@ impl CtrlStore for PgCtrlStore {
             conn.client()?
                 .execute(
                     "INSERT INTO ctrl_join_tokens
-                     (token_id, token_sha256, node_id, created_at_ms, expires_at_ms, consumed)
-                     VALUES ($1, $2, $3, $4, $5, FALSE)",
+                     (token_id, token_sha256, node_id, created_at_ms, expires_at_ms, consumed, role)
+                     VALUES ($1, $2, $3, $4, $5, FALSE, $6)",
                     &[
                         &token.token_id,
                         &hash_slice,
                         &node_str,
                         &created_i64,
                         &expires_i64,
+                        &token.role.to_string(),
                     ],
                 )
                 .await?;
             Ok(JoinTokenInfo {
+                role: token.role,
                 token_id: token.token_id,
                 node_id: token.node_id,
                 created_at_ms: token.created_at_ms,
@@ -1709,137 +1651,86 @@ impl CtrlStore for PgCtrlStore {
             let rows = conn
                 .client()?
                 .query(
-                    "SELECT token_id, node_id, created_at_ms, expires_at_ms, consumed
+                    "SELECT token_id, node_id, created_at_ms, expires_at_ms, consumed, role
                      FROM ctrl_join_tokens ORDER BY created_at_ms ASC, token_id ASC",
                     &[],
                 )
                 .await?;
-            let mut out = Vec::with_capacity(rows.len());
-            for row in rows {
-                let node_opt: Option<String> = row.get(1);
-                out.push(JoinTokenInfo {
-                    token_id: row.get(0),
-                    node_id: node_opt.map(NodeId::new),
-                    created_at_ms: from_pg_u64(row.get(2), "created_at_ms")?,
-                    expires_at_ms: from_pg_u64(row.get(3), "expires_at_ms")?,
-                    consumed: row.get(4),
-                });
-            }
-            Ok(out)
+            rows.iter().map(join_token_info).collect()
         })
     }
 
-    fn consume_join_token_and_enroll(
+    fn subscribe_node_changes(&self) -> broadcast::Receiver<NodeId> {
+        self.events.nodes.subscribe()
+    }
+
+    fn update_node(
         &self,
-        raw_join_token: &str,
         node_id: &NodeId,
-        now_ms: u64,
-    ) -> StoreFuture<'_, JoinTokenInfo> {
-        let digest = sha256_bytes(raw_join_token.as_bytes());
+        update: NodeUpdate,
+    ) -> StoreFuture<'_, Option<NodeCertificate>> {
         let node_id = node_id.clone();
         Box::pin(async move {
-            let hash_slice: &[u8] = &digest;
             let mut conn = self.pool.checkout().await?;
             let txn = conn.client_mut()?.transaction().await?;
-
-            let Some(row) = txn
-                .query_opt(
-                    "SELECT token_id, node_id, created_at_ms, expires_at_ms, consumed
-                     FROM ctrl_join_tokens
-                     WHERE token_sha256 = $1
-                     FOR UPDATE",
-                    &[&hash_slice],
-                )
-                .await?
-            else {
-                txn.commit().await?;
-                return Err(StoreError::InvalidJoinToken);
-            };
-
-            let token_id: String = row.get(0);
-            let bound_node: Option<String> = row.get(1);
-            let created_at_ms = from_pg_u64(row.get(2), "created_at_ms")?;
-            let expires_at_ms = from_pg_u64(row.get(3), "expires_at_ms")?;
-            let consumed: bool = row.get(4);
-
-            if consumed {
-                txn.commit().await?;
-                return Err(StoreError::JoinTokenAlreadyUsed);
-            }
-            if now_ms > expires_at_ms {
-                txn.commit().await?;
-                return Err(StoreError::JoinTokenExpired);
-            }
-            if let Some(ref expected) = bound_node
-                && expected != node_id.as_str()
-            {
-                txn.commit().await?;
-                return Err(StoreError::JoinTokenNodeMismatch {
-                    expected: expected.clone(),
-                    actual: node_id.to_string(),
-                });
-            }
-
-            txn.execute(
-                "UPDATE ctrl_join_tokens SET consumed = TRUE WHERE token_id = $1",
-                &[&token_id],
+            txn.query_one(
+                "SELECT pg_advisory_xact_lock(5,hashtext($1))",
+                &[&node_id.as_str()],
             )
             .await?;
-
-            let existing_node = txn
+            if let Some(issuer) = update.issuer() {
+                let row = txn
+                    .query_opt(
+                        "SELECT payload_json FROM ctrl_authorities WHERE id=$1 FOR SHARE",
+                        &[&crate::AuthorityScope::Cluster.key()],
+                    )
+                    .await?
+                    .ok_or(StoreError::Conflict)?;
+                serde_json::from_str::<crate::ClusterCaState>(row.get(0))?.check_issuer(issuer)?;
+            }
+            let previous = txn
                 .query_opt(
-                    "SELECT payload_json FROM ctrl_nodes WHERE node_id = $1 FOR UPDATE",
+                    "SELECT payload_json FROM ctrl_nodes WHERE node_id=$1 FOR UPDATE",
                     &[&node_id.as_str()],
                 )
                 .await?;
-            let node_status = match existing_node {
-                Some(r) => {
-                    let mut prev: NodeStatusDto = serde_json::from_str(r.get::<_, &str>(0))?;
-                    prev.last_seen_ms = now_ms;
-                    prev
-                }
-                None => NodeStatusDto {
-                    node_id: node_id.clone(),
-                    applied_rev: Revision::ZERO,
-                    uptime_secs: 0,
-                    active_conns: 0,
-                    last_seen_ms: now_ms,
-                    connected: false,
-                    cert_not_after_unix: None,
-                    capabilities: Vec::new(),
-                },
+            let previous = previous.as_ref().map(|row| row.get::<_, &str>(0));
+            let mut record = match previous {
+                Some(payload) => serde_json::from_str::<NodeRecord>(payload)?,
+                None => NodeRecord::new(node_id.clone()),
             };
-            let node_json = serde_json::to_string(&node_status)?;
-            txn.execute(
-                "INSERT INTO ctrl_nodes (node_id, payload_json) VALUES ($1, $2)
-                 ON CONFLICT (node_id) DO UPDATE SET payload_json = EXCLUDED.payload_json",
-                &[&node_id.as_str(), &node_json],
-            )
-            .await?;
-
-            txn.commit().await?;
-            Ok(JoinTokenInfo {
-                token_id,
-                node_id: bound_node.map(NodeId::new),
-                created_at_ms,
-                expires_at_ms,
-                consumed: true,
-            })
-        })
-    }
-
-    fn upsert_node_status(&self, status: NodeStatusDto) -> StoreFuture<'_, ()> {
-        Box::pin(async move {
-            let payload_json = serde_json::to_string(&status)?;
-            let conn = self.pool.checkout().await?;
-            conn.client()?
-                .execute(
-                    "INSERT INTO ctrl_nodes (node_id, payload_json) VALUES ($1, $2)
-                     ON CONFLICT (node_id) DO UPDATE SET payload_json = EXCLUDED.payload_json",
-                    &[&status.node_id.as_str(), &payload_json],
+            let token = if let NodeUpdate::Enroll { token_sha256, .. } = &update {
+                txn.query_opt("SELECT token_id, node_id, created_at_ms, expires_at_ms, consumed, role FROM ctrl_join_tokens WHERE token_sha256=$1 FOR UPDATE", &[&token_sha256.as_slice()]).await?.as_ref().map(join_token_info).transpose()?
+            } else {
+                None
+            };
+            let (receipt, notify) = record.apply(update, token.as_ref())?;
+            if let Some(token) = token
+                && !token.consumed
+            {
+                txn.execute(
+                    "UPDATE ctrl_join_tokens SET consumed=TRUE WHERE token_id=$1",
+                    &[&token.token_id],
                 )
                 .await?;
-            Ok(())
+            }
+            let payload = serde_json::to_string(&record)?;
+            let changed = Some(payload.as_str()) != previous;
+            if changed {
+                txn.execute("INSERT INTO ctrl_nodes (node_id, payload_json) VALUES ($1,$2) ON CONFLICT (node_id) DO UPDATE SET payload_json=EXCLUDED.payload_json", &[&node_id.as_str(),&payload]).await?;
+            }
+            if changed && notify {
+                txn.execute(
+                    "SELECT pg_notify($1,$2)",
+                    &[&PG_NOTIFY_CHANNEL, &format!("node:{node_id}")],
+                )
+                .await?;
+            }
+            txn.commit().await?;
+            if changed && notify {
+                let _ = self.events.nodes.send(node_id);
+            }
+            Ok(receipt)
         })
     }
 
@@ -1898,15 +1789,27 @@ impl CtrlStore for PgCtrlStore {
 
     fn save_acme_account(&self, record: StoredAcmeAccountRecord) -> StoreFuture<'_, ()> {
         Box::pin(async move {
-            let payload_json = serde_json::to_string(&record)?;
-            let conn = self.pool.checkout().await?;
-            conn.client()?
-                .execute(
-                    "INSERT INTO ctrl_acme_accounts (account_id, payload_json) VALUES ($1, $2)
-                     ON CONFLICT (account_id) DO UPDATE SET payload_json = EXCLUDED.payload_json",
-                    &[&record.account_id, &payload_json],
+            let mut conn = self.pool.checkout().await?;
+            let txn = conn.client_mut()?.transaction().await?;
+            txn.query_one(
+                "SELECT pg_advisory_xact_lock(3,hashtext($1))",
+                &[&record.account_id],
+            )
+            .await?;
+            let prior = txn
+                .query_opt(
+                    "SELECT payload_json FROM ctrl_acme_accounts WHERE account_id=$1",
+                    &[&record.account_id],
                 )
                 .await?;
+            record.check_binding(prior.map(|r| serde_json::from_str(r.get(0))).transpose()?)?;
+            txn.execute(
+                "INSERT INTO ctrl_acme_accounts (account_id,payload_json) VALUES ($1,$2)
+                        ON CONFLICT (account_id) DO UPDATE SET payload_json=EXCLUDED.payload_json",
+                &[&record.account_id, &serde_json::to_string(&record)?],
+            )
+            .await?;
+            txn.commit().await?;
             Ok(())
         })
     }
@@ -1925,21 +1828,6 @@ impl CtrlStore for PgCtrlStore {
             row.map(|r| serde_json::from_str(r.get::<_, &str>(0)))
                 .transpose()
                 .map_err(Into::into)
-        })
-    }
-
-    fn save_acme_cert(&self, record: StoredAcmeCertRecord) -> StoreFuture<'_, ()> {
-        Box::pin(async move {
-            let payload_json = serde_json::to_string(&record)?;
-            let conn = self.pool.checkout().await?;
-            conn.client()?
-                .execute(
-                    "INSERT INTO ctrl_acme_certs (cert_name, payload_json) VALUES ($1, $2)
-                     ON CONFLICT (cert_name) DO UPDATE SET payload_json = EXCLUDED.payload_json",
-                    &[&record.cert_name, &payload_json],
-                )
-                .await?;
-            Ok(())
         })
     }
 
@@ -1972,74 +1860,49 @@ impl CtrlStore for PgCtrlStore {
         })
     }
 
-    fn save_acme_renewal_state(&self, cert_name: &str, state_json: &str) -> StoreFuture<'_, ()> {
-        let cert_name = cert_name.to_owned();
-        let state_json = state_json.to_owned();
-        Box::pin(async move {
-            let conn = self.pool.checkout().await?;
-            conn.client()?
-                .execute(
-                    "INSERT INTO ctrl_acme_renewal_state (cert_name, state_json) VALUES ($1, $2)
-                     ON CONFLICT (cert_name) DO UPDATE SET state_json = EXCLUDED.state_json",
-                    &[&cert_name, &state_json],
-                )
-                .await?;
-            Ok(())
-        })
-    }
-
-    fn get_cluster_ca(&self) -> StoreFuture<'_, Option<ClusterCaState>> {
+    fn get_authority(
+        &self,
+        scope: crate::AuthorityScope,
+    ) -> StoreFuture<'_, Option<crate::AuthorityState>> {
         Box::pin(async move {
             let conn = self.pool.checkout().await?;
             let row = conn
                 .client()?
                 .query_opt(
-                    "SELECT ca_state_json FROM ctrl_cluster_meta WHERE id = 1",
-                    &[],
+                    "SELECT payload_json FROM ctrl_authorities WHERE id=$1",
+                    &[&scope.key()],
                 )
                 .await?;
-            match row.and_then(|r| r.get::<_, Option<String>>(0)) {
-                Some(json) => Ok(Some(serde_json::from_str(&json)?)),
-                None => Ok(None),
-            }
+            row.map(|r| serde_json::from_str(r.get(0)).map_err(StoreError::from))
+                .transpose()
         })
     }
 
-    fn save_cluster_ca_if_absent(&self, state: ClusterCaState) -> StoreFuture<'_, ClusterCaState> {
+    fn exchange_authority(
+        &self,
+        scope: crate::AuthorityScope,
+        previous: Option<crate::AuthorityState>,
+        next: crate::AuthorityState,
+    ) -> StoreFuture<'_, ()> {
         Box::pin(async move {
-            let state_json = serde_json::to_string(&state)?;
             let mut conn = self.pool.checkout().await?;
             let txn = conn.client_mut()?.transaction().await?;
+            let key = scope.key();
+            txn.query_one("SELECT pg_advisory_xact_lock(4,hashtext($1))", &[&key])
+                .await?;
             let row = txn
-                .query_one(
-                    "SELECT ca_state_json FROM ctrl_cluster_meta WHERE id = 1 FOR UPDATE",
-                    &[],
+                .query_opt(
+                    "SELECT payload_json FROM ctrl_authorities WHERE id=$1",
+                    &[&key],
                 )
                 .await?;
-            if let Some(existing) = row.get::<_, Option<String>>(0) {
-                txn.commit().await?;
-                return Ok(serde_json::from_str(&existing)?);
+            let prior: Option<crate::AuthorityState> =
+                row.map(|r| serde_json::from_str(r.get(0))).transpose()?;
+            if prior != previous {
+                return Err(StoreError::Conflict);
             }
-            txn.execute(
-                "UPDATE ctrl_cluster_meta SET ca_state_json = $1 WHERE id = 1",
-                &[&state_json],
-            )
-            .await?;
+            txn.execute("INSERT INTO ctrl_authorities(id,payload_json) VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET payload_json=EXCLUDED.payload_json",&[&key,&serde_json::to_string(&next)?]).await?;
             txn.commit().await?;
-            Ok(state)
-        })
-    }
-
-    fn set_cluster_ca(&self, state: ClusterCaState) -> StoreFuture<'_, ()> {
-        Box::pin(async move {
-            let state_json = serde_json::to_string(&state)?;
-            let conn = self.pool.checkout().await?;
-            conn.client()?
-                .execute(
-                    "UPDATE ctrl_cluster_meta SET ca_state_json = $1 WHERE id = 1",
-                    &[&state_json],
-                )
-                .await?;
             Ok(())
         })
     }
@@ -2185,7 +2048,7 @@ impl CtrlStore for PgCtrlStore {
             let mut upstreams = Vec::with_capacity(upstream_rows.len());
             for row in upstream_rows {
                 let u: UpstreamPoolConfig = serde_json::from_str(row.get::<_, &str>(0))?;
-                upstreams.push(project_upstream(&u, cipher)?);
+                upstreams.extend(project_upstream(&u, cipher)?);
             }
 
             let mut waf_profiles = Vec::with_capacity(waf_rows.len());
@@ -2251,7 +2114,7 @@ impl CtrlStore for PgCtrlStore {
     }
 
     fn subscribe_revisions(&self) -> Option<broadcast::Receiver<Revision>> {
-        Some(self.rev_tx.subscribe())
+        Some(self.events.edge.subscribe())
     }
 
     fn upsert_dns_zone(&self, zone: DnsZoneConfig) -> StoreFuture<'_, Revision> {
@@ -2988,7 +2851,7 @@ impl CtrlStore for PgCtrlStore {
     }
 
     fn subscribe_dns_revisions(&self) -> Option<broadcast::Receiver<Revision>> {
-        Some(self.dns_rev_tx.subscribe())
+        Some(self.events.dns.subscribe())
     }
 
     fn try_acquire_named_lease(
@@ -3141,7 +3004,7 @@ impl CtrlStore for PgCtrlStore {
                         .get(node.node_id.as_str())
                         .copied()
                         .unwrap_or(0);
-                    if acked < state.cache_epoch {
+                    if node.role == nozdormu_proto::NodeRole::Edge && acked < state.cache_epoch {
                         unconfirmed.push(node.node_id.as_str().to_owned());
                     }
                 }

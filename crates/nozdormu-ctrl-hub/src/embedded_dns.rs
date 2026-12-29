@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use nozdormu_dns_geo::GeoEngine;
 use nozdormu_dns_gslb::{ActiveVipProberConfig, AuthoritativeEngine};
+pub use nozdormu_dns_server::HotReloadableCertResolver;
 use nozdormu_dns_server::{
     DnsServer, DnsServerConfig, DnsServerHandle, DrainReport, RrlConfig, ServerError,
     TlsIdentityConfig,
@@ -40,6 +41,8 @@ pub struct EmbeddedDnsServiceConfig {
     pub admin_addr: Option<SocketAddr>,
     /// Server `TLS` identities for `DoT` and `DoH` listeners.
     pub tls_identities: Vec<TlsIdentityConfig>,
+    #[doc = "Shared live identity for both encrypted transports."]
+    pub tls_resolver: Option<Arc<HotReloadableCertResolver>>,
     /// Restrict `DoT` and `DoH` `TLS 1.3` key exchange strictly to `ML-KEM` groups.
     pub pqc_strict: bool,
     /// Optional path to a `MaxMind` `.mmdb` v2 database file.
@@ -62,6 +65,7 @@ impl Default for EmbeddedDnsServiceConfig {
             doh_addrs: Vec::new(),
             admin_addr: None,
             tls_identities: Vec::new(),
+            tls_resolver: None,
             pqc_strict: false,
             mmdb_path: None,
             rrl: RrlConfig::default(),
@@ -78,13 +82,7 @@ impl EmbeddedDnsServiceConfig {
             .push(TlsIdentityConfig::from_files(cert_path, key_path));
     }
 
-    /// Appends an in-memory `PEM` `TLS` server identity.
-    pub fn push_tls_pem(&mut self, cert_chain_pem: String, key_pem: nozdormu_proto::SecretText) {
-        self.tls_identities
-            .push(TlsIdentityConfig::from_secret_pem(cert_chain_pem, key_pem));
-    }
-
-    /// Configures `UDP` Response Rate Limiting (`RRL`) parameters from plain values.
+    #[doc = "Configure UDP response rate limiting."]
     #[allow(clippy::too_many_arguments)]
     pub const fn set_rrl(
         &mut self,
@@ -262,7 +260,7 @@ impl EmbeddedDnsService {
             doh_addrs: config.doh_addrs,
             admin_addr: config.admin_addr,
             tls_identities: config.tls_identities,
-            tls_resolver: None,
+            tls_resolver: config.tls_resolver,
             pqc_strict: config.pqc_strict,
             rrl: config.rrl,
             drain_timeout: config.drain_timeout,
@@ -303,6 +301,7 @@ fn map_server_error(err: ServerError) -> HubError {
     match err {
         ServerError::Io { source, .. } => HubError::Io(source),
         ServerError::Tls(msg) => HubError::Tls(msg),
+        ServerError::Certificate(err) => HubError::Tls(err.to_string()),
         other @ ServerError::Config(_) => HubError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             other.to_string(),

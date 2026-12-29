@@ -1,10 +1,18 @@
 #![forbid(unsafe_code)]
-//! Encrypted control-plane persistence, monotonic revision changelog, leader leases, and
-//! `lers-storage` adapters for NozdormuCDN.
+#![doc = "Encrypted control-plane persistence, revision streams and leadership."]
 
+mod authority;
+mod nodes;
+pub use nodes::{NodeCertificate, NodeRequest, NodeUpdate};
+mod certificates;
+mod upstreams;
+pub use certificates::{
+    CertificateActivity, CertificateLifecycle, CertificateSamples,
+    detect_cert_key_algorithm_from_pem,
+};
+pub use upstreams::{EncryptedOriginMtls, UpstreamPoolConfig};
 pub mod cipher;
 pub mod error;
-pub mod lers_adapter;
 #[cfg(feature = "postgres")]
 pub mod pg_store;
 pub mod redb_store;
@@ -16,7 +24,6 @@ pub use cipher::{
     bytes_to_hex, random_bytes, sha256_bytes, sha256_hex,
 };
 pub use error::StoreError;
-pub use lers_adapter::CtrlLersStore;
 #[cfg(feature = "postgres")]
 pub use pg_store::{
     MIGRATION_STATEMENTS, PG_NOTIFY_CHANNEL, PgCtrlStore, PgStoreConfig, PgTlsMode,
@@ -28,7 +35,7 @@ pub use store::{
     project_upstream, validate_edge_commit_limits,
 };
 pub use types::{
-    ClusterCaState, CreateJoinToken, DEFAULT_LEADER_LEASE_NAME, DeltaResult, DnsDeltaResult,
-    LeaseRecord, MigrationState, StoredAcmeAccountRecord, StoredAcmeCertRecord, StoredApiToken,
-    now_unix_ms,
+    AuthorityScope, AuthorityState, ClusterCaState, CreateJoinToken, DEFAULT_LEADER_LEASE_NAME,
+    DeltaResult, DnsDeltaResult, LeaseRecord, MigrationState, SealedIdentity, ServiceCredential,
+    StoredAcmeAccountRecord, StoredAcmeCertRecord, StoredApiToken, TrustOverlap, now_unix_ms,
 };

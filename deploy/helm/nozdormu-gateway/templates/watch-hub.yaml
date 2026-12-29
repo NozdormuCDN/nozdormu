@@ -1,0 +1,76 @@
+{{- if .Values.watchHub.enabled }}
+{{- $hub := include "nozdormu-gateway.hub" . }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $hub }}
+  namespace: {{ .Release.Namespace }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $hub }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    app.kubernetes.io/name: {{ $hub }}
+  ports:
+    - name: watch
+      port: 9444
+      targetPort: watch
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $hub }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: {{ .Values.watchHub.replicaCount }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $hub }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+      labels:
+        app.kubernetes.io/name: {{ $hub }}
+    spec:
+      serviceAccountName: {{ $hub }}
+      containers:
+        - name: watch-hub
+          image: "{{ .Values.watchHub.image }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "--config=/etc/nozdormu/controller.toml"
+            - "--pod-name=$(POD_NAME)"
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          ports:
+            - name: watch
+              containerPort: 9444
+          readinessProbe:
+            tcpSocket:
+              port: watch
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nozdormu
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "nozdormu-gateway.fullname" . }}
+            items:
+              - key: controller.toml
+                path: controller.toml
+{{- end }}

@@ -4,7 +4,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use nozdormu_ctrl_acme::parse_key_algorithm;
+use nozdormu_ctrl_acme::{AcmeManagerConfig, parse_key_algorithm};
 use nozdormu_ctrl_pki::ClusterCertAlgorithm;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -40,10 +40,6 @@ pub enum CtrlError {
     /// Control-plane REST API error.
     #[error("api error: {0}")]
     Api(#[from] nozdormu_ctrl_api::ApiError),
-
-    /// X.509 certificate generation error.
-    #[error("certificate generation error: {0}")]
-    Rcgen(#[from] rcgen::Error),
 }
 
 const fn default_kek_key_id() -> u32 {
@@ -212,10 +208,16 @@ pub struct EmbeddedDnsConfig {
     /// Optional plaintext `HTTP` admin listener (`/metrics` and `/healthz`).
     #[serde(default)]
     pub admin_addr: Option<SocketAddr>,
-    /// Optional server `TLS` certificate chain `PEM` path for `DoT`/`DoH` (defaults to Hub cert when omitted).
+    #[doc = "Tenant authorizing public DNS-01 issuance for the resolver."]
+    #[serde(default)]
+    pub tls_acme_tenant: Option<String>,
+    #[doc = "Additional names for a dedicated encrypted DNS service identity."]
+    #[serde(default)]
+    pub tls_sans: Vec<String>,
+    #[doc = "External PEM chain for DoT and DoH."]
     #[serde(default)]
     pub tls_cert_path: Option<PathBuf>,
-    /// Optional server `TLS` private key `PEM` path for `DoT`/`DoH` (defaults to Hub key when omitted).
+    #[doc = "Private key for the external resolver chain."]
     #[serde(default)]
     pub tls_key_path: Option<PathBuf>,
     /// When `true`, restrict `DoT` and `DoH` `TLS 1.3` key exchange strictly to post-quantum `ML-KEM` groups.
@@ -249,6 +251,14 @@ impl EmbeddedDnsConfig {
                     .to_owned(),
             ));
         }
+        if !self.tls_sans.is_empty()
+            && (self.tls_cert_path.is_some()
+                || (self.dot_addrs.is_empty() && self.doh_addrs.is_empty()))
+        {
+            return Err(CtrlError::Config(
+                "embedded_dns.tls_sans requires a managed DoT or DoH listener".into(),
+            ));
+        }
         if !self.udp_addrs.is_empty() && self.udp_workers == 0 {
             return Err(CtrlError::Config(
                 "embedded_dns.udp_workers must be >= 1 when udp_addrs is non-empty".to_owned(),
@@ -274,6 +284,8 @@ impl Default for EmbeddedDnsConfig {
             dot_addrs: Vec::new(),
             doh_addrs: Vec::new(),
             admin_addr: None,
+            tls_acme_tenant: None,
+            tls_sans: Vec::new(),
             tls_cert_path: None,
             tls_key_path: None,
             pqc_strict: false,
@@ -329,6 +341,12 @@ pub struct HubConfig {
     /// Optional server TLS private key PEM path (auto-signed by `ClusterCa` when omitted).
     #[serde(default)]
     pub tls_key_path: Option<PathBuf>,
+    #[doc = "Optional external certificate chain for the authenticated stream listener."]
+    #[serde(default)]
+    pub mtls_cert_path: Option<PathBuf>,
+    #[doc = "Private key matching the authenticated stream listener certificate."]
+    #[serde(default)]
+    pub mtls_key_path: Option<PathBuf>,
     /// Additional SAN DNS names or IPs placed on auto-generated `ClusterCa`-signed hub certs.
     #[serde(default)]
     pub tls_sans: Vec<String>,
@@ -354,10 +372,13 @@ pub struct HubConfig {
 pub struct ApiConfig {
     /// TCP socket address for the REST API (`127.0.0.1:8080`, `0.0.0.0:8443`, etc.).
     pub listen_addr: SocketAddr,
-    /// Optional TLS certificate chain PEM path (serves plaintext HTTP when omitted).
+    #[doc = "Managed API names. An empty list uses the loopback and specific bind addresses."]
+    #[serde(default)]
+    pub tls_sans: Option<Vec<String>>,
+    #[doc = "External API certificate chain."]
     #[serde(default)]
     pub tls_cert_path: Option<PathBuf>,
-    /// Optional TLS private key PEM path (serves plaintext HTTP when omitted).
+    #[doc = "External API private key."]
     #[serde(default)]
     pub tls_key_path: Option<PathBuf>,
     /// Maximum HTTP request body size in bytes (defaults to `4 MiB`).
@@ -371,6 +392,9 @@ pub struct ApiConfig {
 /// ACME manager configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcmeConfig {
+    #[doc = "PEM trust anchors for issued leaves."]
+    #[serde(default)]
+    pub leaf_ca_cert_path: Option<PathBuf>,
     /// Optional default ACME directory URL used when `/api/v1/certs/issue` omits it.
     #[serde(default)]
     pub default_directory_url: Option<String>,
@@ -401,6 +425,7 @@ impl Default for AcmeConfig {
             renewal_interval_secs: default_renewal_interval_secs(),
             contact_urls: Vec::new(),
             ca_cert_path: None,
+            leaf_ca_cert_path: None,
             pqc_strict: false,
             default_account_key_algorithm: None,
             default_cert_key_algorithm: None,
@@ -409,6 +434,57 @@ impl Default for AcmeConfig {
 }
 
 impl CtrlConfig {
+    pub(crate) fn acme_policy(&self) -> Result<(AcmeManagerConfig, Option<Url>), CtrlError> {
+        let acme = &self.acme;
+        let directory = acme
+            .default_directory_url
+            .as_deref()
+            .map(Url::parse)
+            .transpose()
+            .map_err(|e| CtrlError::Config(format!("invalid acme.default_directory_url: {e}")))?;
+        let contact_urls = acme
+            .contact_urls
+            .iter()
+            .map(|s| {
+                Url::parse(s)
+                    .map_err(|e| CtrlError::Config(format!("invalid acme contact URL: {e}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut options = AcmeManagerConfig {
+            contact_urls,
+            pqc_strict: acme.pqc_strict,
+            renewal_check_interval: std::time::Duration::from_secs(
+                acme.renewal_interval_secs.max(1),
+            ),
+            default_cert_key_algorithm: acme
+                .default_cert_key_algorithm
+                .as_deref()
+                .map(parse_key_algorithm)
+                .transpose()?,
+            ..AcmeManagerConfig::default()
+        };
+        if let Some(alg) = &acme.default_account_key_algorithm {
+            options.default_account_key_algorithm = parse_key_algorithm(alg)?;
+        }
+        if let Some(dns) = self.embedded_dns.as_ref().filter(|dns| dns.enabled)
+            && let Some(tenant) = &dns.tls_acme_tenant
+        {
+            options.set_resolver(tenant, &dns.tls_sans, directory.as_ref())?;
+        }
+        Ok((options, directory))
+    }
+
+    #[doc = "Resolve infrastructure signing policy for daemon and offline operations."]
+    #[must_use]
+    pub fn cluster_policy(&self) -> nozdormu_ctrl_pki::ClusterCaConfig {
+        nozdormu_ctrl_pki::ClusterCaConfig {
+            ca_algorithm: self.hub.ca_algorithm,
+            hub_cert_algorithm: self.hub.hub_cert_algorithm,
+            node_cert_algorithm: self.hub.node_cert_algorithm,
+            ..nozdormu_ctrl_pki::ClusterCaConfig::default()
+        }
+    }
+
     /// Loads and validates a [`CtrlConfig`] from a TOML file at `path`.
     ///
     /// # Errors
@@ -454,39 +530,13 @@ impl CtrlConfig {
         if let Some(ref hex) = self.bootstrap_admin_token_hash {
             let _ = decode_sha256_hex(hex)?;
         }
-        if self.hub.tls_cert_path.is_some() != self.hub.tls_key_path.is_some() {
-            return Err(CtrlError::Config(
-                "hub.tls_cert_path and hub.tls_key_path must both be set or both omitted"
-                    .to_owned(),
-            ));
-        }
-        if self.api.tls_cert_path.is_some() != self.api.tls_key_path.is_some() {
-            return Err(CtrlError::Config(
-                "api.tls_cert_path and api.tls_key_path must both be set or both omitted"
-                    .to_owned(),
-            ));
-        }
+        crate::services::Sources::compile(self)?;
         if self.api.max_body_bytes == 0 {
             return Err(CtrlError::Config(
                 "api.max_body_bytes must be greater than zero".to_owned(),
             ));
         }
-        if let Some(ref url_str) = self.acme.default_directory_url {
-            Url::parse(url_str).map_err(|e| {
-                CtrlError::Config(format!("invalid acme.default_directory_url: {e}"))
-            })?;
-        }
-        for contact in &self.acme.contact_urls {
-            Url::parse(contact).map_err(|e| {
-                CtrlError::Config(format!("invalid acme contact URL `{contact}`: {e}"))
-            })?;
-        }
-        if let Some(ref alg) = self.acme.default_account_key_algorithm {
-            let _ = parse_key_algorithm(alg)?;
-        }
-        if let Some(ref alg) = self.acme.default_cert_key_algorithm {
-            let _ = parse_key_algorithm(alg)?;
-        }
+        self.acme_policy()?;
         match &self.store {
             StoreConfig::Redb { path } => {
                 if let Some(p) = path

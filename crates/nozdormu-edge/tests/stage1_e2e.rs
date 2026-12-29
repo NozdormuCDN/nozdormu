@@ -28,15 +28,11 @@ use nozdormu_edge::{
 };
 use nozdormu_edge_proxy::SHIELD_HOP_HEADER;
 use nozdormu_proto::ChallengeOp;
-use rcgen::{
-    BasicConstraints, CertificateParams, CertifiedIssuer, DistinguishedName,
-    ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
-};
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::server::WebPkiClientVerifier;
-use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use rustls::{ClientConfig, ServerConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
@@ -104,14 +100,9 @@ fn tls_client_config(alpn: Vec<Vec<u8>>) -> Arc<ClientConfig> {
 }
 
 fn gen_cert(san: &str) -> (String, String, CertificateDer<'static>) {
-    let rcgen::CertifiedKey { cert, signing_key } =
-        rcgen::generate_simple_self_signed(vec![san.to_owned()]).unwrap();
-    let pem = cert.pem();
-    let der = CertificateDer::pem_slice_iter(pem.as_bytes())
-        .next()
-        .unwrap()
-        .unwrap();
-    (pem, signing_key.serialize_pem(), der)
+    let (leaf, _) = nozdormu_test_pki::server([san]);
+    let der = leaf.chain.der().unwrap()[0].clone();
+    (leaf.chain.pem().to_owned(), leaf.key_pem().to_owned(), der)
 }
 
 async fn spawn_echo_origin(
@@ -250,6 +241,7 @@ async fn standalone_h1_h2_tls_sni_wildcard_ip_and_websocket_e2e() {
             https: vec!["127.0.0.1:0".parse().unwrap()],
         },
         tls: TlsConfig {
+            auto_tls: None,
             pqc_strict: false,
             fallback_cert: None,
             fallback_certs: Vec::new(),
@@ -788,40 +780,26 @@ async fn graceful_drain_completes_inflight_and_rejects_new_connections() {
 
 #[tokio::test]
 async fn origin_sni_mtls_and_active_health_check_through_edge() {
-    // Set up mTLS origin expecting SNI `backend.internal` + client cert from CA
-    let mut ca_params = CertificateParams::default();
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca_params.distinguished_name = DistinguishedName::new();
-    let ca_key = KeyPair::generate().unwrap();
-    let ca_issuer = CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
-
-    let mut srv_params = CertificateParams::new(vec!["backend.internal".to_owned()]).unwrap();
-    srv_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let srv_key = KeyPair::generate().unwrap();
-    let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
-
-    let mut cli_params = CertificateParams::new(vec!["nozdormu-edge".to_owned()]).unwrap();
-    cli_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    cli_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-    let cli_key = KeyPair::generate().unwrap();
-    let cli_cert = cli_params.signed_by(&cli_key, &ca_issuer).unwrap();
-
-    let mut roots = RootCertStore::empty();
-    for c in CertificateDer::pem_slice_iter(ca_issuer.pem().as_bytes()) {
-        roots.add(c.unwrap()).unwrap();
-    }
+    let (server, root) = nozdormu_test_pki::server(["backend.internal"]);
+    let issuer = nozdormu_test_pki::issuer();
+    let issue = || {
+        issuer
+            .issue(
+                &zilliax::Identity::client("edge").unwrap(),
+                time::OffsetDateTime::now_utc(),
+            )
+            .unwrap()
+    };
+    let client = issue();
+    let roots = zilliax::Trust::rustls_roots(issuer.root_pem()).unwrap();
     let verifier = WebPkiClientVerifier::builder_with_provider(
         Arc::new(roots),
         Arc::new(aws_lc_rs::default_provider()),
     )
     .build()
     .unwrap();
-    let srv_chain: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_slice_iter(srv_cert.pem().as_bytes())
-            .map(|r| r.unwrap())
-            .collect();
-    let srv_priv = PrivateKeyDer::from_pem_slice(srv_key.serialize_pem().as_bytes()).unwrap();
+    let srv_chain = server.chain.der().unwrap();
+    let srv_priv = PrivateKeyDer::from_pem_slice(server.key_pem().as_bytes()).unwrap();
     let mut srv_tls = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -844,14 +822,17 @@ async fn origin_sni_mtls_and_active_health_check_through_edge() {
             let hits = Arc::clone(&origin_hits_srv);
             tokio::spawn(async move {
                 if let Ok(tls) = acceptor.accept(tcp).await {
-                    let sni = tls.get_ref().1.server_name().unwrap_or("").to_owned();
+                    let ssl = tls.get_ref().1;
+                    let sni = ssl.server_name().unwrap_or("").to_owned();
+                    let fingerprint = zilliax::fingerprint(&ssl.peer_certificates().unwrap()[0]);
                     let svc = service_fn(move |_req: Request<Incoming>| {
                         let sni = sni.clone();
+                        let fingerprint = fingerprint.clone();
                         let hits = Arc::clone(&hits);
                         async move {
                             hits.fetch_add(1, Ordering::Relaxed);
                             Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(format!(
-                                "origin-mtls-sni={sni}"
+                                "{sni}/{fingerprint}"
                             )))))
                         }
                     });
@@ -881,11 +862,11 @@ async fn origin_sni_mtls_and_active_health_check_through_edge() {
             },
             origin_sni: Some("backend.internal".to_owned()),
             origin_mtls: Some(StandaloneOriginMtlsConfig {
-                client_cert_pem: Some(cli_cert.pem()),
+                client_cert_pem: Some(client.chain.pem().to_owned()),
                 client_cert_path: None,
-                client_key_pem: Some(cli_key.serialize_pem()),
+                client_key_pem: Some(client.key_pem().to_owned()),
                 client_key_path: None,
-                ca_pem: Some(ca_issuer.pem()),
+                ca_pem: Some(root.clone()),
                 ca_path: None,
             }),
             pqc_strict: false,
@@ -898,39 +879,86 @@ async fn origin_sni_mtls_and_active_health_check_through_edge() {
             h3_alt_svc: false,
             ..Default::default()
         }],
-        ..Default::default()
+        ..EdgeConfig::from_toml_str("").unwrap()
     };
 
-    let handle = EdgeRuntime::start(&cfg).unwrap();
-    let edge_addr = handle.http_addrs()[0];
-
-    let tcp = TcpStream::connect(edge_addr).await.unwrap();
-    let (mut s, c) = http1::handshake(TokioIo::new(tcp)).await.unwrap();
-    tokio::spawn(async move {
-        let _ = c.await;
+    let mut ca_only = cfg.clone();
+    let origin = ca_only.upstreams[0].origin_mtls.as_mut().unwrap();
+    origin.client_key_pem = None;
+    assert!(ca_only.validate_check().is_err());
+    ca_only.upstreams[0]
+        .origin_mtls
+        .as_mut()
+        .unwrap()
+        .client_cert_pem = None;
+    ca_only.validate_check().unwrap();
+    ca_only.upstreams[0].origin_mtls.as_mut().unwrap().ca_pem = Some(client.chain.pem().to_owned());
+    assert!(ca_only.validate_check().is_err());
+    let dir = tempfile::tempdir().unwrap();
+    let chain = dir.path().join("client.pem");
+    let key = dir.path().join("client.key");
+    let ca = dir.path().join("root.pem");
+    std::fs::write(&chain, client.chain.pem()).unwrap();
+    std::fs::write(&key, client.key_pem()).unwrap();
+    std::fs::write(&ca, root).unwrap();
+    let mut files = cfg;
+    files.upstreams[0].origin_mtls = Some(StandaloneOriginMtlsConfig {
+        client_cert_path: Some(chain.clone()),
+        client_key_path: Some(key.clone()),
+        ca_path: Some(ca.clone()),
+        client_cert_pem: None,
+        client_key_pem: None,
+        ca_pem: None,
     });
-    let resp = s
-        .send_request(
-            Request::builder()
-                .uri("/api")
-                .header(HOST, "mtls.example.com")
-                .body(Empty::<Bytes>::new())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = String::from_utf8(
-        resp.into_body()
-            .collect()
+    let handle = EdgeRuntime::start(&files).unwrap();
+    let edge_addr = handle.http_addrs()[0];
+    let request = async |path: &str| {
+        let tcp = TcpStream::connect(edge_addr).await.unwrap();
+        let (mut sender, conn) = http1::handshake(TokioIo::new(tcp)).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let response = sender
+            .send_request(
+                Request::builder()
+                    .uri(path)
+                    .header(HOST, "mtls.example.com")
+                    .body(Empty::<Bytes>::new())
+                    .unwrap(),
+            )
             .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
-    assert_eq!(body, "origin-mtls-sni=backend.internal");
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response.into_body().collect().await.unwrap().to_bytes()
+    };
+    let before = format!(
+        "backend.internal/{}",
+        client.chain.info().unwrap().fingerprint
+    );
+    assert_eq!(request("/first").await, before);
     assert_eq!(origin_hits.load(Ordering::Relaxed), 1);
-
+    let epoch = handle.upstreams().epoch();
+    let replacement = issue();
+    std::fs::write(chain, replacement.chain.pem()).unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(handle.upstreams().epoch(), epoch);
+    assert_eq!(request("/mismatch").await, before);
+    std::fs::write(key, replacement.key_pem()).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while handle.upstreams().epoch() == epoch {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("client PEM reload");
+    let after = format!(
+        "backend.internal/{}",
+        replacement.chain.info().unwrap().fingerprint
+    );
+    assert_ne!(before, after);
+    assert_eq!(request("/renewed").await, after);
+    std::fs::write(ca, "invalid").unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(request("/bad-root").await, after);
     handle.shutdown().await;
 }

@@ -23,13 +23,9 @@ use nozdormu_proto::{
     UpstreamPoolId,
 };
 use parking_lot::Mutex;
-use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use rustls::{ClientConfig, RootCertStore};
+use rustls::pki_types::ServerName;
 use tokio::net::TcpStream;
 use tokio::sync::Mutex as AsyncMutex;
-use tokio_rustls::TlsConnector;
-use zeroize::Zeroizing;
 
 use crate::body::BoxBody;
 use crate::circuit_breaker::CircuitBreaker;
@@ -43,6 +39,7 @@ use crate::h3_pool::{
     send_on_h3_handle,
 };
 use crate::lb::{FastRand, KetamaRing, select_least_conn, select_p2c_ewma, select_round_robin};
+use crate::tls::{OriginDeployment, OriginTls};
 use crate::tuning::{H2WindowTuning, TcpTransportTuning, apply_tcp_tuning};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -507,7 +504,7 @@ pub struct UpstreamPool {
     proxy_protocol_v2_outbound: bool,
     limits: DirectH1PoolLimits,
     circuit_open_duration: Duration,
-    tls_connector: TlsConnector,
+    tls: OriginTls,
     h2_tuning: H2WindowTuning,
     h3_client: Option<Arc<H3ClientState>>,
     ketama: Option<KetamaRing>,
@@ -527,6 +524,12 @@ impl std::fmt::Debug for UpstreamPool {
 }
 
 impl UpstreamPool {
+    #[doc = "Evidence source for client authentication on this pool's current transport."]
+    #[must_use]
+    pub fn origin_deployment(&self) -> Option<&Arc<OriginDeployment>> {
+        self.tls.deployment.as_ref()
+    }
+
     /// Builds an [`UpstreamPool`] from an [`EdgeUpstreamPoolConfig`].
     ///
     /// # Errors
@@ -578,8 +581,8 @@ impl UpstreamPool {
             )?));
         }
 
-        let client_cfg = build_client_tls_config(config.origin_mtls.as_ref(), config.pqc_strict)?;
-        let tls_connector = TlsConnector::from(Arc::new(client_cfg));
+        let tls = OriginTls::new(&config.id, config.origin_mtls.as_ref(), config.pqc_strict)?;
+        tls.validate_endpoints(&endpoints)?;
         let ketama =
             (config.lb_policy == LbPolicy::KetamaHash).then(|| KetamaRing::build(&endpoints));
         let gateway_lb = match config.lb_policy {
@@ -615,7 +618,7 @@ impl UpstreamPool {
             proxy_protocol_v2_outbound: false,
             limits,
             circuit_open_duration,
-            tls_connector,
+            tls,
             h2_tuning: H2WindowTuning::default(),
             h3_client: None,
             ketama,
@@ -651,8 +654,8 @@ impl UpstreamPool {
             endpoints.push(ep);
         }
 
-        let client_cfg = build_client_tls_config(spec.origin_mtls.as_ref(), spec.pqc_strict)?;
-        let tls_connector = TlsConnector::from(Arc::new(client_cfg));
+        let tls = OriginTls::new(&spec.id, spec.origin_mtls.as_ref(), spec.pqc_strict)?;
+        tls.validate_endpoints(&endpoints)?;
         let need_ketama = spec.lb_policy == GatewayLbPolicy::KetamaHash
             || !matches!(spec.session_affinity, SessionAffinityPolicy::None);
         let ketama = need_ketama.then(|| KetamaRing::build(&endpoints));
@@ -687,8 +690,7 @@ impl UpstreamPool {
         ) {
             let is_v6 = endpoints.first().is_some_and(|e| e.host.contains(':'));
             Some(Arc::new(H3ClientState::new(
-                spec.origin_mtls.as_ref(),
-                spec.pqc_strict,
+                &tls.config,
                 windlord::quinn::DEFAULT_H3_MAX_WINDOW_BYTES,
                 windlord::quinn::H3CongestionAlgo::Prob,
                 is_v6,
@@ -714,7 +716,7 @@ impl UpstreamPool {
             proxy_protocol_v2_outbound: spec.proxy_protocol_v2_outbound,
             limits,
             circuit_open_duration,
-            tls_connector,
+            tls,
             h2_tuning: H2WindowTuning::default(),
             h3_client,
             ketama,
@@ -766,6 +768,7 @@ impl UpstreamPool {
                 next_vec.push(created);
             }
         }
+        self.tls.validate_endpoints(&next_vec)?;
         let removed_count = existing.len();
         let need_ketama = self.gateway_lb == GatewayLbPolicy::KetamaHash
             || !matches!(self.session_affinity, SessionAffinityPolicy::None);
@@ -790,7 +793,7 @@ impl UpstreamPool {
                 proxy_protocol_v2_outbound: self.proxy_protocol_v2_outbound,
                 limits: self.limits,
                 circuit_open_duration: self.circuit_open_duration,
-                tls_connector: self.tls_connector.clone(),
+                tls: self.tls.clone(),
                 h2_tuning: self.h2_tuning,
                 h3_client: self.h3_client.clone(),
                 ketama,
@@ -1184,6 +1187,11 @@ impl UpstreamPool {
         req: Request<BoxBody>,
         options: SendOptions,
     ) -> Result<(&Arc<EndpointState>, Response<BoxBody>, bool), UpstreamError> {
+        if self.tls.expired() {
+            return Err(UpstreamError::TlsConfig(
+                "origin client identity expired".into(),
+            ));
+        }
         let single_ep = self.endpoints.len() == 1;
         let endpoint = self
             .select_endpoint(lb_key, None)
@@ -1231,24 +1239,25 @@ impl UpstreamPool {
         let timeout = Duration::from_secs(self.gateway_hc.timeout_secs.max(1));
 
         for ep in &self.endpoints {
-            let ok = match &self.gateway_hc.protocol {
-                HealthCheckProtocol::Http {
-                    path,
-                    expected_statuses,
-                } => {
-                    let norm_path = if path.starts_with('/') {
-                        path.clone()
-                    } else {
-                        format!("/{path}")
-                    };
-                    self.probe_http(ep, &norm_path, expected_statuses, timeout)
-                        .await
-                }
-                HealthCheckProtocol::Tcp => self.probe_tcp(ep, timeout).await,
-                HealthCheckProtocol::Grpc { service } => {
-                    self.probe_grpc(ep, service, timeout).await
-                }
-            };
+            let ok = !self.tls.expired()
+                && match &self.gateway_hc.protocol {
+                    HealthCheckProtocol::Http {
+                        path,
+                        expected_statuses,
+                    } => {
+                        let norm_path = if path.starts_with('/') {
+                            path.clone()
+                        } else {
+                            format!("/{path}")
+                        };
+                        self.probe_http(ep, &norm_path, expected_statuses, timeout)
+                            .await
+                    }
+                    HealthCheckProtocol::Tcp => self.probe_tcp(ep, timeout).await,
+                    HealthCheckProtocol::Grpc { service } => {
+                        self.probe_grpc(ep, service, timeout).await
+                    }
+                };
             ep.record_probe_result(
                 ok,
                 self.gateway_hc.unhealthy_threshold,
@@ -1267,7 +1276,7 @@ impl UpstreamPool {
                 return false;
             };
             return matches!(
-                tokio::time::timeout(timeout, self.tls_connector.connect(server_name, tcp)).await,
+                tokio::time::timeout(timeout, self.tls.connect(server_name, tcp)).await,
                 Ok(Ok(_))
             );
         }
@@ -1387,13 +1396,13 @@ impl UpstreamPool {
             .map_err(|_| UpstreamError::Timeout)??;
         apply_tcp_tuning(&tcp, &ep.tcp_tuning.load());
 
-        let (mut sender, conn) = if ep.tls {
+        let peer = self.tls.pending_peer(&tcp);
+        let mut sender = if ep.tls {
             let sni_target = self.origin_sni.as_deref().unwrap_or(&ep.host);
             let server_name = parse_server_name(sni_target)?;
-            let tls_stream =
-                tokio::time::timeout(timeout, self.tls_connector.connect(server_name, tcp))
-                    .await
-                    .map_err(|_| UpstreamError::Timeout)??;
+            let tls_stream = tokio::time::timeout(timeout, self.tls.connect(server_name, tcp))
+                .await
+                .map_err(|_| UpstreamError::Timeout)??;
             let (s, c) = http2::Builder::new(TokioExecutor::new())
                 .adaptive_window(self.h2_tuning.adaptive_window)
                 .initial_stream_window_size(self.h2_tuning.effective_stream_window())
@@ -1405,7 +1414,7 @@ impl UpstreamPool {
                     tracing::debug!(error = %err, "upstream TLS H2 connection closed");
                 }
             });
-            (s, true)
+            s
         } else {
             let (s, c) = http2::Builder::new(TokioExecutor::new())
                 .adaptive_window(self.h2_tuning.adaptive_window)
@@ -1418,9 +1427,8 @@ impl UpstreamPool {
                     tracing::debug!(error = %err, "upstream h2c connection closed");
                 }
             });
-            (s, false)
+            s
         };
-        let _ = conn;
         {
             let mut guard = ep.h2_conns.lock().await;
             guard.retain(|s| !s.is_closed());
@@ -1430,6 +1438,7 @@ impl UpstreamPool {
         }
         sender.ready().await?;
         let resp = sender.send_request(req).await?;
+        self.tls.confirm(peer, "h2");
         let (parts, incoming) = resp.into_parts();
         Ok(Response::from_parts(
             parts,
@@ -1455,7 +1464,7 @@ impl UpstreamPool {
             .as_ref()
             .ok_or_else(|| UpstreamError::TlsConfig("H3 client not initialized".to_owned()))?;
         let sni = self.origin_sni.as_deref().unwrap_or(&ep.host);
-        let handle = h3_client.connect(&ep.addr, sni, timeout).await?;
+        let handle = h3_client.connect(&self.tls, &ep.addr, sni, timeout).await?;
         let mut guard = ep.h3_conn.lock().await;
         if let Some(existing) = guard.as_ref()
             && existing.is_usable()
@@ -1567,11 +1576,11 @@ impl UpstreamPool {
         if ep.tls {
             let sni_target = self.origin_sni.as_deref().unwrap_or(&ep.host);
             let server_name = parse_server_name(sni_target)?;
-            let tls_stream =
-                tokio::time::timeout(timeout, self.tls_connector.connect(server_name, tcp))
-                    .await
-                    .map_err(|_| UpstreamError::Timeout)??;
+            let tls_stream = tokio::time::timeout(timeout, self.tls.connect(server_name, tcp))
+                .await
+                .map_err(|_| UpstreamError::Timeout)??;
 
+            let peer = self.tls.pending_peer(tls_stream.get_ref().0);
             let negotiated_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
             if negotiated_h2 && !options.force_h1 && self.protocol != UpstreamProtocol::Http1 {
                 let (mut h2_sender, conn) = http2::Builder::new(TokioExecutor::new())
@@ -1596,6 +1605,7 @@ impl UpstreamPool {
                 prepare_h2_request(&mut h2_req, true, &ep.addr);
                 h2_sender.ready().await?;
                 let resp = h2_sender.send_request(h2_req).await?;
+                self.tls.confirm(peer, "h2");
                 let (parts, incoming) = resp.into_parts();
                 return Ok((
                     Response::from_parts(
@@ -1613,7 +1623,9 @@ impl UpstreamPool {
                 }
             });
             h1_sender.ready().await?;
-            return send_via_h1(h1_sender, ep, req).await;
+            let result = send_via_h1(h1_sender, ep, req).await?;
+            self.tls.confirm(peer, "http/1.1");
+            return Ok(result);
         }
 
         let (mut h1_sender, conn) = http1::handshake(TokioIo::new(tcp)).await?;
@@ -1663,70 +1675,6 @@ async fn send_via_h1(
 
     let reclaim_body = BoxBody::reclaim_h1(incoming, sender, Arc::clone(ep));
     Ok((Response::from_parts(parts, reclaim_body), false))
-}
-
-fn build_client_tls_config(
-    mtls: Option<&EdgeOriginMtls>,
-    pqc_strict: bool,
-) -> Result<ClientConfig, UpstreamError> {
-    let mut roots = RootCertStore::empty();
-    if let Some(mtls_cfg) = mtls
-        && let Some(ca_pem) = &mtls_cfg.ca_pem
-    {
-        let ca_certs: Vec<CertificateDer<'static>> =
-            CertificateDer::pem_slice_iter(ca_pem.as_bytes())
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|err| UpstreamError::TlsConfig(format!("invalid origin CA PEM: {err}")))?;
-        if ca_certs.is_empty() {
-            return Err(UpstreamError::TlsConfig(
-                "origin_mtls.ca_pem contained no certificates".to_owned(),
-            ));
-        }
-        for cert in ca_certs {
-            roots
-                .add(cert)
-                .map_err(|err| UpstreamError::TlsConfig(format!("failed to add CA cert: {err}")))?;
-        }
-    } else {
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    }
-
-    let provider = nozdormu_proto::tls::provider_for_pqc_strict(pqc_strict);
-    let builder = ClientConfig::builder_with_provider(provider);
-    let builder = if pqc_strict {
-        builder.with_protocol_versions(&[&rustls::version::TLS13])
-    } else {
-        builder.with_safe_default_protocol_versions()
-    }
-    .map_err(|err| UpstreamError::TlsConfig(err.to_string()))?
-    .with_root_certificates(roots);
-
-    let mut config = if let Some(mtls_cfg) = mtls {
-        let client_chain: Vec<CertificateDer<'static>> =
-            CertificateDer::pem_slice_iter(mtls_cfg.client_cert_pem.as_bytes())
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|err| {
-                    UpstreamError::TlsConfig(format!("invalid origin client cert PEM: {err}"))
-                })?;
-        if client_chain.is_empty() {
-            return Err(UpstreamError::TlsConfig(
-                "origin_mtls.client_cert_pem contained no certificates".to_owned(),
-            ));
-        }
-        let client_key = Zeroizing::new(
-            PrivateKeyDer::from_pem_slice(mtls_cfg.client_key_pem.as_bytes()).map_err(|err| {
-                UpstreamError::TlsConfig(format!("invalid origin client key PEM: {err}"))
-            })?,
-        );
-        builder
-            .with_client_auth_cert(client_chain, client_key.clone_key())
-            .map_err(|err| UpstreamError::TlsConfig(format!("origin mTLS cert/key error: {err}")))?
-    } else {
-        builder.with_no_client_auth()
-    };
-
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(config)
 }
 
 fn parse_server_name(target: &str) -> Result<ServerName<'static>, UpstreamError> {

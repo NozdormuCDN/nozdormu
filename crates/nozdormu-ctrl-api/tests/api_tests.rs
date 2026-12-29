@@ -33,13 +33,18 @@ use nozdormu_proto::{
     SiteWafBinding, TenantConfig, TenantId, UpstreamEndpoint, UpstreamPoolId, UrlAuthMode,
     WafProfileConfig, WafProfileId,
 };
-use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
+
 use reqwest::StatusCode;
 use rustls::ClientConfig;
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject as _;
 use tempfile::TempDir;
+
+#[path = "api/certificates.rs"]
+mod certificates;
+#[path = "api/origins.rs"]
+mod origins;
 
 struct TestHarness {
     _dir: TempDir,
@@ -150,13 +155,6 @@ async fn setup_server(tls: Option<(ApiTlsIdentity, String)>) -> TestHarness {
     }
 }
 
-fn generate_self_signed_leaf(cn_or_san: &str) -> (String, String) {
-    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let params = CertificateParams::new(vec![cn_or_san.to_owned()]).unwrap();
-    let cert = params.self_signed(&key).unwrap();
-    (cert.pem(), key.serialize_pem())
-}
-
 #[tokio::test]
 async fn rbac_multi_tenant_isolation_and_read_only_enforcement() {
     let h = setup_server(None).await;
@@ -188,6 +186,7 @@ async fn rbac_multi_tenant_isolation_and_read_only_enforcement() {
             .post(format!("{}/api/v1/tenants", h.base_url))
             .bearer_auth(&h.admin_token)
             .json(&UpsertTenantRequest {
+                certificates: None,
                 id: TenantId::new(id),
                 name: name.to_owned(),
                 enabled: true,
@@ -294,6 +293,7 @@ async fn rbac_multi_tenant_isolation_and_read_only_enforcement() {
     );
 
     let site_t1 = SiteUpsertRequest {
+        automatic_https: None,
         id: SiteId::new("site-t1"),
         tenant_id: Some(TenantId::new("t1")),
         hosts: vec!["t1.example.com".to_owned()],
@@ -322,6 +322,7 @@ async fn rbac_multi_tenant_isolation_and_read_only_enforcement() {
 
     // TenantOperator(t2) creates site-t2
     let site_t2 = SiteUpsertRequest {
+        automatic_https: None,
         id: SiteId::new("site-t2"),
         tenant_id: Some(TenantId::new("t2")),
         hosts: vec!["t2.example.com".to_owned()],
@@ -490,10 +491,12 @@ async fn rbac_multi_tenant_isolation_and_read_only_enforcement() {
 
 #[tokio::test]
 async fn full_crud_purge_prefetch_nodes_telemetry_and_tls() {
-    let (server_cert_pem, server_key_pem) = generate_self_signed_leaf("127.0.0.1");
-    let identity =
-        ApiTlsIdentity::from_pem(server_cert_pem.clone(), SecretText::new(server_key_pem));
-    let h = setup_server(Some((identity, server_cert_pem))).await;
+    let (server, root) = nozdormu_test_pki::server(["127.0.0.1", "localhost"]);
+    let identity = ApiTlsIdentity::from_pem(
+        server.chain.pem().to_owned(),
+        SecretText::new(server.key_pem()),
+    );
+    let h = setup_server(Some((identity, root))).await;
     assert!(h.handle.is_tls());
 
     // Tenant CRUD
@@ -502,6 +505,7 @@ async fn full_crud_purge_prefetch_nodes_telemetry_and_tls() {
         .post(format!("{}/api/v1/tenants", h.base_url))
         .bearer_auth(&h.admin_token)
         .json(&UpsertTenantRequest {
+            certificates: None,
             id: TenantId::new("acme"),
             name: "Acme Corp".to_owned(),
             enabled: true,
@@ -527,7 +531,12 @@ async fn full_crud_purge_prefetch_nodes_telemetry_and_tls() {
     assert_eq!(tenants.len(), 1);
 
     // Upstream with origin mTLS (private key sealed at rest, omitted from response)
-    let (client_cert_pem, client_key_pem) = generate_self_signed_leaf("edge-client");
+    let client = nozdormu_test_pki::issuer()
+        .issue(
+            &zilliax::Identity::client("edge-client").unwrap(),
+            time::OffsetDateTime::now_utc(),
+        )
+        .unwrap();
     let up_resp: UpsertRevisionResponse<UpstreamPoolResponse> = h
         .client
         .post(format!("{}/api/v1/upstreams", h.base_url))
@@ -543,9 +552,9 @@ async fn full_crud_purge_prefetch_nodes_telemetry_and_tls() {
             lb_policy: LbPolicy::KetamaHash,
             health_check: HealthCheckConfig::default(),
             origin_sni: Some("origin.acme.test".to_owned()),
-            origin_mtls: Some(OriginMtlsInput {
-                client_cert_pem,
-                client_key_pem: SecretText::new(client_key_pem),
+            origin_mtls: Some(OriginMtlsInput::External {
+                client_cert_pem: client.chain.pem().to_owned(),
+                client_key_pem: SecretText::new(client.key_pem()),
                 ca_pem: None,
             }),
             pqc_strict: false,
@@ -584,6 +593,7 @@ async fn full_crud_purge_prefetch_nodes_telemetry_and_tls() {
         .post(format!("{}/api/v1/sites", h.base_url))
         .bearer_auth(&h.admin_token)
         .json(&SiteUpsertRequest {
+            automatic_https: None,
             id: SiteId::new("site-acme"),
             tenant_id: Some(TenantId::new("acme")),
             hosts: vec!["cdn.acme.test".to_owned()],
@@ -617,7 +627,7 @@ async fn full_crud_purge_prefetch_nodes_telemetry_and_tls() {
     assert!(site_resp.item.url_auth.as_ref().unwrap().has_secret);
 
     // Custom Cert upload + list + delete
-    let (leaf_pem, leaf_key_pem) = generate_self_signed_leaf("cdn.acme.test");
+    let (leaf, _) = nozdormu_test_pki::server(["cdn.acme.test"]);
     let cert_resp: CertMutationResponse = h
         .client
         .post(format!("{}/api/v1/certs/upload", h.base_url))
@@ -626,8 +636,8 @@ async fn full_crud_purge_prefetch_nodes_telemetry_and_tls() {
             tenant_id: Some(TenantId::new("acme")),
             cert_id: Some(CertId::new("cert-acme")),
             subjects: vec![],
-            chain_pem: leaf_pem,
-            key_pem: SecretText::new(leaf_key_pem),
+            chain_pem: leaf.chain.pem().to_owned(),
+            key_pem: SecretText::new(leaf.key_pem()),
         })
         .send()
         .await
@@ -690,6 +700,7 @@ async fn full_crud_purge_prefetch_nodes_telemetry_and_tls() {
         .post(format!("{}/api/v1/nodes/join-tokens", h.base_url))
         .bearer_auth(&h.admin_token)
         .json(&CreateJoinTokenRequest {
+            role: nozdormu_proto::NodeRole::Edge,
             node_id: Some(NodeId::new("edge-nyc-1")),
             ttl_secs: Some(600),
         })
@@ -701,15 +712,13 @@ async fn full_crud_purge_prefetch_nodes_telemetry_and_tls() {
         .unwrap();
     assert_eq!(jt.info.node_id, Some(NodeId::new("edge-nyc-1")));
 
-    let _enrolled = h
-        .hub
-        .handle_enroll(nozdormu_proto::EnrollRequest {
-            node_id: NodeId::new("edge-nyc-1"),
-            join_token: jt.join_token.expose_secret().to_owned(),
-        })
-        .await
-        .unwrap();
-
+    let (request, _) = nozdormu_test_pki::enrollment(
+        h.hub.cluster_ca().node_algorithm(),
+        &NodeId::new("edge-nyc-1"),
+        nozdormu_proto::NodeRole::Edge,
+        jt.join_token.expose_secret(),
+    );
+    h.hub.handle_enroll(request).await.unwrap();
     let nodes: Vec<NodeStatusDto> = h
         .client
         .get(format!("{}/api/v1/nodes", h.base_url))
@@ -734,7 +743,27 @@ async fn full_crud_purge_prefetch_nodes_telemetry_and_tls() {
         .await
         .unwrap();
     assert_eq!(renewed.node_id.as_str(), "edge-nyc-1");
-    assert!(renewed.not_after_unix > 0);
+    assert!(renewed.renewal_requested);
+    let fingerprint = nodes[0].certificate_fingerprint.as_deref().unwrap();
+    let revoke = |fp: &str| {
+        h.client
+            .delete(format!("{}/api/v1/nodes/edge-nyc-1/certs/{fp}", h.base_url))
+            .bearer_auth(&h.admin_token)
+    };
+    assert_eq!(
+        revoke("obsolete").send().await.unwrap().status(),
+        http::StatusCode::CONFLICT
+    );
+    let revoked: NodeStatusDto = revoke(fingerprint)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(revoked.certificate_revoked && !revoked.renewal_requested);
 
     // Verify metrics/summary & audit/waf tenant filtering via WatchHub state
     // (Smoke-check empty query returns 200 JSON)
@@ -836,10 +865,10 @@ async fn api_mutations_push_watchhub_deltas_and_scope_telemetry_by_tenant() {
     use bytes::BytesMut;
     use http_body_util::BodyExt as _;
     use hyper_util::rt::{TokioExecutor, TokioIo};
-    use nozdormu_ctrl_hub::{HubServer, HubServerConfig, HubTlsIdentity};
+    use nozdormu_ctrl_hub::{HubServer, HubServerConfig};
     use nozdormu_proto::{
-        CtrlToEdgeFrame, DEFAULT_MAX_FRAME_BYTES, EdgeConfigDeltaOp, EdgeToCtrlFrame,
-        EnrollRequest, encode_frame, try_decode_frame,
+        CtrlToEdgeFrame, DEFAULT_MAX_FRAME_BYTES, EdgeConfigDeltaOp, EdgeToCtrlFrame, encode_frame,
+        try_decode_frame,
     };
     use rustls::pki_types::{PrivateKeyDer, ServerName};
     use tokio::net::TcpStream;
@@ -848,9 +877,15 @@ async fn api_mutations_push_watchhub_deltas_and_scope_telemetry_by_tenant() {
     let h = setup_server(None).await;
 
     // Start HubServer sharing the same WatchHub
-    let hub_tls =
-        HubTlsIdentity::generate_self_signed(vec!["127.0.0.1".to_owned(), "localhost".to_owned()])
-            .unwrap();
+    let hub_tls = h
+        .hub
+        .cluster_ca()
+        .service(
+            nozdormu_ctrl_pki::Service::WatchHub,
+            ["localhost", "127.0.0.1"],
+        )
+        .await
+        .unwrap();
     let hub_handle = HubServer::new(
         h.hub.clone(),
         HubServerConfig {
@@ -873,6 +908,7 @@ async fn api_mutations_push_watchhub_deltas_and_scope_telemetry_by_tenant() {
                 .post(format!("{}/api/v1/tenants", h.base_url))
                 .bearer_auth(&h.admin_token)
                 .json(&UpsertTenantRequest {
+                    certificates: None,
                     id: TenantId::new(id),
                     name: format!("Tenant {id}"),
                     enabled: true,
@@ -888,6 +924,7 @@ async fn api_mutations_push_watchhub_deltas_and_scope_telemetry_by_tenant() {
                 .post(format!("{}/api/v1/sites", h.base_url))
                 .bearer_auth(&h.admin_token)
                 .json(&SiteUpsertRequest {
+                    automatic_https: None,
                     id: SiteId::new(format!("site-{id}")),
                     tenant_id: Some(TenantId::new(id)),
                     hosts: vec![format!("{id}.example.com")],
@@ -933,6 +970,7 @@ async fn api_mutations_push_watchhub_deltas_and_scope_telemetry_by_tenant() {
         .post(format!("{}/api/v1/nodes/join-tokens", h.base_url))
         .bearer_auth(&h.admin_token)
         .json(&CreateJoinTokenRequest {
+            role: nozdormu_proto::NodeRole::Edge,
             node_id: Some(NodeId::new("edge-stream-1")),
             ttl_secs: Some(600),
         })
@@ -942,29 +980,19 @@ async fn api_mutations_push_watchhub_deltas_and_scope_telemetry_by_tenant() {
         .json()
         .await
         .unwrap();
-    let enrolled = h
-        .hub
-        .handle_enroll(EnrollRequest {
-            node_id: NodeId::new("edge-stream-1"),
-            join_token: jt.join_token.expose_secret().to_owned(),
-        })
-        .await
-        .unwrap();
-
-    // Connect mTLS H2 stream to HubServer
-    let hub_certs: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_slice_iter(hub_tls.cert_chain_pem.as_bytes())
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-    let mut roots = rustls::RootCertStore::empty();
-    for c in hub_certs {
-        roots.add(c).unwrap();
-    }
+    let (request, enrolled_key) = nozdormu_test_pki::enrollment(
+        h.hub.cluster_ca().node_algorithm(),
+        &NodeId::new("edge-stream-1"),
+        nozdormu_proto::NodeRole::Edge,
+        jt.join_token.expose_secret(),
+    );
+    let enrolled = h.hub.handle_enroll(request).await.unwrap();
+    let roots = h.hub.cluster_ca().root_cert_store().unwrap();
     let client_certs: Vec<CertificateDer<'static>> =
         CertificateDer::pem_slice_iter(enrolled.node_cert_pem.as_bytes())
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
-    let client_key = PrivateKeyDer::from_pem_slice(enrolled.node_key_pem.as_bytes()).unwrap();
+    let client_key = PrivateKeyDer::from_pem_slice(enrolled_key.as_bytes()).unwrap();
     let mut tls_cfg = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -990,6 +1018,10 @@ async fn api_mutations_push_watchhub_deltas_and_scope_telemetry_by_tenant() {
     let req = http::Request::builder()
         .method(http::Method::POST)
         .uri("https://127.0.0.1/hub/v1/stream")
+        .header(
+            http::header::CONTENT_TYPE,
+            nozdormu_proto::framing::WATCH_CONTENT_TYPE,
+        )
         .body(ChannelBody { rx: edge_rx })
         .unwrap();
     let resp = sender.send_request(req).await.unwrap();
@@ -1200,6 +1232,7 @@ async fn api_mutations_push_watchhub_deltas_and_scope_telemetry_by_tenant() {
             .post(format!("{}/api/v1/sites", h.base_url))
             .bearer_auth(&h.admin_token)
             .json(&SiteUpsertRequest {
+                automatic_https: None,
                 id: SiteId::new("site-t1-b"),
                 tenant_id: Some(TenantId::new("t1")),
                 hosts: vec!["t1b.example.com".to_owned()],
@@ -1292,300 +1325,6 @@ async fn api_mutations_push_watchhub_deltas_and_scope_telemetry_by_tenant() {
     drop(edge_tx);
     hub_handle.shutdown().await;
     h.handle.shutdown().await;
-}
-
-#[tokio::test]
-async fn api_pqc_cert_algorithms_upstream_pqc_strict_and_tls_pqc_strict() {
-    use lers::proto::{ChallengeType, SubjectId};
-    use nozdormu_ctrl_acme::{AcmeError, IssuedCertRecord, KeyAlgorithm};
-    use nozdormu_ctrl_api::dto::{CertMutationResponse, IssueCertRequest};
-    use nozdormu_ctrl_api::{AcmeOps, ApiFuture};
-    use nozdormu_ctrl_store::SecretAad;
-    use nozdormu_proto::tls::{CLASSICAL_KX_GROUPS, pqc_strict_provider};
-    use nozdormu_proto::{CertSource, CertificateBundleDto};
-    use rcgen::PKCS_ML_DSA_65;
-    use tokio::sync::Mutex;
-    use url::Url;
-
-    struct RecordingAcmeOps {
-        hub: WatchHub,
-        calls: Mutex<Vec<(Option<KeyAlgorithm>, Option<KeyAlgorithm>)>>,
-    }
-
-    impl AcmeOps for RecordingAcmeOps {
-        fn issue_acme_certificate<'a>(
-            &'a self,
-            tenant_id: TenantId,
-            cert_id: Option<CertId>,
-            subjects: Vec<SubjectId>,
-            directory_url: &'a Url,
-            challenge_type: ChallengeType,
-        ) -> ApiFuture<'a, IssuedCertRecord> {
-            self.issue_acme_certificate_with_options(
-                tenant_id,
-                cert_id,
-                subjects,
-                directory_url,
-                challenge_type,
-                None,
-                None,
-            )
-        }
-
-        fn issue_acme_certificate_with_options<'a>(
-            &'a self,
-            tenant_id: TenantId,
-            cert_id: Option<CertId>,
-            subjects: Vec<SubjectId>,
-            _directory_url: &'a Url,
-            _challenge_type: ChallengeType,
-            key_algorithm: Option<KeyAlgorithm>,
-            account_key_algorithm: Option<KeyAlgorithm>,
-        ) -> ApiFuture<'a, IssuedCertRecord> {
-            Box::pin(async move {
-                self.calls
-                    .lock()
-                    .await
-                    .push((key_algorithm, account_key_algorithm));
-                let kp = KeyPair::generate_for(&PKCS_ML_DSA_65).unwrap();
-                let subject_strs: Vec<String> = subjects.iter().map(ToString::to_string).collect();
-                let cert = CertificateParams::new(subject_strs.clone())
-                    .unwrap()
-                    .self_signed(&kp)
-                    .unwrap();
-                let cid = cert_id.unwrap_or_else(|| CertId::new("issued-pqc-1"));
-                let aad = SecretAad::certificate_key(tenant_id.as_str(), cid.as_str());
-                let encrypted_key = self
-                    .hub
-                    .cipher()
-                    .seal_text(aad, &SecretText::new(kp.serialize_pem()))?;
-                let dto = CertificateBundleDto {
-                    id: cid,
-                    tenant_id,
-                    subjects: subject_strs,
-                    chain_pem: cert.pem(),
-                    encrypted_key,
-                    not_after_unix: 2_000_000_000,
-                    source: CertSource::Acme,
-                };
-                let revision = self.hub.store().upsert_certificate(dto.clone()).await?;
-                Ok(IssuedCertRecord {
-                    certificate: dto,
-                    revision,
-                    cert_name: None,
-                })
-            })
-        }
-
-        fn upload_custom_certificate(
-            &self,
-            _tenant_id: TenantId,
-            _cert_id: Option<CertId>,
-            _subjects: Vec<String>,
-            _chain_pem: String,
-            _key_pem: SecretText,
-        ) -> ApiFuture<'_, IssuedCertRecord> {
-            Box::pin(async {
-                Err(AcmeError::InvalidInput(
-                    "not used in mock issue test".to_owned(),
-                ))
-            })
-        }
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        RedbCtrlStore::open(dir.path().join("pqc-api.redb"))
-            .await
-            .unwrap(),
-    );
-    let cipher = Arc::new(EnvelopeCipher::generate_random(1).unwrap());
-    let cluster_ca = Arc::new(
-        ClusterCa::load_or_init(store.clone(), cipher.clone(), ClusterCaConfig::default())
-            .await
-            .unwrap(),
-    );
-    let admin_token = "noz_admin_pqc_test_token";
-    store
-        .ensure_bootstrap_admin_token(
-            ApiTokenDto {
-                id: "tok_admin".to_owned(),
-                name: "admin".to_owned(),
-                role: ApiTokenRole::Admin,
-                tenant_id: None,
-                created_at_ms: now_unix_ms(),
-                expires_at_ms: None,
-            },
-            sha256_bytes(admin_token.as_bytes()),
-            now_unix_ms(),
-        )
-        .await
-        .unwrap();
-
-    let hub = WatchHub::new(store.clone(), cipher, cluster_ca, WatchHubConfig::default());
-    let recorder = Arc::new(RecordingAcmeOps {
-        hub: hub.clone(),
-        calls: Mutex::new(Vec::new()),
-    });
-
-    let (srv_cert_pem, srv_key_pem) = generate_self_signed_leaf("127.0.0.1");
-    let identity = ApiTlsIdentity::from_pem(srv_cert_pem.clone(), SecretText::new(srv_key_pem));
-    let listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-    let mut cfg = CtrlApiConfig::tls_with_pqc(listen, identity, true);
-    cfg.default_acme_directory_url = Some(Url::parse("https://acme.example.test/dir").unwrap());
-
-    let handle = CtrlApiServer::with_acme_ops(hub, recorder.clone(), cfg)
-        .serve()
-        .await
-        .unwrap();
-    let base_url = format!("https://127.0.0.1:{}", handle.listen_addr().port());
-
-    let ca_der = CertificateDer::from_pem_slice(srv_cert_pem.as_bytes()).unwrap();
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(ca_der).unwrap();
-
-    // 1. Classical-only client (X25519/SECP256R1/SECP384R1 without ML-KEM) must be rejected when pqc_strict=true
-    let mut classical_provider = aws_lc_rs::default_provider();
-    classical_provider.kx_groups = CLASSICAL_KX_GROUPS.to_vec();
-    let classical_tls = ClientConfig::builder_with_provider(Arc::new(classical_provider))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots.clone())
-        .with_no_client_auth();
-    let classical_client = reqwest::Client::builder()
-        .no_proxy()
-        .tls_backend_preconfigured(classical_tls)
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
-    assert!(
-        classical_client
-            .get(format!("{base_url}/healthz"))
-            .send()
-            .await
-            .is_err(),
-        "classical-only client must be rejected by pqc_strict CtrlApiServer"
-    );
-
-    // 2. PQC client connects cleanly
-    let pqc_tls = ClientConfig::builder_with_provider(pqc_strict_provider())
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let pqc_client = reqwest::Client::builder()
-        .no_proxy()
-        .tls_backend_preconfigured(pqc_tls)
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
-    assert_eq!(
-        pqc_client
-            .get(format!("{base_url}/healthz"))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
-
-    // 3. Create tenant & upstream pool with pqc_strict = true
-    assert_eq!(
-        pqc_client
-            .post(format!("{base_url}/api/v1/tenants"))
-            .bearer_auth(admin_token)
-            .json(&UpsertTenantRequest {
-                id: TenantId::new("t-pqc"),
-                name: "PQC Tenant".to_owned(),
-                enabled: true,
-            })
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
-
-    let up_resp: UpsertRevisionResponse<UpstreamPoolResponse> = pqc_client
-        .post(format!("{base_url}/api/v1/upstreams"))
-        .bearer_auth(admin_token)
-        .json(&UpstreamPoolUpsertRequest {
-            id: UpstreamPoolId::new("pool-pqc"),
-            tenant_id: Some(TenantId::new("t-pqc")),
-            endpoints: vec![UpstreamEndpoint {
-                addr: "10.0.0.20:443".to_owned(),
-                weight: 1,
-                tls: true,
-            }],
-            lb_policy: LbPolicy::P2cEwma,
-            health_check: HealthCheckConfig::default(),
-            origin_sni: None,
-            origin_mtls: None,
-            pqc_strict: true,
-        })
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(up_resp.item.pqc_strict);
-    assert!(
-        store
-            .get_upstream_pool(&UpstreamPoolId::new("pool-pqc"))
-            .await
-            .unwrap()
-            .unwrap()
-            .pqc_strict
-    );
-
-    // 4. Issue cert with explicit key_algorithm & account_key_algorithm
-    let issued: CertMutationResponse = pqc_client
-        .post(format!("{base_url}/api/v1/certs/issue"))
-        .bearer_auth(admin_token)
-        .json(&IssueCertRequest {
-            tenant_id: Some(TenantId::new("t-pqc")),
-            cert_id: Some(CertId::new("cert-pqc-1")),
-            subjects: vec!["pqc.example.com".to_owned()],
-            directory_url: None,
-            challenge_type: Some("http-01".to_owned()),
-            key_algorithm: Some("ml-dsa-65".to_owned()),
-            account_key_algorithm: Some("ml-dsa-87".to_owned()),
-        })
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(
-        issued.certificate.key_algorithm.as_deref(),
-        Some("ml-dsa-65")
-    );
-    assert_eq!(
-        *recorder.calls.lock().await,
-        vec![(Some(KeyAlgorithm::MlDsa65), Some(KeyAlgorithm::MlDsa87))]
-    );
-
-    // Invalid key_algorithm yields 400 Bad Request
-    let bad_alg = pqc_client
-        .post(format!("{base_url}/api/v1/certs/issue"))
-        .bearer_auth(admin_token)
-        .json(&IssueCertRequest {
-            tenant_id: Some(TenantId::new("t-pqc")),
-            cert_id: None,
-            subjects: vec!["bad.example.com".to_owned()],
-            directory_url: None,
-            challenge_type: None,
-            key_algorithm: Some("not-an-alg".to_owned()),
-            account_key_algorithm: None,
-        })
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(bad_alg.status(), StatusCode::BAD_REQUEST);
-
-    handle.shutdown().await;
 }
 
 #[tokio::test]

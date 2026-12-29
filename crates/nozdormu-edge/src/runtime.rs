@@ -11,8 +11,7 @@ use std::time::Duration;
 use nozdormu_edge_acme::AutoTlsSubsystem;
 use nozdormu_edge_agent::{
     AccessLogHandle, AccessLogWriter, AdminServerHandle, AgentStatus, EdgeAgent, EdgeAgentHandle,
-    EdgeMeshAgentBridge, EdgeTelemetrySink, HubHttp01FallbackClient, MetricsRegistry,
-    spawn_admin_server,
+    EdgeTelemetrySink, HubHttp01FallbackClient, MetricsRegistry, spawn_admin_server,
 };
 use nozdormu_edge_cache::{CacheEngine, CacheSubsystem};
 use nozdormu_edge_h3::{bind_h3_endpoint_with_options, serve_h3_endpoint};
@@ -21,8 +20,8 @@ use nozdormu_edge_proxy::{
     serve_http_listener_with_tuning, serve_https_listener_with_tuning,
 };
 use nozdormu_edge_rules::SiteGovernanceTable;
-use nozdormu_edge_tls::{CertRoutingTable, SniCertRouter, TlsIngressState};
-use nozdormu_edge_upstream::{MeshTerminalL7Handler, UpstreamPoolManager, spawn_health_prober};
+use nozdormu_edge_tls::{SniCertRouter, TlsIngressState};
+use nozdormu_edge_upstream::{UpstreamPoolManager, spawn_health_prober};
 use nozdormu_edge_waf::{
     ChannelWafAuditSink, WafAuditSink, WafProfilePool, WafSubsystem, noop_audit_sink,
 };
@@ -32,18 +31,17 @@ use nozdormu_gateway_ir::{
     ListenerSpec, TlsMode,
 };
 use nozdormu_gateway_l4::ListenerManager;
-use nozdormu_mesh_te::{
-    MeshEngineState, MeshProbeHandle, MeshQuicRelay, MeshRelayTlsConfig, OriginLegEdgeV1,
-    spawn_mesh_probe_runtime,
-};
-use nozdormu_proto::{MeshNodeTelemetryDto, MeshRosterPayloadV1, NodeId, WafMode};
+use nozdormu_mesh_te::{MeshEngineState, MeshQuicRelay};
+use nozdormu_proto::WafMode;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
-use zeroize::Zeroizing;
+mod credentials;
+mod mesh;
+use mesh::{MeshRuntimeBundle, start_mesh_runtime};
 
 use crate::applier::GatewayApplier;
 
-use crate::config::{EdgeConfig, EdgeMode, EdgeRole, MeshConfig};
+use crate::config::{EdgeConfig, EdgeMode, EdgeRole, KubernetesSource};
 use crate::error::EdgeError;
 use crate::front::{FrontHandle, FrontRuntime};
 use crate::socket::{bind_std_tcp_listener, bind_tcp_listener, bind_udp_socket_with_buf};
@@ -319,7 +317,7 @@ impl EdgeServerHandle {
             cache_subsystem.shutdown().await;
         }
         if let Some(tls_state) = &self.tls_state {
-            tls_state.shutdown().await;
+            tls_state.shutdown();
         }
     }
 }
@@ -411,7 +409,8 @@ impl EdgeRuntime {
         ));
 
         let pipeline = Arc::new(
-            ProxyPipeline::new(Arc::clone(&upstreams), tls_state.http01_responder().clone())
+            ProxyPipeline::new(Arc::clone(&upstreams), tls_state.challenges().clone())
+                .with_tls_router(Arc::clone(tls_state.sni_router()))
                 .with_global_features(config.features.clone())
                 .with_cache_subsystem(Arc::clone(&cache_subsystem))
                 .with_skip_waf_on_cache_hit(config.cache.skip_waf_on_cache_hit)
@@ -426,7 +425,7 @@ impl EdgeRuntime {
         let admin_status = Arc::new(AgentStatus::default());
         sync_status_feature_flags(&admin_status, &pipeline, &cache_subsystem, &waf_subsystem);
 
-        let (shutdown_tx, _shutdown_rx, plain_addrs, tls_addrs, h3_addrs, tasks) =
+        let (shutdown_tx, shutdown_rx, plain_addrs, tls_addrs, h3_addrs, mut tasks) =
             spawn_listeners_and_workers(
                 config,
                 &pipeline,
@@ -435,6 +434,31 @@ impl EdgeRuntime {
                 &upstreams,
             )?;
 
+        tasks.extend(config.watch_credential_files(
+            compiled.upstream_configs,
+            &upstreams,
+            &tls_state,
+            shutdown_rx,
+        ));
+        let auto_tls = compiled
+            .auto_tls
+            .as_ref()
+            .map(|spec| {
+                AutoTlsSubsystem::start_local(
+                    spec,
+                    &tls_state,
+                    nozdormu_edge_tls::ServingListeners {
+                        dot: Vec::new(),
+                        https: tls_addrs.clone(),
+                        h3: h3_addrs.clone(),
+                    },
+                )
+                .map(Arc::new)
+            })
+            .transpose()?;
+        admin_status
+            .feature_auto_tls_active
+            .store(auto_tls.is_some(), Ordering::Release);
         Ok(EdgeServerHandle {
             http_addrs: plain_addrs,
             https_addrs: tls_addrs,
@@ -443,7 +467,7 @@ impl EdgeRuntime {
             pipeline: Some(pipeline),
             cache_subsystem: Some(cache_subsystem),
             waf_subsystem: Some(waf_subsystem),
-            auto_tls: None,
+            auto_tls,
             listener_manager: None,
             file_watch: None,
             kube_provider: None,
@@ -540,16 +564,9 @@ impl EdgeRuntime {
                     && let (Some(pipeline), Some(upstreams)) =
                         (handle.pipeline.as_ref(), handle.upstreams.as_ref())
                 {
-                    let node_id = NodeId::new(
-                        config
-                            .mesh
-                            .node_id
-                            .clone()
-                            .unwrap_or_else(|| "edge-local".to_owned()),
-                    );
                     let bundle = start_mesh_runtime(
                         &config.mesh,
-                        node_id,
+                        None,
                         Arc::clone(pipeline),
                         Arc::clone(upstreams),
                         Arc::clone(&handle.metrics),
@@ -578,23 +595,10 @@ impl EdgeRuntime {
 
     #[allow(clippy::too_many_lines)]
     async fn start_kubernetes(config: &EdgeConfig) -> Result<EdgeServerHandle, EdgeError> {
-        let kc = config.kubernetes.clone().unwrap_or_default();
-        let kube_cfg = if let Some(ref url) = kc.server_url {
-            nozdormu_k8s_client::KubeClientConfig::plain(url.clone())
-        } else if let Some(ref path) = kc.kubeconfig_path {
-            nozdormu_k8s_client::KubeClientConfig::from_kubeconfig_path(path)?
-        } else {
-            nozdormu_k8s_client::KubeClientConfig::from_in_cluster(
-                kc.in_cluster_host.as_deref(),
-                kc.in_cluster_port.as_deref(),
-            )
-        };
-        let kube_client = nozdormu_k8s_client::KubeClient::new(kube_cfg)?;
-
+        let source = config.validate_kubernetes()?;
         let upstreams = Arc::new(UpstreamPoolManager::new());
         upstreams.set_transport_tuning(config.ingress_transport_tuning());
-        let fallback_certs = config.load_fallback_certs()?;
-        let sni_router = Arc::new(SniCertRouter::new());
+        let sni_router = config.tls.managed_router()?;
         let tls_state = Arc::new(TlsIngressState::new_with_pqc(
             sni_router,
             config.tls.pqc_strict,
@@ -619,7 +623,8 @@ impl EdgeRuntime {
             access_log_writer,
         ));
         let pipeline = Arc::new(
-            ProxyPipeline::new(Arc::clone(&upstreams), tls_state.http01_responder().clone())
+            ProxyPipeline::new(Arc::clone(&upstreams), tls_state.challenges().clone())
+                .with_tls_router(Arc::clone(tls_state.sni_router()))
                 .with_global_features(config.features.clone())
                 .with_cache_subsystem(Arc::clone(&cache_subsystem))
                 .with_skip_waf_on_cache_hit(config.cache.skip_waf_on_cache_hit)
@@ -669,52 +674,30 @@ impl EdgeRuntime {
                 Arc::clone(&listener_manager),
                 Arc::clone(&auto_tls),
                 Arc::clone(&admin_status),
-                fallback_certs,
                 cache_l2_dir,
             )
             .with_static_h3_listeners(build_static_h3_listeners(config)),
         );
 
-        let holder_identity = kc
-            .pod_name
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "nozdormu-edge-0".to_owned());
-        let pod_ip = kc.pod_ip.clone().filter(|s| !s.trim().is_empty());
-        let auto_tls_spec = kc.auto_tls.clone();
-        let lease_ns_acme = kc.lease_namespace.clone();
-        let kube_client_acme = kube_client.clone();
-
-        let provider_cfg = nozdormu_gateway_k8s::KubeProviderConfig {
-            controller_name: kc.controller_name,
-            namespaces: kc.namespaces,
-            lease_namespace: kc.lease_namespace,
-            lease_name: kc.lease_name,
-            holder_identity,
-            pod_ip,
-            global_features: config.features.clone(),
-            auto_tls: kc.auto_tls,
-            shield_headless_service: kc.shield_headless_service,
-            gateway_addresses: kc.gateway_addresses,
-            auto_provision_service: kc.auto_provision_service,
-            service_type: kc.service_type,
-            service_selector: kc.service_selector,
-            enable_status_updates: kc.enable_status_updates,
-            debounce: Duration::from_millis(50),
-            lease_duration: Duration::from_secs(15),
-            lease_renew_interval: Duration::from_secs(5),
-        };
-
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (event_tx, mut event_rx) = mpsc::channel(64);
-        let kube_handle = nozdormu_gateway_k8s::KubeEmbeddedProvider::spawn(
-            kube_client,
-            provider_cfg,
-            event_tx,
-            shutdown_rx.clone(),
-        );
-
-        // Apply the initial snapshot emitted by the Initial-Sync Barrier before returning ready.
+        let mut tasks = Vec::new();
+        let kube_provider = match source {
+            KubernetesSource::Api(api) => Some(nozdormu_gateway_k8s::KubeEmbeddedProvider::spawn(
+                api.client()?,
+                *api,
+                event_tx,
+                shutdown_rx.clone(),
+            )),
+            KubernetesSource::Watch(agent) => {
+                tasks.push(crate::gateway_watch::spawn(
+                    *agent,
+                    event_tx,
+                    shutdown_rx.clone(),
+                ));
+                None
+            }
+        };
         if let Some(first_ev) = tokio::time::timeout(Duration::from_secs(30), event_rx.recv())
             .await
             .ok()
@@ -758,67 +741,18 @@ impl EdgeRuntime {
         });
 
         let prober_task = spawn_health_prober(Arc::clone(&upstreams), shutdown_rx.clone());
-        let mut tasks = vec![applier_task, prober_task];
-        if let Some(spec) = auto_tls_spec
-            && spec.enabled
-            && config.features.auto_tls.allows_activation()
-        {
-            let mut leader_rx = kube_handle.subscribe_leader();
-            let auto_tls_bg = Arc::clone(&auto_tls);
-            let tls_bg = Arc::clone(&tls_state);
-            let mode = config.features.auto_tls;
-            let mut acme_shutdown = shutdown_rx;
-            tasks.push(tokio::spawn(async move {
-                let store =
-                    nozdormu_gateway_k8s::KubeSecretLersStore::new(kube_client_acme, lease_ns_acme);
-                loop {
-                    if *leader_rx.borrow() {
-                        if let Err(err) = auto_tls_bg
-                            .reconcile_with_default_transport(
-                                Some(&spec),
-                                mode,
-                                Arc::clone(&tls_bg),
-                                store.clone(),
-                            )
-                            .await
-                        {
-                            tracing::warn!(error = %err, "Leader Auto-TLS reconcile failed");
-                        }
-                    } else {
-                        auto_tls_bg.deactivate().await;
-                    }
-                    tokio::select! {
-                        changed = leader_rx.changed() => {
-                            if changed.is_err() {
-                                break;
-                            }
-                        }
-                        changed = acme_shutdown.changed() => {
-                            if changed.is_err() || *acme_shutdown.borrow() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }));
-        }
-        let bound = listener_manager.bound_listeners().await;
-        let mut http_addrs = Vec::new();
-        let mut tls_addrs = Vec::new();
-        let mut h3_addrs = Vec::new();
-        for (_, proto, addr) in bound {
-            match proto {
-                nozdormu_gateway_ir::ListenerProtocol::Http => http_addrs.push(addr),
-                nozdormu_gateway_ir::ListenerProtocol::Https => tls_addrs.push(addr),
-                nozdormu_gateway_ir::ListenerProtocol::H3 => h3_addrs.push(addr),
-                _ => {}
-            }
-        }
-
+        tasks.extend([applier_task, prober_task]);
+        tasks.extend(config.watch_credential_files(
+            Vec::new(),
+            &upstreams,
+            &tls_state,
+            shutdown_rx,
+        ));
+        let (http_addrs, tls) = listener_manager.http_endpoints().await;
         Ok(EdgeServerHandle {
             http_addrs,
-            https_addrs: tls_addrs,
-            h3_addrs,
+            https_addrs: tls.https,
+            h3_addrs: tls.h3,
             admin_addr,
             pipeline: Some(pipeline),
             cache_subsystem: Some(cache_subsystem),
@@ -826,7 +760,7 @@ impl EdgeRuntime {
             auto_tls: Some(auto_tls),
             listener_manager: Some(listener_manager),
             file_watch: None,
-            kube_provider: Some(kube_handle),
+            kube_provider,
             tls_state: Some(tls_state),
             upstreams: Some(upstreams),
             metrics,
@@ -851,13 +785,13 @@ impl EdgeRuntime {
         })?;
         let mut opts = FileWatchOptions::new(gw_path);
         opts.enable_sighup = config.enable_sighup_reload;
+        opts.allow_automatic_https = config.features.auto_tls.allows_activation();
         let mut provider = FileWatchProvider::new(opts);
         let initial_snapshot = provider.load_initial()?;
 
         let upstreams = Arc::new(UpstreamPoolManager::new());
         upstreams.set_transport_tuning(config.ingress_transport_tuning());
-        let fallback_certs = config.load_fallback_certs()?;
-        let sni_router = Arc::new(SniCertRouter::new());
+        let sni_router = config.tls.managed_router()?;
         let tls_state = Arc::new(TlsIngressState::new_with_pqc(
             sni_router,
             config.tls.pqc_strict,
@@ -882,7 +816,8 @@ impl EdgeRuntime {
             access_log_writer,
         ));
         let pipeline = Arc::new(
-            ProxyPipeline::new(Arc::clone(&upstreams), tls_state.http01_responder().clone())
+            ProxyPipeline::new(Arc::clone(&upstreams), tls_state.challenges().clone())
+                .with_tls_router(Arc::clone(tls_state.sni_router()))
                 .with_global_features(initial_snapshot.features.clone())
                 .with_cache_subsystem(Arc::clone(&cache_subsystem))
                 .with_skip_waf_on_cache_hit(config.cache.skip_waf_on_cache_hit)
@@ -914,7 +849,6 @@ impl EdgeRuntime {
                 Arc::clone(&listener_manager),
                 Arc::clone(&auto_tls),
                 Arc::clone(&admin_status),
-                fallback_certs,
                 cache_l2_dir,
             )
             .with_static_h3_listeners(build_static_h3_listeners(config)),
@@ -960,7 +894,14 @@ impl EdgeRuntime {
             }
         });
 
-        let prober_task = spawn_health_prober(Arc::clone(&upstreams), shutdown_rx);
+        let prober_task = spawn_health_prober(Arc::clone(&upstreams), shutdown_rx.clone());
+        let mut tasks = vec![applier_task, prober_task];
+        tasks.extend(config.watch_credential_files(
+            Vec::new(),
+            &upstreams,
+            &tls_state,
+            shutdown_rx,
+        ));
         let (admin_addr, admin_handle) = match config.admin.to_admin_server_config() {
             Some(admin_cfg) => {
                 let h =
@@ -971,23 +912,11 @@ impl EdgeRuntime {
             None => (None, None),
         };
 
-        let bound = listener_manager.bound_listeners().await;
-        let mut http_addrs = Vec::new();
-        let mut tls_addrs = Vec::new();
-        let mut h3_addrs = Vec::new();
-        for (_, proto, addr) in bound {
-            match proto {
-                nozdormu_gateway_ir::ListenerProtocol::Http => http_addrs.push(addr),
-                nozdormu_gateway_ir::ListenerProtocol::Https => tls_addrs.push(addr),
-                nozdormu_gateway_ir::ListenerProtocol::H3 => h3_addrs.push(addr),
-                _ => {}
-            }
-        }
-
+        let (http_addrs, tls) = listener_manager.http_endpoints().await;
         Ok(EdgeServerHandle {
             http_addrs,
-            https_addrs: tls_addrs,
-            h3_addrs,
+            https_addrs: tls.https,
+            h3_addrs: tls.h3,
             admin_addr,
             pipeline: Some(pipeline),
             cache_subsystem: Some(cache_subsystem),
@@ -1004,7 +933,7 @@ impl EdgeRuntime {
             admin: admin_handle,
             access_log: access_log_handle,
             shutdown_tx,
-            tasks: vec![applier_task, prober_task],
+            tasks,
             front: None,
             worker: None,
             mesh: None,
@@ -1013,7 +942,7 @@ impl EdgeRuntime {
 
     #[allow(clippy::too_many_lines)]
     async fn start_cluster(config: &EdgeConfig) -> Result<EdgeServerHandle, EdgeError> {
-        let (mut agent_cfg, fallback_cert) = config.validate_cluster()?;
+        let (mut agent_cfg, sni_router) = config.validate_cluster()?;
         let cluster_cfg = config
             .cluster
             .as_ref()
@@ -1021,11 +950,6 @@ impl EdgeRuntime {
 
         let upstreams = Arc::new(UpstreamPoolManager::new());
         upstreams.set_transport_tuning(config.ingress_transport_tuning());
-        let mut cert_table = CertRoutingTable::new().with_fallback(fallback_cert);
-        for extra_fb in config.load_fallback_certs()? {
-            cert_table.insert_fallback(extra_fb);
-        }
-        let sni_router = Arc::new(SniCertRouter::with_table(cert_table));
         let tls_state = Arc::new(TlsIngressState::new_with_pqc(
             sni_router,
             config.tls.pqc_strict,
@@ -1055,7 +979,8 @@ impl EdgeRuntime {
         let waf_audit_sink: Arc<dyn WafAuditSink> = Arc::new(waf_sink);
 
         let mut pipeline_builder =
-            ProxyPipeline::new(Arc::clone(&upstreams), tls_state.http01_responder().clone())
+            ProxyPipeline::new(Arc::clone(&upstreams), tls_state.challenges().clone())
+                .with_tls_router(Arc::clone(tls_state.sni_router()))
                 .with_cache(Arc::clone(&cache))
                 .with_skip_waf_on_cache_hit(config.cache.skip_waf_on_cache_hit)
                 .with_governance(governance)
@@ -1076,14 +1001,9 @@ impl EdgeRuntime {
         let pipeline = Arc::new(pipeline_builder);
         let admin_status_pre = Arc::new(AgentStatus::default());
         let mesh_bundle = if config.mesh.enabled {
-            let mesh_node_id = config
-                .mesh
-                .node_id
-                .as_deref()
-                .map_or_else(|| agent_cfg.node_id.clone(), NodeId::new);
             let bundle = start_mesh_runtime(
                 &config.mesh,
-                mesh_node_id,
+                Some(&agent_cfg),
                 Arc::clone(&pipeline),
                 Arc::clone(&upstreams),
                 Arc::clone(&metrics),
@@ -1130,7 +1050,7 @@ impl EdgeRuntime {
         let admin_status = Arc::clone(agent_handle.status());
         sync_status_feature_flags(&admin_status, &pipeline, &cache_subsystem, &waf_subsystem);
 
-        let (shutdown_tx, _shutdown_rx, plain_addrs, tls_addrs, h3_addrs, tasks) =
+        let (shutdown_tx, shutdown_rx, plain_addrs, tls_addrs, h3_addrs, mut tasks) =
             spawn_listeners_and_workers(
                 config,
                 &pipeline,
@@ -1138,6 +1058,20 @@ impl EdgeRuntime {
                 &cache_subsystem,
                 &upstreams,
             )?;
+        tasks.extend(config.watch_credential_files(
+            Vec::new(),
+            &upstreams,
+            &tls_state,
+            shutdown_rx,
+        ));
+        agent_handle.applier().set_serving_listeners(
+            &plain_addrs,
+            nozdormu_edge_tls::ServingListeners {
+                dot: Vec::new(),
+                https: tls_addrs.clone(),
+                h3: h3_addrs.clone(),
+            },
+        );
 
         Ok(EdgeServerHandle {
             http_addrs: plain_addrs,
@@ -1167,290 +1101,6 @@ impl EdgeRuntime {
     }
 }
 
-struct MeshRuntimeBundle {
-    engine: Arc<MeshEngineState>,
-    probe: Option<MeshProbeHandle>,
-    relay: Option<MeshQuicRelay>,
-    bridge: Arc<dyn EdgeMeshAgentBridge>,
-    metrics_shutdown_tx: watch::Sender<bool>,
-    metrics_task: Option<JoinHandle<()>>,
-}
-
-impl MeshRuntimeBundle {
-    async fn shutdown(mut self) {
-        let _ = self.metrics_shutdown_tx.send(true);
-        if let Some(task) = self.metrics_task.take() {
-            task.abort();
-            let _ = task.await;
-        }
-        if let Some(relay) = self.relay.take() {
-            relay.shutdown().await;
-        }
-        if let Some(probe) = self.probe.take() {
-            probe.shutdown().await;
-        }
-    }
-}
-
-struct RuntimeMeshBridge {
-    engine: Arc<MeshEngineState>,
-    relay: Option<MeshQuicRelay>,
-    probe_addr: SocketAddr,
-    relay_addr: Option<SocketAddr>,
-}
-
-impl EdgeMeshAgentBridge for RuntimeMeshBridge {
-    fn apply_roster(&self, roster: MeshRosterPayloadV1) {
-        let secret_opt = if roster.cluster_secret.len() == 32 {
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(roster.cluster_secret.as_slice());
-            Some(arr)
-        } else {
-            None
-        };
-        if let Err(err) = self.engine.apply_roster(
-            secret_opt,
-            &roster.peers,
-            roster.mode,
-            roster.max_relay_hops,
-        ) {
-            tracing::warn!(error = %err, "failed to apply MeshRosterV1");
-        }
-    }
-
-    fn build_telemetry(&self) -> Option<MeshNodeTelemetryDto> {
-        Some(self.engine.build_telemetry_report(now_unix_ms()))
-    }
-
-    fn status_json(&self) -> String {
-        let table = self.engine.route_table();
-        let report = self.engine.build_telemetry_report(now_unix_ms());
-        let active_relays = self.relay.as_ref().map_or(0, MeshQuicRelay::active_relays);
-        let loop_rejections = self
-            .relay
-            .as_ref()
-            .map_or(0, MeshQuicRelay::loop_rejections);
-        let payload = serde_json::json!({
-            "enabled": true,
-            "node_id": self.engine.self_node().as_str(),
-            "mode": self.engine.mode().as_str(),
-            "probe_addr": self.probe_addr.to_string(),
-            "relay_addr": self.relay_addr.map(|a| a.to_string()),
-            "active_peer_links": report.active_peer_links,
-            "active_relays": active_relays,
-            "active_relay_routes": table.active_relay_count(),
-            "simulated_saved_us": table.simulated_saved_us,
-            "reroutes_total": self.engine.reroutes_total(),
-            "data_liveness_saves_total": self.engine.data_liveness_saves_total(),
-            "loop_rejections": loop_rejections,
-            "all_egress_isolated": report.all_egress_isolated,
-            "pools": report.pools,
-        });
-        serde_json::to_string(&payload).unwrap_or_else(|_| r#"{"enabled":true}"#.to_owned())
-    }
-}
-
-#[allow(clippy::too_many_lines)]
-async fn start_mesh_runtime(
-    cfg: &MeshConfig,
-    node_id: NodeId,
-    pipeline: Arc<ProxyPipeline>,
-    upstreams: Arc<UpstreamPoolManager>,
-    metrics: Arc<MetricsRegistry>,
-    admin_status: Arc<AgentStatus>,
-) -> Result<MeshRuntimeBundle, EdgeError> {
-    let secret = parse_mesh_secret(
-        cfg.cluster_secret_hex
-            .as_ref()
-            .map(nozdormu_proto::SecretText::expose_secret),
-    )?;
-    let engine = Arc::new(MeshEngineState::new(
-        node_id.clone(),
-        now_unix_ms().max(1),
-        secret,
-        cfg.mode,
-        cfg.max_relay_hops,
-    ));
-    let upstreams_cb = Arc::clone(&upstreams);
-    engine.set_origin_legs_callback(Arc::new(move || {
-        upstreams_cb
-            .collect_origin_leg_snapshots()
-            .into_iter()
-            .map(|s| OriginLegEdgeV1 {
-                pool_id: s.pool_id,
-                healthy: s.healthy,
-                ttfb_ewma_us: s.ttfb_ewma_us,
-                rev_goodput_kbps: s.rev_goodput_kbps,
-                error_rate_bps: s.error_rate_bps,
-                windlord_q_ema_u16: s.windlord_q_ema_u16,
-            })
-            .collect()
-    }));
-
-    let probe_bind = cfg
-        .probe_bind_addr
-        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
-    let probe = spawn_mesh_probe_runtime(Arc::clone(&engine), probe_bind).await?;
-    let adv_probe = cfg
-        .probe_advertise_addr
-        .unwrap_or_else(|| probe.local_addr());
-
-    let relay = if let Some(tls) = load_mesh_tls_config(cfg)? {
-        let relay_bind = cfg
-            .relay_bind_addr
-            .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
-        let r = MeshQuicRelay::bind(
-            relay_bind,
-            node_id,
-            Arc::clone(&engine),
-            Arc::clone(&upstreams),
-            &tls,
-        )?;
-        let terminal: Arc<dyn MeshTerminalL7Handler> = pipeline;
-        r.set_terminal_l7_handler(Some(terminal));
-        upstreams.set_mesh_relay(Some(Arc::new(r.clone())));
-        Some(r)
-    } else {
-        None
-    };
-    let adv_relay = relay
-        .as_ref()
-        .map(|r| cfg.relay_advertise_addr.unwrap_or_else(|| r.local_addr()));
-
-    engine.set_advertised_info(
-        Some(adv_probe.to_string()),
-        adv_relay.map(|a| a.to_string()),
-        cfg.region.clone(),
-    );
-    if !cfg.peers.is_empty() {
-        engine.apply_roster(Some(secret), &cfg.peers, cfg.mode, cfg.max_relay_hops)?;
-    }
-
-    let bridge_impl = Arc::new(RuntimeMeshBridge {
-        engine: Arc::clone(&engine),
-        relay: relay.clone(),
-        probe_addr: adv_probe,
-        relay_addr: adv_relay,
-    });
-    let status_bridge = Arc::clone(&bridge_impl);
-    *admin_status.mesh_status_fn.lock() = Some(Arc::new(move || status_bridge.status_json()));
-
-    let (metrics_shutdown_tx, mut metrics_shutdown_rx) = watch::channel(false);
-    let m_engine = Arc::clone(&engine);
-    let m_relay = relay.clone();
-    let metrics_task = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_millis(250));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = tick.tick() => {
-                    let active = m_relay.as_ref().map_or(0, MeshQuicRelay::active_relays);
-                    let table = m_engine.route_table();
-                    metrics.mesh_active_relays.store(active, Ordering::Relaxed);
-                    metrics.mesh_reroutes_total.store(m_engine.reroutes_total(), Ordering::Relaxed);
-                    metrics.mesh_owd_shift_us.store(table.simulated_saved_us, Ordering::Relaxed);
-                    metrics.mesh_data_liveness_saves_total.store(
-                        m_engine.data_liveness_saves_total(),
-                        Ordering::Relaxed,
-                    );
-                }
-                changed = metrics_shutdown_rx.changed() => {
-                    if changed.is_err() || *metrics_shutdown_rx.borrow() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-
-    Ok(MeshRuntimeBundle {
-        engine,
-        probe: Some(probe),
-        relay,
-        bridge: bridge_impl,
-        metrics_shutdown_tx,
-        metrics_task: Some(metrics_task),
-    })
-}
-
-fn load_mesh_tls_config(cfg: &MeshConfig) -> Result<Option<MeshRelayTlsConfig>, EdgeError> {
-    let ca_pem = if let Some(ref pem) = cfg.ca_pem {
-        Some(pem.clone())
-    } else if let Some(ref path) = cfg.ca_path {
-        Some(
-            std::fs::read_to_string(path).map_err(|source| EdgeError::IoPath {
-                path: path.clone(),
-                source,
-            })?,
-        )
-    } else {
-        None
-    };
-    let cert_pem = if let Some(ref pem) = cfg.cert_pem {
-        Some(pem.clone())
-    } else if let Some(ref path) = cfg.cert_path {
-        Some(
-            std::fs::read_to_string(path).map_err(|source| EdgeError::IoPath {
-                path: path.clone(),
-                source,
-            })?,
-        )
-    } else {
-        None
-    };
-    let key_pem = if let Some(ref pem) = cfg.key_pem {
-        Some(Zeroizing::new(pem.expose_secret().to_owned()))
-    } else if let Some(ref path) = cfg.key_path {
-        Some(Zeroizing::new(std::fs::read_to_string(path).map_err(
-            |source| EdgeError::IoPath {
-                path: path.clone(),
-                source,
-            },
-        )?))
-    } else {
-        None
-    };
-
-    match (ca_pem, cert_pem, key_pem) {
-        (None, None, None) => Ok(None),
-        (Some(ca), Some(cert), Some(key)) => Ok(Some(MeshRelayTlsConfig {
-            ca_pem: ca,
-            cert_pem: cert,
-            key_pem: key,
-            server_name: cfg.server_name.clone(),
-            pqc_strict: cfg.pqc_strict,
-        })),
-        _ => Err(EdgeError::Config(
-            "mesh TLS requires ca, cert, and key together".to_owned(),
-        )),
-    }
-}
-
-fn parse_mesh_secret(hex_opt: Option<&str>) -> Result<[u8; 32], EdgeError> {
-    let Some(raw) = hex_opt.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok([0u8; 32]);
-    };
-    if raw.len() != 64 {
-        return Err(EdgeError::Config(
-            "mesh.cluster_secret_hex must be exactly 64 hex characters (32 bytes)".to_owned(),
-        ));
-    }
-    let mut out = [0u8; 32];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let pair = &raw[i * 2..i * 2 + 2];
-        *slot = u8::from_str_radix(pair, 16).map_err(|_| {
-            EdgeError::Config("invalid hex byte in mesh.cluster_secret_hex".to_owned())
-        })?;
-    }
-    Ok(out)
-}
-
-fn now_unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
-
 type ListenerSpawnTuple = (
     watch::Sender<bool>,
     watch::Receiver<bool>,
@@ -1460,7 +1110,7 @@ type ListenerSpawnTuple = (
     Vec<JoinHandle<()>>,
 );
 
-fn sync_status_feature_flags(
+pub(crate) fn sync_status_feature_flags(
     status: &AgentStatus,
     pipeline: &ProxyPipeline,
     cache_subsystem: &CacheSubsystem,

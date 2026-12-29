@@ -15,15 +15,14 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use lers::core::HttpTransport;
-use lers::proto::{ChallengeType, SubjectId};
-use nozdormu_ctrl_acme::{AcmeError, AcmeManager, IssuedCertRecord, KeyAlgorithm};
+use nozdormu_ctrl_acme::{
+    AcmeError, AcmeManager, CertificateAction, CertificateOrder, IssuedCertRecord, SiteHttps,
+};
 use nozdormu_ctrl_hub::WatchHub;
 use nozdormu_ctrl_store::now_unix_ms;
 use nozdormu_proto::tls::{pqc_priority_provider, provider_for_pqc_strict};
-use nozdormu_proto::{CertId, ObservationSessionRegistry, SecretText, TenantId};
+use nozdormu_proto::{CertId, ObservationSessionRegistry, SecretText, SiteConfig, TenantId};
 use rustls::ServerConfig;
-use rustls_pki_types::pem::PemObject as _;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -40,32 +39,42 @@ pub type ApiFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, AcmeError>> + 
 /// Object-safe abstraction over [`AcmeManager`] so [`CtrlApiServer`] can serve any
 /// `HttpTransport` without viral generic parameters.
 pub trait AcmeOps: Send + Sync {
-    /// Issues an ACME certificate via `lers`.
-    fn issue_acme_certificate<'a>(
+    #[doc = "Compile authorized certificate bindings before committing a site."]
+    fn plan_site<'a>(
         &'a self,
-        tenant_id: TenantId,
-        cert_id: Option<CertId>,
-        subjects: Vec<SubjectId>,
-        directory_url: &'a Url,
-        challenge_type: ChallengeType,
-    ) -> ApiFuture<'a, IssuedCertRecord>;
-
-    /// Issues an ACME certificate via `lers` with explicit certificate and account key algorithm
-    /// overrides.
-    #[allow(clippy::too_many_arguments)]
-    fn issue_acme_certificate_with_options<'a>(
-        &'a self,
-        tenant_id: TenantId,
-        cert_id: Option<CertId>,
-        subjects: Vec<SubjectId>,
-        directory_url: &'a Url,
-        challenge_type: ChallengeType,
-        key_algorithm: Option<KeyAlgorithm>,
-        account_key_algorithm: Option<KeyAlgorithm>,
-    ) -> ApiFuture<'a, IssuedCertRecord> {
-        let _ = (key_algorithm, account_key_algorithm);
-        self.issue_acme_certificate(tenant_id, cert_id, subjects, directory_url, challenge_type)
+        site: &'a mut SiteConfig,
+        mode: Option<SiteHttps>,
+        directory: &'a Url,
+    ) -> ApiFuture<'a, Vec<zilliax::hosted::Intent>> {
+        let _ = (site, mode, directory);
+        Box::pin(async {
+            Err(AcmeError::InvalidInput(
+                "automatic HTTPS unavailable".into(),
+            ))
+        })
     }
+
+    #[doc = "Perform an authenticated certificate operation."]
+    fn operate<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        id: &'a CertId,
+        action: CertificateAction,
+        directory: &'a Url,
+    ) -> ApiFuture<'a, nozdormu_ctrl_store::CertificateLifecycle> {
+        let _ = (tenant, id, action, directory);
+        Box::pin(async {
+            Err(AcmeError::InvalidInput(
+                "certificate operations unavailable".into(),
+            ))
+        })
+    }
+
+    #[doc = "Reconcile committed site or policy changes."]
+    fn wake(&self) {}
+
+    #[doc = "Ensure a private or ACME binding."]
+    fn issue(&self, order: CertificateOrder) -> ApiFuture<'_, IssuedCertRecord>;
 
     /// Validates and persists a custom PEM certificate bundle.
     fn upload_custom_certificate(
@@ -79,52 +88,35 @@ pub trait AcmeOps: Send + Sync {
 }
 
 impl<T: HttpTransport + Clone + 'static> AcmeOps for AcmeManager<T> {
-    fn issue_acme_certificate<'a>(
+    #[doc = "Compile authorized certificate bindings before committing a site."]
+    fn plan_site<'a>(
         &'a self,
-        tenant_id: TenantId,
-        cert_id: Option<CertId>,
-        subjects: Vec<SubjectId>,
-        directory_url: &'a Url,
-        challenge_type: ChallengeType,
-    ) -> ApiFuture<'a, IssuedCertRecord> {
-        Box::pin(async move {
-            Self::issue_acme_certificate(
-                self,
-                tenant_id,
-                cert_id,
-                subjects,
-                directory_url,
-                challenge_type,
-            )
-            .await
-        })
+        site: &'a mut SiteConfig,
+        mode: Option<SiteHttps>,
+        directory: &'a Url,
+    ) -> ApiFuture<'a, Vec<zilliax::hosted::Intent>> {
+        Box::pin(Self::plan_site(self, site, mode, directory))
     }
 
-    fn issue_acme_certificate_with_options<'a>(
+    #[doc = "Perform an authenticated certificate operation."]
+    fn operate<'a>(
         &'a self,
-        tenant_id: TenantId,
-        cert_id: Option<CertId>,
-        subjects: Vec<SubjectId>,
-        directory_url: &'a Url,
-        challenge_type: ChallengeType,
-        key_algorithm: Option<KeyAlgorithm>,
-        account_key_algorithm: Option<KeyAlgorithm>,
-    ) -> ApiFuture<'a, IssuedCertRecord> {
-        Box::pin(async move {
-            Self::issue_acme_certificate_with_options(
-                self,
-                tenant_id,
-                cert_id,
-                subjects,
-                directory_url,
-                challenge_type,
-                key_algorithm,
-                account_key_algorithm,
-            )
-            .await
-        })
+        tenant: &'a TenantId,
+        id: &'a CertId,
+        action: CertificateAction,
+        directory: &'a Url,
+    ) -> ApiFuture<'a, nozdormu_ctrl_store::CertificateLifecycle> {
+        Box::pin(Self::operate(self, tenant, id, action, directory))
     }
 
+    #[doc = "Reconcile committed site or policy changes."]
+    fn wake(&self) {
+        Self::wake(self);
+    }
+
+    fn issue(&self, order: CertificateOrder) -> ApiFuture<'_, IssuedCertRecord> {
+        Box::pin(Self::issue(self, order))
+    }
     fn upload_custom_certificate(
         &self,
         tenant_id: TenantId,
@@ -140,50 +132,7 @@ impl<T: HttpTransport + Clone + 'static> AcmeOps for AcmeManager<T> {
     }
 }
 
-/// Server TLS certificate chain and private key for [`CtrlApiServer`].
-#[derive(Clone)]
-pub struct ApiTlsIdentity {
-    /// Server certificate chain in PEM format (leaf first).
-    pub cert_chain_pem: String,
-    /// Server private key in PEM format (redacted in `Debug`, zeroized on drop).
-    pub key_pem: SecretText,
-}
-
-impl std::fmt::Debug for ApiTlsIdentity {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ApiTlsIdentity")
-            .field("cert_chain_pem_len", &self.cert_chain_pem.len())
-            .field("key_pem", &"[REDACTED]")
-            .finish()
-    }
-}
-
-impl ApiTlsIdentity {
-    /// Creates an [`ApiTlsIdentity`] from PEM strings.
-    #[must_use]
-    pub fn from_pem(cert_chain_pem: impl Into<String>, key_pem: SecretText) -> Self {
-        Self {
-            cert_chain_pem: cert_chain_pem.into(),
-            key_pem,
-        }
-    }
-
-    fn parse_rustls_parts(
-        &self,
-    ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), ApiError> {
-        let certs = CertificateDer::pem_slice_iter(self.cert_chain_pem.as_bytes())
-            .collect::<Result<Vec<CertificateDer<'static>>, _>>()
-            .map_err(|e| ApiError::Tls(format!("invalid API TLS certificate PEM: {e}")))?;
-        if certs.is_empty() {
-            return Err(ApiError::Tls(
-                "API TLS certificate chain PEM is empty".to_owned(),
-            ));
-        }
-        let key = PrivateKeyDer::from_pem_slice(self.key_pem.as_bytes())
-            .map_err(|e| ApiError::Tls(format!("invalid API TLS private key PEM: {e}")))?;
-        Ok((certs, key))
-    }
-}
+pub use nozdormu_ctrl_pki::ServerIdentity as ApiTlsIdentity;
 
 /// Configuration for [`CtrlApiServer`].
 #[derive(Debug, Clone)]
@@ -251,6 +200,16 @@ impl CtrlApiConfig {
     }
 }
 
+impl CtrlApiState {
+    pub(crate) fn directory(&self) -> Result<Url, ApiError> {
+        if let Some(url) = &self.default_acme_directory_url {
+            return Ok(url.clone());
+        }
+        Url::parse(&zilliax::AcmeConfig::default().directory)
+            .map_err(|e| ApiError::BadRequest(e.to_string()))
+    }
+}
+
 pub(crate) struct CtrlApiState {
     pub(crate) hub: WatchHub,
     pub(crate) acme: Arc<dyn AcmeOps>,
@@ -260,11 +219,29 @@ pub(crate) struct CtrlApiState {
     pub(crate) inflight_requests: AtomicU64,
 }
 
+#[doc = "TLS configuration applied to newly accepted API connections."]
+#[derive(Debug, Clone)]
+pub struct ApiTls {
+    live: watch::Sender<Arc<ServerConfig>>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl ApiTls {
+    #[doc = "Verify a candidate and replace the current server configuration."]
+    #[doc = "# Errors"]
+    #[doc = "Rejects invalid or mismatched material before publication."]
+    pub fn reload(&self, identity: &ApiTlsIdentity) -> Result<(), ApiError> {
+        self.live
+            .send_replace(build_tls_config(identity, self.provider.clone())?);
+        Ok(())
+    }
+}
+
 /// Running [`CtrlApiServer`] handle exposing the bound address and graceful shutdown.
 #[derive(Debug)]
 pub struct CtrlApiServerHandle {
     listen_addr: SocketAddr,
-    is_tls: bool,
+    tls: Option<ApiTls>,
     shutdown_tx: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
 }
@@ -279,7 +256,13 @@ impl CtrlApiServerHandle {
     /// Returns `true` when the API listener is serving TLS.
     #[must_use]
     pub const fn is_tls(&self) -> bool {
-        self.is_tls
+        self.tls.is_some()
+    }
+
+    #[doc = "Access the TLS publisher for a secure API listener."]
+    #[must_use]
+    pub fn tls(&self) -> Option<ApiTls> {
+        self.tls.clone()
     }
 
     /// Signals the API server accept loop to stop and awaits its completion.
@@ -352,18 +335,19 @@ impl CtrlApiServer {
     ///
     /// Returns [`ApiError`] if TLS setup or TCP binding fails.
     pub async fn serve(self) -> Result<CtrlApiServerHandle, ApiError> {
-        let acceptor = match &self.config.tls {
+        let tls = match &self.config.tls {
             Some(identity) => {
                 let provider = self
                     .config
                     .provider
                     .clone()
                     .unwrap_or_else(pqc_priority_provider);
-                Some(build_tls_acceptor(identity, provider)?)
+                let live = watch::Sender::new(build_tls_config(identity, provider.clone())?);
+                Some(ApiTls { live, provider })
             }
             None => None,
         };
-        let is_tls = acceptor.is_some();
+        let acceptor = tls.as_ref().map(|tls| tls.live.subscribe());
 
         let listener = TcpListener::bind(self.config.listen_addr).await?;
         let listen_addr = listener.local_addr()?;
@@ -373,31 +357,30 @@ impl CtrlApiServer {
         let task = spawn_accept_loop(listener, acceptor, router, shutdown_rx);
         Ok(CtrlApiServerHandle {
             listen_addr,
-            is_tls,
+            tls,
             shutdown_tx,
             task: Some(task),
         })
     }
 }
 
-fn build_tls_acceptor(
+fn build_tls_config(
     identity: &ApiTlsIdentity,
     provider: Arc<rustls::crypto::CryptoProvider>,
-) -> Result<TlsAcceptor, ApiError> {
-    let (certs, key) = identity.parse_rustls_parts()?;
+) -> Result<Arc<ServerConfig>, ApiError> {
+    let key = identity.certified_key(&provider)?;
     let mut cfg = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| ApiError::Tls(format!("TLS protocol version setup failed: {e}")))?
         .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| ApiError::Tls(format!("API server cert setup failed: {e}")))?;
+        .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(key)));
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(TlsAcceptor::from(Arc::new(cfg)))
+    Ok(Arc::new(cfg))
 }
 
 fn spawn_accept_loop(
     listener: TcpListener,
-    acceptor: Option<TlsAcceptor>,
+    acceptor: Option<watch::Receiver<Arc<ServerConfig>>>,
     router: Router,
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
@@ -414,7 +397,7 @@ fn spawn_accept_loop(
                     match accepted {
                         Ok((stream, _peer)) => {
                             let router = router.clone();
-                            let acceptor = acceptor.clone();
+                            let acceptor = acceptor.as_ref().map(|rx| TlsAcceptor::from(rx.borrow().clone()));
                             tokio::spawn(async move {
                                 match acceptor {
                                     Some(tls) => match tls.accept(stream).await {

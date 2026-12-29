@@ -202,6 +202,7 @@ async fn api_rejects_malformed_json_invalid_tokens_and_cross_tenant_site_id_acce
                 .post(format!("{base}/api/v1/tenants"))
                 .bearer_auth(&admin_tok)
                 .json(&UpsertTenantRequest {
+                    certificates: None,
                     id: TenantId::new(tid),
                     name: format!("Tenant {tid}"),
                     enabled: true,
@@ -296,6 +297,7 @@ async fn api_rejects_malformed_json_invalid_tokens_and_cross_tenant_site_id_acce
             .post(format!("{base}/api/v1/sites"))
             .bearer_auth(&admin_tok)
             .json(&SiteUpsertRequest {
+                automatic_https: None,
                 id: SiteId::new("site-t2"),
                 tenant_id: Some(TenantId::new("t2")),
                 hosts: vec!["t2.example.com".to_owned()],
@@ -327,6 +329,7 @@ async fn api_rejects_malformed_json_invalid_tokens_and_cross_tenant_site_id_acce
             .post(format!("{base}/api/v1/sites"))
             .bearer_auth(&t1_secret)
             .json(&SiteUpsertRequest {
+                automatic_https: None,
                 id: SiteId::new("site-t1"),
                 tenant_id: None,
                 hosts: vec!["t1.example.com".to_owned()],
@@ -442,6 +445,7 @@ async fn api_rejects_malformed_json_invalid_tokens_and_cross_tenant_site_id_acce
             .post(format!("{base}/api/v1/sites"))
             .bearer_auth(&ro_t1_secret)
             .json(&SiteUpsertRequest {
+                automatic_https: None,
                 id: SiteId::new("site-ro"),
                 tenant_id: None,
                 hosts: vec!["ro.example.com".to_owned()],
@@ -519,9 +523,7 @@ async fn api_pqc_strict_and_acme_mldsa_error_contract_probes() {
     use nozdormu_ctrl_api::{ApiErrorBody, ApiTlsIdentity};
     use nozdormu_proto::tls::{CLASSICAL_KX_GROUPS, PQC_KX_GROUPS, pqc_strict_provider};
     use nozdormu_proto::{CertId, SecretText};
-    use rcgen::{
-        CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256, PKCS_ML_DSA_44, PKCS_ML_DSA_65,
-    };
+    use nozdormu_test_pki::{Algorithm, server_leaf};
     use rustls::crypto::aws_lc_rs;
     use rustls::pki_types::CertificateDer;
     use rustls::pki_types::pem::PemObject as _;
@@ -570,15 +572,10 @@ async fn api_pqc_strict_and_acme_mldsa_error_contract_probes() {
         .await
         .unwrap();
 
-    let srv_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let srv_cert = CertificateParams::new(vec!["127.0.0.1".to_owned()])
-        .unwrap()
-        .self_signed(&srv_key)
-        .unwrap();
-    let srv_cert_pem = srv_cert.pem();
+    let (server, root) = nozdormu_test_pki::server(["127.0.0.1", "localhost"]);
     let identity = ApiTlsIdentity::from_pem(
-        srv_cert_pem.clone(),
-        SecretText::new(srv_key.serialize_pem()),
+        server.chain.pem().to_owned(),
+        SecretText::new(server.key_pem()),
     );
 
     let mut cfg = CtrlApiConfig::tls_with_pqc(
@@ -590,7 +587,7 @@ async fn api_pqc_strict_and_acme_mldsa_error_contract_probes() {
     let api_handle = CtrlApiServer::new(hub, acme, cfg).serve().await.unwrap();
     let base = format!("https://127.0.0.1:{}", api_handle.listen_addr().port());
 
-    let ca_der = CertificateDer::from_pem_slice(srv_cert_pem.as_bytes()).unwrap();
+    let ca_der = CertificateDer::from_pem_slice(root.as_bytes()).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(ca_der).unwrap();
 
@@ -682,6 +679,7 @@ async fn api_pqc_strict_and_acme_mldsa_error_contract_probes() {
             .post(format!("{base}/api/v1/tenants"))
             .bearer_auth(admin_secret)
             .json(&UpsertTenantRequest {
+                certificates: None,
                 id: TenantId::new("t-pqc"),
                 name: "PQC Tenant".to_owned(),
                 enabled: true,
@@ -694,19 +692,8 @@ async fn api_pqc_strict_and_acme_mldsa_error_contract_probes() {
     );
 
     // 3. Malformed ML-DSA PEM upload -> 400 Bad Request
-    let key65 = KeyPair::generate_for(&PKCS_ML_DSA_65).unwrap();
-    let cert65 = CertificateParams::new(vec!["pqc.example.com".to_owned()])
-        .unwrap()
-        .self_signed(&key65)
-        .unwrap();
-    let key65_pem = key65.serialize_pem();
-    let cert65_pem = cert65.pem();
-
-    let key44 = KeyPair::generate_for(&PKCS_ML_DSA_44).unwrap();
-    let cert44 = CertificateParams::new(vec!["pqc44.example.com".to_owned()])
-        .unwrap()
-        .self_signed(&key44)
-        .unwrap();
+    let (cert65_pem, key65_pem, _) = server_leaf("pqc.example.com", Algorithm::MlDsa65);
+    let (cert44, _) = nozdormu_test_pki::server_with(["pqc44.example.com"], Algorithm::MlDsa44);
 
     let malformed_upload = pqc_client
         .post(format!("{base}/api/v1/certs/upload"))
@@ -733,7 +720,7 @@ async fn api_pqc_strict_and_acme_mldsa_error_contract_probes() {
             tenant_id: Some(TenantId::new("t-pqc")),
             cert_id: None,
             subjects: Vec::new(),
-            chain_pem: cert44.pem(),
+            chain_pem: cert44.chain.pem().to_owned(),
             key_pem: SecretText::new(key65_pem.clone()),
         })
         .send()
@@ -789,6 +776,7 @@ async fn api_pqc_strict_and_acme_mldsa_error_contract_probes() {
             .post(format!("{base}/api/v1/certs/issue"))
             .bearer_auth(admin_secret)
             .json(&IssueCertRequest {
+                private: false,
                 tenant_id: Some(TenantId::new("t-pqc")),
                 cert_id: None,
                 subjects: vec!["bad-alg.example.com".to_owned()],

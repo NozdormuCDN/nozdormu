@@ -12,5 +12,5 @@ pub mod server;
 pub use auth::AuthContext;
 pub use error::{ApiError, ApiErrorBody};
 pub use server::{
-    AcmeOps, ApiFuture, ApiTlsIdentity, CtrlApiConfig, CtrlApiServer, CtrlApiServerHandle,
+    AcmeOps, ApiFuture, ApiTls, ApiTlsIdentity, CtrlApiConfig, CtrlApiServer, CtrlApiServerHandle,
 };

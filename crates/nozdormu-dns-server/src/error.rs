@@ -22,4 +22,7 @@ pub enum ServerError {
     /// `TLS` certificate, private key, or `CryptoProvider` initialization failure.
     #[error("TLS error: {0}")]
     Tls(String),
+    #[doc = "Rejected certificate binding or deployment evidence."]
+    #[error("TLS identity: {0}")]
+    Certificate(#[from] zilliax::Error),
 }

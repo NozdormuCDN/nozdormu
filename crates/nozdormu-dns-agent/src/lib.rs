@@ -10,14 +10,12 @@ mod agent;
 mod applier;
 mod config;
 mod error;
-mod identity;
 mod snapshot;
 
 pub use agent::{DnsAgent, DnsAgentHandle, DnsAgentStatus};
 pub use applier::DnsStateApplier;
 pub use config::DnsAgentConfig;
 pub use error::AgentError;
-pub use identity::{NodeIdentity, NodeIdentityStore, enroll_via_https, ensure_node_identity};
 pub use snapshot::{
     DNS_SNAPSHOT_MAGIC_V1, DNS_SNAPSHOT_MAGIC_V2, DnsSnapshotCipher, KEM_KEY_V1_LEN, KEY_MAGIC_V1,
     PersistCutpoint,

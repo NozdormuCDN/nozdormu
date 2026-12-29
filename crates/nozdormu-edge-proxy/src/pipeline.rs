@@ -14,7 +14,6 @@ use http::header::{
 use http::{Method, Request, Response, StatusCode};
 use hyper::body::Body as _;
 use hyper_util::rt::TokioIo;
-use lers::solver::Http01Responder;
 use nozdormu_edge_cache::{
     CacheConfig, CacheEngine, CacheStatus, CacheSubsystem, PrefetchFetcher, X_CACHE_HEADER,
 };
@@ -28,6 +27,7 @@ use nozdormu_edge_upstream::{
 use nozdormu_edge_waf::{WafAuditSink, WafConnInfo, WafProfilePool, WafSubsystem, noop_audit_sink};
 use nozdormu_gateway_ir::{GlobalFeatureGates, L7RouteSpec, RouteFeatureFlags};
 use nozdormu_proto::{EdgeSiteConfig, SiteId, UpstreamPoolId, WafMode};
+use zilliax::listener::Challenges;
 
 use crate::body_spool::{WafSpoolConfig, WafSpoolGovernor};
 use crate::cache_fsm::{
@@ -118,7 +118,8 @@ pub struct ProxyPipeline {
     waf_audit_sink: Arc<dyn WafAuditSink>,
     waf_spool: Arc<WafSpoolGovernor>,
     upstreams: Arc<UpstreamPoolManager>,
-    http01_responder: Http01Responder,
+    challenges: Challenges,
+    tls_router: Option<Arc<nozdormu_edge_tls::SniCertRouter>>,
     ctrl_http01_fallback: Option<Arc<dyn Http01FallbackClient>>,
     self_endpoints: ArcSwap<HashSet<String>>,
     hooks: Option<Arc<dyn ProxyHooks>>,
@@ -141,15 +142,22 @@ impl std::fmt::Debug for ProxyPipeline {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProxyPipeline")
             .field("upstreams", &self.upstreams)
-            .field("http01_responder", &self.http01_responder)
+            .field("challenges", &self.challenges)
             .finish_non_exhaustive()
     }
 }
 
 impl ProxyPipeline {
+    #[doc = "Use the same managed bindings as the ingress certificate resolver."]
+    #[must_use]
+    pub fn with_tls_router(mut self, router: Arc<nozdormu_edge_tls::SniCertRouter>) -> Self {
+        self.tls_router = Some(router);
+        self
+    }
+
     /// Creates a new [`ProxyPipeline`] with no-op Stage 1 hooks.
     #[must_use]
-    pub fn new(upstreams: Arc<UpstreamPoolManager>, http01_responder: Http01Responder) -> Self {
+    pub fn new(upstreams: Arc<UpstreamPoolManager>, challenges: Challenges) -> Self {
         Self {
             pipeline_id: NEXT_PIPELINE_ID.fetch_add(1, Ordering::Relaxed),
             sites_epoch: AtomicU64::new(0),
@@ -160,8 +168,9 @@ impl ProxyPipeline {
             waf_audit_sink: noop_audit_sink(),
             waf_spool: Arc::new(WafSpoolGovernor::new(WafSpoolConfig::default())),
             upstreams,
-            http01_responder,
+            challenges,
             ctrl_http01_fallback: None,
+            tls_router: None,
             self_endpoints: ArcSwap::from_pointee(HashSet::new()),
             hooks: None,
             cache_subsystem: Arc::new(CacheSubsystem::dormant(CacheConfig {
@@ -196,6 +205,10 @@ impl ProxyPipeline {
     #[must_use]
     pub fn is_direct_h1_eligible(&self) -> bool {
         self.direct_h1_eligible.load(Ordering::Acquire)
+            && self
+                .tls_router
+                .as_ref()
+                .is_none_or(|router| router.automatic_https().is_none())
     }
 
     /// Returns `true` when at least one active site has Origin Shield enabled under global gates.
@@ -465,7 +478,8 @@ impl ProxyPipeline {
             || site.waf.profile_id.is_none();
         let shield_off =
             !features.origin_shield.allows_activation() || site.origin_shield.is_none();
-        waf_off
+        site.automatic_https.is_empty()
+            && waf_off
             && shield_off
             && !site.compression.gzip
             && !site.compression.brotli
@@ -488,7 +502,8 @@ impl ProxyPipeline {
             });
         let shield_off =
             !features.origin_shield.allows_activation() || site.origin_shield.is_none();
-        waf_ok
+        site.automatic_https.is_empty()
+            && waf_ok
             && shield_off
             && !site.compression.gzip
             && !site.compression.brotli
@@ -741,7 +756,23 @@ impl ProxyPipeline {
         };
 
         // 1. ACME HTTP-01 challenge check (GET / HEAD on /.well-known/acme-challenge/<token>)
-        if (req.method() == Method::GET || req.method() == Method::HEAD)
+        if !conn_ctx.is_tls
+            && let Some(view) = self
+                .tls_router
+                .as_ref()
+                .and_then(|router| router.automatic_https())
+        {
+            let host = req
+                .uri()
+                .authority()
+                .map(http::uri::Authority::as_str)
+                .or_else(|| req.headers().get(http::header::HOST)?.to_str().ok());
+            if let Some(response) = host.and_then(|host| view.http(host, req.method(), req.uri())) {
+                return response.map(full_body);
+            }
+        }
+        if !conn_ctx.is_tls
+            && (req.method() == Method::GET || req.method() == Method::HEAD)
             && req.uri().path().starts_with(WELL_KNOWN_PREFIX)
             && let Some(resp) = self.try_serve_http01(&req).await
         {
@@ -784,6 +815,23 @@ impl ProxyPipeline {
             .or_else(|| sni_borrow.map(str::to_ascii_lowercase))
             .unwrap_or_default();
 
+        if conn_ctx.is_tls
+            && let Some(router) = &self.tls_router
+            && let Some(view) = router.automatic_https()
+        {
+            let identity = conn_ctx
+                .tls_sni
+                .clone()
+                .unwrap_or_else(|| conn_ctx.local_addr.ip().to_string());
+            if !identity
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(&norm_host_lookup)
+                && (view.certificate(&identity).is_some()
+                    || view.certificate(&norm_host_lookup).is_some())
+            {
+                return plain_error(StatusCode::MISDIRECTED_REQUEST, "misdirected request");
+            }
+        }
         if conn_ctx.is_tls
             && conn_ctx.tls_sni.is_some()
             && router_arc.is_misdirected_https(
@@ -871,6 +919,37 @@ impl ProxyPipeline {
         };
 
         // 3. Origin Shield loop detection (zero-overhead skip when Shield disabled)
+        if !site.automatic_https.is_empty()
+            && let Some(id) = site.automatic_https.get(&norm_host_lookup).or_else(|| {
+                let (_, domain) = norm_host_lookup.split_once('.')?;
+                site.automatic_https.get(&format!("*.{domain}"))
+            })
+        {
+            if !conn_ctx.is_tls {
+                let port = self
+                    .tls_router
+                    .as_ref()
+                    .and_then(|router| router.snapshot_table().verified_port(id));
+                return zilliax::listener::automatic_response(
+                    &norm_host_lookup,
+                    req.method(),
+                    req.uri(),
+                    port,
+                )
+                .map(full_body);
+            }
+            let identity = conn_ctx
+                .tls_sni
+                .clone()
+                .unwrap_or_else(|| conn_ctx.local_addr.ip().to_string());
+            if !identity
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(&norm_host_lookup)
+            {
+                return plain_error(StatusCode::MISDIRECTED_REQUEST, "misdirected request");
+            }
+        }
+
         let incoming_hop = if self.any_shield_enabled.load(Ordering::Relaxed)
             && req.headers().contains_key(&SHIELD_HOP_HEADER)
         {
@@ -1835,10 +1914,11 @@ impl ProxyPipeline {
             return None;
         }
 
-        let key_auth = if let Some(ka) = self.http01_responder.respond(path) {
-            Some(ka.as_str().to_owned())
+        let host = extract_request_host(req)?;
+        let key_auth = if let Some(ka) = self.challenges.http(&host, token) {
+            Some(ka)
         } else if let Some(fallback) = &self.ctrl_http01_fallback {
-            fallback.fetch_key_authorization(token).await
+            fallback.fetch_key_authorization(&host, token).await
         } else {
             None
         }?;
@@ -2235,6 +2315,7 @@ mod tests {
 
     fn test_site(h3_alt_svc: bool) -> EdgeSiteConfig {
         EdgeSiteConfig {
+            automatic_https: std::collections::BTreeMap::new(),
             id: SiteId::new("test-site"),
             tenant_id: TenantId::new("t1"),
             hosts: vec!["h3.example.com".to_owned()],
@@ -2264,7 +2345,7 @@ mod tests {
     #[test]
     fn alt_svc_injected_only_on_h1_h2_https_and_preserves_existing() {
         let upstreams = Arc::new(UpstreamPoolManager::new());
-        let pipeline = ProxyPipeline::new(upstreams, Http01Responder::new());
+        let pipeline = ProxyPipeline::new(upstreams, Challenges::default());
         pipeline.set_h3_alt_svc_port(Some(8443));
         assert_eq!(pipeline.h3_alt_svc_port(), Some(8443));
 

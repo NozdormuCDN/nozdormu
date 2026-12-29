@@ -20,7 +20,7 @@ use nozdormu_edge_proxy::{
     serve_http_stream_with_tuning, serve_https_stream_with_tuning,
 };
 use nozdormu_edge_rules::SiteGovernanceTable;
-use nozdormu_edge_tls::{CertRoutingTable, SniCertRouter, TlsIngressState};
+use nozdormu_edge_tls::{SniCertRouter, TlsIngressState};
 use nozdormu_edge_upstream::{UpstreamPoolManager, spawn_health_prober};
 use nozdormu_edge_waf::{ChannelWafAuditSink, WafAuditSink, WafProfilePool, noop_audit_sink};
 use nozdormu_proto::EdgeClusterSnapshotV2;
@@ -106,6 +106,7 @@ impl WorkerHandle {
 struct WorkerRuntimeState {
     incarnation: u64,
     lease_epoch: AtomicU64,
+    auto_tls: Option<nozdormu_gateway_ir::AutoTlsSpec>,
     sealed: AtomicBool,
     pipeline: Arc<ProxyPipeline>,
     tls_state: Arc<TlsIngressState>,
@@ -114,7 +115,8 @@ struct WorkerRuntimeState {
     metrics: Arc<MetricsRegistry>,
     deferred_l2_dir: Option<PathBuf>,
     l2_writer_lock: StdMutex<Option<fs::File>>,
-    agent: Option<Arc<EdgeAgentHandle>>,
+    http_listeners: Vec<std::net::SocketAddr>,
+    listeners: nozdormu_edge_tls::ServingListeners,
     retired_tx: watch::Sender<bool>,
     drain_timeout: Duration,
     h3_pqc_strict: bool,
@@ -152,15 +154,19 @@ impl WorkerRuntime {
             .unwrap_or_else(default_incarnation);
         let shards = config.front_shards.max(4);
 
+        let mut auto_tls = None;
+        let mut local_pools = Vec::new();
         let mut cache_cfg = config.cache.to_cache_config();
         let deferred_l2_dir = cache_cfg.cache_dir.take();
         let (tls_state, upstreams, cache, metrics, access_log_handle, pipeline, agent_opt, status) =
             match config.mode {
                 EdgeMode::Standalone => {
                     let compiled = config.validate_and_compile()?;
+                    auto_tls = compiled.auto_tls;
                     let upstreams = Arc::new(UpstreamPoolManager::from_configs(
                         &compiled.upstream_configs,
                     )?);
+                    local_pools = compiled.upstream_configs;
                     upstreams.set_transport_tuning(config.ingress_transport_tuning());
                     let sni_router = Arc::new(SniCertRouter::with_table(compiled.cert_table));
                     let tls_state = Arc::new(TlsIngressState::new_with_pqc(
@@ -182,17 +188,15 @@ impl WorkerRuntime {
                     let tel: Arc<dyn ProxyTelemetry> =
                         Arc::new(EdgeTelemetrySink::new(Arc::clone(&metrics), writer));
                     let pipeline = Arc::new(
-                        ProxyPipeline::new(
-                            Arc::clone(&upstreams),
-                            tls_state.http01_responder().clone(),
-                        )
-                        .with_cache(Arc::clone(&cache))
-                        .with_skip_waf_on_cache_hit(config.cache.skip_waf_on_cache_hit)
-                        .with_governance(Arc::new(compiled.governance_table))
-                        .with_waf_pool(waf_pool)
-                        .with_waf_audit_sink(noop_audit_sink())
-                        .with_waf_spool_config(config.waf_spool.clone())
-                        .with_telemetry(tel),
+                        ProxyPipeline::new(Arc::clone(&upstreams), tls_state.challenges().clone())
+                            .with_tls_router(Arc::clone(tls_state.sni_router()))
+                            .with_cache(Arc::clone(&cache))
+                            .with_skip_waf_on_cache_hit(config.cache.skip_waf_on_cache_hit)
+                            .with_governance(Arc::new(compiled.governance_table))
+                            .with_waf_pool(waf_pool)
+                            .with_waf_audit_sink(noop_audit_sink())
+                            .with_waf_spool_config(config.waf_spool.clone())
+                            .with_telemetry(tel),
                     );
                     pipeline.reload_sites(compiled.site_table);
                     let status = Arc::new(AgentStatus::default());
@@ -207,7 +211,7 @@ impl WorkerRuntime {
                     ));
                 }
                 EdgeMode::Cluster => {
-                    let (agent_cfg, fallback_cert) = config.validate_cluster()?;
+                    let (agent_cfg, sni_router) = config.validate_cluster()?;
                     let cluster_cfg = config
                         .cluster
                         .as_ref()
@@ -215,11 +219,6 @@ impl WorkerRuntime {
                     cache_cfg.enforce_l2_epoch_proof = true;
                     let upstreams = Arc::new(UpstreamPoolManager::new());
                     upstreams.set_transport_tuning(config.ingress_transport_tuning());
-                    let mut cert_table = CertRoutingTable::new().with_fallback(fallback_cert);
-                    for fb in config.load_fallback_certs()? {
-                        cert_table.insert_fallback(fb);
-                    }
-                    let sni_router = Arc::new(SniCertRouter::with_table(cert_table));
                     let tls_state = Arc::new(TlsIngressState::new_with_pqc(
                         sni_router,
                         config.tls.pqc_strict,
@@ -240,17 +239,16 @@ impl WorkerRuntime {
                         Arc::new(EdgeTelemetrySink::new(Arc::clone(&metrics), writer));
                     let (waf_sink, waf_rx) = ChannelWafAuditSink::bounded(4096);
                     let waf_audit_sink: Arc<dyn WafAuditSink> = Arc::new(waf_sink);
-                    let mut pb = ProxyPipeline::new(
-                        Arc::clone(&upstreams),
-                        tls_state.http01_responder().clone(),
-                    )
-                    .with_cache(Arc::clone(&cache))
-                    .with_skip_waf_on_cache_hit(config.cache.skip_waf_on_cache_hit)
-                    .with_governance(governance)
-                    .with_waf_pool(Arc::clone(&waf_pool))
-                    .with_waf_audit_sink(waf_audit_sink)
-                    .with_waf_spool_config(config.waf_spool.clone())
-                    .with_telemetry(tel);
+                    let mut pb =
+                        ProxyPipeline::new(Arc::clone(&upstreams), tls_state.challenges().clone())
+                            .with_tls_router(Arc::clone(tls_state.sni_router()))
+                            .with_cache(Arc::clone(&cache))
+                            .with_skip_waf_on_cache_hit(config.cache.skip_waf_on_cache_hit)
+                            .with_governance(governance)
+                            .with_waf_pool(Arc::clone(&waf_pool))
+                            .with_waf_audit_sink(waf_audit_sink)
+                            .with_waf_spool_config(config.waf_spool.clone())
+                            .with_telemetry(tel);
                     if let Some(fb_url) = &cluster_cfg.http01_fallback_url {
                         let ca_pem = cluster_cfg.resolve_ctrl_ca_pem()?;
                         let client: Arc<dyn Http01FallbackClient> =
@@ -322,6 +320,7 @@ impl WorkerRuntime {
         let state = Arc::new(WorkerRuntimeState {
             incarnation,
             lease_epoch: AtomicU64::new(0),
+            auto_tls,
             sealed: AtomicBool::new(false),
             pipeline: Arc::clone(&pipeline),
             tls_state,
@@ -330,7 +329,12 @@ impl WorkerRuntime {
             metrics,
             deferred_l2_dir,
             l2_writer_lock: StdMutex::new(None),
-            agent: None,
+            http_listeners: config.listeners.http.clone(),
+            listeners: nozdormu_edge_tls::ServingListeners {
+                dot: Vec::new(),
+                https: config.listeners.https.clone(),
+                h3: config.h3_listen_addrs.clone(),
+            },
             retired_tx,
             drain_timeout: Duration::from_secs(config.drain_timeout_secs.max(1)),
             h3_pqc_strict: config.h3_pqc_strict,
@@ -343,7 +347,6 @@ impl WorkerRuntime {
             admit_notify: Notify::new(),
         });
         // Keep agent handle inside WorkerHandle so shutdown cleanly stops EdgeAgent.
-        let _ = &state.agent;
 
         let mut tasks = Vec::new();
         if let Some(prefetch_h) =
@@ -351,6 +354,12 @@ impl WorkerRuntime {
         {
             tasks.push(prefetch_h);
         }
+        tasks.extend(config.watch_credential_files(
+            local_pools,
+            &upstreams,
+            &state.tls_state,
+            shutdown_rx.clone(),
+        ));
         tasks.push(spawn_health_prober(upstreams, shutdown_rx.clone()));
         tasks.push(tokio::spawn(accept_handed_tcp(
             data_listener,
@@ -528,6 +537,8 @@ async fn run_worker_ctrl(
         return;
     }
 
+    let owner = nozdormu_edge_acme::AutoTlsSubsystem::dormant();
+    let mut restore = tokio::time::interval(Duration::from_secs(1));
     let mut lines = TokioBufReader::new(rd).lines();
     loop {
         tokio::select! {
@@ -535,6 +546,17 @@ async fn run_worker_ctrl(
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     break;
+                }
+            }
+            _ = restore.tick(), if state.auto_tls.is_some() && state.lease_epoch.load(Ordering::Acquire) > 0 && !state.sealed.load(Ordering::Acquire) && !owner.is_active() => {
+                match owner.reconcile_fs(
+                    state.auto_tls.as_ref(),
+                    nozdormu_gateway_ir::GlobalFeatureMode::On,
+                    Arc::clone(&state.tls_state),
+                    state.listeners.clone(),
+                ).await {
+                    Ok(active) => state.status.feature_auto_tls_active.store(active, Ordering::Release),
+                    Err(error) => tracing::warn!(%error, "worker waiting for certificate ownership"),
                 }
             }
             next = lines.next_line() => {
@@ -654,6 +676,9 @@ async fn run_worker_ctrl(
                             state.lease_epoch.store(lease_epoch, Ordering::Release);
                             state.status.lease_epoch.store(lease_epoch, Ordering::Relaxed);
                             state.admit_notify.notify_waiters();
+                            if let Some(app) = &applier {
+                                app.set_serving_listeners(&state.http_listeners, state.listeners.clone());
+                            }
                         }
                     }
                     FrontToWorkerMsg::ReadonlySync { op_id, lease_epoch, snapshot_v2 } => {
@@ -685,7 +710,13 @@ async fn run_worker_ctrl(
                             l2_checkpoint_seq,
                         }).await;
                     }
-                    FrontToWorkerMsg::Seal { op_id: _, lease_epoch: _ } => {
+                    FrontToWorkerMsg::Seal { op_id: _, lease_epoch } => {
+                        if lease_epoch < state.lease_epoch.load(Ordering::Acquire) { continue; }
+                        if let Some(app) = &applier {
+                            app.set_serving_listeners(&[], nozdormu_edge_tls::ServingListeners::default());
+                        }
+                        owner.shutdown().await;
+                        state.status.feature_auto_tls_active.store(false,Ordering::Release);
                         state.sealed.store(true, Ordering::Release);
                         state.cache.set_draining_readonly(true);
                         state.status.draining_readonly.store(true, Ordering::Relaxed);
@@ -747,6 +778,7 @@ async fn run_worker_ctrl(
             }
         }
     }
+    owner.shutdown().await;
     drop(tx);
     let _ = wr_task.await;
 }

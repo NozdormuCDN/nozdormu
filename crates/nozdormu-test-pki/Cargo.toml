@@ -1,0 +1,17 @@
+[package]
+name = "nozdormu-test-pki"
+description = "Disposable Zilliax identities for Nozdormu tests and benchmarks."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+nozdormu-proto.workspace = true
+rustls-pki-types.workspace = true
+time.workspace = true
+zilliax.workspace = true
+
+[lints]
+workspace = true

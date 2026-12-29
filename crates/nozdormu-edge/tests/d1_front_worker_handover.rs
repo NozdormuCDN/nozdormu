@@ -38,29 +38,25 @@ use hyper_util::server::conn::auto;
 use nozdormu_ctrl_acme::{AcmeManager, AcmeManagerConfig};
 use nozdormu_ctrl_api::{CtrlApiConfig, CtrlApiServer};
 use nozdormu_ctrl_hub::{
-    ChallengeQuorumPolicy, HubServer, HubServerConfig, HubTlsIdentity, WatchHub, WatchHubConfig,
+    ChallengeQuorumPolicy, HubServer, HubServerConfig, WatchHub, WatchHubConfig,
 };
 use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig};
-use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore, SecretAad, sha256_bytes};
+use nozdormu_ctrl_store::UpstreamPoolConfig;
+use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore, sha256_bytes};
 use nozdormu_edge::ipc::{FrontToWorkerMsg, HandoverLogEntry, HandoverStage, WorkerToFrontMsg};
 use nozdormu_proto::{
     ApiTokenDto, ApiTokenRole, CachePolicyConfig, CompressionConfig, HealthCheckConfig,
-    IpAclConfig, LbPolicy, NodeId, ObservationSessionSnapshot, SecretText, SiteConfig, SiteId,
-    SiteWafBinding, TenantConfig, TenantId, UpstreamEndpoint, UpstreamPoolConfig, UpstreamPoolId,
-};
-use rcgen::{
-    CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose, PKCS_ML_DSA_65,
+    IpAclConfig, LbPolicy, NodeId, ObservationSessionSnapshot, SiteConfig, SiteId, SiteWafBinding,
+    TenantConfig, TenantId, UpstreamEndpoint, UpstreamPoolId,
 };
 use rustls::ClientConfig;
 use rustls::crypto::aws_lc_rs;
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject as _};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_rustls::TlsConnector;
-use zeroize::Zeroizing;
 
 const HOST: &str = "front-worker.example.test";
 const TEST_LIMIT: Duration = Duration::from_secs(45);
@@ -84,12 +80,6 @@ fn free_tcp_addr() -> SocketAddr {
 fn free_udp_addr() -> SocketAddr {
     let u = StdUdpSocket::bind("127.0.0.1:0").unwrap();
     u.local_addr().unwrap()
-}
-
-fn gen_cert() -> (String, String, CertificateDer<'static>) {
-    let rcgen::CertifiedKey { cert, signing_key } =
-        rcgen::generate_simple_self_signed(vec![HOST.to_owned()]).unwrap();
-    (cert.pem(), signing_key.serialize_pem(), cert.der().clone())
 }
 
 fn make_h3_client(cert: &CertificateDer<'static>) -> quinn::Endpoint {
@@ -358,7 +348,8 @@ async fn d1_dual_process_front_and_workers_cutover_4_shards_and_5_lease_negative
             }
         });
 
-        let (cert_pem, key_pem, cert_der) = gen_cert();
+        let (server, ca) = nozdormu_test_pki::server([HOST]);
+        let root = CertificateDer::from_pem_slice(ca.as_bytes()).unwrap();
         let http_addr = free_tcp_addr();
         let https_addr = free_tcp_addr();
         let h3_addr = free_udp_addr();
@@ -369,8 +360,8 @@ async fn d1_dual_process_front_and_workers_cutover_4_shards_and_5_lease_negative
             https_addr,
             h3_addr,
             origin_addr,
-            &cert_pem,
-            &key_pem,
+            server.chain.pem(),
+            server.key_pem(),
             4,
         );
 
@@ -428,10 +419,10 @@ async fn d1_dual_process_front_and_workers_cutover_4_shards_and_5_lease_negative
         // Verify H1, HTTPS, and H3 work through Front -> Worker 1
         assert_eq!(http1_request(http_addr, "/ping").await, "edge-ok");
         assert_eq!(
-            https_request(https_addr, make_https_client_cfg(&cert_der), "/tls").await,
+            https_request(https_addr, make_https_client_cfg(&root), "/tls").await,
             "edge-ok"
         );
-        assert_eq!(h3_request(h3_addr, &cert_der, "/quic").await, "edge-ok");
+        assert_eq!(h3_request(h3_addr, &root, "/quic").await, "edge-ok");
 
         // Start an in-flight slow HTTP/1.1 request on Worker 1 BEFORE spawning Worker 2!
         let slow_fut = tokio::spawn(http1_request(http_addr, "/slow"));
@@ -464,7 +455,7 @@ async fn d1_dual_process_front_and_workers_cutover_4_shards_and_5_lease_negative
 
         // New HTTP / HTTPS / H3 traffic already hits Worker 2 while slow request is still open on Worker 1!
         assert_eq!(http1_request(http_addr, "/w2-http").await, "edge-ok");
-        assert_eq!(h3_request(h3_addr, &cert_der, "/w2-h3").await, "edge-ok");
+        assert_eq!(h3_request(h3_addr, &root, "/w2-h3").await, "edge-ok");
 
         // Release in-flight Worker 1 request -> completes cleanly & Worker 1 retires naturally (exit 0)!
         slow_release.notify_waiters();
@@ -676,8 +667,8 @@ async fn d1_dual_process_front_and_workers_cutover_4_shards_and_5_lease_negative
             https2_addr,
             h3_2_addr,
             origin_addr,
-            &cert_pem,
-            &key_pem,
+            server.chain.pem(),
+            server.key_pem(),
             1,
         );
         let _front2 = ChildGuard(Some(
@@ -855,30 +846,13 @@ async fn d1_cluster_mode_l2_handover_and_readonly_sync_abort() {
                 ..WatchHubConfig::default()
             },
         );
-        let ca_state = store.get_cluster_ca().await.unwrap().unwrap();
-        let ca_key_secret = cipher
-            .open_text(SecretAad::cluster_ca(), &ca_state.encrypted_ca_key)
+        let tls_identity = ca
+            .service(
+                nozdormu_ctrl_pki::Service::WatchHub,
+                ["localhost", "127.0.0.1"],
+            )
+            .await
             .unwrap();
-        let ca_key = KeyPair::from_pem(ca_key_secret.expose_secret()).unwrap();
-        let issuer = Issuer::from_ca_cert_pem(&ca_state.ca_cert_pem, ca_key).unwrap();
-        let leaf_key = Zeroizing::new(KeyPair::generate_for(&PKCS_ML_DSA_65).unwrap());
-        let mut params =
-            CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()]).unwrap();
-        params.distinguished_name = DistinguishedName::new();
-        params
-            .distinguished_name
-            .push(DnType::CommonName, "nozdormu-ctrl-hub");
-        params.is_ca = IsCa::NoCa;
-        params.key_usages = vec![
-            KeyUsagePurpose::DigitalSignature,
-            KeyUsagePurpose::KeyEncipherment,
-        ];
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        let leaf_cert = params.signed_by(&*leaf_key, &issuer).unwrap();
-        let tls_identity = HubTlsIdentity::from_pem(
-            format!("{}\n{}", leaf_cert.pem(), ca_state.ca_cert_pem),
-            SecretText::new(leaf_key.serialize_pem()),
-        );
         let hub_handle = HubServer::new(
             hub.clone(),
             HubServerConfig {
@@ -914,6 +888,7 @@ async fn d1_cluster_mode_l2_handover_and_readonly_sync_abort() {
         // Seed Tenant, Upstream, and Cacheable Site in CtrlStore
         store
             .upsert_tenant(TenantConfig {
+                certificates: None,
                 id: TenantId::new("t-d1"),
                 name: "D1 Tenant".to_owned(),
                 enabled: true,
@@ -943,6 +918,7 @@ async fn d1_cluster_mode_l2_handover_and_readonly_sync_abort() {
             .unwrap();
         store
             .upsert_site(SiteConfig {
+                automatic_https: std::collections::BTreeMap::new(),
                 id: SiteId::new("s-d1"),
                 tenant_id: TenantId::new("t-d1"),
                 hosts: vec![HOST.to_owned()],
@@ -966,14 +942,22 @@ async fn d1_cluster_mode_l2_handover_and_readonly_sync_abort() {
 
         store.set_migration_committed(true).await.unwrap();
         let join_tok1 = ca
-            .issue_join_token(Some(NodeId::new("node-d1-w1")), 300)
+            .issue_join_token(
+                Some(NodeId::new("node-d1-w1")),
+                nozdormu_proto::NodeRole::Edge,
+                300,
+            )
             .await
             .unwrap()
             .raw_token
             .expose_secret()
             .to_owned();
         let join_tok2 = ca
-            .issue_join_token(Some(NodeId::new("node-d1-w2")), 300)
+            .issue_join_token(
+                Some(NodeId::new("node-d1-w2")),
+                nozdormu_proto::NodeRole::Edge,
+                300,
+            )
             .await
             .unwrap()
             .raw_token
@@ -983,7 +967,7 @@ async fn d1_cluster_mode_l2_handover_and_readonly_sync_abort() {
         let ipc_dir = dir.path().join("ipc");
         let l2_dir = dir.path().join("shared_l2");
         let ca_path = dir.path().join("ctrl_ca.pem");
-        fs::write(&ca_path, &ca_state.ca_cert_pem).unwrap();
+        fs::write(&ca_path, ca.ca_cert_pem()).unwrap();
 
         let http_addr = free_tcp_addr();
         let https_addr = free_tcp_addr();
@@ -1183,15 +1167,15 @@ reconnect_max_delay_ms = 250
         let ipc2 = dir.path().join("ipc_sync_abort");
         let abort_front_admin = free_tcp_addr();
         let abort_cfg = dir.path().join("abort_front.toml");
-        let (cert_pem, key_pem, _) = gen_cert();
+        let (server, _) = nozdormu_test_pki::server([HOST]);
         write_config(
             &abort_cfg,
             free_tcp_addr(),
             free_tcp_addr(),
             free_udp_addr(),
             origin_addr,
-            &cert_pem,
-            &key_pem,
+            server.chain.pem(),
+            server.key_pem(),
             2,
         );
         let _front_abort = ChildGuard(Some(

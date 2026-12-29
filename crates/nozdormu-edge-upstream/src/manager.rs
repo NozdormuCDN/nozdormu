@@ -138,16 +138,31 @@ impl UpstreamPoolManager {
     /// Returns [`UpstreamError`] if any pool fails validation; existing pools remain active on
     /// error.
     pub fn reload(&self, configs: &[EdgeUpstreamPoolConfig]) -> Result<(), UpstreamError> {
-        let tuning = self.transport_tuning.load();
         let mut next = FxHashMap::with_capacity_and_hasher(configs.len(), FxBuildHasher);
         for cfg in configs {
-            let mut pool = UpstreamPool::from_config(cfg)?;
-            pool.set_h2_tuning(tuning.h2);
-            pool.set_tcp_tuning(&tuning.tcp);
-            next.insert(cfg.id.clone(), Arc::new(pool));
+            next.insert(cfg.id.clone(), self.compile_pool(cfg)?);
         }
         self.pools.store(Arc::new(next));
         self.epoch.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    fn compile_pool(
+        &self,
+        cfg: &EdgeUpstreamPoolConfig,
+    ) -> Result<Arc<UpstreamPool>, UpstreamError> {
+        let tuning = self.transport_tuning.load();
+        let mut pool = UpstreamPool::from_config(cfg)?;
+        pool.set_h2_tuning(tuning.h2);
+        pool.set_tcp_tuning(&tuning.tcp);
+        Ok(Arc::new(pool))
+    }
+
+    #[doc = "Replace a single pool with fresh connections and the current transport policy."]
+    #[doc = "# Errors"]
+    #[doc = "Validates endpoints and TLS credentials before swapping the pool."]
+    pub fn upsert_config(&self, cfg: &EdgeUpstreamPoolConfig) -> Result<(), UpstreamError> {
+        self.upsert_pool(self.compile_pool(cfg)?);
         Ok(())
     }
 
@@ -304,9 +319,8 @@ impl UpstreamPoolManager {
             return val;
         }
         let fresh = self.pools.load_full();
-        let fresh_epoch = self.epoch.load(Ordering::Acquire);
         TL_POOLS.with(|cell| {
-            *cell.borrow_mut() = Some((self.manager_id, fresh_epoch, fresh));
+            *cell.borrow_mut() = Some((self.manager_id, epoch, fresh));
         });
         if let Some(func) = f_opt {
             TL_POOLS.with(|cell| {

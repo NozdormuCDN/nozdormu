@@ -210,6 +210,19 @@ async fn setup_hub_env() -> (
             .await
             .unwrap(),
     );
+    store
+        .upsert_tenant(nozdormu_proto::TenantConfig {
+            id: "t1".into(),
+            name: "Tenant".into(),
+            enabled: true,
+            created_at_ms: 0,
+            certificates: Some(nozdormu_proto::CertificatePolicy {
+                domains: ["example.com".to_owned(), "acme.test".to_owned()].into(),
+                targets: None,
+            }),
+        })
+        .await
+        .unwrap();
     let cipher = Arc::new(EnvelopeCipher::new(1, [0x77u8; 32]).unwrap());
     let ca = Arc::new(
         ClusterCa::load_or_init(
@@ -220,9 +233,13 @@ async fn setup_hub_env() -> (
         .await
         .unwrap(),
     );
-    let tls_identity =
-        HubTlsIdentity::generate_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
-            .unwrap();
+    let tls_identity = ca
+        .service(
+            nozdormu_ctrl_pki::Service::WatchHub,
+            ["localhost", "127.0.0.1"],
+        )
+        .await
+        .unwrap();
     let hub = WatchHub::new(
         Arc::clone(&store),
         Arc::clone(&cipher),
@@ -337,15 +354,13 @@ async fn distributed_solver_lease_release_and_drop_cleanup() {
     // 1. Explicit release removes fallback token.
     let lease = http_solver.present(&ctx).await.unwrap();
     assert_eq!(
-        hub.lookup_http01_challenge(ctx.token().as_str())
-            .await
+        hub.lookup_http01_challenge("lease.example.com", ctx.token().as_str())
             .as_deref(),
         Some(ctx.key_authorization().as_str())
     );
     lease.release().await.unwrap();
     assert!(
-        hub.lookup_http01_challenge(ctx.token().as_str())
-            .await
+        hub.lookup_http01_challenge("lease.example.com", ctx.token().as_str())
             .is_none()
     );
 
@@ -358,15 +373,13 @@ async fn distributed_solver_lease_release_and_drop_cleanup() {
     );
     let lease2 = http_solver.present(&ctx2).await.unwrap();
     assert!(
-        hub.lookup_http01_challenge(ctx2.token().as_str())
-            .await
+        hub.lookup_http01_challenge("drop.example.com", ctx2.token().as_str())
             .is_some()
     );
     drop(lease2);
     reaper.flush().await;
     assert!(
-        hub.lookup_http01_challenge(ctx2.token().as_str())
-            .await
+        hub.lookup_http01_challenge("drop.example.com", ctx2.token().as_str())
             .is_none()
     );
 
@@ -891,7 +904,7 @@ async fn handle_acme_req(
             .collect();
         let mut obj = json!({
             "status": status,
-            "identifiers": [{ "type": "dns", "value": guard.authzs.get(&authz_ids[0]).unwrap().subject }],
+            "identifiers": authz_ids.iter().map(|id|json!({ "type":"dns", "value": guard.authzs[id].subject })).collect::<Vec<_>>(),
             "authorizations": authz_urls,
             "finalize": format!("{base_url}/order/{order_id}/finalize"),
         });
@@ -1035,13 +1048,16 @@ async fn e2e_acme_issuance_http01_and_tls_alpn01_with_watchhub_edge() {
     // Enroll edge node & start simulated edge TLS-ALPN-01 responder + WatchHub H2 stream.
     let node_id = NodeId::new("edge-acme-01");
     let jt = ca
-        .issue_join_token(Some(node_id.clone()), 300)
+        .issue_join_token(Some(node_id.clone()), nozdormu_proto::NodeRole::Edge, 300)
         .await
         .unwrap();
-    let enrolled = ca
-        .enroll_node(&node_id, jt.raw_token.expose_secret())
-        .await
-        .unwrap();
+    let (request, enrolled_key) = nozdormu_test_pki::enrollment(
+        ca.node_algorithm(),
+        &node_id,
+        nozdormu_proto::NodeRole::Edge,
+        jt.raw_token.expose_secret(),
+    );
+    let enrolled = ca.enroll_node(request).await.unwrap();
 
     let reaper = CleanupReaper::spawn(ReaperOptions::default());
     let acme_resolver = Arc::new(AcmeResolvesServerCert::new(Arc::new(EmptyResolver)));
@@ -1077,7 +1093,7 @@ async fn e2e_acme_issuance_http01_and_tls_alpn01_with_watchhub_edge() {
     let node_certs = CertificateDer::pem_slice_iter(enrolled.node_cert_pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
-    let node_key = PrivateKeyDer::from_pem_slice(enrolled.node_key_pem.as_bytes()).unwrap();
+    let node_key = PrivateKeyDer::from_pem_slice(enrolled_key.as_bytes()).unwrap();
     let mut client_tls =
         ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions()
@@ -1117,6 +1133,7 @@ async fn e2e_acme_issuance_http01_and_tls_alpn01_with_watchhub_edge() {
         .method(Method::POST)
         .uri("/hub/v1/stream")
         .header("host", "localhost")
+        .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
         .body(ChannelBody { rx: raw_rx })
         .unwrap();
     let resp = h2_sender.send_request(req).await.unwrap();
@@ -1203,6 +1220,7 @@ async fn e2e_acme_issuance_http01_and_tls_alpn01_with_watchhub_edge() {
     let mock_ca = MockAcmeServer::start(handle.http01_addr().unwrap(), edge_alpn_addr).await;
 
     let cfg = AcmeManagerConfig {
+        leaf_roots: vec![mock_ca.ca_cert_der.clone()],
         transport_options: TransportOptions {
             trust_anchors: TrustAnchors::Only(vec![mock_ca.ca_cert_der.clone()]),
             ..TransportOptions::default()
@@ -1214,19 +1232,38 @@ async fn e2e_acme_issuance_http01_and_tls_alpn01_with_watchhub_edge() {
         },
         ..AcmeManagerConfig::default()
     };
+    let peer = AcmeManager::with_reqwest_transport(hub.clone(), cfg.clone()).unwrap();
     let manager = AcmeManager::with_reqwest_transport(hub.clone(), cfg).unwrap();
 
     // 1. Issue certificate via HTTP-01 (verified against Hub fallback endpoint).
-    let http_issued = manager
-        .issue_acme_certificate(
-            TenantId::new("t1"),
-            Some(nozdormu_proto::CertId::new("acme-http-1")),
-            vec![SubjectId::try_new("http01.example.com").unwrap()],
-            &mock_ca.directory_url,
-            ChallengeType::Http01,
-        )
-        .await
-        .unwrap();
+    assert!(matches!(
+        manager
+            .issue_acme_certificate(
+                "t1".into(),
+                None,
+                vec![SubjectId::try_new("notexample.com").unwrap()],
+                &mock_ca.directory_url,
+                ChallengeType::Http01
+            )
+            .await,
+        Err(AcmeError::Unauthorized(_))
+    ));
+    assert!(mock_ca.state.lock().await.orders.is_empty());
+    let issue = async |manager: &AcmeManager| {
+        manager
+            .issue_acme_certificate(
+                "t1".into(),
+                Some("acme-http-1".into()),
+                vec![SubjectId::try_new("http01.example.com").unwrap()],
+                &mock_ca.directory_url,
+                ChallengeType::Http01,
+            )
+            .await
+    };
+    let (one, two) = tokio::join!(issue(&peer), issue(&manager));
+    let http_issued = one.unwrap();
+    assert_eq!(two.unwrap().revision, http_issued.revision);
+    assert_eq!(mock_ca.state.lock().await.orders.len(), 1);
     assert_eq!(http_issued.certificate.source, CertSource::Acme);
     assert_eq!(http_issued.certificate.subjects, vec!["http01.example.com"]);
 
@@ -1279,7 +1316,24 @@ async fn e2e_acme_issuance_http01_and_tls_alpn01_with_watchhub_edge() {
         lers::core::CheckOutcome::Scheduled { .. }
     ));
 
+    let restored =
+        AcmeManager::with_reqwest_transport(hub.clone(), AcmeManagerConfig::default()).unwrap();
+    assert_eq!(restored.check_renewals().await.len(), 2);
+    let replay = restored
+        .issue_acme_certificate(
+            "t1".into(),
+            Some(http_issued.certificate.id.clone()),
+            vec![SubjectId::try_new("http01.example.com").unwrap()],
+            &mock_ca.directory_url,
+            ChallengeType::Http01,
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.certificate, http_issued.certificate);
+    assert_eq!(replay.revision, http_issued.revision);
+    assert_eq!(mock_ca.state.lock().await.orders.len(), 2);
     let renew_cfg = AcmeManagerConfig {
+        leaf_roots: vec![mock_ca.ca_cert_der.clone()],
         transport_options: TransportOptions {
             trust_anchors: TrustAnchors::Only(vec![mock_ca.ca_cert_der.clone()]),
             ..TransportOptions::default()
@@ -1535,6 +1589,7 @@ async fn e2e_acme_ml_dsa_44_65_87_akp_accounts_and_account_isolation() {
     .await;
 
     let cfg = AcmeManagerConfig {
+        leaf_roots: vec![mock_ca.ca_cert_der.clone()],
         transport_options: TransportOptions {
             trust_anchors: TrustAnchors::Only(vec![mock_ca.ca_cert_der.clone()]),
             ..TransportOptions::default()
@@ -1593,7 +1648,7 @@ async fn e2e_acme_ml_dsa_44_65_87_akp_accounts_and_account_isolation() {
     // Verify account isolation: EcP256 uses legacy `acct_<sha256(dir)>` while ML-DSA uses
     // `acct_<sha256(dir#alg)>`, and MockAcmeServer observed both non-AKP and AKP accounts.
     {
-        use lers::storage::{AccountId, AccountStore as _};
+        use lers::storage::AccountId;
         use nozdormu_ctrl_store::sha256_hex;
 
         let dir_str = mock_ca.directory_url.as_str();
@@ -1601,8 +1656,9 @@ async fn e2e_acme_ml_dsa_44_65_87_akp_accounts_and_account_isolation() {
         let legacy_id = AccountId::try_new(&format!("acct_{}", &legacy_hex[..24])).unwrap();
         assert!(
             manager
-                .lers_store()
-                .load_account(&legacy_id)
+                .hub()
+                .store()
+                .load_acme_account(legacy_id.as_str())
                 .await
                 .unwrap()
                 .is_some()
@@ -1618,8 +1674,9 @@ async fn e2e_acme_ml_dsa_44_65_87_akp_accounts_and_account_isolation() {
             assert_ne!(pqc_id, legacy_id);
             assert!(
                 manager
-                    .lers_store()
-                    .load_account(&pqc_id)
+                    .hub()
+                    .store()
+                    .load_acme_account(pqc_id.as_str())
                     .await
                     .unwrap()
                     .is_some()
@@ -1917,7 +1974,7 @@ async fn self_hosted_dns01_solver_handles_direct_wildcard_and_cname_delegation()
     let mgr = AcmeManager::with_reqwest_transport(hub.clone(), AcmeManagerConfig::default())
         .unwrap()
         .with_self_hosted_dns01_locator(Arc::clone(&locator));
-    let solver: SelfHostedDns01Solver = mgr.self_hosted_dns01_solver();
+    let solver: SelfHostedDns01Solver = mgr.self_hosted_dns01_solver("t1".into());
     assert_eq!(solver.challenge_type(), ChallengeType::Dns01);
 
     let thumb = JwkThumbprint::from_digest(&[0x55; 32]);

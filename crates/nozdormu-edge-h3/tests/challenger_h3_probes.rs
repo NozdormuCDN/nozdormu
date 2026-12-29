@@ -23,15 +23,12 @@ use nozdormu_proto::{
     HealthCheckConfig, IpAclConfig, LbPolicy, SiteId, SiteWafBinding, TenantId, UpstreamEndpoint,
     UpstreamPoolId,
 };
-use rcgen::{
-    CertificateParams, ExtendedKeyUsagePurpose, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
-    PKCS_ML_DSA_65,
-};
+use nozdormu_test_pki::{Algorithm, server_leaf};
 use rustls::SignatureScheme;
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::ServerName;
-use rustls::pki_types::pem::PemObject as _;
+
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -142,11 +139,12 @@ async fn spawn_echo_len_origin() -> SocketAddr {
 async fn h3_handles_unknown_host_hop_by_hop_stripping_large_body_and_abrupt_reset() {
     let origin_addr = spawn_echo_len_origin().await;
 
-    let rcgen::CertifiedKey { cert, signing_key } =
-        rcgen::generate_simple_self_signed(vec!["h3-probe.example.com".to_owned()]).unwrap();
-    let ck = certified_key_from_pem_strs(&cert.pem(), &signing_key.serialize_pem()).unwrap();
+    let (server, _) = nozdormu_test_pki::server(["h3-probe.example.com"]);
+    let ck = certified_key_from_pem_strs(server.chain.pem(), server.key_pem()).unwrap();
     let mut table = CertRoutingTable::new();
-    table.insert_subject("h3-probe.example.com", ck);
+    table
+        .insert_subject("h3-probe.example.com", ck)
+        .expect("valid test identity");
     let tls_state =
         Arc::new(TlsIngressState::new(Arc::new(SniCertRouter::with_table(table))).unwrap());
 
@@ -171,9 +169,10 @@ async fn h3_handles_unknown_host_hop_by_hop_stripping_large_body_and_abrupt_rese
     );
     let pipeline = Arc::new(ProxyPipeline::new(
         upstreams,
-        tls_state.http01_responder().clone(),
+        tls_state.challenges().clone(),
     ));
     pipeline.reload_sites(SiteTable::from_sites(&[EdgeSiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("s1"),
         tenant_id: TenantId::new("t1"),
         hosts: vec!["h3-probe.example.com".to_owned()],
@@ -394,23 +393,6 @@ impl rustls::client::danger::ServerCertVerifier for SchemeObservingVerifier {
     }
 }
 
-fn gen_cert_with_alg(
-    san: &str,
-    alg: &'static rcgen::SignatureAlgorithm,
-) -> (String, String, CertificateDer<'static>) {
-    let mut params = CertificateParams::new(vec![san.to_owned()]).unwrap();
-    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let key = KeyPair::generate_for(alg).unwrap();
-    let cert = params.self_signed(&key).unwrap();
-    let pem = cert.pem();
-    let der = CertificateDer::pem_slice_iter(pem.as_bytes())
-        .next()
-        .unwrap()
-        .unwrap();
-    (pem, key.serialize_pem(), der)
-}
-
 fn build_h3_client_endpoint(
     pqc_kx: bool,
     allow_mldsa: bool,
@@ -488,29 +470,36 @@ async fn run_h3_get(ep: &quinn::Endpoint, addr: SocketAddr, host: &str) -> Resul
 async fn h3_concurrent_dual_cert_pqc_vs_classical_and_strict_enforcement() {
     let origin_addr = spawn_echo_len_origin().await;
 
-    let (ec_pem, ec_key, ec_der) =
-        gen_cert_with_alg("h3-conc.example.com", &PKCS_ECDSA_P256_SHA256);
-    let (pq_pem, pq_key, pq_der) = gen_cert_with_alg("h3-conc.example.com", &PKCS_ML_DSA_65);
-    let (ip_ec_pem, ip_ec_key, ip_ec_der) = gen_cert_with_alg("127.0.0.1", &PKCS_ECDSA_P256_SHA256);
-    let (ip_pq_pem, ip_pq_key, ip_pq_der) = gen_cert_with_alg("127.0.0.1", &PKCS_ML_DSA_65);
+    let (ec_pem, ec_key, ec_der) = server_leaf("h3-conc.example.com", Algorithm::P256);
+    let (pq_pem, pq_key, pq_der) = server_leaf("h3-conc.example.com", Algorithm::MlDsa65);
+    let (ip_ec_pem, ip_ec_key, ip_ec_der) = server_leaf("127.0.0.1", Algorithm::P256);
+    let (ip_pq_pem, ip_pq_key, ip_pq_der) = server_leaf("127.0.0.1", Algorithm::MlDsa65);
 
     let mut table = CertRoutingTable::new();
-    table.insert_subject(
-        "h3-conc.example.com",
-        certified_key_from_pem_strs(&ec_pem, &ec_key).unwrap(),
-    );
-    table.insert_subject(
-        "h3-conc.example.com",
-        certified_key_from_pem_strs(&pq_pem, &pq_key).unwrap(),
-    );
-    table.insert_subject(
-        "127.0.0.1",
-        certified_key_from_pem_strs(&ip_ec_pem, &ip_ec_key).unwrap(),
-    );
-    table.insert_subject(
-        "127.0.0.1",
-        certified_key_from_pem_strs(&ip_pq_pem, &ip_pq_key).unwrap(),
-    );
+    table
+        .insert_subject(
+            "h3-conc.example.com",
+            certified_key_from_pem_strs(&ec_pem, &ec_key).unwrap(),
+        )
+        .expect("valid test identity");
+    table
+        .insert_subject(
+            "h3-conc.example.com",
+            certified_key_from_pem_strs(&pq_pem, &pq_key).unwrap(),
+        )
+        .expect("valid test identity");
+    table
+        .insert_subject(
+            "127.0.0.1",
+            certified_key_from_pem_strs(&ip_ec_pem, &ip_ec_key).unwrap(),
+        )
+        .expect("valid test identity");
+    table
+        .insert_subject(
+            "127.0.0.1",
+            certified_key_from_pem_strs(&ip_pq_pem, &ip_pq_key).unwrap(),
+        )
+        .expect("valid test identity");
     let tls_state =
         Arc::new(TlsIngressState::new(Arc::new(SniCertRouter::with_table(table))).unwrap());
 
@@ -535,9 +524,10 @@ async fn h3_concurrent_dual_cert_pqc_vs_classical_and_strict_enforcement() {
     );
     let pipeline = Arc::new(ProxyPipeline::new(
         upstreams,
-        tls_state.http01_responder().clone(),
+        tls_state.challenges().clone(),
     ));
     pipeline.reload_sites(SiteTable::from_sites(&[EdgeSiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("s-conc"),
         tenant_id: TenantId::new("t1"),
         hosts: vec!["h3-conc.example.com".to_owned(), "127.0.0.1".to_owned()],

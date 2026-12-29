@@ -241,14 +241,13 @@ async fn setup_hub_with_zones(
         store.upsert_dns_zone(z).await.unwrap();
     }
 
-    let signed_srv = ca
-        .sign_server_cert(
-            "nozdormu-ctrl-hub",
-            &["localhost".to_owned(), "127.0.0.1".to_owned()],
-            90,
+    let tls_identity = ca
+        .service(
+            nozdormu_ctrl_pki::Service::WatchHub,
+            ["localhost", "127.0.0.1"],
         )
+        .await
         .unwrap();
-    let tls_identity = HubTlsIdentity::from_pem(signed_srv.chain_pem, signed_srv.key_pem);
 
     let hub = WatchHub::new(
         Arc::clone(&store),
@@ -319,6 +318,7 @@ async fn connect_dns_node(
     let req = Request::builder()
         .method(Method::POST)
         .uri("/hub/v1/dns-stream")
+        .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
         .body(ChannelBody { rx: raw_rx })
         .unwrap();
     let mut resp = sender.send_request(req).await.unwrap();
@@ -368,6 +368,10 @@ async fn connect_dns_node(
 #[tokio::test]
 async fn self_hosted_dns01_rejects_cname_loops_over_16_hops_unmanaged_targets_and_bad_subjects() {
     let (_dir, _store, _ca, hub, _tls_id, handle) = setup_hub_with_zones(vec![
+        DnsZoneConfig {
+            tenant_id: TenantId::new("foreign"),
+            ..zone_cfg("z-foreign", "other.dcv.noz.test", true)
+        },
         zone_cfg("z-managed", "dcv.noz.test", true),
         zone_cfg("z-disabled", "disabled.noz.test", false),
     ])
@@ -440,10 +444,18 @@ async fn self_hosted_dns01_rejects_cname_loops_over_16_hops_unmanaged_targets_an
         "_acme-challenge.disabled.noz.test.".to_owned(),
     );
 
+    cnames.insert(
+        "_acme-challenge.foreign.ext.test.".into(),
+        "_acme-challenge.other.dcv.noz.test.".into(),
+    );
+    cnames.insert(
+        "_acme-challenge.other.dcv.noz.test.".into(),
+        "_acme-challenge.dcv.noz.test.".into(),
+    );
     let (stub_addr, stub_task) = spawn_cname_map_stub_dns(cnames).await;
     let locator = Arc::new(ZoneLocator::with_nameservers(&[stub_addr]).unwrap());
     let reaper = CleanupReaper::spawn(ReaperOptions::default());
-    let solver = SelfHostedDns01Solver::new(hub.clone(), reaper.clone())
+    let solver = SelfHostedDns01Solver::new(hub.clone(), reaper.clone(), "t-acme".into())
         .with_ttl_secs(60)
         .with_zone_locator(locator);
 
@@ -466,6 +478,8 @@ async fn self_hosted_dns01_rejects_cname_loops_over_16_hops_unmanaged_targets_an
     // All adversarial CNAME cases MUST fail with SolverError::Dns and emit ZERO commands to sink!
     for (label, domain) in [
         ("CNAME loop A->B->A", "loop-a.ext.test"),
+        ("tenant crossing", "foreign.ext.test"),
+        ("foreign subzone", "other.dcv.noz.test"),
         ("16-hop CNAME chain", "hop16-0.ext.test"),
         ("18-hop CNAME chain", "hop18-0.ext.test"),
         ("unmanaged zone delegation", "unmanaged.ext.test"),
@@ -552,7 +566,7 @@ async fn self_hosted_dns01_quorum_timeout_rejection_and_no_nodes_trigger_cleanup
         let (_dir, _store, _ca, hub, _tls_id, handle) =
             setup_hub_with_zones(vec![zone_cfg("z1", "noz.test", true)]).await;
         let reaper = CleanupReaper::spawn(ReaperOptions::default());
-        let solver = SelfHostedDns01Solver::new(hub.clone(), reaper.clone())
+        let solver = SelfHostedDns01Solver::new(hub.clone(), reaper.clone(), "t-acme".into())
             .with_ack_timeout(Duration::from_millis(80));
         let mut rx = hub.subscribe_dns_frames();
         let thumb = JwkThumbprint::from_digest(&[0x11; 32]);
@@ -594,18 +608,21 @@ async fn self_hosted_dns01_quorum_timeout_rejection_and_no_nodes_trigger_cleanup
 
         let silent_id = NodeId::new("dns-silent-1");
         let jt = ca
-            .issue_join_token(Some(silent_id.clone()), 300)
+            .issue_join_token(Some(silent_id.clone()), nozdormu_proto::NodeRole::Dns, 300)
             .await
             .unwrap();
-        let enrolled = ca
-            .enroll_node(&silent_id, jt.raw_token.expose_secret())
-            .await
-            .unwrap();
+        let (request, enrolled_key) = nozdormu_test_pki::enrollment(
+            ca.node_algorithm(),
+            &silent_id,
+            nozdormu_proto::NodeRole::Dns,
+            jt.raw_token.expose_secret(),
+        );
+        let enrolled = ca.enroll_node(request).await.unwrap();
         let (_tx, mut dns_rx) = connect_dns_node(
             handle.mtls_addr(),
             &enrolled.cluster_ca_pem,
             &enrolled.node_cert_pem,
-            enrolled.node_key_pem.expose_secret(),
+            enrolled_key.expose_secret(),
             "dns-silent-1",
         )
         .await;
@@ -627,7 +644,7 @@ async fn self_hosted_dns01_quorum_timeout_rejection_and_no_nodes_trigger_cleanup
         assert!(matches!(first, CtrlToDnsFrame::FullSnapshot(_)));
 
         let reaper = CleanupReaper::spawn(ReaperOptions::default());
-        let solver = SelfHostedDns01Solver::new(hub.clone(), reaper.clone())
+        let solver = SelfHostedDns01Solver::new(hub.clone(), reaper.clone(), "t-acme".into())
             .with_quorum(ChallengeQuorumPolicy::RequireAllConnected)
             .with_ack_timeout(Duration::from_millis(120));
 
@@ -692,18 +709,21 @@ async fn self_hosted_dns01_quorum_timeout_rejection_and_no_nodes_trigger_cleanup
 
         let reject_id = NodeId::new("dns-reject-1");
         let jt = ca
-            .issue_join_token(Some(reject_id.clone()), 300)
+            .issue_join_token(Some(reject_id.clone()), nozdormu_proto::NodeRole::Dns, 300)
             .await
             .unwrap();
-        let enrolled = ca
-            .enroll_node(&reject_id, jt.raw_token.expose_secret())
-            .await
-            .unwrap();
+        let (request, enrolled_key) = nozdormu_test_pki::enrollment(
+            ca.node_algorithm(),
+            &reject_id,
+            nozdormu_proto::NodeRole::Dns,
+            jt.raw_token.expose_secret(),
+        );
+        let enrolled = ca.enroll_node(request).await.unwrap();
         let (dns_tx, mut dns_rx) = connect_dns_node(
             handle.mtls_addr(),
             &enrolled.cluster_ca_pem,
             &enrolled.node_cert_pem,
-            enrolled.node_key_pem.expose_secret(),
+            enrolled_key.expose_secret(),
             "dns-reject-1",
         )
         .await;
@@ -716,7 +736,7 @@ async fn self_hosted_dns01_quorum_timeout_rejection_and_no_nodes_trigger_cleanup
         let _ = dns_rx.recv().await; // FullSnapshot
 
         let reaper = CleanupReaper::spawn(ReaperOptions::default());
-        let solver = SelfHostedDns01Solver::new(hub.clone(), reaper.clone())
+        let solver = SelfHostedDns01Solver::new(hub.clone(), reaper.clone(), "t-acme".into())
             .with_quorum(ChallengeQuorumPolicy::RequireAllConnected)
             .with_ack_timeout(Duration::from_secs(5));
 

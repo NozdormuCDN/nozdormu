@@ -32,7 +32,6 @@ nozdormu-dns-gslb = { workspace = true, optional = true }
 nozdormu-dns-server = { workspace = true, optional = true }
 nozdormu-dns-wire = { workspace = true, optional = true }
 nozdormu-proto = { workspace = true, features = ["tls"] }
-rcgen.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
@@ -41,9 +40,12 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "io-util"] }
 tokio-rustls.workspace = true
 tracing.workspace = true
-zeroize.workspace = true
+zilliax = { workspace = true, features = ["hosted", "listener"] }
 
 [dev-dependencies]
+nozdormu-test-pki.workspace = true
+rcgen.workspace = true
+time.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "test-util"] }
 

@@ -68,7 +68,44 @@ macro_rules! string_id {
 string_id!(TenantId, "Unique identifier for a control-plane tenant.");
 string_id!(SiteId, "Unique identifier for a CDN site.");
 string_id!(NodeId, "Unique identifier for an enrolled edge node.");
+impl NodeId {
+    #[doc = "Prefix of the unique client URI in an agent certificate."]
+    pub const URI_PREFIX: &'static str = "urn:nozdormu:node:";
+
+    #[doc = "Canonical client certificate URI for this node."]
+    #[must_use]
+    pub fn identity_uri(&self) -> String {
+        format!("{}{self}", Self::URI_PREFIX)
+    }
+
+    #[doc = "Check the enrollment and certificate recipient identifier grammar."]
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        let value = self.as_str();
+        !value.is_empty()
+            && value.len() <= 253
+            && !matches!(value, "." | "..")
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    }
+}
+
 string_id!(CertId, "Unique identifier for a TLS certificate bundle.");
+impl CertId {
+    #[doc = "Stable identifier for an origin client in the tenant's private trust domain."]
+    #[must_use]
+    pub fn origin(tenant: &TenantId, pool: &UpstreamPoolId) -> Self {
+        Self::new(format!("origin:{tenant}:{pool}"))
+    }
+
+    #[doc = "Client SAN required for a managed upstream binding."]
+    #[must_use]
+    pub fn origin_uri(tenant: &TenantId, pool: &UpstreamPoolId) -> String {
+        format!("urn:nozdormu:{}", Self::origin(tenant, pool))
+    }
+}
+
 string_id!(WafProfileId, "Unique identifier for a WAF rule profile.");
 string_id!(
     UpstreamPoolId,

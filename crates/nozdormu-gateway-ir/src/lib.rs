@@ -14,12 +14,38 @@ pub use provider::{IrError, LegacyCdnAdapter, ProviderEvent};
 pub use types::{
     AutoTlsSpec, ClientMtlsSpec, ClientMtlsVerifyMode, CorsPolicy, EndpointDelta, EndpointStatus,
     GatewayEndpointSpec, GatewayHealthCheckSpec, GatewayId, GatewayLbPolicy, GatewaySnapshot,
-    HeaderMatch, HeaderOp, HealthCheckProtocol, INVALID_BACKEND_POOL_ID, L4RouteKind, L4RouteSpec,
-    L7RouteSpec, ListenerId, ListenerProtocol, ListenerSpec, OutlierDetectionSpec, PathMatch,
-    PathRewrite, QueryParamMatch, RetryPolicy, RouteFeaturePolicy, RouteFilter, RouteId,
-    RouteMatch, SessionAffinityPolicy, ShieldMode, ShieldRingSpec, TimeoutPolicy, TlsMode,
-    UpstreamPoolSpec, UpstreamProtocol, WeightedBackendRef, hostname_precedence_rank,
+    HeaderMatch, HeaderOp, HealthCheckProtocol, HttpsProjection, INVALID_BACKEND_POOL_ID,
+    L4RouteKind, L4RouteSpec, L7RouteSpec, ListenerId, ListenerProtocol, ListenerSpec,
+    OutlierDetectionSpec, PathMatch, PathRewrite, QueryParamMatch, RetryPolicy, RouteFeaturePolicy,
+    RouteFilter, RouteId, RouteMatch, SessionAffinityPolicy, ShieldMode, ShieldRingSpec,
+    TimeoutPolicy, TlsMode, UpstreamPoolSpec, UpstreamProtocol, WeightedBackendRef,
+    hostname_precedence_rank,
 };
+
+#[doc = "Bind gateway subjects to a usable TLS server key and the actual leaf metadata."]
+#[doc = "# Errors"]
+#[doc = "Rejects invalid material, uncovered names and mismatched private keys."]
+pub fn server_key(
+    chain_pem: &str,
+    key_pem: &str,
+    subjects: &[String],
+) -> zilliax::Result<(
+    std::sync::Arc<rustls::sign::CertifiedKey>,
+    zilliax::ServerIdentity,
+)> {
+    let chain = zilliax::Chain::from_pem(chain_pem)?;
+    let server = chain.server_identity(time::OffsetDateTime::now_utc())?;
+    if subjects
+        .iter()
+        .any(|name| name != "*" && !server.covers(name))
+    {
+        return Err(zilliax::Error::Invalid(
+            "requested name is outside the server certificate SANs",
+        ));
+    }
+    let key = chain.certified_key(key_pem, &nozdormu_proto::tls::pqc_priority_provider())?;
+    Ok((std::sync::Arc::new(key), server))
+}
 
 #[cfg(test)]
 mod tests {
@@ -33,6 +59,7 @@ mod tests {
 
     fn sample_cdn_snapshot() -> EdgeClusterSnapshot {
         let plain_site = EdgeSiteConfig {
+            automatic_https: std::collections::BTreeMap::new(),
             id: SiteId::new("plain"),
             tenant_id: TenantId::new("t1"),
             hosts: vec!["plain.example.com".to_owned()],
@@ -56,6 +83,7 @@ mod tests {
             h3_alt_svc: false,
         };
         let full_site = EdgeSiteConfig {
+            automatic_https: std::collections::BTreeMap::new(),
             id: SiteId::new("full"),
             tenant_id: TenantId::new("t1"),
             hosts: vec!["full.example.com".to_owned()],

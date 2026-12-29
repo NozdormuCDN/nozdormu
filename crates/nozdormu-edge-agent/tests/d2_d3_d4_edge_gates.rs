@@ -36,6 +36,7 @@ fn sample_edge_snap(rev: u64, host: &str) -> EdgeClusterSnapshot {
     EdgeClusterSnapshot {
         revision: Revision::new(rev),
         sites: vec![EdgeSiteConfig {
+            automatic_https: std::collections::BTreeMap::new(),
             id: SiteId::new("site-d2"),
             tenant_id: TenantId::new("t-d2"),
             hosts: vec![host.to_owned()],
@@ -86,7 +87,7 @@ fn make_applier(
     let waf_pool = Arc::new(WafProfilePool::new());
     let cache = Arc::new(CacheEngine::open(CacheConfig::default()).unwrap());
     let pipeline = Arc::new(
-        ProxyPipeline::new(Arc::clone(&upstreams), tls_state.http01_responder().clone())
+        ProxyPipeline::new(Arc::clone(&upstreams), tls_state.challenges().clone())
             .with_cache(Arc::clone(&cache))
             .with_waf_pool(Arc::clone(&waf_pool)),
     );

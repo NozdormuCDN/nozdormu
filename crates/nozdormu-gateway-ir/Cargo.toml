@@ -7,10 +7,16 @@ rust-version.workspace = true
 license-file.workspace = true
 publish.workspace = true
 
+[features]
+local-automation = ["zilliax/automation"]
+
 [dependencies]
-nozdormu-proto.workspace = true
+nozdormu-proto = { workspace = true, features = ["tls"] }
+rustls.workspace = true
+time.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+zilliax = { workspace = true, features = ["listener"] }
 
 [lints]
 workspace = true

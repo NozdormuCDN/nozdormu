@@ -27,10 +27,11 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use nozdormu_ctrl_hub::{
-    ChallengeQuorumPolicy, HubServer, HubServerConfig, HubTlsIdentity, WatchHub, WatchHubConfig,
+    ChallengeQuorumPolicy, HubServer, HubServerConfig, WatchHub, WatchHubConfig,
 };
 use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig};
-use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore, SecretAad, now_unix_ms};
+use nozdormu_ctrl_store::UpstreamPoolConfig;
+use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore, now_unix_ms};
 use nozdormu_edge::{
     ClusterConfig, EdgeAccessLogConfig, EdgeConfig, EdgeMode, EdgeRuntime, ListenersConfig,
     StandaloneCacheConfig,
@@ -43,17 +44,11 @@ use nozdormu_edge_waf::WafProfilePool;
 use nozdormu_proto::{
     CachePolicyConfig, CompressionConfig, EdgeSiteConfig, EdgeUpstreamPoolConfig,
     HealthCheckConfig, IpAclConfig, LbPolicy, NodeId, PurgeKind, PurgeMode, PurgeRequest, Revision,
-    SecretText, SiteConfig, SiteId, SiteWafBinding, TenantConfig, TenantId, UpstreamEndpoint,
-    UpstreamPoolConfig, UpstreamPoolId,
-};
-use rcgen::{
-    CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose, PKCS_ML_DSA_65,
+    SiteConfig, SiteId, SiteWafBinding, TenantConfig, TenantId, UpstreamEndpoint, UpstreamPoolId,
 };
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
-use zeroize::Zeroizing;
 
 #[tokio::test]
 async fn ce05_proxy_pipeline_range_sharing_epoch_isolation() {
@@ -168,11 +163,12 @@ async fn ce05_proxy_pipeline_range_sharing_epoch_isolation() {
     );
     assert!(cache.advance_cache_epoch(1, 1).unwrap());
     let pipeline = Arc::new(
-        ProxyPipeline::new(upstreams, tls_state.http01_responder().clone())
+        ProxyPipeline::new(upstreams, tls_state.challenges().clone())
             .with_cache(Arc::clone(&cache))
             .with_waf_pool(Arc::new(WafProfilePool::new())),
     );
     pipeline.reload_sites(SiteTable::from_sites(&[EdgeSiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("s-range"),
         tenant_id: TenantId::new("t-range"),
         hosts: vec!["range.example.test".to_owned()],
@@ -411,30 +407,13 @@ async fn ce11_post_restart_http_body_sha256_and_origin_delta_idempotency() {
             ..WatchHubConfig::default()
         },
     );
-    let ca_state = store.get_cluster_ca().await.unwrap().unwrap();
-    let ca_key_secret = cipher
-        .open_text(SecretAad::cluster_ca(), &ca_state.encrypted_ca_key)
+    let tls_identity = ca
+        .service(
+            nozdormu_ctrl_pki::Service::WatchHub,
+            ["localhost", "127.0.0.1"],
+        )
+        .await
         .unwrap();
-    let ca_key = KeyPair::from_pem(ca_key_secret.expose_secret()).unwrap();
-    let issuer = Issuer::from_ca_cert_pem(&ca_state.ca_cert_pem, ca_key).unwrap();
-    let leaf_key = Zeroizing::new(KeyPair::generate_for(&PKCS_ML_DSA_65).unwrap());
-    let mut params =
-        CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()]).unwrap();
-    params.distinguished_name = DistinguishedName::new();
-    params
-        .distinguished_name
-        .push(DnType::CommonName, "nozdormu-ctrl-hub");
-    params.is_ca = IsCa::NoCa;
-    params.key_usages = vec![
-        KeyUsagePurpose::DigitalSignature,
-        KeyUsagePurpose::KeyEncipherment,
-    ];
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let leaf_cert = params.signed_by(&*leaf_key, &issuer).unwrap();
-    let tls_identity = HubTlsIdentity::from_pem(
-        format!("{}\n{}", leaf_cert.pem(), ca_state.ca_cert_pem),
-        SecretText::new(leaf_key.serialize_pem()),
-    );
     let hub_handle = HubServer::new(
         hub.clone(),
         HubServerConfig {
@@ -452,6 +431,7 @@ async fn ce11_post_restart_http_body_sha256_and_origin_delta_idempotency() {
 
     store
         .upsert_tenant(TenantConfig {
+            certificates: None,
             id: TenantId::new("t-ce11"),
             name: "CE11".to_owned(),
             enabled: true,
@@ -481,6 +461,7 @@ async fn ce11_post_restart_http_body_sha256_and_origin_delta_idempotency() {
         .unwrap();
     store
         .upsert_site(SiteConfig {
+            automatic_https: std::collections::BTreeMap::new(),
             id: SiteId::new("s-ce11"),
             tenant_id: TenantId::new("t-ce11"),
             hosts: vec!["ce11.example.test".to_owned()],
@@ -506,7 +487,11 @@ async fn ce11_post_restart_http_body_sha256_and_origin_delta_idempotency() {
     let state_dir = dir.path().join("edge_state");
     let l2_dir = dir.path().join("edge_l2");
     let join_tok = ca
-        .issue_join_token(Some(NodeId::new("node-ce11")), 300)
+        .issue_join_token(
+            Some(NodeId::new("node-ce11")),
+            nozdormu_proto::NodeRole::Edge,
+            300,
+        )
         .await
         .unwrap()
         .raw_token
@@ -538,7 +523,7 @@ async fn ce11_post_restart_http_body_sha256_and_origin_delta_idempotency() {
             http01_fallback_url: None,
             join_token: tok,
             join_token_path: None,
-            ctrl_ca_pem: Some(ca_state.ca_cert_pem.clone()),
+            ctrl_ca_pem: Some(ca.ca_cert_pem().to_owned()),
             ctrl_ca_path: None,
             snapshot_key_path: None,
             heartbeat_interval_ms: 100,

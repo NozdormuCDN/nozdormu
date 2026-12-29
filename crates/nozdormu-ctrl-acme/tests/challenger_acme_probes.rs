@@ -24,7 +24,7 @@ use nozdormu_ctrl_acme::{
     AcmeError, AcmeManager, AcmeManagerConfig, PqcReqwestTransport,
     detect_cert_key_algorithm_from_pem, parse_key_algorithm,
 };
-use nozdormu_ctrl_hub::{HubServer, HubServerConfig, HubTlsIdentity, WatchHub, WatchHubConfig};
+use nozdormu_ctrl_hub::{HubServer, HubServerConfig, WatchHub, WatchHubConfig};
 use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig};
 use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore};
 use nozdormu_proto::{SecretText, TenantId};
@@ -34,8 +34,7 @@ use rcgen::{
 };
 use rustls::ServerConfig;
 use rustls::crypto::aws_lc_rs;
-use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::CertificateDer;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -63,9 +62,13 @@ async fn setup_manager() -> (
         .await
         .unwrap(),
     );
-    let tls_identity =
-        HubTlsIdentity::generate_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
-            .unwrap();
+    let tls_identity = ca
+        .service(
+            nozdormu_ctrl_pki::Service::WatchHub,
+            ["localhost", "127.0.0.1"],
+        )
+        .await
+        .unwrap();
     let hub = WatchHub::new(store, cipher, ca, WatchHubConfig::default());
     let handle = HubServer::new(
         hub.clone(),
@@ -220,14 +223,13 @@ async fn upload_custom_cert_rejects_malformed_mldsa_pems_and_cross_alg_mismatch(
         .unwrap_err();
     assert!(matches!(no_subj_err, AcmeError::InvalidCertificate(_)));
 
-    // Confirm CN fallback still works for ML-DSA-65 cert with CN only and no SANs.
     let mut cn_only_params = CertificateParams::default();
     cn_only_params.distinguished_name = rcgen::DistinguishedName::new();
     cn_only_params
         .distinguished_name
         .push(DnType::CommonName, "cn-only.example.com");
     let cn_only_cert = cn_only_params.self_signed(&*key65).unwrap();
-    let uploaded_cn = manager
+    let invalid_cn = manager
         .upload_custom_certificate(
             TenantId::new("t-probe"),
             None,
@@ -236,15 +238,8 @@ async fn upload_custom_cert_rejects_malformed_mldsa_pems_and_cross_alg_mismatch(
             key65_pem,
         )
         .await
-        .unwrap();
-    assert_eq!(
-        uploaded_cn.certificate.subjects,
-        vec!["cn-only.example.com"]
-    );
-    assert_eq!(
-        detect_cert_key_algorithm_from_pem(&uploaded_cn.certificate.chain_pem).as_deref(),
-        Some("ml-dsa-65")
-    );
+        .unwrap_err();
+    assert!(matches!(invalid_cn, AcmeError::InvalidCertificate(_)));
 
     // 4. parse_key_algorithm & detect_cert_key_algorithm_from_pem boundary inputs.
     for invalid in ["", "   ", "ml-dsa-99", "ec-p521", "rsa1024", "rsa-1024"] {
@@ -264,13 +259,7 @@ async fn upload_custom_cert_rejects_malformed_mldsa_pems_and_cross_alg_mismatch(
 async fn spawn_kx_server(
     kx_groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
 ) -> (SocketAddr, CertificateDer<'static>, watch::Sender<bool>) {
-    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let cert = CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
-        .unwrap()
-        .self_signed(&key)
-        .unwrap();
-    let cert_der = cert.der().clone();
-    let key_der = PrivateKeyDer::from_pem_slice(key.serialize_pem().as_bytes()).unwrap();
+    let server = nozdormu_test_pki::ServerDer::new(["localhost", "127.0.0.1"]);
 
     let mut provider = aws_lc_rs::default_provider();
     provider.kx_groups = kx_groups;
@@ -278,7 +267,7 @@ async fn spawn_kx_server(
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
-        .with_single_cert(vec![cert_der.clone()], key_der)
+        .with_single_cert(server.chain, server.key)
         .unwrap();
     server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
@@ -315,7 +304,7 @@ async fn spawn_kx_server(
         }
     });
 
-    (addr, cert_der, tx)
+    (addr, server.root, tx)
 }
 
 #[tokio::test]

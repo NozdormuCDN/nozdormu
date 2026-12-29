@@ -25,18 +25,18 @@ quinn.workspace = true
 quinn-proto.workspace = true
 rustc-hash.workspace = true
 rustls.workspace = true
-rustls-pki-types.workspace = true
 socket2.workspace = true
 thiserror.workspace = true
+time.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
 tokio-rustls.workspace = true
 tracing.workspace = true
 webpki-roots.workspace = true
 windlord.workspace = true
-zeroize.workspace = true
+zilliax = { workspace = true, features = ["listener"] }
 
 [dev-dependencies]
-rcgen.workspace = true
+nozdormu-test-pki.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [lints]

@@ -9,6 +9,12 @@ image:
   tag: "0.9.0"
   pullPolicy: IfNotPresent
 
+watchHub:
+  enabled: false
+  replicaCount: 2
+  image: ghcr.io/nozdormucdn/nozdormu-k8s-ctrl
+  lifetimeSeconds: 86400
+
 gatewayClass:
   create: true
   name: nozdormu
@@ -21,16 +27,23 @@ autoProvisionService:
   type: ClusterIP
 
 defaultGateway:
-  enabled: false
+  enabled: true
   name: nozdormu
-  tlsSecretName: nozdormu-default-tls
+  tlsSecretName: ""
+
+extraSecretNamespaces: []
+automaticHttps:
+  domains: ["*"]
+  privateDomains: []
+  algorithm: p256
+  acme: {}
 
 features:
   waf: on-demand
   cacheL1: on-demand
   cacheL2Nvme: on-demand
   originShield: on-demand
-  autoTls: "off"
+  autoTls: on-demand
 
 accessLog:
   enabled: true

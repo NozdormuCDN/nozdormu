@@ -23,7 +23,7 @@ use nozdormu_proto::{
     UpstreamPoolId,
 };
 use rustls::crypto::aws_lc_rs;
-use rustls::pki_types::CertificateDer;
+use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, watch};
@@ -50,12 +50,13 @@ impl ProxyHooks for ObservedPeer {
 }
 
 fn identity() -> (TlsIngressState, CertificateDer<'static>) {
-    let rcgen::CertifiedKey { cert, signing_key } =
-        rcgen::generate_simple_self_signed(vec![HOST.to_owned()]).unwrap();
-    let key = certified_key_from_pem_strs(&cert.pem(), &signing_key.serialize_pem()).unwrap();
-    let der = cert.der().clone();
+    let (server, ca) = nozdormu_test_pki::server([HOST]);
+    let key = certified_key_from_pem_strs(server.chain.pem(), server.key_pem()).unwrap();
+    let der = CertificateDer::from_pem_slice(ca.as_bytes()).unwrap();
     let mut table = CertRoutingTable::new();
-    table.insert_subject(HOST, key);
+    table
+        .insert_subject(HOST, key)
+        .expect("valid test identity");
     let router = Arc::new(SniCertRouter::with_table(table));
     (TlsIngressState::new(router).unwrap(), der)
 }
@@ -87,10 +88,11 @@ fn pipeline(tls_state: &TlsIngressState, origin_addr: SocketAddr) -> Arc<ProxyPi
         .unwrap(),
     );
     let pipeline = Arc::new(
-        ProxyPipeline::new(upstreams, tls_state.http01_responder().clone())
+        ProxyPipeline::new(upstreams, tls_state.challenges().clone())
             .with_hooks(Arc::new(ObservedPeer)),
     );
     pipeline.reload_sites(SiteTable::from_sites(&[EdgeSiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("s1"),
         tenant_id: TenantId::new("t1"),
         hosts: vec![HOST.to_owned()],

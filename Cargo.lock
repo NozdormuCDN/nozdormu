@@ -1052,6 +1052,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
+name = "hex"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
 name = "hickory-net"
 version = "0.26.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1216,6 +1222,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rustls",
+ "rustls-native-certs",
+ "rustls-platform-verifier",
  "tokio",
  "tokio-rustls",
  "tower-service",
@@ -1358,6 +1366,31 @@ checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
 dependencies = [
  "equivalent",
  "hashbrown",
+]
+
+[[package]]
+name = "instant-acme"
+version = "0.8.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6960de33c1f8e1e4915a6fdf070c5c31d3befda6524a8f518b6e9a478e2f76e"
+dependencies = [
+ "async-trait",
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "bytes",
+ "http",
+ "http-body",
+ "http-body-util",
+ "httpdate",
+ "hyper-rustls",
+ "rcgen",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "time",
+ "tokio",
+ "x509-parser",
 ]
 
 [[package]]
@@ -1698,7 +1731,7 @@ dependencies = [
  "nozdormu-ctrl-pki",
  "nozdormu-ctrl-store",
  "nozdormu-proto",
- "rcgen",
+ "nozdormu-test-pki",
  "reqwest",
  "rustls",
  "rustls-pki-types",
@@ -1727,7 +1760,7 @@ dependencies = [
  "nozdormu-ctrl-pki",
  "nozdormu-ctrl-store",
  "nozdormu-proto",
- "rcgen",
+ "nozdormu-test-pki",
  "reqwest",
  "rustls",
  "rustls-pki-types",
@@ -1735,13 +1768,13 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
- "time",
  "tokio",
  "toml",
  "tracing",
  "tracing-subscriber",
  "url",
  "zeroize",
+ "zilliax",
 ]
 
 [[package]]
@@ -1750,6 +1783,8 @@ version = "0.9.0"
 dependencies = [
  "aws-lc-rs",
  "bytes",
+ "futures-util",
+ "hickory-resolver",
  "http",
  "http-body-util",
  "hyper",
@@ -1758,7 +1793,9 @@ dependencies = [
  "nozdormu-ctrl-hub",
  "nozdormu-ctrl-pki",
  "nozdormu-ctrl-store",
+ "nozdormu-dns-wire",
  "nozdormu-proto",
+ "nozdormu-test-pki",
  "rcgen",
  "reqwest",
  "rustls",
@@ -1776,6 +1813,7 @@ dependencies = [
  "url",
  "x509-parser",
  "zeroize",
+ "zilliax",
 ]
 
 [[package]]
@@ -1795,7 +1833,7 @@ dependencies = [
  "nozdormu-ctrl-pki",
  "nozdormu-ctrl-store",
  "nozdormu-proto",
- "rcgen",
+ "nozdormu-test-pki",
  "reqwest",
  "rustls",
  "rustls-pki-types",
@@ -1803,11 +1841,13 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "time",
  "tokio",
  "tokio-rustls",
  "tower-service",
  "tracing",
  "url",
+ "zilliax",
 ]
 
 [[package]]
@@ -1828,6 +1868,7 @@ dependencies = [
  "nozdormu-dns-server",
  "nozdormu-dns-wire",
  "nozdormu-proto",
+ "nozdormu-test-pki",
  "rcgen",
  "rustls",
  "rustls-pki-types",
@@ -1835,10 +1876,11 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "time",
  "tokio",
  "tokio-rustls",
  "tracing",
- "zeroize",
+ "zilliax",
 ]
 
 [[package]]
@@ -1847,11 +1889,14 @@ version = "0.9.0"
 dependencies = [
  "aws-lc-rs",
  "nozdormu-ctrl-store",
+ "nozdormu-node",
  "nozdormu-proto",
+ "nozdormu-test-pki",
  "rcgen",
  "rustls",
  "rustls-pki-types",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
  "time",
@@ -1859,6 +1904,7 @@ dependencies = [
  "tokio-rustls",
  "x509-parser",
  "zeroize",
+ "zilliax",
 ]
 
 [[package]]
@@ -1867,13 +1913,12 @@ version = "0.9.0"
 dependencies = [
  "aws-lc-rs",
  "futures-util",
- "lers-acme",
+ "nozdormu-node",
  "nozdormu-proto",
- "rcgen",
+ "nozdormu-test-pki",
  "redb",
  "rustls",
  "rustls-pki-types",
- "secrecy",
  "serde",
  "serde_json",
  "tempfile",
@@ -1883,8 +1928,9 @@ dependencies = [
  "tokio-postgres",
  "tokio-postgres-rustls",
  "tracing",
- "url",
+ "x509-parser",
  "zeroize",
+ "zilliax",
 ]
 
 [[package]]
@@ -1917,6 +1963,7 @@ dependencies = [
  "nozdormu-dns-wire",
  "nozdormu-k8s-client",
  "nozdormu-proto",
+ "nozdormu-test-pki",
  "parking_lot",
  "rcgen",
  "rustls",
@@ -1933,6 +1980,7 @@ dependencies = [
  "url",
  "x509-parser",
  "zeroize",
+ "zilliax",
 ]
 
 [[package]]
@@ -1951,21 +1999,22 @@ dependencies = [
  "nozdormu-dns-gslb",
  "nozdormu-dns-server",
  "nozdormu-dns-wire",
+ "nozdormu-node",
  "nozdormu-proto",
  "parking_lot",
  "postcard",
- "rcgen",
  "rustls",
  "rustls-pki-types",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
+ "time",
  "tokio",
  "tokio-rustls",
  "tracing",
- "webpki-roots",
  "zeroize",
+ "zilliax",
 ]
 
 [[package]]
@@ -2038,9 +2087,9 @@ dependencies = [
  "nozdormu-dns-gslb",
  "nozdormu-dns-wire",
  "nozdormu-proto",
+ "nozdormu-test-pki",
  "parking_lot",
  "quinn-udp",
- "rcgen",
  "rustc-hash",
  "rustix",
  "rustls",
@@ -2051,10 +2100,12 @@ dependencies = [
  "socket2",
  "tempfile",
  "thiserror",
+ "time",
  "tokio",
  "tokio-rustls",
  "tracing",
  "webpki-roots",
+ "zilliax",
 ]
 
 [[package]]
@@ -2109,7 +2160,9 @@ dependencies = [
  "nozdormu-k8s-client",
  "nozdormu-k8s-ctrl",
  "nozdormu-mesh-te",
+ "nozdormu-node",
  "nozdormu-proto",
+ "nozdormu-test-pki",
  "parking_lot",
  "quinn",
  "rcgen",
@@ -2130,6 +2183,7 @@ dependencies = [
  "url",
  "x509-parser",
  "zeroize",
+ "zilliax",
 ]
 
 [[package]]
@@ -2137,19 +2191,11 @@ name = "nozdormu-edge-acme"
 version = "0.9.0"
 dependencies = [
  "arc-swap",
- "lers-acme",
  "nozdormu-edge-tls",
  "nozdormu-gateway-ir",
- "parking_lot",
- "rcgen",
- "rustls",
- "secrecy",
- "tempfile",
  "thiserror",
- "time",
  "tokio",
- "tracing",
- "url",
+ "zilliax",
 ]
 
 [[package]]
@@ -2159,21 +2205,25 @@ dependencies = [
  "arc-swap",
  "aws-lc-rs",
  "bytes",
+ "futures-util",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "nozdormu-ctrl-hub",
+ "nozdormu-ctrl-pki",
+ "nozdormu-ctrl-store",
  "nozdormu-edge-cache",
  "nozdormu-edge-proxy",
  "nozdormu-edge-rules",
  "nozdormu-edge-tls",
  "nozdormu-edge-upstream",
  "nozdormu-edge-waf",
- "nozdormu-gateway-ir",
+ "nozdormu-node",
  "nozdormu-proto",
+ "nozdormu-test-pki",
  "parking_lot",
  "postcard",
- "rcgen",
  "rustc-hash",
  "rustls",
  "rustls-pki-types",
@@ -2181,11 +2231,12 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "time",
  "tokio",
  "tokio-rustls",
  "tracing",
- "webpki-roots",
  "zeroize",
+ "zilliax",
 ]
 
 [[package]]
@@ -2221,10 +2272,10 @@ dependencies = [
  "nozdormu-edge-tls",
  "nozdormu-edge-upstream",
  "nozdormu-proto",
+ "nozdormu-test-pki",
  "parking_lot",
  "quinn",
  "quinn-proto",
- "rcgen",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -2249,7 +2300,6 @@ dependencies = [
  "httparse",
  "hyper",
  "hyper-util",
- "lers-acme",
  "memchr",
  "nozdormu-edge-cache",
  "nozdormu-edge-rules",
@@ -2259,7 +2309,6 @@ dependencies = [
  "nozdormu-gateway-ir",
  "nozdormu-proto",
  "parking_lot",
- "rcgen",
  "rustc-hash",
  "rustls",
  "rustls-pki-types",
@@ -2269,6 +2318,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "zilliax",
 ]
 
 [[package]]
@@ -2293,17 +2343,18 @@ name = "nozdormu-edge-tls"
 version = "0.9.0"
 dependencies = [
  "arc-swap",
- "lers-acme",
  "nozdormu-gateway-ir",
  "nozdormu-proto",
+ "nozdormu-test-pki",
  "rcgen",
  "rustls",
  "rustls-pki-types",
- "secrecy",
  "thiserror",
+ "time",
  "tokio",
  "tokio-rustls",
  "tracing",
+ "zilliax",
 ]
 
 [[package]]
@@ -2322,21 +2373,21 @@ dependencies = [
  "hyper-util",
  "nozdormu-gateway-ir",
  "nozdormu-proto",
+ "nozdormu-test-pki",
  "parking_lot",
  "quinn",
  "quinn-proto",
- "rcgen",
  "rustc-hash",
  "rustls",
- "rustls-pki-types",
  "socket2",
  "thiserror",
+ "time",
  "tokio",
  "tokio-rustls",
  "tracing",
  "webpki-roots",
  "windlord",
- "zeroize",
+ "zilliax",
 ]
 
 [[package]]
@@ -2363,6 +2414,7 @@ dependencies = [
  "aws-lc-rs",
  "nozdormu-gateway-ir",
  "nozdormu-proto",
+ "nozdormu-test-pki",
  "parking_lot",
  "serde",
  "serde-saphyr",
@@ -2371,6 +2423,7 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+ "zilliax",
 ]
 
 [[package]]
@@ -2378,8 +2431,11 @@ name = "nozdormu-gateway-ir"
 version = "0.9.0"
 dependencies = [
  "nozdormu-proto",
+ "rustls",
  "serde",
  "thiserror",
+ "time",
+ "zilliax",
 ]
 
 [[package]]
@@ -2388,21 +2444,22 @@ version = "0.9.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
+ "futures-util",
  "lers-acme",
  "nozdormu-gateway-ir",
  "nozdormu-k8s-client",
+ "nozdormu-node",
  "nozdormu-proto",
- "parking_lot",
- "rcgen",
  "rustls-pki-types",
  "secrecy",
  "serde",
  "serde_json",
- "thiserror",
  "time",
  "tokio",
  "tracing",
  "url",
+ "zeroize",
+ "zilliax",
 ]
 
 [[package]]
@@ -2420,7 +2477,6 @@ dependencies = [
  "nozdormu-gateway-ir",
  "nozdormu-proto",
  "parking_lot",
- "rcgen",
  "rustls",
  "rustls-pki-types",
  "socket2",
@@ -2463,6 +2519,7 @@ version = "0.9.0"
 dependencies = [
  "bytes",
  "clap",
+ "futures-util",
  "http",
  "http-body-util",
  "hyper",
@@ -2471,17 +2528,19 @@ dependencies = [
  "nozdormu-gateway-ir",
  "nozdormu-gateway-k8s",
  "nozdormu-k8s-client",
+ "nozdormu-node",
  "nozdormu-proto",
- "parking_lot",
  "rustls",
- "rustls-pki-types",
  "serde",
  "serde_json",
  "thiserror",
+ "time",
  "tokio",
  "tokio-rustls",
+ "toml",
  "tracing",
  "tracing-subscriber",
+ "zilliax",
 ]
 
 [[package]]
@@ -2495,25 +2554,49 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "lers-acme",
  "nozdormu-edge-cache",
  "nozdormu-edge-proxy",
  "nozdormu-edge-upstream",
+ "nozdormu-node",
  "nozdormu-proto",
  "parking_lot",
  "postcard",
  "quinn",
- "rcgen",
  "rustc-hash",
  "rustls",
- "rustls-pki-types",
  "serde",
  "serde_json",
  "thiserror",
+ "time",
  "tokio",
  "tracing",
  "windlord",
  "zeroize",
+ "zilliax",
+]
+
+[[package]]
+name = "nozdormu-node"
+version = "0.9.0"
+dependencies = [
+ "aws-lc-rs",
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "nozdormu-proto",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots",
+ "zeroize",
+ "zilliax",
 ]
 
 [[package]]
@@ -2527,6 +2610,16 @@ dependencies = [
  "serde_json",
  "thiserror",
  "zeroize",
+]
+
+[[package]]
+name = "nozdormu-test-pki"
+version = "0.9.0"
+dependencies = [
+ "nozdormu-proto",
+ "rustls-pki-types",
+ "time",
+ "zilliax",
 ]
 
 [[package]]
@@ -3036,6 +3129,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "aws-lc-rs",
+ "log",
  "once_cell",
  "rustls-pki-types",
  "rustls-webpki",
@@ -4407,6 +4501,43 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "zilliax"
+version = "0.1.0"
+source = "git+ssh://git@github.com/NozdormuCDN/zilliax.git?rev=9b6605d35ae721b6b63993b6f97f008ee2eab258#9b6605d35ae721b6b63993b6f97f008ee2eab258"
+dependencies = [
+ "arc-swap",
+ "aws-lc-rs",
+ "bytes",
+ "hex",
+ "http",
+ "http-body-util",
+ "httpdate",
+ "hyper-rustls",
+ "hyper-util",
+ "idna",
+ "instant-acme",
+ "lers-acme",
+ "quinn",
+ "rcgen",
+ "redb",
+ "rustls",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "url",
+ "webpki-roots",
+ "x509-parser",
+ "zeroize",
 ]
 
 [[package]]

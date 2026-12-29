@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
-//! Lazy embedded `lers-core` Auto-TLS subsystem for `nozdormu-edge`.
+#![doc = "Lifecycle of local automatic HTTPS at Edge."]
 
 mod error;
 mod subsystem;
 
 pub use error::AcmeSubsystemError;
-pub use subsystem::{AutoTlsStore, AutoTlsSubsystem};
+pub use subsystem::AutoTlsSubsystem;

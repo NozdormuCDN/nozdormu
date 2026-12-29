@@ -15,7 +15,6 @@ use hyper::body::{Body, Frame, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use lers::solver::Http01Responder;
 use nozdormu_edge_proxy::{
     ConnContext, IngressProtocol, ProxyPipeline, SiteTable, WafOverflowMode, WafSpoolConfig,
 };
@@ -170,11 +169,12 @@ fn build_waf_pipeline(origin: SocketAddr, spool_cfg: WafSpoolConfig) -> Arc<Prox
     let upstreams = Arc::new(UpstreamPoolManager::from_configs(&pools).unwrap());
     let waf_pool = Arc::new(WafProfilePool::new());
     let pipeline = Arc::new(
-        ProxyPipeline::new(upstreams, Http01Responder::new())
+        ProxyPipeline::new(upstreams, zilliax::listener::Challenges::default())
             .with_waf_pool(waf_pool)
             .with_waf_spool_config(spool_cfg),
     );
     let site = EdgeSiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("site-v3"),
         tenant_id: TenantId::new("t-1"),
         hosts: vec!["example.test".to_owned()],

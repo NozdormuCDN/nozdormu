@@ -15,7 +15,6 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use lers::solver::Http01Responder;
 use nozdormu_edge_proxy::{
     ProxyPipeline, ServerDrainConfig, SiteTable, WafSpoolConfig, serve_http_listener,
 };
@@ -73,6 +72,7 @@ async fn spawn_origin(hits: Arc<AtomicUsize>) -> SocketAddr {
 
 fn make_site(profile_id: &str) -> EdgeSiteConfig {
     EdgeSiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("site_waf"),
         tenant_id: TenantId::new("t1"),
         hosts: vec!["*".to_owned()],
@@ -127,7 +127,7 @@ async fn setup_edge(
     let upstreams = Arc::new(UpstreamPoolManager::from_configs(&pools).unwrap());
     let waf_pool = Arc::new(WafProfilePool::new());
     let pipeline = Arc::new(
-        ProxyPipeline::new(upstreams, Http01Responder::new())
+        ProxyPipeline::new(upstreams, zilliax::listener::Challenges::default())
             .with_waf_pool(Arc::clone(&waf_pool))
             .with_waf_spool_config(WafSpoolConfig {
                 in_memory_limit_bytes: 1024 * 1024,
@@ -364,6 +364,7 @@ async fn direct_h1_inbound_waf_keepalive_bodies_and_fallbacks() {
 
 fn make_pure_site() -> EdgeSiteConfig {
     EdgeSiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("site_pure"),
         tenant_id: TenantId::new("t1"),
         hosts: vec!["*".to_owned()],
@@ -413,7 +414,7 @@ async fn setup_pure_edge(
     let upstreams = Arc::new(UpstreamPoolManager::from_configs(&pools).unwrap());
     let pipeline = Arc::new(ProxyPipeline::new(
         Arc::clone(&upstreams),
-        Http01Responder::new(),
+        zilliax::listener::Challenges::default(),
     ));
     pipeline.reload_sites(SiteTable::from_sites(&[make_pure_site()]));
     assert!(pipeline.is_direct_h1_eligible());

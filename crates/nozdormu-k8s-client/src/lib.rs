@@ -17,10 +17,10 @@ pub use config::{
     KubeClientConfig,
 };
 pub use error::KubeError;
-pub use lease::{LeaseConfig, LeaseElector, LeaseHandle};
+pub use lease::{LeaseConfig, LeaseElector, LeaseHandle, LeaseTerm};
 pub use reflector::{ObjectKey, Reflector, ReflectorChange, ReflectorStore};
 pub use status::StatusDeduplicator;
 pub use types::{
     Condition, KubeList, KubeResource, KubeStatusObject, Lease, LeaseSpec, ListMeta, ObjectMeta,
-    WatchEvent,
+    OwnerReference, WatchEvent,
 };

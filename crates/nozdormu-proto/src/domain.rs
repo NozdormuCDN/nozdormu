@@ -20,6 +20,9 @@ pub enum ApiTokenRole {
 /// Control-plane tenant record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TenantConfig {
+    #[doc = "Administrator-approved issuance and delivery scope."]
+    #[serde(default)]
+    pub certificates: Option<CertificatePolicy>,
     /// Unique tenant identifier.
     pub id: TenantId,
     /// Human-readable tenant name.
@@ -28,6 +31,32 @@ pub struct TenantConfig {
     pub enabled: bool,
     /// Creation timestamp in Unix milliseconds.
     pub created_at_ms: u64,
+}
+
+#[doc = "Tenant certificate authority limits."]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CertificatePolicy {
+    #[doc = "Authorized DNS suffixes and exact IP addresses."]
+    pub domains: std::collections::BTreeSet<String>,
+    #[doc = "Authorized Edge nodes. Omission assigns all enrolled Edge nodes."]
+    #[serde(default)]
+    pub targets: Option<std::collections::BTreeSet<String>>,
+}
+
+impl CertificatePolicy {
+    #[doc = "Check a normalized DNS name, wildcard or IP against the tenant grants."]
+    #[must_use]
+    pub fn allows(&self, name: &str) -> bool {
+        let name = name.strip_prefix("*.").unwrap_or(name);
+        self.domains.contains(name)
+            || (name.parse::<std::net::IpAddr>().is_err()
+                && self.domains.iter().any(|domain| {
+                    name.strip_suffix(domain)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+                        && domain.parse::<std::net::IpAddr>().is_err()
+                }))
+    }
 }
 
 /// Public summary of a control-plane API token (never exposes the raw secret or hash).
@@ -47,9 +76,44 @@ pub struct ApiTokenDto {
     pub expires_at_ms: Option<u64>,
 }
 
+#[doc = "The type of agent permitted to use a node identity."]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NodeRole {
+    #[doc = "CDN Edge configuration and certificate distribution."]
+    #[default]
+    Edge,
+    #[doc = "Authoritative DNS replication and DNS-01 proofs."]
+    Dns,
+}
+
+impl std::fmt::Display for NodeRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Edge => "edge",
+            Self::Dns => "dns",
+        })
+    }
+}
+
+impl std::str::FromStr for NodeRole {
+    type Err = &'static str;
+
+    fn from_str(role: &str) -> Result<Self, Self::Err> {
+        match role {
+            "edge" => Ok(Self::Edge),
+            "dns" => Ok(Self::Dns),
+            _ => Err("expected edge or dns"),
+        }
+    }
+}
+
 /// Single-use node enrollment join token metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoinTokenInfo {
+    #[doc = "The WatchHub stream authorized by this enrollment."]
+    #[serde(default)]
+    pub role: NodeRole,
     /// Token identifier.
     pub token_id: String,
     /// Optional expected [`NodeId`] bound to this token.
@@ -91,29 +155,9 @@ pub struct SiteConfig {
     pub waf: SiteWafBinding,
     /// Whether to advertise HTTP/3 via `Alt-Svc` response headers.
     pub h3_alt_svc: bool,
-}
-
-/// Control-plane representation of an upstream pool.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpstreamPoolConfig {
-    /// Unique upstream pool identifier.
-    pub id: UpstreamPoolId,
-    /// Owning tenant identifier.
+    #[doc = "Accepted automatic HTTPS host bindings."]
     #[serde(default)]
-    pub tenant_id: TenantId,
-    /// Upstream backend endpoints.
-    pub endpoints: Vec<UpstreamEndpoint>,
-    /// Load-balancing algorithm.
-    pub lb_policy: LbPolicy,
-    /// Active health check configuration.
-    pub health_check: HealthCheckConfig,
-    /// Optional SNI override sent during origin TLS handshakes.
-    pub origin_sni: Option<String>,
-    /// Optional origin client mTLS credentials (key sealed at rest).
-    pub origin_mtls: Option<EncryptedOriginMtls>,
-    /// When `true`, restrict outbound origin TLS handshakes strictly to post-quantum key exchange.
-    #[serde(default)]
-    pub pqc_strict: bool,
+    pub automatic_https: std::collections::BTreeMap<String, CertId>,
 }
 
 /// A single origin or shield endpoint inside an upstream pool.
@@ -168,17 +212,6 @@ impl Default for HealthCheckConfig {
             expected_statuses: vec![200],
         }
     }
-}
-
-/// Control-plane origin client mTLS bundle with sealed private key.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EncryptedOriginMtls {
-    /// Client certificate chain in PEM format.
-    pub client_cert_pem: String,
-    /// Client private key encrypted with the control-plane KEK.
-    pub encrypted_client_key: SealedBlob,
-    /// Optional custom root CA bundle in PEM format for verifying the origin certificate.
-    pub ca_pem: Option<String>,
 }
 
 /// Edge cache policy for a site.
@@ -412,6 +445,8 @@ pub enum CertSource {
     Acme,
     /// Explicitly uploaded by an operator or tenant.
     Custom,
+    #[doc = "A privately issued certificate."]
+    Private,
 }
 
 /// Control-plane TLS certificate bundle with sealed private key.
@@ -431,6 +466,20 @@ pub struct CertificateBundleDto {
     pub not_after_unix: i64,
     /// Origin of this certificate bundle.
     pub source: CertSource,
+    #[doc = "Managed deployment scope and activation identity."]
+    #[serde(default)]
+    pub delivery: Option<CertificateDelivery>,
+}
+
+#[doc = "Identifies a single rollout and its authorized recipients."]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CertificateDelivery {
+    #[doc = "Issuance operation identifier."]
+    pub operation: String,
+    #[doc = "Monotonic deployment within a binding."]
+    pub deployment: u64,
+    #[doc = "Authorized node identifiers."]
+    pub targets: std::collections::BTreeSet<String>,
 }
 
 /// Target selector for an O(1) edge cache invalidation watermark.
@@ -523,6 +572,9 @@ pub struct SiteMetricsSummary {
 /// Live status summary of an enrolled edge node tracked by the control plane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeStatusDto {
+    #[doc = "The WatchHub stream authorized by this enrollment."]
+    #[serde(default)]
+    pub role: NodeRole,
     /// Enrolled node identifier.
     pub node_id: NodeId,
     /// Latest configuration revision applied by the node.
@@ -537,6 +589,15 @@ pub struct NodeStatusDto {
     pub connected: bool,
     /// Optional leaf mTLS certificate expiration in Unix seconds.
     pub cert_not_after_unix: Option<i64>,
+    #[doc = "SHA-256 of the active node certificate after authenticated registration."]
+    #[serde(default)]
+    pub certificate_fingerprint: Option<String>,
+    #[doc = "Whether a manual rotation still needs a verified replacement stream."]
+    #[serde(default)]
+    pub renewal_requested: bool,
+    #[doc = "The registered credential has been withdrawn and requires a new bound enrollment."]
+    #[serde(default)]
+    pub certificate_revoked: bool,
     /// Capabilities advertised by the edge node in `Hello`.
     pub capabilities: Vec<String>,
 }

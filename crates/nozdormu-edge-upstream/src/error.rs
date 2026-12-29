@@ -47,3 +47,9 @@ pub enum UpstreamError {
     #[error("upstream operation timed out")]
     Timeout,
 }
+
+impl From<zilliax::Error> for UpstreamError {
+    fn from(error: zilliax::Error) -> Self {
+        Self::TlsConfig(error.to_string())
+    }
+}

@@ -1,12 +1,12 @@
 //! Core immutable L4/L7 Gateway IR types (`GatewaySnapshot`, listeners, routes, upstreams, deltas).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use nozdormu_proto::{
-    CachePolicyConfig, CompressionConfig, EdgeCertificateBundle, EdgeOriginMtls, EdgeRuleConfig,
-    EdgeUrlAuthConfig, IpAclConfig, PurgeRequest, RateLimitConfig, SiteId, SiteWafBinding,
-    UpstreamPoolId, WafMode, WafProfileConfig,
+    CachePolicyConfig, CertId, CompressionConfig, EdgeCertificateBundle, EdgeOriginMtls,
+    EdgeRuleConfig, EdgeUrlAuthConfig, IpAclConfig, PurgeRequest, RateLimitConfig, SiteId,
+    SiteWafBinding, UpstreamPoolId, WafMode, WafProfileConfig,
 };
 use serde::{Deserialize, Serialize};
 
@@ -98,7 +98,7 @@ pub struct ClientMtlsSpec {
 }
 
 /// Declarative listener specification consumed by `ListenerManager`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ListenerSpec {
     /// Unique listener identifier.
     pub id: ListenerId,
@@ -394,6 +394,14 @@ pub enum UpstreamProtocol {
     Udp,
 }
 
+impl UpstreamProtocol {
+    #[doc = "Whether the selected transport always uses TLS, even when no custom roots are configured."]
+    #[must_use]
+    pub const fn requires_tls(self) -> bool {
+        matches!(self, Self::H2Tls | Self::H3 | Self::AutoH3)
+    }
+}
+
 /// Endpoint lifecycle status mapped from Kubernetes `EndpointSlice` conditions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -497,7 +505,7 @@ pub struct GatewayEndpointSpec {
 }
 
 /// Complete upstream pool specification in the Gateway IR.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct UpstreamPoolSpec {
     /// Unique upstream pool identifier.
     pub id: UpstreamPoolId,
@@ -542,6 +550,9 @@ fn default_disabled_cache_policy() -> CachePolicyConfig {
 /// Per-route feature overrides and subsystem policy bindings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteFeaturePolicy {
+    #[doc = "Accepted hostnames and their automatic HTTPS certificate IDs."]
+    #[serde(default)]
+    pub automatic_https: BTreeMap<String, CertId>,
     /// Route-tier WAF override.
     #[serde(default)]
     pub waf_override: FeatureOverride,
@@ -595,6 +606,7 @@ fn default_disabled_compression() -> CompressionConfig {
 impl Default for RouteFeaturePolicy {
     fn default() -> Self {
         Self {
+            automatic_https: BTreeMap::new(),
             waf_override: FeatureOverride::default(),
             waf: SiteWafBinding::default(),
             cache_l1_override: FeatureOverride::default(),
@@ -617,7 +629,7 @@ impl Default for RouteFeaturePolicy {
 pub const INVALID_BACKEND_POOL_ID: &str = "__nozdormu_invalid_backend__";
 
 /// Compiled L7 HTTP/gRPC route specification.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct L7RouteSpec {
     /// Unique route identifier.
     pub id: RouteId,
@@ -729,6 +741,10 @@ pub struct ShieldRingSpec {
 /// Embedded `lers-core` automatic HTTPS (`Auto-TLS`) specification.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AutoTlsSpec {
+    #[cfg(feature = "local-automation")]
+    #[doc = "Validated local automation plan, never accepted from a remote snapshot."]
+    #[serde(skip)]
+    pub local: Option<std::sync::Arc<zilliax::gateway::Gateway>>,
     /// Enable automatic ACME issuance and ARI renewal.
     pub enabled: bool,
     /// ACME directory URL (e.g. Let's Encrypt production or staging).
@@ -740,20 +756,115 @@ pub struct AutoTlsSpec {
     /// Managed domain names.
     #[serde(default)]
     pub domains: Vec<String>,
-    /// Filesystem directory for `FsStore` (pure-gateway mode).
+    #[doc = "Directory holding local certificate state."]
     #[serde(default)]
     pub storage_dir: Option<PathBuf>,
-    /// Kubernetes Secret namespace for `KubeSecretLersStore` (K8s mode).
-    #[serde(default)]
-    pub kube_secret_namespace: Option<String>,
     /// Request post-quantum `ML-DSA` certificates when supported by the ACME CA.
     #[serde(default)]
     pub use_ml_dsa: bool,
 }
 
+#[cfg(feature = "local-automation")]
+impl AutoTlsSpec {
+    #[doc = "Compile a local plan from terminating routes. An explicit domain list is one SAN group.
+
+# Errors
+Rejects unauthorized names, ambiguous ownership, invalid challenges and missing listeners."]
+    pub fn compile_local<'a>(
+        &mut self,
+        http: Option<std::net::SocketAddr>,
+        https: Option<std::net::SocketAddr>,
+        hosts: impl Iterator<Item = &'a String>,
+        external: impl Iterator<Item = &'a String>,
+    ) -> Result<(), zilliax::Error> {
+        use zilliax::{Algorithm, Error, Identity, acme::Config, gateway::Gateway, normalize_name};
+        let https = https.ok_or(Error::Policy(
+            "automatic TLS requires a terminating HTTPS listener",
+        ))?;
+        let mut accepted = hosts
+            .filter(|name| name.as_str() != "*" && !name.is_empty())
+            .map(|host| normalize_name(host))
+            .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+        for name in external {
+            if name == "*" {
+                continue;
+            }
+            let name = normalize_name(name)?;
+            accepted.retain(|host| {
+                host != &name
+                    && !name.strip_prefix("*.").is_some_and(|suffix| {
+                        host.split_once('.').is_some_and(|(_, base)| base == suffix)
+                    })
+            });
+        }
+        let mut groups = if self.domains.is_empty() {
+            accepted
+                .iter()
+                .map(|name| Identity::server([name]))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            let group = Identity::server(&self.domains)?;
+            if !group.names.is_subset(&accepted) {
+                return Err(Error::Policy(
+                    "SAN must be an accepted terminating hostname without an external owner",
+                ));
+            }
+            vec![group]
+        };
+        if groups.is_empty() {
+            self.enabled = false;
+            return Ok(());
+        }
+        if self.use_ml_dsa {
+            for group in &mut groups {
+                group.algorithm = Algorithm::MlDsa65;
+            }
+        }
+        let mut acme = Config::default();
+        if !self.directory_url.is_empty() {
+            acme.directory.clone_from(&self.directory_url);
+        }
+        acme.contacts = self
+            .contact_emails
+            .iter()
+            .map(|email| {
+                if email.starts_with("mailto:") {
+                    email.clone()
+                } else {
+                    format!("mailto:{email}")
+                }
+            })
+            .collect();
+        self.local = Some(std::sync::Arc::new(Gateway::for_listener(
+            "standalone",
+            http,
+            https,
+            acme,
+            groups,
+        )?));
+        self.storage_dir
+            .get_or_insert_with(|| PathBuf::from(".zilliax"));
+        Ok(())
+    }
+}
+
+#[doc = "Public ACME proofs and HTTPS ports observed by the elected gateway controller."]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HttpsProjection {
+    #[doc = "Live listener proofs, bounded by their issuer deadlines."]
+    #[serde(default)]
+    pub proofs: Vec<zilliax::Proof>,
+    #[doc = "Verified serving identities and their advertised HTTPS ports."]
+    #[serde(default)]
+    pub verified: BTreeMap<CertId, u16>,
+}
+
 /// Immutable, versioned gateway snapshot pushed by any configuration provider into the data plane.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct GatewaySnapshot {
+    #[doc = "Controller-provided HTTPS activation data."]
+    #[serde(default)]
+    pub https: HttpsProjection,
     /// Monotonic IR generation number.
     pub generation: u64,
     /// Source configuration revision (e.g. K8s resource version hash or CDN revision).
@@ -919,7 +1030,8 @@ impl GatewaySnapshot {
                     .any(|b| b.weight == 0 || b.pool_id.as_str() == INVALID_BACKEND_POOL_ID);
             let waf_blocks_direct = flags.contains(RouteFeatureFlags::WAF_ACTIVE)
                 && !flags.contains(RouteFeatureFlags::WAF_INBOUND_ONLY);
-            let direct_ok = !has_invalid_backend
+            let direct_ok = route.policy.automatic_https.is_empty()
+                && !has_invalid_backend
                 && !waf_blocks_direct
                 && !flags.contains(RouteFeatureFlags::CACHE_L1)
                 && !flags.contains(RouteFeatureFlags::ORIGIN_SHIELD)
@@ -982,7 +1094,11 @@ impl GatewaySnapshot {
     #[must_use]
     pub fn any_auto_tls_active(&self) -> bool {
         self.features.auto_tls.allows_activation()
-            && self.auto_tls.as_ref().is_some_and(|cfg| cfg.enabled)
+            && (self.auto_tls.as_ref().is_some_and(|cfg| cfg.enabled)
+                || self
+                    .http_routes
+                    .iter()
+                    .any(|r| !r.policy.automatic_https.is_empty()))
     }
 
     /// Returns `true` when at least one route is eligible for `direct_ingress_h1`.

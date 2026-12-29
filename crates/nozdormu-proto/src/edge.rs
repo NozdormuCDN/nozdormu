@@ -14,15 +14,27 @@ use crate::domain::{
 use crate::ids::{CertId, Revision, SiteId, TenantId, UpstreamPoolId, WafProfileId};
 use crate::secret::SecretText;
 
-/// Edge-ready origin client mTLS credentials with plaintext PEM key over mTLS.
+#[doc = "Origin trust and optional client identity projected to an authorized Edge."]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EdgeOriginMtls {
-    /// Client certificate chain in PEM format.
-    pub client_cert_pem: String,
-    /// Client private key in PEM format (redacted in `Debug`, zeroized on drop).
-    pub client_key_pem: SecretText,
-    /// Optional custom root CA bundle in PEM format.
-    pub ca_pem: Option<String>,
+pub enum EdgeOriginMtls {
+    #[doc = "Authenticate the server against a custom CA bundle."]
+    ServerAuth(String),
+    #[doc = "Present a client chain and authenticate the server."]
+    Mutual {
+        #[doc = "Client leaf and intermediates in PEM format."]
+        client_cert_pem: String,
+        #[doc = "Matching private key passed over the authenticated control channel."]
+        client_key_pem: SecretText,
+        #[doc = "Custom server roots. Omission selects public trust."]
+        ca_pem: Option<String>,
+    },
+    #[doc = "Present the client identity bound to this pool and report its deployment."]
+    Managed {
+        #[doc = "The tenant's authorized client certificate and delivery metadata."]
+        certificate: Box<EdgeCertificateBundle>,
+        #[doc = "Custom trust for the origin server."]
+        ca_pem: Option<String>,
+    },
 }
 
 /// Edge-ready upstream pool configuration.
@@ -89,6 +101,9 @@ pub struct EdgeSiteConfig {
     pub waf: SiteWafBinding,
     /// Whether to inject HTTP/3 `Alt-Svc` headers.
     pub h3_alt_svc: bool,
+    #[doc = "Accepted automatic HTTPS host bindings."]
+    #[serde(default)]
+    pub automatic_https: std::collections::BTreeMap<String, CertId>,
 }
 
 /// Edge-ready TLS certificate bundle with plaintext PEM private key.
@@ -108,6 +123,9 @@ pub struct EdgeCertificateBundle {
     pub not_after_unix: i64,
     /// Certificate provenance.
     pub source: CertSource,
+    #[doc = "Managed deployment scope and activation identity."]
+    #[serde(default)]
+    pub delivery: Option<crate::CertificateDelivery>,
 }
 
 /// Complete consistent cluster configuration snapshot projected for edge nodes.

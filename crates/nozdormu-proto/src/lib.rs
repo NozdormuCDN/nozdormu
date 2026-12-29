@@ -22,11 +22,11 @@ pub use dns::{
 };
 pub use domain::{
     ApiTokenDto, ApiTokenRole, CachePolicyConfig, CertSource, CertificateBundleDto,
-    CompressionConfig, EdgeRuleAction, EdgeRuleConfig, EncryptedOriginMtls, HealthCheckConfig,
-    IpAclConfig, JoinTokenInfo, LbPolicy, NodeStatusDto, PrefetchRequest, PurgeKind, PurgeMode,
-    PurgeRequest, PurgeRule, RateLimitConfig, RateLimitKey, SiteConfig, SiteMetricsSummary,
-    SiteWafBinding, TenantConfig, UpstreamEndpoint, UpstreamPoolConfig, UrlAuthConfig, UrlAuthMode,
-    WafMode, WafProfileConfig,
+    CertificateDelivery, CertificatePolicy, CompressionConfig, EdgeRuleAction, EdgeRuleConfig,
+    HealthCheckConfig, IpAclConfig, JoinTokenInfo, LbPolicy, NodeRole, NodeStatusDto,
+    PrefetchRequest, PurgeKind, PurgeMode, PurgeRequest, PurgeRule, RateLimitConfig, RateLimitKey,
+    SiteConfig, SiteMetricsSummary, SiteWafBinding, TenantConfig, UpstreamEndpoint, UrlAuthConfig,
+    UrlAuthMode, WafMode, WafProfileConfig,
 };
 pub use edge::{
     EdgeCertificateBundle, EdgeClusterSnapshot, EdgeClusterSnapshotV2, EdgeConfigDeltaOp,
@@ -41,7 +41,8 @@ pub use framing::{
     wire_frame_total_len,
 };
 pub use hub::{
-    CAP_GATEWAY_V3, ChallengeOp, CtrlToEdgeFrame, EdgeToCtrlFrame, EnrollRequest, EnrollResponse,
+    CAP_GATEWAY_V3, CertificateReceiptV1, ChallengeOp, CtrlToEdgeFrame, EdgeToCtrlFrame,
+    EnrollRequest, EnrollResponse, NodeCsr,
 };
 pub use ids::{
     CertId, DnsRecordId, DnsZoneId, GslbPoolId, NodeId, Revision, SiteId, TenantId, UpstreamPoolId,

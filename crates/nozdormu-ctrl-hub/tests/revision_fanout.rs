@@ -11,9 +11,10 @@ use nozdormu_ctrl_hub::{WatchHubConfig, config, error};
 use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig};
 use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore, sha256_hex};
 use nozdormu_proto::{
-    CachePolicyConfig, CompressionConfig, CtrlToDnsFrame, CtrlToEdgeFrame, DnsConfigDeltaOp,
-    DnsToCtrlFrame, DnsZoneConfig, DnsZoneId, EdgeConfigDeltaOp, EdgeToCtrlFrame, IpAclConfig,
-    NodeId, Revision, SiteConfig, SiteId, SiteWafBinding, TenantId, UpstreamPoolId,
+    CachePolicyConfig, CertificateReceiptV1, CompressionConfig, CtrlToDnsFrame, CtrlToEdgeFrame,
+    DnsConfigDeltaOp, DnsToCtrlFrame, DnsZoneConfig, DnsZoneId, EdgeConfigDeltaOp, EdgeToCtrlFrame,
+    IpAclConfig, NodeId, Revision, SiteConfig, SiteId, SiteWafBinding, TenantConfig, TenantId,
+    UpstreamPoolId,
 };
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
@@ -57,6 +58,7 @@ impl Domain {
             Self::Edge => hub
                 .store()
                 .upsert_site(SiteConfig {
+                    automatic_https: std::collections::BTreeMap::new(),
                     id: SiteId::new("site"),
                     tenant_id,
                     hosts: vec![format!("v{version}.example.test")],
@@ -192,6 +194,25 @@ impl Session {
             Stream::Edge(_) => hub.unregister_session(&self.node_id, self.id).await,
             Stream::Dns(_) => hub.unregister_dns_session(&self.node_id, self.id).await,
         }
+    }
+
+    fn edge_frame(&mut self) -> CtrlToEdgeFrame {
+        let Stream::Edge(rx) = &mut self.stream else {
+            unreachable!()
+        };
+        rx.try_recv().unwrap()
+    }
+
+    async fn acknowledge(&self, hub: &WatchHub, receipt: CertificateReceiptV1) {
+        let (tx, _) = mpsc::channel(1);
+        hub.handle_authenticated_frame(
+            &self.node_id,
+            self.id,
+            &tx,
+            EdgeToCtrlFrame::CertificateReceiptV1(receipt),
+        )
+        .await
+        .unwrap();
     }
 
     fn backlog(&self) -> usize {
@@ -519,4 +540,282 @@ async fn revision_fanout_redb() {
         }
         eprintln!("redb max_completed_sessions_per_domain={size}");
     }
+}
+
+async fn published_site(hub: &WatchHub) -> (TenantConfig, CertificateReceiptV1) {
+    use nozdormu_ctrl_store::{CertificateLifecycle, SecretAad};
+    use nozdormu_proto::CertificatePolicy;
+    use zilliax::{Algorithm, Challenge, Identity, Plan, Slot, Source, hosted::Intent};
+    let store = hub.store();
+    let now = time::OffsetDateTime::now_utc();
+    let clock = now.unix_timestamp();
+    let tenant = TenantConfig {
+        id: "test".into(),
+        name: "test".into(),
+        enabled: true,
+        created_at_ms: 0,
+        certificates: Some(CertificatePolicy {
+            domains: ["example.org".into()].into(),
+            targets: None,
+        }),
+    };
+    store.upsert_tenant(tenant.clone()).await.unwrap();
+    let plan = Plan::new(
+        Slot::new("test", "private", "app").unwrap(),
+        Identity::server(["app.example.org"]).unwrap(),
+        Source::Private,
+        ["Edge-1"],
+    )
+    .unwrap();
+    let mut record =
+        CertificateLifecycle::new(Intent::new(plan, Challenge::Auto, Algorithm::P256).unwrap());
+    let id = record.id();
+    let ca = nozdormu_test_pki::issuer();
+    let epoch = record.state.claim("leader", clock, 20).unwrap();
+    let key = Algorithm::P256.private_key_pem().unwrap();
+    record
+        .state
+        .prepare(
+            epoch,
+            hub.cipher()
+                .seal(SecretAad::certificate_key("test", "app"), key.as_bytes())
+                .unwrap(),
+            clock,
+        )
+        .unwrap();
+    record.state.issue_private(epoch, &ca, key, now).unwrap();
+    let saved = store.commit_certificate_lifecycle(record).await.unwrap();
+    let expected = &saved.state.staged.as_ref().unwrap().version;
+    let receipt = CertificateReceiptV1 {
+        id,
+        revision: saved.revision,
+        operation: expected.operation.clone(),
+        deployment: saved.state.deployment,
+        fingerprint: expected.info.fingerprint.clone(),
+        listener: "127.0.0.1:443".parse().unwrap(),
+        protocol: "h2".into(),
+    };
+    (tenant, receipt)
+}
+
+#[tokio::test]
+async fn recipient_scope_and_live_certificate_receipts_survive_resync() {
+    let (_dir, hub) = fixture().await;
+    let store = hub.store();
+    let (mut tenant, receipt) = published_site(&hub).await;
+    let id = receipt.id.clone();
+    let read = async || store.get_certificate_lifecycle(&id).await.unwrap().unwrap();
+    let mut first = Domain::Edge.connect(&hub, 1, Revision::ZERO).await.unwrap();
+    let mut second = Domain::Edge.connect(&hub, 2, Revision::ZERO).await.unwrap();
+    for (session, count) in [(&mut first, 1), (&mut second, 0)] {
+        let CtrlToEdgeFrame::FullSnapshot(snap) = session.edge_frame() else {
+            unreachable!()
+        };
+        assert_eq!(snap.certificates.len(), count);
+    }
+    second.acknowledge(&hub, receipt.clone()).await;
+    first
+        .acknowledge(
+            &hub,
+            CertificateReceiptV1 {
+                fingerprint: "wrong".into(),
+                ..receipt.clone()
+            },
+        )
+        .await;
+    assert!(read().await.state.active.is_none());
+    first.acknowledge(&hub, receipt.clone()).await;
+    let mut saved = read().await;
+    assert!(saved.state.active.is_some());
+    let mut next = saved.state.intent.clone();
+    next.plan.targets = ["Edge-2".into()].into();
+    saved.state.reconcile(next).unwrap();
+    let changed = store.commit_certificate_lifecycle(saved).await.unwrap();
+    hub.push_pending_revisions().await.unwrap();
+    for (session, allow) in [(&mut first, false), (&mut second, true)] {
+        let CtrlToEdgeFrame::DeltaBatch { events, to_rev, .. } = session.edge_frame() else {
+            unreachable!()
+        };
+        assert_eq!(to_rev, changed.revision);
+        assert_eq!(events.len(), 1);
+        if allow {
+            assert!(matches!(events[0].op, EdgeConfigDeltaOp::UpsertCert(_)));
+        } else {
+            assert_eq!(events[0].op, EdgeConfigDeltaOp::DeleteCert(id.clone()));
+        }
+    }
+    first.acknowledge(&hub, receipt.clone()).await;
+    assert!(read().await.state.observations.is_empty());
+    tenant.enabled = false;
+    store.upsert_tenant(tenant).await.unwrap();
+    hub.push_pending_revisions().await.unwrap();
+    let CtrlToEdgeFrame::DeltaBatch { events, .. } = second.edge_frame() else {
+        panic!("missing grant withdrawal")
+    };
+    assert_eq!(events[0].op, EdgeConfigDeltaOp::DeleteCert(id.clone()));
+    second.disconnect(&hub).await;
+    let mut resumed = Domain::Edge
+        .connect(&hub, 2, receipt.revision)
+        .await
+        .unwrap();
+    let CtrlToEdgeFrame::DeltaBatch { events, .. } = resumed.edge_frame() else {
+        unreachable!()
+    };
+    assert_eq!(events[0].op, EdgeConfigDeltaOp::DeleteCert(id));
+}
+
+#[tokio::test]
+async fn receipt_replay_after_reconnect_cannot_advance_the_deployment() {
+    let (_dir, hub) = fixture().await;
+    let (_, receipt) = published_site(&hub).await;
+    let read = async || {
+        hub.store()
+            .get_certificate_lifecycle(&receipt.id)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let mut first = Domain::Edge.connect(&hub, 1, Revision::ZERO).await.unwrap();
+    assert!(matches!(
+        first.edge_frame(),
+        CtrlToEdgeFrame::FullSnapshot(_)
+    ));
+    first.acknowledge(&hub, receipt.clone()).await;
+    let accepted = read().await;
+    assert_eq!(accepted.activity.deliveries, 1);
+    first.disconnect(&hub).await;
+    let mut resumed = Domain::Edge.connect(&hub, 1, Revision::ZERO).await.unwrap();
+    assert!(matches!(
+        resumed.edge_frame(),
+        CtrlToEdgeFrame::FullSnapshot(_)
+    ));
+    resumed.acknowledge(&hub, receipt.clone()).await;
+    let replayed = read().await;
+    assert_eq!(replayed.version, accepted.version);
+    assert_eq!(replayed.activity, accepted.activity);
+}
+
+#[tokio::test]
+async fn mesh_membership_catches_up_after_an_initial_snapshot_fills_the_queue() {
+    use nozdormu_proto::{CAP_MESH_ROUTE_V1, MeshExecutionMode};
+    let (_dir, hub) = fixture().await;
+    let (tx, mut rx) = mpsc::channel(1);
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        hub.register_session(
+            NodeId::new("edge"),
+            1,
+            tx,
+            Revision::ZERO,
+            vec![CAP_MESH_ROUTE_V1.into()],
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    hub.set_mesh_execution_mode(MeshExecutionMode::Observe)
+        .await;
+    hub.set_mesh_execution_mode(MeshExecutionMode::Simulate)
+        .await;
+    assert!(matches!(
+        rx.recv().await,
+        Some(CtrlToEdgeFrame::FullSnapshot(_) | CtrlToEdgeFrame::FullSnapshotV2(_))
+    ));
+    hub.push_pending_revisions().await.unwrap();
+    let CtrlToEdgeFrame::MeshRosterV1(applied) = rx.try_recv().unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(applied, hub.current_mesh_roster().await);
+    hub.push_pending_revisions().await.unwrap();
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn origin_keys_only_reach_current_tenant_targets() {
+    use nozdormu_ctrl_store::SecretAad;
+    use nozdormu_ctrl_store::{EncryptedOriginMtls, UpstreamPoolConfig};
+    use nozdormu_proto::{CertificatePolicy, HealthCheckConfig, LbPolicy, UpstreamEndpoint};
+    let (_dir, hub) = fixture().await;
+    let store = hub.store();
+    let mut tenant = TenantConfig {
+        id: "tenant".into(),
+        name: "tenant".into(),
+        enabled: true,
+        created_at_ms: 0,
+        certificates: Some(CertificatePolicy {
+            domains: std::collections::BTreeSet::new(),
+            targets: Some(["Edge-1".into()].into()),
+        }),
+    };
+    store.upsert_tenant(tenant.clone()).await.unwrap();
+    let mut pool = UpstreamPoolConfig {
+        id: "pool".into(),
+        tenant_id: tenant.id.clone(),
+        endpoints: vec![UpstreamEndpoint {
+            addr: "origin.internal:443".into(),
+            weight: 1,
+            tls: true,
+        }],
+        lb_policy: LbPolicy::P2cEwma,
+        health_check: HealthCheckConfig::default(),
+        origin_sni: None,
+        origin_mtls: Some(EncryptedOriginMtls::External {
+            client_cert_pem: "first".into(),
+            encrypted_client_key: hub
+                .cipher()
+                .seal(
+                    SecretAad::upstream_origin_mtls("tenant", "pool"),
+                    b"test-key",
+                )
+                .unwrap(),
+            ca_pem: None,
+        }),
+        pqc_strict: false,
+    };
+    let rev = store.upsert_upstream_pool(pool.clone()).await.unwrap();
+    let mut first = Domain::Edge.connect(&hub, 1, Revision::ZERO).await.unwrap();
+    let mut second = Domain::Edge.connect(&hub, 2, Revision::ZERO).await.unwrap();
+    for (session, count) in [(&mut first, 1), (&mut second, 0)] {
+        let CtrlToEdgeFrame::FullSnapshot(snap) = session.edge_frame() else {
+            unreachable!()
+        };
+        assert_eq!(snap.upstreams.len(), count);
+    }
+    let Some(EncryptedOriginMtls::External {
+        client_cert_pem, ..
+    }) = &mut pool.origin_mtls
+    else {
+        unreachable!()
+    };
+    *client_cert_pem = "second".into();
+    store.upsert_upstream_pool(pool.clone()).await.unwrap();
+    tenant.certificates.as_mut().unwrap().targets = Some(["Edge-2".into()].into());
+    store.upsert_tenant(tenant).await.unwrap();
+    hub.push_pending_revisions().await.unwrap();
+    for (session, allowed) in [(&mut first, false), (&mut second, true)] {
+        let CtrlToEdgeFrame::DeltaBatch { events, .. } = session.edge_frame() else {
+            unreachable!()
+        };
+        assert_eq!(events.len(), 2);
+        for event in events {
+            assert_eq!(
+                matches!(event.op, EdgeConfigDeltaOp::UpsertUpstream(_)),
+                allowed
+            );
+        }
+    }
+    second.disconnect(&hub).await;
+    store
+        .exchange_upstream_pool(Some(pool.clone()), None)
+        .await
+        .unwrap();
+    let mut resumed = Domain::Edge.connect(&hub, 2, rev).await.unwrap();
+    let CtrlToEdgeFrame::DeltaBatch { events, .. } = resumed.edge_frame() else {
+        unreachable!()
+    };
+    assert!(
+        events
+            .iter()
+            .all(|e| e.op == EdgeConfigDeltaOp::DeleteUpstream(pool.id.clone()))
+    );
 }

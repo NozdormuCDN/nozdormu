@@ -19,7 +19,6 @@ use hyper::body::{Body, Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
-use lers::solver::Http01Responder;
 use nozdormu_edge_cache::{
     CacheConfig, CacheEngine, RangeParseResult, X_CACHE_HEADER, parse_byte_range,
 };
@@ -88,9 +87,11 @@ fn make_pipeline_with_shield(
     });
     let upstreams = Arc::new(UpstreamPoolManager::from_configs(&pools).unwrap());
     let cache = Arc::new(CacheEngine::open(cache_cfg).unwrap());
-    let pipeline =
-        Arc::new(ProxyPipeline::new(upstreams, Http01Responder::new()).with_cache(cache));
+    let pipeline = Arc::new(
+        ProxyPipeline::new(upstreams, zilliax::listener::Challenges::default()).with_cache(cache),
+    );
     let site = EdgeSiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("site-1"),
         tenant_id: TenantId::new("t-1"),
         hosts,

@@ -1,6 +1,8 @@
 //! Integration tests for `nozdormu-edge-upstream`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 
+mod common;
+
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -19,15 +21,10 @@ use nozdormu_proto::{
     EdgeOriginMtls, EdgeUpstreamPoolConfig, HealthCheckConfig, LbPolicy, SecretText,
     UpstreamEndpoint, UpstreamPoolId,
 };
-use rcgen::{
-    BasicConstraints, CertificateParams, CertifiedIssuer, DistinguishedName,
-    ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
-};
-use rustls::RootCertStore;
 use rustls::ServerConfig;
 use rustls::crypto::aws_lc_rs;
+use rustls::pki_types::PrivateKeyDer;
 use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -350,144 +347,155 @@ async fn passive_circuit_breaker_trips_and_recovers() {
 }
 
 #[tokio::test]
-async fn origin_sni_override_and_origin_mtls_h2() {
-    // Build a test CA, server cert for `origin.internal`, and client cert for mTLS.
-    let mut ca_params = CertificateParams::default();
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca_params.distinguished_name = DistinguishedName::new();
-    let ca_key = KeyPair::generate().unwrap();
-    let ca_issuer = CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
-
-    let mut srv_params = CertificateParams::new(vec!["origin.internal".to_owned()]).unwrap();
-    srv_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let srv_key = KeyPair::generate().unwrap();
-    let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
-
-    let mut cli_params = CertificateParams::new(vec!["edge-client".to_owned()]).unwrap();
-    cli_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    cli_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-    let cli_key = KeyPair::generate().unwrap();
-    let cli_cert = cli_params.signed_by(&cli_key, &ca_issuer).unwrap();
-
-    let mut roots = RootCertStore::empty();
-    for c in CertificateDer::pem_slice_iter(ca_issuer.pem().as_bytes()) {
-        roots.add(c.unwrap()).unwrap();
-    }
-    let client_verifier = WebPkiClientVerifier::builder_with_provider(
-        Arc::new(roots),
-        Arc::new(aws_lc_rs::default_provider()),
-    )
-    .build()
-    .unwrap();
-
-    let srv_chain: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_slice_iter(srv_cert.pem().as_bytes())
-            .map(|r| r.unwrap())
-            .collect();
-    let srv_priv = PrivateKeyDer::from_pem_slice(srv_key.serialize_pem().as_bytes()).unwrap();
-
-    let mut tls_cfg = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_client_cert_verifier(client_verifier)
-        .with_single_cert(srv_chain, srv_priv)
-        .unwrap();
-    tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
-    let observed_sni = Arc::new(std::sync::Mutex::new(None::<String>));
-    let observed_sni_srv = Arc::clone(&observed_sni);
-
-    tokio::spawn(async move {
-        let server = auto::Builder::new(TokioExecutor::new());
-        while let Ok((tcp, _)) = listener.accept().await {
-            let acceptor = acceptor.clone();
-            let server = server.clone();
-            let observed_sni_srv = Arc::clone(&observed_sni_srv);
-            tokio::spawn(async move {
-                let tls = acceptor.accept(tcp).await.unwrap();
-                *observed_sni_srv.lock().unwrap() =
-                    tls.get_ref().1.server_name().map(str::to_owned);
-                let svc = service_fn(|_req| async {
-                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"mtls-ok"))))
-                });
-                let _ = server.serve_connection(TokioIo::new(tls), svc).await;
-            });
-        }
-    });
-
-    let cfg = EdgeUpstreamPoolConfig {
-        id: UpstreamPoolId::new("origin-mtls"),
-        endpoints: vec![UpstreamEndpoint {
-            addr: addr.to_string(),
-            weight: 1,
-            tls: true,
-        }],
-        lb_policy: LbPolicy::P2cEwma,
-        health_check: HealthCheckConfig {
-            enabled: false,
-            ..Default::default()
-        },
-        origin_sni: Some("origin.internal".to_owned()),
-        origin_mtls: Some(EdgeOriginMtls {
-            client_cert_pem: cli_cert.pem(),
-            client_key_pem: SecretText::new(cli_key.serialize_pem()),
-            ca_pem: Some(ca_issuer.pem()),
-        }),
-        pqc_strict: false,
-    };
-
-    let mgr = UpstreamPoolManager::from_configs(&[cfg]).expect("mgr");
-    let req = Request::builder()
-        .uri("/secure")
-        .body(empty_body())
-        .unwrap();
-    let resp = mgr
-        .send_request(
-            &UpstreamPoolId::new("origin-mtls"),
-            "/secure",
-            req,
-            SendOptions::default(),
+async fn origin_sni_override_and_origin_mtls_h1_h2_rotation() {
+    for protocol in [b"http/1.1".as_slice(), b"h2"] {
+        let (server, root) = nozdormu_test_pki::server(["origin.internal"]);
+        let issuer = nozdormu_test_pki::issuer();
+        let identity = zilliax::Identity::client("edge-client")
+            .unwrap()
+            .with_uri("urn:nozdormu:origin:customer:origin-mtls")
+            .unwrap();
+        let client = issuer
+            .issue(&identity, time::OffsetDateTime::now_utc())
+            .unwrap();
+        let roots = zilliax::Trust::rustls_roots(issuer.root_pem()).unwrap();
+        let client_verifier = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::new(aws_lc_rs::default_provider()),
         )
-        .await
-        .expect("mtls request");
-    assert!(resp.is_h2);
-    let body = resp
-        .response
-        .into_body()
-        .collect()
-        .await
-        .unwrap()
-        .to_bytes();
-    assert_eq!(body.as_ref(), b"mtls-ok");
-    assert_eq!(
-        observed_sni.lock().unwrap().as_deref(),
-        Some("origin.internal")
-    );
+        .build()
+        .unwrap();
+        let srv_chain = server.chain.der().unwrap();
+        let srv_priv = PrivateKeyDer::from_pem_slice(server.key_pem().as_bytes()).unwrap();
+        let mut tls_cfg =
+            ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_client_cert_verifier(client_verifier)
+                .with_single_cert(srv_chain, srv_priv)
+                .unwrap();
+        tls_cfg.alpn_protocols = vec![protocol.to_vec()];
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+        let serving = tokio::spawn(async move {
+            let server = auto::Builder::new(TokioExecutor::new());
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let server = server.clone();
+                tokio::spawn(async move {
+                    let tls = acceptor.accept(tcp).await.unwrap();
+                    let tls_session = tls.get_ref().1;
+                    assert_eq!(tls_session.server_name(), Some("origin.internal"));
+                    let leaf = &tls_session.peer_certificates().unwrap()[0];
+                    assert_eq!(
+                        zilliax::principal_uri(leaf, zilliax::Profile::Client).unwrap(),
+                        "urn:nozdormu:origin:customer:origin-mtls"
+                    );
+                    let fingerprint = Bytes::from(zilliax::fingerprint(leaf));
+                    let svc = service_fn(move |_req| {
+                        let observed = fingerprint.clone();
+                        async move { Ok::<_, Infallible>(Response::new(Full::new(observed))) }
+                    });
+                    let _ = server.serve_connection(TokioIo::new(tls), svc).await;
+                });
+            }
+        });
+
+        let mut cfg = EdgeUpstreamPoolConfig {
+            id: UpstreamPoolId::new("origin-mtls"),
+            endpoints: vec![UpstreamEndpoint {
+                addr: addr.to_string(),
+                weight: 1,
+                tls: true,
+            }],
+            lb_policy: LbPolicy::P2cEwma,
+            health_check: HealthCheckConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            origin_sni: Some("origin.internal".to_owned()),
+            origin_mtls: Some(EdgeOriginMtls::Mutual {
+                client_cert_pem: client.chain.pem().to_owned(),
+                client_key_pem: SecretText::new(client.key_pem()),
+                ca_pem: Some(root.clone()),
+            }),
+            pqc_strict: false,
+        };
+
+        let mgr = UpstreamPoolManager::from_configs(std::slice::from_ref(&cfg)).expect("mgr");
+        let mut plaintext = cfg.clone();
+        plaintext.endpoints[0].tls = false;
+        assert!(mgr.reload(&[plaintext]).is_err());
+        for (chain, key) in [
+            (server.chain.pem(), server.key_pem()),
+            (client.chain.pem(), server.key_pem()),
+            (client.chain.pem(), ""),
+            ("", client.key_pem()),
+        ] {
+            let mut invalid = cfg.clone();
+            invalid.origin_mtls = Some(EdgeOriginMtls::Mutual {
+                client_cert_pem: chain.to_owned(),
+                client_key_pem: SecretText::new(key),
+                ca_pem: Some(root.clone()),
+            });
+            assert!(mgr.reload(&[invalid]).is_err());
+        }
+        let request = async || {
+            let req = Request::builder()
+                .uri("/secure")
+                .header("host", "origin.internal")
+                .body(empty_body())
+                .unwrap();
+            let resp = mgr
+                .send_request(
+                    &UpstreamPoolId::new("origin-mtls"),
+                    "/secure",
+                    req,
+                    SendOptions::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.is_h2, protocol == b"h2");
+            resp.response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+        };
+        let first = client.chain.info().unwrap().fingerprint;
+        assert_eq!(request().await, first);
+        let new_client = issuer
+            .issue(&identity, time::OffsetDateTime::now_utc())
+            .unwrap();
+        cfg.origin_mtls = Some(common::managed(&new_client, &root, "other"));
+        assert!(mgr.reload(std::slice::from_ref(&cfg)).is_err());
+        cfg.origin_mtls = Some(common::managed(&new_client, &root, "origin-mtls"));
+        mgr.reload(&[cfg]).unwrap();
+        let second = new_client.chain.info().unwrap().fingerprint;
+        assert_ne!(first, second);
+        let deployed = mgr.get(&UpstreamPoolId::new("origin-mtls")).unwrap();
+        let deployment = deployed.origin_deployment().unwrap();
+        let revision = nozdormu_proto::Revision::new(42);
+        assert!(deployment.receipt(revision).is_none());
+        assert_eq!(request().await, second);
+        let evidence = deployment.receipt(revision).unwrap();
+        assert_eq!(evidence.fingerprint, second);
+        assert_eq!(evidence.listener, addr);
+        assert_eq!(evidence.protocol.as_bytes(), protocol);
+        assert_eq!(evidence.revision, revision);
+        assert_eq!(evidence.deployment, 2);
+        serving.abort();
+    }
 }
 
 #[tokio::test]
 async fn upstream_pqc_strict_rejects_classical_only_origin_and_permissive_falls_back() {
-    let mut ca_params = CertificateParams::default();
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca_params.distinguished_name = DistinguishedName::new();
-    let ca_key = KeyPair::generate().unwrap();
-    let ca_issuer = CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
-
-    let mut srv_params = CertificateParams::new(vec!["origin.internal".to_owned()]).unwrap();
-    srv_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let srv_key = KeyPair::generate().unwrap();
-    let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
-
-    let srv_chain: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_slice_iter(srv_cert.pem().as_bytes())
-            .map(|r| r.unwrap())
-            .collect();
-    let srv_priv = PrivateKeyDer::from_pem_slice(srv_key.serialize_pem().as_bytes()).unwrap();
+    let (server, root) = nozdormu_test_pki::server(["origin.internal"]);
+    let srv_chain = server.chain.der().unwrap();
+    let srv_priv = PrivateKeyDer::from_pem_slice(server.key_pem().as_bytes()).unwrap();
 
     let spawn_origin = |provider: Arc<rustls::crypto::CryptoProvider>| {
         let srv_chain = srv_chain.clone();
@@ -537,10 +545,6 @@ async fn upstream_pqc_strict_rejects_classical_only_origin_and_permissive_falls_
     cls_provider.kx_groups = nozdormu_proto::tls::CLASSICAL_KX_GROUPS.to_vec();
     let (cls_addr, cls_kx) = spawn_origin(Arc::new(cls_provider)).await;
 
-    let dummy_cli_cert = srv_cert.pem();
-    let dummy_cli_key = SecretText::new(srv_key.serialize_pem());
-    let ca_pem = Some(ca_issuer.pem());
-
     let make_pool_cfg =
         |id: &str, addr: std::net::SocketAddr, pqc_strict: bool| EdgeUpstreamPoolConfig {
             id: UpstreamPoolId::new(id),
@@ -555,11 +559,7 @@ async fn upstream_pqc_strict_rejects_classical_only_origin_and_permissive_falls_
                 ..Default::default()
             },
             origin_sni: Some("origin.internal".to_owned()),
-            origin_mtls: Some(EdgeOriginMtls {
-                client_cert_pem: dummy_cli_cert.clone(),
-                client_key_pem: dummy_cli_key.clone(),
-                ca_pem: ca_pem.clone(),
-            }),
+            origin_mtls: Some(EdgeOriginMtls::ServerAuth(root.clone())),
             pqc_strict,
         };
 
@@ -570,6 +570,30 @@ async fn upstream_pqc_strict_rejects_classical_only_origin_and_permissive_falls_
         make_pool_cfg("cls-origin-strict", cls_addr, true),
     ])
     .expect("mgr");
+
+    let mut mutual = make_pool_cfg("required", pqc_addr, false);
+    let client = nozdormu_test_pki::issuer()
+        .issue(
+            &zilliax::Identity::new(zilliax::Profile::Client)
+                .with_uri("urn:nozdormu:origin:customer:required")
+                .unwrap(),
+            time::OffsetDateTime::now_utc(),
+        )
+        .unwrap();
+    mutual.origin_mtls = Some(common::managed(&client, &root, "required"));
+    let pool = UpstreamPool::from_config(&mutual).unwrap();
+    let req = Request::builder().uri("/").body(empty_body()).unwrap();
+    assert!(
+        pool.send_request("k", req, SendOptions::default())
+            .await
+            .is_err()
+    );
+    assert!(
+        pool.origin_deployment()
+            .unwrap()
+            .receipt(nozdormu_proto::Revision::new(1))
+            .is_none()
+    );
 
     // 1. Permissive pool -> PQC origin negotiates X25519MLKEM768
     let r = mgr

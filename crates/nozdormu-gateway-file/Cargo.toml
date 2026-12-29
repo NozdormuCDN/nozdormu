@@ -9,7 +9,7 @@ publish.workspace = true
 
 [dependencies]
 aws-lc-rs.workspace = true
-nozdormu-gateway-ir.workspace = true
+nozdormu-gateway-ir = { workspace = true, features = ["local-automation"] }
 nozdormu-proto.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
@@ -18,8 +18,10 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "signal", "sync", "time"] }
 toml.workspace = true
 tracing.workspace = true
+zilliax = { workspace = true, features = ["automation"] }
 
 [dev-dependencies]
+nozdormu-test-pki.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 

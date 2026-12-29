@@ -64,17 +64,17 @@ pub enum EdgeError {
     #[error("gateway file provider error: {0}")]
     FileProvider(#[from] nozdormu_gateway_file::FileProviderError),
 
-    /// Embedded Auto-TLS (`lers-core`) error.
+    #[doc = "WatchHub TLS or protocol failure."]
+    #[error(transparent)]
+    WatchHub(#[from] nozdormu_node::Error),
+
+    #[doc = "Embedded HTTPS automation error."]
     #[error("Auto-TLS error: {0}")]
     Acme(#[from] nozdormu_edge_acme::AcmeSubsystemError),
 
     /// Kubernetes API client error.
     #[error("kubernetes client error: {0}")]
     KubeClient(#[from] nozdormu_k8s_client::KubeError),
-
-    /// Kubernetes Gateway API controller error.
-    #[error("kubernetes gateway error: {0}")]
-    K8s(#[from] nozdormu_gateway_k8s::K8sGatewayError),
 
     /// Cross-continent directional mesh routing error.
     #[error("mesh routing error: {0}")]

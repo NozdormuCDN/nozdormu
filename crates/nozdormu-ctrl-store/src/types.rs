@@ -3,12 +3,12 @@
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::UpstreamPoolConfig;
 use nozdormu_proto::{
     ApiTokenDto, CertId, CertificateBundleDto, DnsRecordConfig, DnsRecordId, DnsRevisionEvent,
     DnsZoneConfig, DnsZoneId, DnssecKeyMaterial, EdgeRevisionEvent, GeoOverrideRule,
     GslbPoolConfig, GslbPoolId, JoinTokenInfo, NodeId, PrefetchRequest, PurgeRequest, Revision,
-    SealedBlob, SiteConfig, SiteId, UpstreamPoolConfig, UpstreamPoolId, WafProfileConfig,
-    WafProfileId,
+    SealedBlob, SiteConfig, SiteId, UpstreamPoolId, WafProfileConfig, WafProfileId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +26,8 @@ pub struct StoredApiToken {
 /// Input parameters for creating a new single-use time-limited node enrollment join token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateJoinToken {
+    #[doc = "The WatchHub stream authorized by this enrollment."]
+    pub role: nozdormu_proto::NodeRole,
     /// Unique join token identifier.
     pub token_id: String,
     /// SHA-256 digest of the raw join token secret.
@@ -48,12 +50,79 @@ pub(crate) struct StoredJoinToken {
 /// Persisted internal cluster root CA certificate and encrypted private key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterCaState {
+    #[doc = "Delegation-capable roots carry a constrained issuing certificate."]
+    #[serde(default)]
+    pub issuer: Option<SealedIdentity>,
+    #[doc = "Renewable service keys belonging to this signer generation."]
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub services: std::collections::BTreeMap<String, ServiceCredential>,
     /// Root CA certificate in PEM format.
     pub ca_cert_pem: String,
     /// Root CA private key (PKCS#8 PEM) sealed with [`SecretAad::cluster_ca`](crate::SecretAad::cluster_ca).
     pub encrypted_ca_key: SealedBlob,
     /// Creation timestamp in Unix milliseconds.
     pub created_at_ms: u64,
+}
+
+#[doc = "A service identity and the renewal instant selected at issuance."]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceCredential {
+    #[doc = "Public certificate chain and sealed service key."]
+    pub identity: SealedIdentity,
+    #[doc = "Unix time to issue the next generation."]
+    pub renew_at: i64,
+}
+
+#[doc = "A private key and the corresponding certificate chain."]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedIdentity {
+    #[doc = "PEM chain, starting with the certificate bound to the key."]
+    pub certificate_pem: String,
+    #[doc = "Private key sealed in the authority scope."]
+    pub key: SealedBlob,
+}
+
+#[doc = "Private authority state at a single trust boundary."]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorityState {
+    #[doc = "Current signing generation."]
+    #[serde(flatten)]
+    pub current: ClusterCaState,
+    #[doc = "The one other generation accepted during a trust change."]
+    #[serde(default)]
+    pub overlap: Option<TrustOverlap>,
+}
+
+#[doc = "Signer position during trust migration."]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrustOverlap {
+    #[doc = "Distribute the next root before activating its signer."]
+    Next(ClusterCaState),
+    #[doc = "Keep the old root available while clients rotate."]
+    Previous(ClusterCaState),
+}
+
+#[doc = "Tenant and service trust domains."]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthorityScope {
+    #[doc = "Infrastructure enrollment."]
+    Cluster,
+    #[doc = "Private site certificates of one tenant."]
+    Sites(nozdormu_proto::TenantId),
+    #[doc = "Private origin clients of one tenant."]
+    Origins(nozdormu_proto::TenantId),
+}
+
+impl AuthorityScope {
+    #[doc = "Stable namespace for storage and envelope binding."]
+    #[must_use]
+    pub fn key(&self) -> String {
+        match self {
+            Self::Cluster => "cluster_ca".into(),
+            Self::Sites(tenant) => format!("sites/{tenant}"),
+            Self::Origins(tenant) => format!("origins/{tenant}"),
+        }
+    }
 }
 
 /// Persisted ACME account record stored with AEAD-sealed private keys.
@@ -64,7 +133,7 @@ pub struct StoredAcmeAccountRecord {
     /// ACME directory URL.
     pub directory_url: String,
     /// Account URL assigned by the ACME server.
-    pub account_url: String,
+    pub account_url: Option<String>,
     /// Contact URLs.
     pub contact_urls: Vec<String>,
     /// Primary account private key (PKCS#8 PEM) sealed with [`SecretAad::acme_account`](crate::SecretAad::acme_account).
@@ -73,6 +142,20 @@ pub struct StoredAcmeAccountRecord {
     pub encrypted_pending_private_key: Option<SealedBlob>,
     /// Creation timestamp in RFC 3339 format.
     pub created_at_rfc3339: String,
+}
+
+impl StoredAcmeAccountRecord {
+    pub(crate) fn check_binding(&self, prior: Option<Self>) -> Result<(), crate::StoreError> {
+        if let Some(mut prior) = prior {
+            if prior.account_url.is_none() {
+                prior.account_url.clone_from(&self.account_url);
+            }
+            if prior != *self {
+                return Err(crate::StoreError::Conflict);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Persisted ACME certificate bundle record stored with an AEAD-sealed private key.

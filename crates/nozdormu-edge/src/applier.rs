@@ -17,7 +17,6 @@ use nozdormu_gateway_ir::{
     EndpointDelta, GatewaySnapshot, ListenerProtocol, ListenerSpec, ProviderEvent,
 };
 use nozdormu_gateway_l4::ListenerManager;
-use rustls::sign::CertifiedKey;
 
 use crate::error::EdgeError;
 
@@ -32,7 +31,6 @@ pub struct GatewayApplier {
     listener_manager: Arc<ListenerManager>,
     auto_tls: Arc<AutoTlsSubsystem>,
     admin_status: Arc<AgentStatus>,
-    fallback_certs: Vec<Arc<CertifiedKey>>,
     cache_l2_dir: Option<std::path::PathBuf>,
     static_h3_listeners: Vec<ListenerSpec>,
 }
@@ -56,7 +54,6 @@ impl GatewayApplier {
         listener_manager: Arc<ListenerManager>,
         auto_tls: Arc<AutoTlsSubsystem>,
         admin_status: Arc<AgentStatus>,
-        fallback_certs: Vec<Arc<CertifiedKey>>,
         cache_l2_dir: Option<std::path::PathBuf>,
     ) -> Self {
         Self {
@@ -68,7 +65,6 @@ impl GatewayApplier {
             listener_manager,
             auto_tls,
             admin_status,
-            fallback_certs,
             cache_l2_dir,
             static_h3_listeners: Vec::new(),
         }
@@ -128,6 +124,7 @@ impl GatewayApplier {
     /// Returns [`EdgeError`] if upstream pool compilation, WAF/Cache/TLS reconciliation, route
     /// compilation, or dynamic listener binding fails.
     pub async fn apply_snapshot(&self, mut snapshot: GatewaySnapshot) -> Result<(), EdgeError> {
+        self.auto_tls.preflight(snapshot.auto_tls.as_ref())?;
         snapshot.recompute_all_route_flags();
 
         // 1. Diff-reconcile upstream pools (preserves warm connections & Draining semantics).
@@ -161,14 +158,12 @@ impl GatewayApplier {
                 .await?;
         }
 
-        // 4. Hot-reload static TLS certificates while preserving any live Auto-TLS overlay certs.
-        let mut cert_table =
-            nozdormu_edge_tls::CertRoutingTable::from_bundles(&snapshot.certificates, None)?;
-        for fb in &self.fallback_certs {
-            cert_table.insert_fallback(Arc::clone(fb));
-        }
+        let cert_table = nozdormu_edge_tls::CertRoutingTable::from_gateway(&snapshot)?;
+        self.tls_state
+            .challenges()
+            .replace(&snapshot.https.proofs)
+            .map_err(nozdormu_edge_tls::TlsError::from)?;
         self.tls_state.reload_table(cert_table);
-        self.auto_tls.reapply_overlay(self.tls_state.sni_router());
 
         // 5. Publish global features, routes, and self-endpoints atomically.
         self.pipeline.set_global_features(snapshot.features.clone());
@@ -200,16 +195,17 @@ impl GatewayApplier {
         self.merge_static_h3_listeners(&mut snapshot.listeners);
         let _stats = self.listener_manager.reconcile(&snapshot).await?;
 
-        // 8. Reconcile embedded `lers-core` Auto-TLS when configured with local `FsStore`.
         if snapshot.any_auto_tls_active() {
             if let Some(cfg) = snapshot.auto_tls.as_ref()
-                && cfg.storage_dir.is_some()
+                && cfg.local.is_some()
             {
+                let (_, listeners) = self.listener_manager.http_endpoints().await;
                 self.auto_tls
                     .reconcile_fs(
                         Some(cfg),
                         snapshot.features.auto_tls,
                         Arc::clone(&self.tls_state),
+                        listeners,
                     )
                     .await?;
             }
@@ -219,21 +215,18 @@ impl GatewayApplier {
 
         // 9. Update readiness & feature gauges.
         self.pipeline.refresh_feature_flags();
-        self.admin_status
-            .feature_waf_active
-            .store(self.waf_subsystem.is_active(), Ordering::Release);
-        self.admin_status
-            .feature_cache_l1_active
-            .store(self.cache_subsystem.is_active(), Ordering::Release);
-        self.admin_status
-            .feature_cache_l2_active
-            .store(self.cache_subsystem.is_l2_attached(), Ordering::Release);
-        self.admin_status
-            .feature_shield_active
-            .store(self.pipeline.is_shield_enabled(), Ordering::Release);
+        crate::runtime::sync_status_feature_flags(
+            &self.admin_status,
+            &self.pipeline,
+            &self.cache_subsystem,
+            &self.waf_subsystem,
+        );
         self.admin_status
             .feature_auto_tls_active
-            .store(self.auto_tls.is_active(), Ordering::Release);
+            .store(snapshot.any_auto_tls_active(), Ordering::Release);
+        self.admin_status
+            .applied_rev
+            .store(snapshot.revision, Ordering::Release);
         self.admin_status
             .initial_sync_complete
             .store(true, Ordering::Release);
@@ -283,6 +276,9 @@ impl GatewayApplier {
                 self.pipeline.set_self_endpoints(eps.into_iter().collect());
             }
         }
+        self.admin_status
+            .applied_rev
+            .fetch_add(1, Ordering::Release);
         Ok(())
     }
 }
@@ -307,7 +303,7 @@ mod tests {
         let waf_subsystem = Arc::new(WafSubsystem::dormant_with_grace(Duration::from_millis(30)));
         let auto_tls = Arc::new(AutoTlsSubsystem::dormant());
         let pipeline = Arc::new(
-            ProxyPipeline::new(Arc::clone(&upstreams), tls_state.http01_responder().clone())
+            ProxyPipeline::new(Arc::clone(&upstreams), tls_state.challenges().clone())
                 .with_cache_subsystem(Arc::clone(&cache_subsystem))
                 .with_waf_subsystem(Arc::clone(&waf_subsystem)),
         );
@@ -329,7 +325,6 @@ mod tests {
             listener_manager,
             auto_tls,
             Arc::clone(&admin_status),
-            Vec::new(),
             None,
         );
 

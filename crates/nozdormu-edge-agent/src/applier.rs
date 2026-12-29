@@ -7,22 +7,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use aws_lc_rs::digest::{SHA256, digest};
+use futures_util::{StreamExt, stream};
 use nozdormu_edge_cache::CacheEngine;
 use nozdormu_edge_proxy::{ProxyPipeline, SiteTable};
-use nozdormu_edge_tls::{CertRoutingTable, TlsIngressState};
-use nozdormu_edge_upstream::{UpstreamPool, UpstreamPoolManager};
+use nozdormu_edge_tls::{CertRoutingTable, ServingListeners, TlsIngressState};
+use nozdormu_edge_upstream::UpstreamPoolManager;
 use nozdormu_edge_waf::WafProfilePool;
 use nozdormu_proto::{
-    EdgeClusterSnapshot, EdgeClusterSnapshotV2, EdgeConfigDeltaOp, EdgeRevisionEvent,
-    PrefetchRequest, PurgeRequest, Revision,
+    CertificateReceiptV1, EdgeClusterSnapshot, EdgeClusterSnapshotV2, EdgeConfigDeltaOp,
+    EdgeRevisionEvent, PrefetchRequest, PurgeRequest, Revision,
 };
 use rustls::sign::CertifiedKey;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 use crate::error::AgentError;
-use crate::identity::bytes_to_hex;
 use crate::snapshot::{PersistCutpoint, SnapshotCipher};
+use nozdormu_node::bytes_to_hex;
 
 /// Sanitized candidate forward-execution witness (`D1.4`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +61,8 @@ pub struct ClusterStateApplier {
     snapshot_cipher: Arc<SnapshotCipher>,
     snapshot_enc_path: PathBuf,
     current: Mutex<Option<EdgeClusterSnapshot>>,
+    listeners: watch::Sender<Arc<ServingListeners>>,
+    receipts: watch::Sender<Arc<[Arc<CertificateReceiptV1>]>>,
     compat_mode: AtomicBool,
     cache_epoch: AtomicU64,
     earliest_valid_cache_epoch: AtomicU64,
@@ -76,6 +79,91 @@ impl std::fmt::Debug for ClusterStateApplier {
 }
 
 impl ClusterStateApplier {
+    #[doc = "Set the addresses actually bound by the current serving epoch."]
+    pub fn set_serving_listeners(
+        &self,
+        http: &[std::net::SocketAddr],
+        listeners: ServingListeners,
+    ) {
+        self.tls_state.set_proof_listeners(http, &listeners.https);
+        self.listeners.send_replace(Arc::new(listeners));
+    }
+
+    pub(crate) fn receipts(&self) -> watch::Receiver<Arc<[Arc<CertificateReceiptV1>]>> {
+        self.receipts.subscribe()
+    }
+
+    pub(crate) async fn observe_certificates(&self) {
+        let mut changes = self.listeners.subscribe();
+        loop {
+            let listeners = changes.borrow_and_update().clone();
+            let router = self.tls_state.sni_router();
+            let (revision, table, mut origins) = {
+                let current = self.current.lock().await;
+                (
+                    current.as_ref().map_or(Revision::ZERO, |s| s.revision),
+                    router.snapshot_table(),
+                    self.upstreams
+                        .list_pools()
+                        .iter()
+                        .filter_map(|pool| pool.origin_deployment().cloned())
+                        .collect::<Vec<_>>(),
+                )
+            };
+
+            let publish = async {
+                let mut pending: Vec<_> = table.deployments().cloned().collect();
+                let mut verified = Vec::new();
+                if listeners.https.is_empty() && listeners.h3.is_empty() {
+                    pending.clear();
+                }
+                let mut sent = None;
+                loop {
+                    origins.retain(|origin| {
+                        if let Some(receipt) = origin.receipt(revision) {
+                            verified.push(receipt);
+                            return false;
+                        }
+                        true
+                    });
+                    let probes = stream::iter(std::mem::take(&mut pending))
+                        .map(|entry| {
+                            let listeners = &listeners;
+                            async move {
+                                let result = entry.observe(listeners, revision).await;
+                                (entry, result)
+                            }
+                        })
+                        .buffer_unordered(8);
+                    tokio::pin!(probes);
+                    while let Some((entry, result)) = probes.next().await {
+                        match result {
+                            Ok(receipt) => verified.push(receipt),
+                            Err(error) => {
+                                tracing::warn!(%error, "serving identity probe failed");
+                                pending.push(entry);
+                            }
+                        }
+                    }
+                    if sent != Some(verified.len()) {
+                        self.receipts.send_replace(Arc::from(verified.as_slice()));
+                        sent = Some(verified.len());
+                    }
+                    if pending.is_empty() && origins.is_empty() {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+            };
+            tokio::select! {
+                () = publish => {
+                    if changes.changed().await.is_err() { return; }
+                }
+                _ = changes.changed() => {}
+            }
+        }
+    }
+
     /// Creates a new [`ClusterStateApplier`] bound to all edge data-plane subsystems.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
@@ -100,6 +188,8 @@ impl ClusterStateApplier {
             snapshot_cipher,
             snapshot_enc_path,
             current: Mutex::new(None),
+            listeners: watch::Sender::default(),
+            receipts: watch::Sender::default(),
             compat_mode: AtomicBool::new(true),
             cache_epoch: AtomicU64::new(0),
             earliest_valid_cache_epoch: AtomicU64::new(0),
@@ -180,11 +270,18 @@ impl ClusterStateApplier {
     ///
     /// Returns [`AgentError`] if decrypting `snapshot.enc` or applying the snapshot fails.
     pub async fn restore_from_disk(&self) -> Result<Option<Revision>, AgentError> {
-        let Some(v2) = self
+        let v2 = match self
             .snapshot_cipher
-            .load_snapshot_v2(&self.snapshot_enc_path)?
-        else {
-            return Ok(None);
+            .load_snapshot_v2(&self.snapshot_enc_path)
+        {
+            Ok(Some(v2)) => v2,
+            Err(AgentError::SnapshotSchema) => {
+                tracing::info!("waiting for a full WatchHub snapshot after a stream schema change");
+                self.pipeline.set_data_plane_ready(false);
+                return Ok(None);
+            }
+            Ok(None) => return Ok(None),
+            Err(error) => return Err(error),
         };
         let rev = v2.snapshot.revision;
         self.cache
@@ -346,6 +443,7 @@ impl ClusterStateApplier {
         self.waf_pool.publish(profiles);
         self.upstreams.publish(upstreams);
         self.tls_state.reload_table(certs);
+        self.listeners.send_modify(|_| {});
         self.pipeline
             .reload_sites(SiteTable::from_sites(&snapshot.sites));
         for purge in &snapshot.purge_watermarks {
@@ -438,10 +536,9 @@ impl ClusterStateApplier {
                 }
                 EdgeConfigDeltaOp::UpsertUpstream(pool_cfg) => {
                     let pool_cfg = *pool_cfg;
-                    let compiled = Arc::new(UpstreamPool::from_config(&pool_cfg)?);
                     upstreams
                         .get_or_insert_with(|| self.upstreams.staged_copy())
-                        .upsert_pool(compiled);
+                        .upsert_config(&pool_cfg)?;
                     if let Some(existing) = snap.upstreams.iter_mut().find(|u| u.id == pool_cfg.id)
                     {
                         *existing = pool_cfg;
@@ -526,6 +623,7 @@ impl ClusterStateApplier {
         if let Some(profiles) = profiles {
             self.waf_pool.publish(profiles);
         }
+        let deployments_changed = upstreams.is_some() || certs.is_some();
         if let Some(upstreams) = upstreams {
             self.upstreams.publish(upstreams);
         }
@@ -551,6 +649,9 @@ impl ClusterStateApplier {
                 .is_some_and(|prev| prev.purge_watermarks.is_empty());
         let retained = snap.purge_watermarks.len();
         *guard = Some(snap);
+        if deployments_changed {
+            self.listeners.send_modify(|_| {});
+        }
         {
             let mut w = self.witness.lock();
             w.delta_batches_applied += 1;

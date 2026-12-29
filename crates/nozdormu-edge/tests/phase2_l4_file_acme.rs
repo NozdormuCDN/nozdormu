@@ -5,7 +5,6 @@
 //! - `UDPRoute` 64-shard NAT session forwarding and CIDR ACL
 //! - Downstream client mTLS (`ClientMtlsVerifyMode::Require`)
 //! - `FileWatchProvider` TOML/YAML hot-reload, dynamic listener binding, and invalid rollback
-//! - `AutoTlsSubsystem` dormant / cached `FsStore` activation / overlay reapply / deactivation
 
 #![allow(
     clippy::expect_used,
@@ -26,8 +25,6 @@ use hyper::client::conn::http1 as client_h1;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use lers::proto::SubjectId;
-use lers::storage::{CertName, CertStore as _, CertificateBundle, FsStore};
 use nozdormu_edge::{EdgeConfig, EdgeMode, EdgeRuntime};
 use nozdormu_edge_acme::AutoTlsSubsystem;
 use nozdormu_edge_proxy::ProxyPipeline;
@@ -37,77 +34,32 @@ use nozdormu_edge_tls::{
 use nozdormu_edge_upstream::UpstreamPoolManager;
 use nozdormu_gateway_file::GatewayFileConfig;
 use nozdormu_gateway_ir::{
-    AutoTlsSpec, ClientMtlsSpec, ClientMtlsVerifyMode, EndpointStatus, GatewayEndpointSpec,
-    GatewaySnapshot, GlobalFeatureGates, GlobalFeatureMode, L4RouteKind, L4RouteSpec, L7RouteSpec,
-    ListenerId, ListenerProtocol, ListenerSpec, PathMatch, RouteFeatureFlags, RouteFeaturePolicy,
-    RouteId, RouteMatch, TlsMode, UpstreamPoolSpec, WeightedBackendRef,
+    ClientMtlsSpec, ClientMtlsVerifyMode, EndpointStatus, GatewayEndpointSpec, GatewaySnapshot,
+    GlobalFeatureGates, GlobalFeatureMode, L4RouteKind, L4RouteSpec, L7RouteSpec, ListenerId,
+    ListenerProtocol, ListenerSpec, PathMatch, RouteFeatureFlags, RouteFeaturePolicy, RouteId,
+    RouteMatch, TlsMode, UpstreamPoolSpec, WeightedBackendRef,
 };
 use nozdormu_gateway_l4::{
     ListenerManager, encode_proxy_protocol_v2, parse_inbound_proxy_protocol,
 };
 use nozdormu_proto::{IpAclConfig, SiteId, UpstreamPoolId};
-use rcgen::{
-    BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
-    generate_simple_self_signed,
-};
+
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
-use secrecy::SecretString;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-#[derive(Debug)]
-struct AcceptAnyCert;
-
-impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls_pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::aws_lc_rs::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
-fn insecure_client_config() -> Arc<ClientConfig> {
+fn client_config(roots: RootCertStore) -> Arc<ClientConfig> {
     Arc::new(
         ClientConfig::builder_with_provider(
             Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
         )
         .with_safe_default_protocol_versions()
         .unwrap()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+        .with_root_certificates(roots)
         .with_no_client_auth(),
     )
 }
@@ -212,17 +164,15 @@ async fn shared_tls_port_demuxes_https_termination_and_tls_passthrough() {
     let http_be = spawn_echo_http("terminated").await;
 
     // Distinct backend TLS server for SNI passthrough (`pass.local`).
-    let pass_rc = generate_simple_self_signed(vec!["pass.local".to_owned()]).unwrap();
-    let pass_leaf_der = pass_rc.cert.der().to_vec();
-    let pass_key =
-        PrivateKeyDer::from_pem_slice(pass_rc.signing_key.serialize_pem().as_bytes()).unwrap();
+    let pass = nozdormu_test_pki::ServerDer::new(["pass.local"]);
+    let pass_leaf_der = pass.chain[0].to_vec();
     let pass_srv_cfg = ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
     .with_no_client_auth()
-    .with_single_cert(vec![pass_rc.cert.der().clone()], pass_key)
+    .with_single_cert(pass.chain, pass.key)
     .unwrap();
     let pass_acceptor = TlsAcceptor::from(Arc::new(pass_srv_cfg));
     let pass_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -240,18 +190,18 @@ async fn shared_tls_port_demuxes_https_termination_and_tls_passthrough() {
     });
 
     // Edge cert for terminated `app.local`.
-    let app_rc = generate_simple_self_signed(vec!["app.local".to_owned()]).unwrap();
-    let app_ck =
-        certified_key_from_pem_strs(&app_rc.cert.pem(), &app_rc.signing_key.serialize_pem())
-            .unwrap();
+    let (app, ca) = nozdormu_test_pki::server(["app.local"]);
+    let app_ck = certified_key_from_pem_strs(app.chain.pem(), app.key_pem()).unwrap();
     let mut table = CertRoutingTable::new();
-    table.insert_subject("app.local", app_ck);
+    table
+        .insert_subject("app.local", app_ck)
+        .expect("valid test identity");
     let tls_state =
         Arc::new(TlsIngressState::new(Arc::new(SniCertRouter::with_table(table))).unwrap());
     let upstreams = Arc::new(UpstreamPoolManager::new());
     let pipeline = Arc::new(ProxyPipeline::new(
         Arc::clone(&upstreams),
-        tls_state.http01_responder().clone(),
+        tls_state.challenges().clone(),
     ));
     let lm = ListenerManager::new(
         Arc::clone(&pipeline),
@@ -299,7 +249,12 @@ async fn shared_tls_port_demuxes_https_termination_and_tls_passthrough() {
     lm.reconcile(&snap).await.unwrap();
 
     let bound_addr = lm.bound_listeners().await[0].2;
-    let connector = TlsConnector::from(insecure_client_config());
+    let mut roots = RootCertStore::empty();
+    roots.add(pass.root).unwrap();
+    roots
+        .add(CertificateDer::from_pem_slice(ca.as_bytes()).unwrap())
+        .unwrap();
+    let connector = TlsConnector::from(client_config(roots));
 
     // 1. HTTPS termination for app.local
     let tcp1 = TcpStream::connect(bound_addr).await.unwrap();
@@ -375,7 +330,7 @@ async fn proxy_protocol_v1_v2_trusted_untrusted_and_outbound_v2() {
     let upstreams = Arc::new(UpstreamPoolManager::new());
     let pipeline = Arc::new(ProxyPipeline::new(
         Arc::clone(&upstreams),
-        tls_state.http01_responder().clone(),
+        tls_state.challenges().clone(),
     ));
     let lm = ListenerManager::new(
         Arc::clone(&pipeline),
@@ -503,7 +458,7 @@ async fn tcp_route_half_close_acl_and_per_ip_limit() {
     let upstreams = Arc::new(UpstreamPoolManager::new());
     let pipeline = Arc::new(ProxyPipeline::new(
         Arc::clone(&upstreams),
-        tls_state.http01_responder().clone(),
+        tls_state.challenges().clone(),
     ));
     let lm = ListenerManager::new(
         pipeline,
@@ -636,7 +591,7 @@ async fn udp_route_nat_session_and_acl() {
     let upstreams = Arc::new(UpstreamPoolManager::new());
     let pipeline = Arc::new(ProxyPipeline::new(
         Arc::clone(&upstreams),
-        tls_state.http01_responder().clone(),
+        tls_state.challenges().clone(),
     ));
     let lm = ListenerManager::new(
         pipeline,
@@ -743,34 +698,27 @@ async fn udp_route_nat_session_and_acl() {
 async fn downstream_client_mtls_require_and_optional() {
     let http_be = spawn_echo_http("mtls").await;
 
-    // Generate Client CA + signed client cert.
-    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    let ca_key = KeyPair::generate().unwrap();
-    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-    let ca_pem = ca_cert.pem();
-    let ca_issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
-
-    let mut cli_params = CertificateParams::new(vec!["client.local".to_owned()]).unwrap();
-    cli_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-    let cli_key = KeyPair::generate().unwrap();
-    let cli_cert = cli_params.signed_by(&cli_key, &ca_issuer).unwrap();
-    let cli_key_der = PrivateKeyDer::from_pem_slice(cli_key.serialize_pem().as_bytes()).unwrap();
-
-    // Server cert.
-    let srv_rc = generate_simple_self_signed(vec!["mtls.local".to_owned()]).unwrap();
-    let srv_ck =
-        certified_key_from_pem_strs(&srv_rc.cert.pem(), &srv_rc.signing_key.serialize_pem())
-            .unwrap();
+    let authority = nozdormu_test_pki::issuer();
+    let ca_pem = authority.root_pem().to_owned();
+    let client = authority
+        .issue(
+            &zilliax::Identity::client("client.local").unwrap(),
+            time::OffsetDateTime::now_utc(),
+        )
+        .unwrap();
+    let cli_key_der = PrivateKeyDer::from_pem_slice(client.key_pem().as_bytes()).unwrap();
+    let (server, root) = nozdormu_test_pki::server(["mtls.local"]);
+    let srv_ck = certified_key_from_pem_strs(server.chain.pem(), server.key_pem()).unwrap();
     let mut table = CertRoutingTable::new();
-    table.insert_subject("mtls.local", srv_ck);
+    table
+        .insert_subject("mtls.local", srv_ck)
+        .expect("valid test identity");
     let tls_state =
         Arc::new(TlsIngressState::new(Arc::new(SniCertRouter::with_table(table))).unwrap());
     let upstreams = Arc::new(UpstreamPoolManager::new());
     let pipeline = Arc::new(ProxyPipeline::new(
         Arc::clone(&upstreams),
-        tls_state.http01_responder().clone(),
+        tls_state.challenges().clone(),
     ));
     let lm = ListenerManager::new(
         Arc::clone(&pipeline),
@@ -802,7 +750,11 @@ async fn downstream_client_mtls_require_and_optional() {
     let bound_addr = lm.bound_listeners().await[0].2;
 
     // 1. Client without cert MUST be rejected.
-    let no_cert_connector = TlsConnector::from(insecure_client_config());
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_slice(root.as_bytes()).unwrap())
+        .unwrap();
+    let no_cert_connector = TlsConnector::from(client_config(roots.clone()));
     let tcp1 = TcpStream::connect(bound_addr).await.unwrap();
     let res1 = no_cert_connector
         .connect(ServerName::try_from("mtls.local").unwrap(), tcp1)
@@ -824,16 +776,15 @@ async fn downstream_client_mtls_require_and_optional() {
     );
 
     // 2. Client with CA-signed cert succeeds.
-    let _roots = RootCertStore::empty();
+
     let cli_cfg = Arc::new(
         ClientConfig::builder_with_provider(
             Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
         )
         .with_safe_default_protocol_versions()
         .unwrap()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
-        .with_client_auth_cert(vec![cli_cert.der().clone()], cli_key_der)
+        .with_root_certificates(roots)
+        .with_client_auth_cert(client.chain.der().unwrap(), cli_key_der)
         .unwrap(),
     );
     let tcp2 = TcpStream::connect(bound_addr).await.unwrap();
@@ -1085,54 +1036,68 @@ async fn auto_tls_subsystem_dormant_active_cached_reload_and_deactivate() {
     assert_eq!(sub.loaded_cert_count(), 0);
 
     let dir = TempDir::new().unwrap();
-    let store = FsStore::new(dir.path());
-    let rc = generate_simple_self_signed(vec!["auto.local".to_owned()]).unwrap();
-    let subject = SubjectId::try_new("auto.local").unwrap();
-    let cert_name = CertName::from_subject(&subject);
-    let bundle = CertificateBundle::try_new(
-        cert_name,
-        rc.cert.pem(),
-        SecretString::from(rc.signing_key.serialize_pem()),
+    let origin = spawn_echo_http("auto").await;
+    let port = || {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    };
+    let http = port();
+    let https = port();
+    let path = dir.path().join("gateway.toml");
+    fs::write(
+        &path,
+        format!("http='{http}'\nhttps='{https}'\n[reverse_proxy]\n'auto.local'='{origin}'"),
     )
     .unwrap();
-    store.save_certificate(&bundle).await.unwrap();
-
-    let sni_router = Arc::new(SniCertRouter::new());
-    let tls_state = Arc::new(TlsIngressState::new(Arc::clone(&sni_router)).unwrap());
-    let spec = AutoTlsSpec {
-        enabled: true,
-        directory_url: "https://acme.invalid/directory".to_owned(),
-        contact_emails: vec!["ops@example.com".to_owned()],
-        domains: vec!["auto.local".to_owned()],
-        storage_dir: Some(dir.path().to_path_buf()),
-        kube_secret_namespace: None,
-        use_ml_dsa: false,
-    };
-
-    let active = sub
-        .reconcile_fs(
-            Some(&spec),
-            GlobalFeatureMode::OnDemand,
-            Arc::clone(&tls_state),
-        )
+    let mut config = EdgeConfig::from_toml_str("mode = 'file-watch'").unwrap();
+    config.gateway_file = Some(path.clone());
+    let spec = config.validate_check().unwrap().unwrap();
+    let mut disabled = config.clone();
+    disabled.features.auto_tls = GlobalFeatureMode::Off;
+    assert!(disabled.validate_check().unwrap().is_none());
+    assert!(!dir.path().join(".zilliax").exists());
+    let mut first = None;
+    for _ in 0..2 {
+        let handle = EdgeRuntime::start_async(&config).await.unwrap();
+        let owner = handle.auto_tls_subsystem().unwrap();
+        assert!(owner.is_active());
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while owner.loaded_cert_count() == 0 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
         .await
         .unwrap();
-    assert!(active);
-    assert!(sub.is_active());
-    assert_eq!(sub.loaded_cert_count(), 1);
-    assert!(sni_router.resolve_host("auto.local").is_some());
-
-    // Static cert reload + overlay reapply retains Auto-TLS cert.
-    tls_state.reload_table(CertRoutingTable::new());
-    assert!(sni_router.resolve_host("auto.local").is_none());
-    sub.reapply_overlay(&sni_router);
-    assert!(sni_router.resolve_host("auto.local").is_some());
-
-    // Global Off deactivates cleanly back to dormant.
-    let off = sub
-        .reconcile_fs(Some(&spec), GlobalFeatureMode::Off, Arc::clone(&tls_state))
-        .await
-        .unwrap();
-    assert!(!off);
-    assert!(!sub.is_active());
+        let tls = handle.tls_state();
+        let router = tls.sni_router();
+        let key = router.resolve_host("auto.local").unwrap();
+        assert_eq!(&key.cert, first.get_or_insert_with(|| key.cert.clone()));
+        tls.reload_table(CertRoutingTable::new());
+        assert!(router.resolve_host("auto.local").is_some());
+        assert!(router.resolve_host("other.local").is_none());
+        let mut client = TcpStream::connect(http).await.unwrap();
+        client.write_all(b"POST /auth?k=1 HTTP/1.1\r\nHost: Auto.Local\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).await.unwrap();
+        assert!(reply.starts_with("HTTP/1.1 308"), "{reply}");
+        assert!(
+            reply.contains(&format!("https://auto.local:{}/auth?k=1", https.port())),
+            "{reply}"
+        );
+        assert!(
+            !owner
+                .reconcile_fs(
+                    Some(&spec),
+                    GlobalFeatureMode::Off,
+                    tls.clone(),
+                    nozdormu_edge_tls::ServingListeners::default()
+                )
+                .await
+                .unwrap()
+        );
+        assert!(router.resolve_host("auto.local").is_none());
+        handle.shutdown().await;
+    }
 }

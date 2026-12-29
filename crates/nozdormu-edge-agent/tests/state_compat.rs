@@ -57,6 +57,7 @@ fn snapshot(n: u8, port: u16) -> EdgeClusterSnapshot {
     EdgeClusterSnapshot {
         revision: Revision::new(10 + 2 * u64::from(n)),
         sites: vec![EdgeSiteConfig {
+            automatic_https: std::collections::BTreeMap::new(),
             id: SiteId::new("fixture"),
             tenant_id: TenantId::new("test"),
             hosts: vec![HOSTNAME.into()],
@@ -221,7 +222,7 @@ impl Fixture {
         let pools = Arc::new(UpstreamPoolManager::new());
         let waf = Arc::new(WafProfilePool::new());
         let proxy = Arc::new(
-            ProxyPipeline::new(pools.clone(), tls.http01_responder().clone())
+            ProxyPipeline::new(pools.clone(), tls.challenges().clone())
                 .with_cache(cache.clone())
                 .with_waf_pool(waf.clone()),
         );
@@ -463,7 +464,7 @@ async fn replay_keeps_independent_cache_invalidations() {
         ];
         assert_eq!(states(&writer), expected);
         writer.cache.flush_and_checkpoint().unwrap();
-        tls.shutdown().await;
+        tls.shutdown();
         drop(writer);
         drop(tls);
         let (reader, tls) = Fixture::open(dir.path(), port);
@@ -545,7 +546,7 @@ async fn replay_keeps_independent_cache_invalidations() {
         assert_eq!(restored, expected, "offline replay, delta={delta}");
         assert_eq!(repeated, expected);
         assert_eq!(saved.purge_watermarks, marks);
-        tls.shutdown().await;
+        tls.shutdown();
     }
 }
 
@@ -619,7 +620,7 @@ async fn replay_rejects_oversize_before_publishing_revision() {
         writer.cache.check_watermarks(&meta),
         InvalidationState::Deleted
     );
-    tls.shutdown().await;
+    tls.shutdown();
 }
 
 #[tokio::test]
@@ -707,6 +708,6 @@ async fn state_compat() {
         }
     }
     result["l1_after"] = json!(f.cache.l1_stats().entries);
-    tls.shutdown().await;
+    tls.shutdown();
     fs::write("../observed.json", serde_json::to_vec(&result).unwrap()).unwrap();
 }

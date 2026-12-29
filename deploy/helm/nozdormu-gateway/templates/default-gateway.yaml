@@ -4,6 +4,11 @@ kind: Gateway
 metadata:
   name: {{ .Values.defaultGateway.name }}
   namespace: {{ .Release.Namespace }}
+  {{- if include "nozdormu-gateway.automaticHttps" . }}
+  annotations:
+    gateway.nozdormu.io/automatic-https: "true"
+    gateway.nozdormu.io/https-port: {{ .Values.service.httpsPort | quote }}
+  {{- end }}
 spec:
   gatewayClassName: {{ .Values.gatewayClass.name }}
   listeners:
@@ -12,7 +17,7 @@ spec:
       protocol: HTTP
       allowedRoutes:
         namespaces:
-          from: All
+          from: Same
     {{- if .Values.defaultGateway.tlsSecretName }}
     - name: https
       port: {{ .Values.service.httpsPort }}
@@ -23,6 +28,6 @@ spec:
           - name: {{ .Values.defaultGateway.tlsSecretName }}
       allowedRoutes:
         namespaces:
-          from: All
+          from: Same
     {{- end }}
 {{- end }}

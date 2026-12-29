@@ -15,30 +15,27 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{delete, get, post};
 use axum::{Router, response::IntoResponse};
-use lers::proto::{ChallengeType, SubjectId};
-use nozdormu_ctrl_acme::parse_key_algorithm;
+mod certificates;
+mod nodes;
+mod upstreams;
 use nozdormu_ctrl_hub::StoredWafAuditEvent;
 use nozdormu_ctrl_store::{SecretAad, bytes_to_hex, now_unix_ms, random_bytes, sha256_bytes};
 use nozdormu_proto::{
-    ApiTokenDto, ApiTokenRole, CertId, DnsRecordConfig, DnsRecordData, DnsRecordId, DnsZoneConfig,
-    DnsZoneId, DnssecKeyMaterial, EncryptedOriginMtls, GeoOverrideRule, GslbHealthSnapshot,
-    GslbPoolConfig, GslbPoolId, NodeId, PrefetchRequest, PurgeRequest, SecretText, SiteConfig,
-    SiteId, TenantConfig, TenantId, UpstreamPoolConfig, UpstreamPoolId, UrlAuthConfig,
-    WafProfileConfig, WafProfileId, canonicalize_origin,
+    ApiTokenDto, ApiTokenRole, DnsRecordConfig, DnsRecordData, DnsRecordId, DnsZoneConfig,
+    DnsZoneId, DnssecKeyMaterial, GeoOverrideRule, GslbHealthSnapshot, GslbPoolConfig, GslbPoolId,
+    PrefetchRequest, PurgeRequest, SecretText, SiteConfig, SiteId, TenantConfig, TenantId,
+    UrlAuthConfig, WafProfileConfig, WafProfileId, canonicalize_origin,
 };
-use url::Url;
 
 use crate::auth::AuthContext;
 use crate::dto::{
-    CertMutationResponse, CertSummaryDto, CreateJoinTokenRequest, CreateJoinTokenResponse,
     CreateTokenRequest, CreateTokenResponse, DeleteResponse, DeleteRevisionResponse,
     DnsRecordUpsertRequest, DnsZoneUpsertRequest, DnssecDsRecordDto, EnableDnssecRequest,
     EnableDnssecResponse, GeoOverrideUpsertRequest, GslbPoolUpsertRequest, HealthResponse,
-    IssueCertRequest, MetricsQuery, MetricsSummaryResponse, PrefetchApiRequest,
-    PrefetchApiResponse, PurgeApiRequest, PurgeApiResponse, RenewNodeCertResponse, SiteResponse,
-    SiteUpsertRequest, TenantFilterQuery, UploadCertRequest, UpsertRevisionResponse,
-    UpsertTenantRequest, UpstreamPoolResponse, UpstreamPoolUpsertRequest, WafAuditEventDto,
-    WafAuditQuery, WafProfileUpsertRequest, ZoneDnssecDsResponse,
+    MetricsQuery, MetricsSummaryResponse, PrefetchApiRequest, PrefetchApiResponse, PurgeApiRequest,
+    PurgeApiResponse, SiteResponse, SiteUpsertRequest, TenantFilterQuery, UpsertRevisionResponse,
+    UpsertTenantRequest, WafAuditEventDto, WafAuditQuery, WafProfileUpsertRequest,
+    ZoneDnssecDsResponse,
 };
 use crate::error::ApiError;
 use crate::server::CtrlApiState;
@@ -57,11 +54,11 @@ pub(crate) fn build_router(state: Arc<CtrlApiState>) -> Router {
         .route("/api/v1/sites/{id}", get(get_site).delete(delete_site))
         .route(
             "/api/v1/upstreams",
-            get(list_upstreams).post(upsert_upstream),
+            get(upstreams::list_upstreams).post(upstreams::upsert_upstream),
         )
         .route(
             "/api/v1/upstreams/{id}",
-            get(get_upstream).delete(delete_upstream),
+            get(upstreams::get_upstream).delete(upstreams::delete_upstream),
         )
         .route(
             "/api/v1/waf-profiles",
@@ -71,15 +68,10 @@ pub(crate) fn build_router(state: Arc<CtrlApiState>) -> Router {
             "/api/v1/waf-profiles/{id}",
             get(get_waf_profile).delete(delete_waf_profile),
         )
-        .route("/api/v1/certs", get(list_certs))
-        .route("/api/v1/certs/issue", post(issue_cert))
-        .route("/api/v1/certs/upload", post(upload_cert))
-        .route("/api/v1/certs/{id}", delete(delete_cert))
+        .merge(certificates::router())
         .route("/api/v1/purge", post(purge))
         .route("/api/v1/prefetch", post(prefetch))
-        .route("/api/v1/nodes/join-tokens", post(create_join_token))
-        .route("/api/v1/nodes", get(list_nodes))
-        .route("/api/v1/nodes/{id}/renew-cert", post(renew_node_cert))
+        .merge(nodes::router())
         .route("/api/v1/audit/waf", get(query_waf_audit))
         .route("/api/v1/metrics/summary", get(query_metrics_summary))
         .route(
@@ -235,12 +227,14 @@ async fn ctrl_obs_metrics_with_depth(
         .await
         .map_or(0, nozdormu_proto::Revision::as_u64);
     let open_fds = nozdormu_proto::current_open_fds();
-    vec![
+    let mut samples = vec![
         ("edge_revision", edge_revision),
         ("connected_edge_nodes", connected_edge),
         ("open_fds", open_fds),
         ("queue_depth", queue_depth),
-    ]
+    ];
+    samples.extend(state.hub.store().certificate_metrics());
+    samples
 }
 
 async fn obs_start(
@@ -318,14 +312,19 @@ async fn upsert_tenant(
             "tenant name must not be empty".to_owned(),
         ));
     }
+    if let Some(policy) = &req.certificates {
+        nozdormu_ctrl_acme::validate_policy(policy)?;
+    }
     let existing = state.hub.store().get_tenant(&req.id).await?;
     let tenant = TenantConfig {
+        certificates: req.certificates,
         id: req.id,
         name: req.name,
         enabled: req.enabled,
         created_at_ms: existing.map_or_else(now_unix_ms, |t| t.created_at_ms),
     };
     state.hub.store().upsert_tenant(tenant.clone()).await?;
+    state.acme.wake();
     Ok(Json(tenant))
 }
 
@@ -354,6 +353,7 @@ async fn delete_tenant(
     let auth = AuthContext::authenticate(&headers, state.hub.store().as_ref()).await?;
     auth.require_admin()?;
     let deleted = state.hub.store().delete_tenant(&TenantId::new(&id)).await?;
+    state.acme.wake();
     if !deleted {
         return Err(ApiError::NotFound(format!("tenant `{id}` not found")));
     }
@@ -503,7 +503,8 @@ async fn upsert_site(
         None => None,
     };
 
-    let site = SiteConfig {
+    let mut site = SiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: req.id,
         tenant_id,
         hosts: req.hosts,
@@ -519,7 +520,17 @@ async fn upsert_site(
         h3_alt_svc: req.h3_alt_svc,
     };
 
-    let revision = state.hub.store().upsert_site(site.clone()).await?;
+    let intents = state
+        .acme
+        .plan_site(&mut site, req.automatic_https, &state.directory()?)
+        .await?;
+    site.automatic_https = nozdormu_ctrl_store::CertificateLifecycle::bindings(&site, &intents)?;
+    let revision = state
+        .hub
+        .store()
+        .upsert_site_with_intents(site.clone(), intents)
+        .await?;
+    state.acme.wake();
     state.hub.notify_revision();
 
     Ok(Json(UpsertRevisionResponse {
@@ -544,124 +555,9 @@ async fn delete_site(
     auth.require_existing_write_tenant(Some(&existing.tenant_id))?;
 
     let revision = state.hub.store().delete_site(&sid).await?;
+    state.acme.wake();
     let Some(rev) = revision else {
         return Err(ApiError::NotFound(format!("site `{id}` not found")));
-    };
-    state.hub.notify_revision();
-    Ok(Json(DeleteRevisionResponse {
-        deleted: true,
-        id,
-        revision: Some(rev),
-    }))
-}
-
-// ── Upstream Pools ───────────────────────────────────────────────────────────
-
-async fn list_upstreams(
-    State(state): State<Arc<CtrlApiState>>,
-    headers: HeaderMap,
-    Query(query): Query<TenantFilterQuery>,
-) -> Result<Json<Vec<UpstreamPoolResponse>>, ApiError> {
-    let auth = AuthContext::authenticate(&headers, state.hub.store().as_ref()).await?;
-    let filter = auth.resolve_read_tenant_filter(query.tenant_id.as_ref())?;
-    let pools = state
-        .hub
-        .store()
-        .list_upstream_pools(filter.as_ref())
-        .await?;
-    Ok(Json(pools.iter().map(UpstreamPoolResponse::from).collect()))
-}
-
-async fn get_upstream(
-    State(state): State<Arc<CtrlApiState>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Json<UpstreamPoolResponse>, ApiError> {
-    let auth = AuthContext::authenticate(&headers, state.hub.store().as_ref()).await?;
-    let pid = UpstreamPoolId::new(&id);
-    let pool = state
-        .hub
-        .store()
-        .get_upstream_pool(&pid)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("upstream pool `{id}` not found")))?;
-    auth.require_read_entity_tenant(Some(&pool.tenant_id))?;
-    Ok(Json(UpstreamPoolResponse::from(&pool)))
-}
-
-async fn upsert_upstream(
-    State(state): State<Arc<CtrlApiState>>,
-    headers: HeaderMap,
-    Json(req): Json<UpstreamPoolUpsertRequest>,
-) -> Result<Json<UpsertRevisionResponse<UpstreamPoolResponse>>, ApiError> {
-    let auth = AuthContext::authenticate(&headers, state.hub.store().as_ref()).await?;
-    if req.id.is_empty() {
-        return Err(ApiError::BadRequest(
-            "upstream pool id must not be empty".to_owned(),
-        ));
-    }
-    let tenant_id = auth.resolve_write_tenant(req.tenant_id.as_ref())?;
-    if let Some(existing) = state.hub.store().get_upstream_pool(&req.id).await? {
-        auth.require_existing_write_tenant(Some(&existing.tenant_id))?;
-        if existing.tenant_id != tenant_id {
-            return Err(ApiError::Forbidden(
-                "cannot reassign existing upstream pool to a different tenant".to_owned(),
-            ));
-        }
-    }
-
-    let origin_mtls = match req.origin_mtls {
-        Some(mtls) => {
-            let aad = SecretAad::upstream_origin_mtls(tenant_id.as_str(), req.id.as_str());
-            let encrypted_client_key = state.hub.cipher().seal_text(aad, &mtls.client_key_pem)?;
-            Some(EncryptedOriginMtls {
-                client_cert_pem: mtls.client_cert_pem,
-                encrypted_client_key,
-                ca_pem: mtls.ca_pem,
-            })
-        }
-        None => None,
-    };
-
-    let pool = UpstreamPoolConfig {
-        id: req.id,
-        tenant_id,
-        endpoints: req.endpoints,
-        lb_policy: req.lb_policy,
-        health_check: req.health_check,
-        origin_sni: req.origin_sni,
-        origin_mtls,
-        pqc_strict: req.pqc_strict,
-    };
-    let revision = state.hub.store().upsert_upstream_pool(pool.clone()).await?;
-    state.hub.notify_revision();
-
-    Ok(Json(UpsertRevisionResponse {
-        revision,
-        item: UpstreamPoolResponse::from(&pool),
-    }))
-}
-
-async fn delete_upstream(
-    State(state): State<Arc<CtrlApiState>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Json<DeleteRevisionResponse>, ApiError> {
-    let auth = AuthContext::authenticate(&headers, state.hub.store().as_ref()).await?;
-    let pid = UpstreamPoolId::new(&id);
-    let existing = state
-        .hub
-        .store()
-        .get_upstream_pool(&pid)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("upstream pool `{id}` not found")))?;
-    auth.require_existing_write_tenant(Some(&existing.tenant_id))?;
-
-    let revision = state.hub.store().delete_upstream_pool(&pid).await?;
-    let Some(rev) = revision else {
-        return Err(ApiError::NotFound(format!(
-            "upstream pool `{id}` not found"
-        )));
     };
     state.hub.notify_revision();
     Ok(Json(DeleteRevisionResponse {
@@ -787,143 +683,6 @@ async fn delete_waf_profile(
 
 // ── Certificates ─────────────────────────────────────────────────────────────
 
-async fn list_certs(
-    State(state): State<Arc<CtrlApiState>>,
-    headers: HeaderMap,
-    Query(query): Query<TenantFilterQuery>,
-) -> Result<Json<Vec<CertSummaryDto>>, ApiError> {
-    let auth = AuthContext::authenticate(&headers, state.hub.store().as_ref()).await?;
-    let filter = auth.resolve_read_tenant_filter(query.tenant_id.as_ref())?;
-    let certs = state.hub.store().list_certificates(filter.as_ref()).await?;
-    Ok(Json(certs.iter().map(CertSummaryDto::from).collect()))
-}
-
-async fn issue_cert(
-    State(state): State<Arc<CtrlApiState>>,
-    headers: HeaderMap,
-    Json(req): Json<IssueCertRequest>,
-) -> Result<Json<CertMutationResponse>, ApiError> {
-    let auth = AuthContext::authenticate(&headers, state.hub.store().as_ref()).await?;
-    let tenant_id = auth.resolve_write_tenant(req.tenant_id.as_ref())?;
-    if let Some(ref cid) = req.cert_id
-        && let Some(existing) = state.hub.store().get_certificate(cid).await?
-    {
-        auth.require_existing_write_tenant(Some(&existing.tenant_id))?;
-    }
-
-    let directory_url = match req.directory_url {
-        Some(raw) => Url::parse(&raw)
-            .map_err(|e| ApiError::BadRequest(format!("invalid directory_url: {e}")))?,
-        None => state.default_acme_directory_url.clone().ok_or_else(|| {
-            ApiError::BadRequest(
-                "directory_url is required when no default ACME directory URL is configured"
-                    .to_owned(),
-            )
-        })?,
-    };
-
-    let challenge_type = parse_challenge_type(req.challenge_type.as_deref())?;
-    let key_algorithm = req
-        .key_algorithm
-        .as_deref()
-        .map(parse_key_algorithm)
-        .transpose()
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    let account_key_algorithm = req
-        .account_key_algorithm
-        .as_deref()
-        .map(parse_key_algorithm)
-        .transpose()
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    let subjects = req
-        .subjects
-        .iter()
-        .map(|s| {
-            SubjectId::try_new(s)
-                .map_err(|e| ApiError::BadRequest(format!("invalid subject `{s}`: {e}")))
-        })
-        .collect::<Result<Vec<SubjectId>, _>>()?;
-
-    let issued = state
-        .acme
-        .issue_acme_certificate_with_options(
-            tenant_id,
-            req.cert_id,
-            subjects,
-            &directory_url,
-            challenge_type,
-            key_algorithm,
-            account_key_algorithm,
-        )
-        .await?;
-    state.hub.notify_revision();
-
-    Ok(Json(CertMutationResponse {
-        revision: issued.revision,
-        certificate: CertSummaryDto::from(&issued.certificate),
-    }))
-}
-
-async fn upload_cert(
-    State(state): State<Arc<CtrlApiState>>,
-    headers: HeaderMap,
-    Json(req): Json<UploadCertRequest>,
-) -> Result<Json<CertMutationResponse>, ApiError> {
-    let auth = AuthContext::authenticate(&headers, state.hub.store().as_ref()).await?;
-    let tenant_id = auth.resolve_write_tenant(req.tenant_id.as_ref())?;
-    if let Some(ref cid) = req.cert_id
-        && let Some(existing) = state.hub.store().get_certificate(cid).await?
-    {
-        auth.require_existing_write_tenant(Some(&existing.tenant_id))?;
-    }
-
-    let uploaded = state
-        .acme
-        .upload_custom_certificate(
-            tenant_id,
-            req.cert_id,
-            req.subjects,
-            req.chain_pem,
-            req.key_pem,
-        )
-        .await?;
-    state.hub.notify_revision();
-
-    Ok(Json(CertMutationResponse {
-        revision: uploaded.revision,
-        certificate: CertSummaryDto::from(&uploaded.certificate),
-    }))
-}
-
-async fn delete_cert(
-    State(state): State<Arc<CtrlApiState>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Json<DeleteRevisionResponse>, ApiError> {
-    let auth = AuthContext::authenticate(&headers, state.hub.store().as_ref()).await?;
-    let cid = CertId::new(&id);
-    let existing = state
-        .hub
-        .store()
-        .get_certificate(&cid)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("certificate `{id}` not found")))?;
-    auth.require_existing_write_tenant(Some(&existing.tenant_id))?;
-
-    let revision = state.hub.store().delete_certificate(&cid).await?;
-    let Some(rev) = revision else {
-        return Err(ApiError::NotFound(format!("certificate `{id}` not found")));
-    };
-    state.hub.notify_revision();
-    Ok(Json(DeleteRevisionResponse {
-        deleted: true,
-        id,
-        revision: Some(rev),
-    }))
-}
-
-// ── Purge & Prefetch ─────────────────────────────────────────────────────────
-
 async fn purge(
     State(state): State<Arc<CtrlApiState>>,
     headers: HeaderMap,
@@ -994,56 +753,6 @@ async fn prefetch(
 }
 
 // ── Nodes & Join Tokens (Admin only) ─────────────────────────────────────────
-
-async fn create_join_token(
-    State(state): State<Arc<CtrlApiState>>,
-    headers: HeaderMap,
-    Json(req): Json<CreateJoinTokenRequest>,
-) -> Result<Json<CreateJoinTokenResponse>, ApiError> {
-    let auth = AuthContext::authenticate(&headers, state.hub.store().as_ref()).await?;
-    auth.require_admin()?;
-    let ttl_secs = req.ttl_secs.unwrap_or(3600).max(1);
-    let issued = state
-        .hub
-        .cluster_ca()
-        .issue_join_token(req.node_id, ttl_secs)
-        .await?;
-    Ok(Json(CreateJoinTokenResponse {
-        info: issued.info,
-        join_token: issued.raw_token,
-    }))
-}
-
-async fn list_nodes(
-    State(state): State<Arc<CtrlApiState>>,
-    headers: HeaderMap,
-) -> Result<Json<Vec<nozdormu_proto::NodeStatusDto>>, ApiError> {
-    let auth = AuthContext::authenticate(&headers, state.hub.store().as_ref()).await?;
-    auth.require_admin()?;
-    let mut nodes = state.hub.store().list_nodes().await?;
-    for node in &mut nodes {
-        node.connected = state.hub.is_node_connected(&node.node_id).await
-            || state.hub.is_dns_node_connected(&node.node_id).await;
-    }
-    Ok(Json(nodes))
-}
-
-async fn renew_node_cert(
-    State(state): State<Arc<CtrlApiState>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Json<RenewNodeCertResponse>, ApiError> {
-    let auth = AuthContext::authenticate(&headers, state.hub.store().as_ref()).await?;
-    auth.require_admin()?;
-    let node_id = NodeId::new(id);
-    let renewed = state.hub.renew_node_cert(&node_id).await?;
-    Ok(Json(RenewNodeCertResponse {
-        node_id,
-        not_after_unix: renewed.not_after_unix,
-    }))
-}
-
-// ── Telemetry & WAF Audit ────────────────────────────────────────────────────
 
 async fn query_metrics_summary(
     State(state): State<Arc<CtrlApiState>>,
@@ -1266,26 +975,6 @@ fn host_matches(pattern: &str, host: &str) -> bool {
             && !prefix[..prefix.len() - 1].contains('.');
     }
     false
-}
-
-fn parse_challenge_type(raw: Option<&str>) -> Result<ChallengeType, ApiError> {
-    match raw {
-        None => Ok(ChallengeType::Http01),
-        Some(val) if val.eq_ignore_ascii_case("http-01") || val.eq_ignore_ascii_case("http01") => {
-            Ok(ChallengeType::Http01)
-        }
-        Some(val)
-            if val.eq_ignore_ascii_case("tls-alpn-01") || val.eq_ignore_ascii_case("tlsalpn01") =>
-        {
-            Ok(ChallengeType::TlsAlpn01)
-        }
-        Some(val) if val.eq_ignore_ascii_case("dns-01") || val.eq_ignore_ascii_case("dns01") => {
-            Ok(ChallengeType::Dns01)
-        }
-        Some(other) => Err(ApiError::BadRequest(format!(
-            "unsupported challenge_type `{other}`; expected http-01, tls-alpn-01, or dns-01"
-        ))),
-    }
 }
 
 fn compute_waf_bundle_sha256(bundle: &[(String, Vec<u8>)]) -> [u8; 32] {

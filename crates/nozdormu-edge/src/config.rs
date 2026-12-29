@@ -15,7 +15,7 @@ use nozdormu_edge_cache::{
 use nozdormu_edge_h3::{DEFAULT_H3_MAX_WINDOW_BYTES, H3CongestionAlgo, H3TransportOptions};
 use nozdormu_edge_proxy::{SiteTable, WafSpoolConfig};
 use nozdormu_edge_rules::SiteGovernanceTable;
-use nozdormu_edge_tls::{CertRoutingTable, certified_key_from_pem_strs};
+use nozdormu_edge_tls::{CertRoutingTable, SniCertRouter, certified_key_from_pem_strs};
 use nozdormu_edge_waf::compute_bundle_sha256;
 use nozdormu_gateway_ir::GlobalFeatureGates;
 use nozdormu_proto::{
@@ -226,6 +226,68 @@ pub struct MeshConfig {
     pub peers: Vec<nozdormu_proto::MeshPeerEndpointDto>,
 }
 
+impl MeshConfig {
+    pub(crate) fn identity(
+        &self,
+        cluster_node: Option<&str>,
+    ) -> Result<(NodeId, Option<nozdormu_mesh_te::MeshRelayTlsConfig>), EdgeError> {
+        let node = NodeId::new(
+            self.node_id
+                .as_deref()
+                .or(cluster_node)
+                .unwrap_or("edge-local"),
+        );
+        if !node.is_valid() || cluster_node.is_some_and(|expected| node.as_str() != expected) {
+            return Err(EdgeError::Config(
+                "mesh.node_id must identify the local Edge node".into(),
+            ));
+        }
+        if self.ca_pem.is_none()
+            && self.ca_path.is_none()
+            && self.cert_pem.is_none()
+            && self.cert_path.is_none()
+            && self.key_pem.is_none()
+            && self.key_path.is_none()
+        {
+            if cluster_node.is_some()
+                && self
+                    .server_name
+                    .as_deref()
+                    .is_some_and(|name| name != nozdormu_node::MESH_SERVER_NAME)
+            {
+                return Err(EdgeError::Config(format!(
+                    "managed mesh uses {}",
+                    nozdormu_node::MESH_SERVER_NAME
+                )));
+            }
+            return Ok((node, None));
+        }
+        let tls = nozdormu_mesh_te::MeshRelayTlsConfig {
+            ca_pem: load_pem_field(
+                self.ca_pem.as_deref(),
+                self.ca_path.as_deref(),
+                "mesh",
+                "ca",
+            )?,
+            cert_pem: load_pem_field(
+                self.cert_pem.as_deref(),
+                self.cert_path.as_deref(),
+                "mesh",
+                "cert",
+            )?,
+            key_pem: zeroize::Zeroizing::new(load_pem_field(
+                self.key_pem.as_ref().map(SecretText::expose_secret),
+                self.key_path.as_deref(),
+                "mesh",
+                "key",
+            )?),
+            server_name: self.server_name.clone(),
+            pqc_strict: self.pqc_strict,
+        };
+        Ok((node, Some(tls)))
+    }
+}
+
 impl Default for MeshConfig {
     fn default() -> Self {
         Self {
@@ -256,101 +318,11 @@ const fn default_mesh_max_relay_hops() -> u8 {
     2
 }
 
-/// Embedded Kubernetes Gateway API controller configuration (`[kubernetes]`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KubernetesConfig {
-    /// Optional path to a YAML kubeconfig file (uses In-Cluster `ServiceAccount` when absent).
-    #[serde(default)]
-    pub kubeconfig_path: Option<PathBuf>,
-    /// Optional explicit `APIServer` base URL (primarily for tests / local proxies).
-    #[serde(default)]
-    pub server_url: Option<String>,
-    /// Optional In-Cluster `APIServer` host (defaults to `"kubernetes.default.svc"`).
-    #[serde(default)]
-    pub in_cluster_host: Option<String>,
-    /// Optional In-Cluster `APIServer` port (defaults to `"443"`).
-    #[serde(default)]
-    pub in_cluster_port: Option<String>,
-    /// Controller name matched against `GatewayClass.spec.controllerName`.
-    #[serde(default = "default_controller_name")]
-    pub controller_name: String,
-    /// Optional namespace allowlist (empty watches cluster-wide).
-    #[serde(default)]
-    pub namespaces: Vec<String>,
-    /// Namespace containing the leader-election `Lease`.
-    #[serde(default = "default_lease_namespace")]
-    pub lease_namespace: String,
-    /// Name of the leader-election `Lease`.
-    #[serde(default = "default_lease_name")]
-    pub lease_name: String,
-    /// Unique holder identity (passed via `--pod-name`; defaults to `"nozdormu-edge-0"`).
-    #[serde(default)]
-    pub pod_name: Option<String>,
-    /// Local Pod IP injected into Peer-Ring `self_endpoints`.
-    #[serde(default)]
-    pub pod_ip: Option<String>,
-    /// Enable `Lease` leader election and deduplicated Gateway/Route `Status` writes.
-    #[serde(default = "default_true")]
-    pub enable_status_updates: bool,
-    /// Optional opt-in embedded `lers-core` Auto-TLS using `KubeSecretLersStore`.
-    #[serde(default)]
-    pub auto_tls: Option<nozdormu_gateway_ir::AutoTlsSpec>,
-    /// Optional Headless Shield `Service` `(namespace, name, port)` for Peer-Ring Origin Shield.
-    #[serde(default)]
-    pub shield_headless_service: Option<(String, String, u16)>,
-    /// Optional external `LoadBalancer` IP addresses reported in `Gateway.status.addresses`.
-    #[serde(default)]
-    pub gateway_addresses: Vec<String>,
-    /// Automatically create/reconcile one Kubernetes `Service` per owned `Gateway` with isolated
-    /// internal listener ports.
-    #[serde(default)]
-    pub auto_provision_service: bool,
-    /// Service type used when `auto_provision_service = true` (default `"ClusterIP"`).
-    #[serde(default = "default_service_type")]
-    pub service_type: String,
-    /// Pod selector labels written into auto-provisioned Gateway `Service`s.
-    #[serde(default)]
-    pub service_selector: std::collections::BTreeMap<String, String>,
-}
+pub use nozdormu_gateway_k8s::KubeProviderConfig as KubernetesConfig;
 
-impl Default for KubernetesConfig {
-    fn default() -> Self {
-        Self {
-            kubeconfig_path: None,
-            server_url: None,
-            in_cluster_host: None,
-            in_cluster_port: None,
-            controller_name: default_controller_name(),
-            namespaces: Vec::new(),
-            lease_namespace: default_lease_namespace(),
-            lease_name: default_lease_name(),
-            pod_name: None,
-            pod_ip: None,
-            enable_status_updates: true,
-            auto_tls: None,
-            shield_headless_service: None,
-            gateway_addresses: Vec::new(),
-            auto_provision_service: false,
-            service_type: default_service_type(),
-            service_selector: std::collections::BTreeMap::new(),
-        }
-    }
-}
-
-fn default_service_type() -> String {
-    "ClusterIP".to_owned()
-}
-
-fn default_controller_name() -> String {
-    nozdormu_gateway_k8s::CONTROLLER_NAME.to_owned()
-}
-
-fn default_lease_namespace() -> String {
-    "gateway-system".to_owned()
-}
-
-fn default_lease_name() -> String {
-    "nozdormu-gateway-leader".to_owned()
+pub(crate) enum KubernetesSource {
+    Api(Box<KubernetesConfig>),
+    Watch(Box<AgentConfig>),
 }
 
 const fn default_h3_max_window_bytes() -> u64 {
@@ -374,8 +346,7 @@ const fn default_h2_initial_connection_window_bytes() -> u32 {
 pub struct ClusterConfig {
     /// Edge node identifier matching the enrolled certificate SAN.
     pub node_id: String,
-    /// Persistent state directory storing `cluster_ca.pem`, `node_cert.pem`, `node_key.pem`,
-    /// `snapshot.key`, and `snapshot.enc`.
+    #[doc = "Private directory for credential generations and encrypted snapshots."]
     pub state_dir: PathBuf,
     /// Control-plane enrollment endpoint URL (e.g. `"https://127.0.0.1:9443"`).
     pub enroll_url: String,
@@ -490,7 +461,7 @@ impl ClusterConfig {
             })?;
             return Ok(Some(content));
         }
-        let cluster_ca_file = self.state_dir.join("cluster_ca.pem");
+        let cluster_ca_file = self.state_dir.join("identity/current/roots.pem");
         if cluster_ca_file.is_file() {
             let content =
                 fs::read_to_string(&cluster_ca_file).map_err(|source| EdgeError::IoPath {
@@ -630,6 +601,9 @@ pub struct ListenersConfig {
 /// TLS certificate configuration for standalone mode.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TlsConfig {
+    #[doc = "Automatic HTTPS for authorized standalone site names."]
+    #[serde(default)]
+    pub auto_tls: Option<nozdormu_gateway_ir::AutoTlsSpec>,
     /// When `true`, restrict TCP HTTPS TLS key exchange strictly to post-quantum `ML-KEM` groups.
     #[serde(default)]
     pub pqc_strict: bool,
@@ -1078,6 +1052,7 @@ impl EdgeConfig {
         struct ExtraListenersSection {
             #[serde(default)]
             listeners: Option<ExtraH3Listeners>,
+            features: Option<GlobalFeatureGates>,
         }
         #[derive(Deserialize)]
         struct ExtraH3Listeners {
@@ -1086,43 +1061,17 @@ impl EdgeConfig {
         }
 
         let mut cfg: Self = toml::from_str(raw)?;
+        let extra = toml::from_str::<ExtraListenersSection>(raw)?;
+        if extra.features.is_none() && cfg.mode != EdgeMode::Cluster {
+            cfg.features.auto_tls = nozdormu_gateway_ir::GlobalFeatureMode::OnDemand;
+        }
         if cfg.h3_listen_addrs.is_empty()
-            && let Ok(extra) = toml::from_str::<ExtraListenersSection>(raw)
             && let Some(listeners) = extra.listeners
             && !listeners.h3.is_empty()
         {
             cfg.h3_listen_addrs = listeners.h3;
         }
         Ok(cfg)
-    }
-
-    /// Loads all configured fallback certificates (`tls.fallback_cert` and `tls.fallback_certs`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EdgeError`] if any fallback certificate or private key fails to load or parse.
-    pub fn load_fallback_certs(&self) -> Result<Vec<Arc<CertifiedKey>>, EdgeError> {
-        let mut out = Vec::new();
-        if let Some(pair) = &self.tls.fallback_cert {
-            out.push(load_cert_key(
-                pair.cert_pem.as_deref(),
-                pair.cert_path.as_deref(),
-                pair.key_pem.as_deref(),
-                pair.key_path.as_deref(),
-                "fallback_cert",
-            )?);
-        }
-        for (idx, pair) in self.tls.fallback_certs.iter().enumerate() {
-            let label = format!("fallback_certs[{idx}]");
-            out.push(load_cert_key(
-                pair.cert_pem.as_deref(),
-                pair.cert_path.as_deref(),
-                pair.key_pem.as_deref(),
-                pair.key_path.as_deref(),
-                &label,
-            )?);
-        }
-        Ok(out)
     }
 
     /// Returns compiled [`H3TransportOptions`] for QUIC/HTTP/3 listeners.
@@ -1169,7 +1118,7 @@ impl EdgeConfig {
     /// # Errors
     ///
     /// Returns [`EdgeError`] if configuration validation fails.
-    pub fn validate_check(&self) -> Result<(), EdgeError> {
+    pub fn validate_check(&self) -> Result<Option<nozdormu_gateway_ir::AutoTlsSpec>, EdgeError> {
         if self.h3_max_window_bytes < 65_536
             || self.h3_max_window_bytes > nozdormu_edge_h3::MAX_H3_MAX_WINDOW_BYTES
         {
@@ -1178,66 +1127,88 @@ impl EdgeConfig {
                 nozdormu_edge_h3::MAX_H3_MAX_WINDOW_BYTES
             )));
         }
+        if self.mesh.enabled && matches!(self.mode, EdgeMode::Cluster | EdgeMode::Standalone) {
+            let cluster = self
+                .cluster
+                .as_ref()
+                .filter(|_| self.mode == EdgeMode::Cluster);
+            let (node, tls) = self
+                .mesh
+                .identity(cluster.map(|cluster| cluster.node_id.trim()))?;
+            if let Some(tls) = tls {
+                tls.validate(&node)?;
+            }
+        }
         match self.mode {
             EdgeMode::Standalone => {
-                let _ = self.validate_and_compile()?;
-                Ok(())
+                let compiled = self.validate_and_compile()?;
+                nozdormu_edge_upstream::UpstreamPoolManager::from_configs(
+                    &compiled.upstream_configs,
+                )?;
+                Ok(compiled.auto_tls)
             }
             EdgeMode::Cluster => {
                 let _ = self.validate_cluster()?;
-                Ok(())
+                Ok(None)
             }
             EdgeMode::FileWatch => {
+                self.tls.managed_router()?;
                 let path = self.gateway_file.as_ref().ok_or_else(|| {
                     EdgeError::Config(
                         "`file-watch` mode requires `gateway_file` (or `--gateway-file`)"
                             .to_owned(),
                     )
                 })?;
-                let cfg = nozdormu_gateway_file::GatewayFileConfig::load_path(path)?;
-                let _ = cfg.compile_to_snapshot(1, 1)?;
-                Ok(())
+                let mut opts = nozdormu_gateway_file::FileWatchOptions::new(path);
+                opts.allow_automatic_https = self.features.auto_tls.allows_activation();
+                Ok(nozdormu_gateway_file::FileWatchProvider::new(opts)
+                    .load_initial()?
+                    .auto_tls)
             }
             EdgeMode::Kubernetes => {
-                if self.kubernetes.is_none() {
-                    return Err(EdgeError::Config(
-                        "`kubernetes` mode requires a `[kubernetes]` section".to_owned(),
-                    ));
-                }
-                Ok(())
+                self.tls.managed_router()?;
+                self.validate_kubernetes()?;
+                Ok(None)
             }
         }
     }
 
-    /// Validates cluster-mode configuration (`[cluster]`, optional fallback TLS cert, `[access_log]`)
-    /// and returns the compiled [`AgentConfig`] plus optional fallback [`CertifiedKey`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EdgeError`] if `[cluster]` is missing or invalid.
-    pub fn validate_cluster(&self) -> Result<(AgentConfig, Option<Arc<CertifiedKey>>), EdgeError> {
+    pub(crate) fn validate_kubernetes(&self) -> Result<KubernetesSource, EdgeError> {
+        match (&self.kubernetes, &self.cluster) {
+            (Some(api), None) => {
+                let mut api = api.clone();
+                api.global_features.clone_from(&self.features);
+                api.validate()?;
+                Ok(KubernetesSource::Api(Box::new(api)))
+            }
+            (None, Some(cluster)) => {
+                let agent = cluster.to_agent_config(None)?;
+                if !agent.node_id.is_valid() {
+                    return Err(EdgeError::Config("invalid WatchHub node ID".into()));
+                }
+                for url in [&agent.watch_url, &agent.enroll_url] {
+                    nozdormu_node::ParsedEndpoint::secure(url)?.server_name()?;
+                }
+                Ok(KubernetesSource::Watch(Box::new(agent)))
+            }
+            _ => Err(EdgeError::Config(
+                "Kubernetes mode requires either [kubernetes] for the API or [cluster] for WatchHub".into(),
+            )),
+        }
+    }
+
+    #[doc = "Compile the cluster agent and the locally owned listener defaults."]
+    #[doc = "# Errors"]
+    #[doc = "Rejects invalid cluster, fallback identity and access log settings."]
+    pub fn validate_cluster(&self) -> Result<(AgentConfig, Arc<SniCertRouter>), EdgeError> {
         let cluster = self.cluster.as_ref().ok_or_else(|| {
             EdgeError::Config(
                 "cluster mode requires a `[cluster]` configuration section".to_owned(),
             )
         })?;
-        let fallback_cert = self
-            .tls
-            .fallback_cert
-            .as_ref()
-            .map(|pair| {
-                load_cert_key(
-                    pair.cert_pem.as_deref(),
-                    pair.cert_path.as_deref(),
-                    pair.key_pem.as_deref(),
-                    pair.key_path.as_deref(),
-                    "fallback_cert",
-                )
-            })
-            .transpose()?;
-        let agent_cfg = cluster.to_agent_config(fallback_cert.clone())?;
+        let agent_cfg = cluster.to_agent_config(None)?;
         let _ = self.access_log.to_access_log_config()?;
-        Ok((agent_cfg, fallback_cert))
+        Ok((agent_cfg, self.tls.managed_router()?))
     }
 
     /// Validates configuration semantics and translates TOML structures into edge-plane DTOs.
@@ -1259,10 +1230,25 @@ impl EdgeConfig {
         let waf_profiles = compile_waf_profiles(&self.waf_profiles)?;
         let governance_table = SiteGovernanceTable::new();
         governance_table.reload_from_sites(&site_configs)?;
-        let cert_table = build_cert_routing_table(&self.tls)?;
+        let cert_table = self.tls.standalone_table()?;
+        let mut auto_tls = self
+            .tls
+            .auto_tls
+            .clone()
+            .filter(|cfg| cfg.enabled && self.features.auto_tls.allows_activation());
+        if let Some(spec) = &mut auto_tls {
+            spec.compile_local(
+                self.listeners.http.first().copied(),
+                self.listeners.https.first().copied(),
+                site_configs.iter().flat_map(|site| &site.hosts),
+                self.tls.certificates.iter().flat_map(|cert| &cert.subjects),
+            )
+            .map_err(|err| EdgeError::Config(err.to_string()))?;
+        }
         let site_table = SiteTable::from_sites(&site_configs);
 
         Ok(CompiledStandaloneConfig {
+            auto_tls: auto_tls.filter(|cfg| cfg.enabled),
             upstream_configs,
             site_table,
             cert_table,
@@ -1388,6 +1374,7 @@ fn compile_sites(
         });
 
         site_configs.push(EdgeSiteConfig {
+            automatic_https: std::collections::BTreeMap::new(),
             id: SiteId::new(site.id.clone()),
             tenant_id: TenantId::new("standalone"),
             hosts: site.hosts.clone(),
@@ -1484,6 +1471,8 @@ fn compile_waf_profiles(
 /// Validated, ready-to-activate standalone runtime artifacts.
 #[derive(Debug)]
 pub struct CompiledStandaloneConfig {
+    #[doc = "Validated local automation owner."]
+    pub auto_tls: Option<nozdormu_gateway_ir::AutoTlsSpec>,
     /// Compiled upstream pool configs.
     pub upstream_configs: Vec<EdgeUpstreamPoolConfig>,
     /// Compiled host-to-site routing table.
@@ -1496,69 +1485,63 @@ pub struct CompiledStandaloneConfig {
     pub waf_profiles: Vec<WafProfileConfig>,
 }
 
-fn build_cert_routing_table(tls: &TlsConfig) -> Result<CertRoutingTable, EdgeError> {
-    let mut table = CertRoutingTable::new();
-    if let Some(pair) = &tls.fallback_cert {
-        let cert = load_cert_key(
-            pair.cert_pem.as_deref(),
-            pair.cert_path.as_deref(),
-            pair.key_pem.as_deref(),
-            pair.key_path.as_deref(),
-            "fallback_cert",
-        )?;
-        table.insert_fallback(cert);
+impl TlsConfig {
+    pub(crate) fn fallback_pairs(&self) -> impl Iterator<Item = &PemCertConfig> {
+        self.fallback_cert.iter().chain(&self.fallback_certs)
     }
-    for (idx, pair) in tls.fallback_certs.iter().enumerate() {
-        let label = format!("fallback_certs[{idx}]");
-        let cert = load_cert_key(
-            pair.cert_pem.as_deref(),
-            pair.cert_path.as_deref(),
-            pair.key_pem.as_deref(),
-            pair.key_path.as_deref(),
-            &label,
-        )?;
-        table.insert_fallback(cert);
+
+    pub(crate) fn fallback_keys(&self) -> Result<Vec<Arc<CertifiedKey>>, EdgeError> {
+        self.fallback_pairs()
+            .enumerate()
+            .map(|(index, pair)| {
+                let label = format!("fallback certificate {index}");
+                let chain = load_pem_field(
+                    pair.cert_pem.as_deref(),
+                    pair.cert_path.as_deref(),
+                    &label,
+                    "cert",
+                )?;
+                let key = load_pem_field(
+                    pair.key_pem.as_deref(),
+                    pair.key_path.as_deref(),
+                    &label,
+                    "key",
+                )?;
+                Ok(certified_key_from_pem_strs(&chain, &key)?)
+            })
+            .collect()
     }
-    for cert_cfg in &tls.certificates {
-        let key = load_cert_key(
-            cert_cfg.cert_pem.as_deref(),
-            cert_cfg.cert_path.as_deref(),
-            cert_cfg.key_pem.as_deref(),
-            cert_cfg.key_path.as_deref(),
-            &cert_cfg.id,
-        )?;
-        for subject in &cert_cfg.subjects {
-            table.insert_subject(subject, Arc::clone(&key));
+
+    pub(crate) fn managed_router(&self) -> Result<Arc<SniCertRouter>, EdgeError> {
+        let router = SniCertRouter::new();
+        router.set_fallback_certs(self.fallback_keys()?)?;
+        Ok(Arc::new(router))
+    }
+
+    pub(crate) fn standalone_table(&self) -> Result<CertRoutingTable, EdgeError> {
+        let mut table = CertRoutingTable::new().with_fallback_certs(self.fallback_keys()?)?;
+        for cert_cfg in &self.certificates {
+            let chain = load_pem_field(
+                cert_cfg.cert_pem.as_deref(),
+                cert_cfg.cert_path.as_deref(),
+                &cert_cfg.id,
+                "cert",
+            )?;
+            let key = load_pem_field(
+                cert_cfg.key_pem.as_deref(),
+                cert_cfg.key_path.as_deref(),
+                &cert_cfg.id,
+                "key",
+            )?;
+            table = table.with_pem(&cert_cfg.subjects, &chain, &key)?;
         }
+        Ok(table)
     }
-    Ok(table)
 }
 
-fn load_cert_key(
-    cert_pem: Option<&str>,
-    cert_path: Option<&Path>,
-    key_pem: Option<&str>,
-    key_path: Option<&Path>,
-    label: &str,
-) -> Result<Arc<CertifiedKey>, EdgeError> {
-    let cert_str = load_pem_field(cert_pem, cert_path, label, "cert")?;
-    let key_str = load_pem_field(key_pem, key_path, label, "key")?;
-    Ok(certified_key_from_pem_strs(&cert_str, &key_str)?)
-}
-
-fn load_origin_mtls(mtls: &StandaloneOriginMtlsConfig) -> Result<EdgeOriginMtls, EdgeError> {
-    let client_cert_pem = load_pem_field(
-        mtls.client_cert_pem.as_deref(),
-        mtls.client_cert_path.as_deref(),
-        "origin_mtls",
-        "client_cert",
-    )?;
-    let client_key_pem = load_pem_field(
-        mtls.client_key_pem.as_deref(),
-        mtls.client_key_path.as_deref(),
-        "origin_mtls",
-        "client_key",
-    )?;
+pub(crate) fn load_origin_mtls(
+    mtls: &StandaloneOriginMtlsConfig,
+) -> Result<EdgeOriginMtls, EdgeError> {
     let ca_pem = match (&mtls.ca_pem, &mtls.ca_path) {
         (Some(pem), _) => Some(pem.clone()),
         (None, Some(path)) => {
@@ -1572,7 +1555,30 @@ fn load_origin_mtls(mtls: &StandaloneOriginMtlsConfig) -> Result<EdgeOriginMtls,
         (None, None) => None,
     };
 
-    Ok(EdgeOriginMtls {
+    if mtls.client_cert_pem.is_none()
+        && mtls.client_cert_path.is_none()
+        && mtls.client_key_pem.is_none()
+        && mtls.client_key_path.is_none()
+    {
+        return ca_pem.map(EdgeOriginMtls::ServerAuth).ok_or_else(|| {
+            EdgeError::Config(
+                "origin_mtls needs a server CA or a client certificate and key".into(),
+            )
+        });
+    }
+    let client_cert_pem = load_pem_field(
+        mtls.client_cert_pem.as_deref(),
+        mtls.client_cert_path.as_deref(),
+        "origin_mtls",
+        "client_cert",
+    )?;
+    let client_key_pem = load_pem_field(
+        mtls.client_key_pem.as_deref(),
+        mtls.client_key_path.as_deref(),
+        "origin_mtls",
+        "client_key",
+    )?;
+    Ok(EdgeOriginMtls::Mutual {
         client_cert_pem,
         client_key_pem: SecretText::new(client_key_pem),
         ca_pem,

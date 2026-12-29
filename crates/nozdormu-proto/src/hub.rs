@@ -10,42 +10,62 @@ use crate::ids::{NodeId, Revision};
 use crate::mesh::{MeshNodeTelemetryDto, MeshRosterPayloadV1};
 use crate::secret::SecretText;
 
-/// JSON request payload sent to `POST /hub/v1/enroll`.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EnrollRequest {
-    /// Edge node identifier requesting enrollment.
+#[doc = "Proof of possession for one node credential generation."]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeCsr {
+    #[doc = "Authorized URI principal."]
     pub node_id: NodeId,
-    /// Single-use time-limited join token issued by the control plane.
-    pub join_token: String,
+    #[doc = "Requested WatchHub stream."]
+    pub role: crate::NodeRole,
+    #[doc = "Stable request identifier preserved across retries."]
+    pub operation: String,
+    #[doc = "Signed PKCS#10 request for the authorized node profile."]
+    pub csr_pem: String,
 }
 
-impl fmt::Debug for EnrollRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("EnrollRequest")
-            .field("node_id", &self.node_id)
-            .field("join_token", &"[REDACTED]")
-            .finish()
-    }
+impl NodeCsr {
+    #[doc = "Authenticated WatchHub client renewal endpoint."]
+    pub const ROTATE_PATH: &str = "/hub/v1/rotate";
+    #[doc = "Authenticated Edge peer enrollment and renewal endpoint."]
+    pub const MESH_PATH: &str = "/hub/v1/mesh";
 }
 
-/// JSON response payload returned by `POST /hub/v1/enroll`.
+#[doc = "The initial request authenticated by a single-use token."]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollRequest {
+    #[doc = "Key proof and registration scope."]
+    pub request: NodeCsr,
+    #[doc = "Token issued for this role and optional node identifier."]
+    pub join_token: SecretText,
+}
+
+impl EnrollRequest {
+    #[doc = "Bootstrap endpoint for token-bound requests."]
+    pub const PATH: &str = "/hub/v1/enroll";
+}
+
+#[doc = "Public material returned by enrollment and authenticated renewal."]
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EnrollResponse {
-    /// Internal cluster root CA certificate chain in PEM format.
+    #[doc = "Operation signed by the issuer."]
+    pub operation: String,
+    #[doc = "Current cluster trust bundle."]
     pub cluster_ca_pem: String,
-    /// Signed edge node leaf certificate chain in PEM format.
+    #[doc = "Signed leaf and issuer chain for this agent."]
     pub node_cert_pem: String,
-    /// Edge node private key in PEM format.
-    pub node_key_pem: String,
+    #[doc = "Leaf expiration in Unix seconds."]
+    pub not_after_unix: i64,
 }
 
 impl fmt::Debug for EnrollResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EnrollResponse")
-            .field("cluster_ca_pem_len", &self.cluster_ca_pem.len())
-            .field("node_cert_pem_len", &self.node_cert_pem.len())
-            .field("node_key_pem", &"[REDACTED]")
-            .finish()
+            .field("operation", &self.operation)
+            .field("not_after_unix", &self.not_after_unix)
+            .finish_non_exhaustive()
     }
 }
 
@@ -105,13 +125,8 @@ pub enum CtrlToEdgeFrame {
         /// Challenge operation to apply or remove.
         op: ChallengeOp,
     },
-    /// Rotated edge node mTLS client certificate and private key.
-    RenewNodeCert {
-        /// New leaf certificate chain in PEM format.
-        chain_pem: String,
-        /// New private key in PEM format (redacted in `Debug`, zeroized on drop).
-        key_pem: SecretText,
-    },
+    #[doc = "Start a client-owned CSR rotation over the authenticated connection."]
+    RenewNodeCert,
     /// Keepalive pong matching a client [`EdgeToCtrlFrame::Ping`].
     Pong(u64),
     /// Epoch-aware full configuration snapshot (only emitted after `migration_committed`).
@@ -219,4 +234,25 @@ pub enum EdgeToCtrlFrame {
     },
     /// Periodic directional mesh egress telemetry emitted by nodes advertising `CAP_MESH_ROUTE_V1`.
     MeshTelemetryReportV1(MeshNodeTelemetryDto),
+    #[doc = "Verified incoming or outgoing certificate deployment on the authenticated Edge."]
+    CertificateReceiptV1(CertificateReceiptV1),
+}
+
+#[doc = "Evidence from a new TLS connection after the referenced revision was applied."]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CertificateReceiptV1 {
+    #[doc = "Site or origin binding identifier."]
+    pub id: crate::CertId,
+    #[doc = "Applied Edge revision."]
+    pub revision: Revision,
+    #[doc = "Issuer operation being deployed."]
+    pub operation: String,
+    #[doc = "Target-set generation."]
+    pub deployment: u64,
+    #[doc = "SHA-256 of the deployed leaf DER."]
+    pub fingerprint: String,
+    #[doc = "Listener or authenticated origin reached by the verification connection."]
+    pub listener: std::net::SocketAddr,
+    #[doc = "Negotiated application protocol."]
+    pub protocol: String,
 }

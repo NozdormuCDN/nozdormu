@@ -20,38 +20,20 @@ use nozdormu_edge_upstream::{
 };
 use nozdormu_proto::tls::CLASSICAL_KX_GROUPS;
 use nozdormu_proto::{
-    EdgeOriginMtls, EdgeUpstreamPoolConfig, HealthCheckConfig, LbPolicy, SecretText,
-    UpstreamEndpoint, UpstreamPoolId,
-};
-use rcgen::{
-    BasicConstraints, CertificateParams, CertifiedIssuer, DistinguishedName,
-    ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
+    EdgeOriginMtls, EdgeUpstreamPoolConfig, HealthCheckConfig, LbPolicy, UpstreamEndpoint,
+    UpstreamPoolId,
 };
 use rustls::ServerConfig;
 use rustls::crypto::aws_lc_rs;
+use rustls::pki_types::PrivateKeyDer;
 use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
 async fn spawn_classical_tls_origin() -> (std::net::SocketAddr, String, Arc<AtomicUsize>) {
-    let mut ca_params = CertificateParams::default();
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca_params.distinguished_name = DistinguishedName::new();
-    let ca_key = KeyPair::generate().unwrap();
-    let ca_issuer = CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
-
-    let mut srv_params = CertificateParams::new(vec!["origin.internal".to_owned()]).unwrap();
-    srv_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let srv_key = KeyPair::generate().unwrap();
-    let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
-
-    let srv_chain: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_slice_iter(srv_cert.pem().as_bytes())
-            .map(|r| r.unwrap())
-            .collect();
-    let srv_priv = PrivateKeyDer::from_pem_slice(srv_key.serialize_pem().as_bytes()).unwrap();
+    let (server, root) = nozdormu_test_pki::server(["origin.internal"]);
+    let srv_chain = server.chain.der().unwrap();
+    let srv_priv = PrivateKeyDer::from_pem_slice(server.key_pem().as_bytes()).unwrap();
 
     let mut cls_provider = aws_lc_rs::default_provider();
     cls_provider.kx_groups = CLASSICAL_KX_GROUPS.to_vec();
@@ -92,7 +74,7 @@ async fn spawn_classical_tls_origin() -> (std::net::SocketAddr, String, Arc<Atom
         }
     });
 
-    (addr, ca_issuer.pem(), tls_accepts)
+    (addr, root, tls_accepts)
 }
 
 fn make_pool_cfg(
@@ -101,11 +83,6 @@ fn make_pool_cfg(
     ca_pem: &str,
     pqc_strict: bool,
 ) -> EdgeUpstreamPoolConfig {
-    let dummy_key = KeyPair::generate().unwrap();
-    let dummy_cert = CertificateParams::new(vec!["unused.local".to_owned()])
-        .unwrap()
-        .self_signed(&dummy_key)
-        .unwrap();
     EdgeUpstreamPoolConfig {
         id: UpstreamPoolId::new(id),
         endpoints: vec![UpstreamEndpoint {
@@ -119,11 +96,7 @@ fn make_pool_cfg(
             ..Default::default()
         },
         origin_sni: Some("origin.internal".to_owned()),
-        origin_mtls: Some(EdgeOriginMtls {
-            client_cert_pem: dummy_cert.pem(),
-            client_key_pem: SecretText::new(dummy_key.serialize_pem()),
-            ca_pem: Some(ca_pem.to_owned()),
-        }),
+        origin_mtls: Some(EdgeOriginMtls::ServerAuth(ca_pem.to_owned())),
         pqc_strict,
     }
 }

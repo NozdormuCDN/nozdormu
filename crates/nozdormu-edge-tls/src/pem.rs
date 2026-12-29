@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use nozdormu_proto::SecretText;
 use rustls::sign::CertifiedKey;
-use secrecy::SecretString;
 
 use crate::error::TlsError;
 
@@ -13,25 +12,28 @@ use crate::error::TlsError;
 ///
 /// # Errors
 ///
-/// Returns [`TlsError::Crypto`] if the PEM chain or private key is invalid or mismatched.
+/// Returns [`TlsError`] if the PEM chain or private key is invalid or mismatched.
 pub fn certified_key_from_pem(
     chain_pem: &str,
     key_pem: &SecretText,
 ) -> Result<Arc<CertifiedKey>, TlsError> {
-    let secret = SecretString::from(key_pem.expose_secret().to_owned());
-    let key = lers::crypto::certified_key_from_pem(chain_pem, &secret)?;
-    Ok(Arc::new(key))
+    certified_key_from_pem_strs(chain_pem, key_pem.expose_secret())
 }
 
 /// Convenience wrapper over [`certified_key_from_pem`] taking a plain `&str` key PEM.
 ///
 /// # Errors
 ///
-/// Returns [`TlsError::Crypto`] if the PEM chain or private key is invalid or mismatched.
+/// Returns [`TlsError`] if the PEM chain or private key is invalid or mismatched.
 pub fn certified_key_from_pem_strs(
     chain_pem: &str,
     key_pem: &str,
 ) -> Result<Arc<CertifiedKey>, TlsError> {
-    let secret = SecretText::new(key_pem);
-    certified_key_from_pem(chain_pem, &secret)
+    Ok(nozdormu_gateway_ir::server_key(chain_pem, key_pem, &[])?.0)
+}
+
+#[cfg(test)]
+pub(crate) fn test_cert(san: &str, algorithm: zilliax::Algorithm) -> Arc<CertifiedKey> {
+    let (server, _) = nozdormu_test_pki::server_with([san], algorithm);
+    certified_key_from_pem_strs(server.chain.pem(), server.key_pem()).expect("test server identity")
 }

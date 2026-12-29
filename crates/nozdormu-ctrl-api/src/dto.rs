@@ -1,12 +1,13 @@
 //! REST API request, response, and query DTOs for [`nozdormu-ctrl-api`](crate).
 
+use nozdormu_ctrl_store::UpstreamPoolConfig;
 use nozdormu_proto::{
     ApiTokenDto, ApiTokenRole, CachePolicyConfig, CertId, CertSource, CertificateBundleDto,
     CompressionConfig, DnsRecordData, DnsRecordId, DnsZoneConfig, DnsZoneId, EdgeRuleConfig,
     GslbEndpoint, GslbPoolId, HealthCheckConfig, IpAclConfig, JoinTokenInfo, LbPolicy, NodeId,
     PrefetchRequest, PurgeKind, PurgeMode, PurgeRequest, RateLimitConfig, Revision, SecretText,
     SiteConfig, SiteId, SiteMetricsSummary, SiteWafBinding, TenantId, UpstreamEndpoint,
-    UpstreamPoolConfig, UpstreamPoolId, UrlAuthMode, WafProfileId,
+    UpstreamPoolId, UrlAuthMode, WafProfileId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +27,9 @@ pub struct HealthResponse {
 /// Request body for `POST /api/v1/tenants`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpsertTenantRequest {
+    #[doc = "Administrator-approved certificate domains and recipients."]
+    #[serde(default)]
+    pub certificates: Option<nozdormu_proto::CertificatePolicy>,
     /// Unique tenant identifier.
     pub id: TenantId,
     /// Human-readable tenant name.
@@ -113,6 +117,9 @@ pub struct UrlAuthSummary {
 /// Request body for `POST /api/v1/sites`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SiteUpsertRequest {
+    #[doc = "Enable automatic bindings, explicitly select private trust, or opt out."]
+    #[serde(default)]
+    pub automatic_https: Option<nozdormu_ctrl_acme::SiteHttps>,
     /// Unique site identifier.
     pub id: SiteId,
     /// Owning tenant identifier (defaults to caller tenant for `TenantOperator`).
@@ -154,6 +161,8 @@ pub struct SiteUpsertRequest {
 /// Public site representation returned by `GET` and `POST /api/v1/sites`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SiteResponse {
+    #[doc = "Accepted names and their certificate status identifiers."]
+    pub automatic_https: std::collections::BTreeMap<String, CertId>,
     /// Unique site identifier.
     pub id: SiteId,
     /// Owning tenant identifier.
@@ -185,6 +194,7 @@ pub struct SiteResponse {
 impl From<&SiteConfig> for SiteResponse {
     fn from(site: &SiteConfig) -> Self {
         Self {
+            automatic_https: site.automatic_https.clone(),
             id: site.id.clone(),
             tenant_id: site.tenant_id.clone(),
             hosts: site.hosts.clone(),
@@ -208,23 +218,51 @@ impl From<&SiteConfig> for SiteResponse {
     }
 }
 
-/// Plaintext origin client mTLS input sealed at rest by the control plane.
+#[doc = "Issuer selected for a controller-owned upstream client."]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OriginIssuer {
+    #[doc = "Use the tenant's dedicated client authority."]
+    Private,
+}
+
+#[doc = "Authentication for TLS connections to the upstream pool."]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OriginMtlsInput {
-    /// Client certificate chain in PEM format.
-    pub client_cert_pem: String,
-    /// Plaintext client private key in PEM format.
-    pub client_key_pem: SecretText,
-    /// Optional custom root CA bundle in PEM format.
-    #[serde(default)]
-    pub ca_pem: Option<String>,
+#[serde(untagged, deny_unknown_fields)]
+pub enum OriginMtlsInput {
+    #[doc = "Create or reuse a managed client for this pool."]
+    Managed {
+        #[doc = "Authority for mutual TLS."]
+        issuer: OriginIssuer,
+        #[doc = "Request an explicit handoff from a supplied client credential."]
+        #[serde(default)]
+        takeover: bool,
+        #[doc = "Custom trust for the origin server."]
+        ca_pem: Option<String>,
+    },
+    #[doc = "Provide a client identity managed by an external issuer."]
+    External {
+        #[doc = "Client leaf and intermediate certificates in PEM format."]
+        client_cert_pem: String,
+        #[doc = "Matching private key, sealed at ingestion."]
+        client_key_pem: SecretText,
+        #[doc = "Custom trust for the upstream server."]
+        ca_pem: Option<String>,
+    },
+    #[doc = "Verify a private server without sending a client identity."]
+    ServerAuth {
+        #[doc = "PEM roots for the upstream server."]
+        ca_pem: String,
+    },
 }
 
 /// Public origin client mTLS metadata returned by upstream read endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OriginMtlsSummary {
-    /// Client certificate chain in PEM format.
-    pub client_cert_pem: String,
+    #[doc = "Use this id with the certificate status and operation endpoints."]
+    pub managed: Option<CertId>,
+    #[doc = "Client certificate chain when the origin requests mutual TLS."]
+    pub client_cert_pem: Option<String>,
     /// Optional custom root CA bundle in PEM format.
     pub ca_pem: Option<String>,
     /// Always `true` when client mTLS key is stored.
@@ -290,9 +328,10 @@ impl From<&UpstreamPoolConfig> for UpstreamPoolResponse {
             health_check: pool.health_check.clone(),
             origin_sni: pool.origin_sni.clone(),
             origin_mtls: pool.origin_mtls.as_ref().map(|m| OriginMtlsSummary {
-                client_cert_pem: m.client_cert_pem.clone(),
-                ca_pem: m.ca_pem.clone(),
-                has_client_key: true,
+                managed: pool.managed_origin().cloned(),
+                client_cert_pem: m.client().map(|(chain, _)| chain.to_owned()),
+                ca_pem: m.ca_pem().map(str::to_owned),
+                has_client_key: m.client().is_some(),
             }),
             pqc_strict: pool.pqc_strict,
         }
@@ -360,6 +399,9 @@ impl From<&CertificateBundleDto> for CertSummaryDto {
 /// Request body for `POST /api/v1/certs/issue`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IssueCertRequest {
+    #[doc = "Use tenant trust for every subject, including public DNS names."]
+    #[serde(default)]
+    pub private: bool,
     /// Owning tenant identifier (defaults to caller tenant for `TenantOperator`).
     #[serde(default)]
     pub tenant_id: Option<TenantId>,
@@ -451,6 +493,9 @@ pub struct PrefetchApiResponse {
 /// Request body for `POST /api/v1/nodes/join-tokens`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateJoinTokenRequest {
+    #[doc = "The WatchHub stream authorized by this enrollment."]
+    #[serde(default)]
+    pub role: nozdormu_proto::NodeRole,
     /// Optional expected `NodeId` bound to this single-use token.
     #[serde(default)]
     pub node_id: Option<NodeId>,
@@ -473,8 +518,8 @@ pub struct CreateJoinTokenResponse {
 pub struct RenewNodeCertResponse {
     /// Enrolled node identifier.
     pub node_id: NodeId,
-    /// New leaf mTLS certificate `notAfter` timestamp in Unix seconds.
-    pub not_after_unix: i64,
+    #[doc = "The rotation is durable and awaits the replacement connection."]
+    pub renewal_requested: bool,
 }
 
 /// WAF audit log entry returned by `GET /api/v1/audit/waf`.
@@ -735,4 +780,107 @@ pub struct GeoOverrideUpsertRequest {
     /// Optional overridden longitude scaled by `1e7` degrees.
     #[serde(default)]
     pub lon_e7: Option<i32>,
+}
+
+pub use nozdormu_ctrl_acme::CertificateAction;
+
+#[doc = "Trust anchors and revocations for a single tenant trust domain."]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TenantTrustBundle {
+    #[doc = "Trusted root PEM."]
+    pub root_pem: String,
+    #[doc = "Signed revocation list PEM."]
+    pub crl_pem: String,
+}
+
+#[doc = "Current certificate ownership and activation status."]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CertificateStatus {
+    #[doc = "Certificate with an issuer lifecycle."]
+    Managed(Box<ManagedCertificateStatus>),
+    #[doc = "Imported or externally managed certificate."]
+    External(CertSummaryDto),
+}
+
+#[doc = "Tenant-visible certificate state without private keys or challenge responses."]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedCertificateStatus {
+    #[doc = "Certificate binding identifier."]
+    pub id: CertId,
+    #[doc = "Authorized owner."]
+    pub tenant_id: TenantId,
+    #[doc = "Durable state revision."]
+    pub version: u64,
+    #[doc = "Latest published change."]
+    pub revision: Revision,
+    #[doc = "Approved subjects, issuer, key and recipients."]
+    pub intent: zilliax::hosted::Intent,
+    #[doc = "Latest issuance attempt."]
+    pub generation: i64,
+    #[doc = "Deployment revision expected from each Edge."]
+    pub deployment: u64,
+    #[doc = "Pending operation identifier."]
+    pub operation: Option<String>,
+    #[doc = "Saved issuer receipt."]
+    pub order: Option<zilliax::OrderReceipt>,
+    #[doc = "Version verified across the target set."]
+    pub active: Option<zilliax::Version>,
+    #[doc = "Version awaiting deployment evidence."]
+    pub staged: Option<zilliax::Version>,
+    #[doc = "Latest authenticated receipts."]
+    pub observations: Vec<zilliax::hosted::Observation>,
+    #[doc = "Recipients awaiting fresh evidence."]
+    pub pending_targets: Vec<String>,
+    #[doc = "Next scheduled action in Unix seconds."]
+    pub next_action: Option<i64>,
+    #[doc = "Cumulative order, scheduling and delivery measurements."]
+    pub activity: nozdormu_ctrl_store::CertificateActivity,
+    #[doc = "Consecutive failures."]
+    pub failures: u32,
+    #[doc = "Most recent issuer failure."]
+    pub failure: Option<String>,
+    #[doc = "Whether the binding has been removed."]
+    pub withdrawn: bool,
+    #[doc = "Fingerprint to issuer confirmation timestamp, pending when absent."]
+    pub revocations: std::collections::BTreeMap<String, Option<i64>>,
+}
+
+impl From<nozdormu_ctrl_store::CertificateLifecycle> for CertificateStatus {
+    fn from(record: nozdormu_ctrl_store::CertificateLifecycle) -> Self {
+        let id = record.id();
+        let tenant_id = record.tenant();
+        let state = record.state;
+        let pending_targets = state.pending_targets().map(str::to_owned).collect();
+        let next_action = state
+            .next_action
+            .into_iter()
+            .chain(state.revocations.values().filter_map(|r| r.retry_at))
+            .min();
+        Self::Managed(Box::new(ManagedCertificateStatus {
+            id,
+            tenant_id,
+            version: record.version,
+            revision: record.revision,
+            intent: state.intent,
+            generation: state.generation,
+            deployment: state.deployment,
+            operation: state.pending.as_ref().map(|p| p.operation.clone()),
+            order: state.pending.and_then(|p| p.order),
+            active: state.active.map(|m| m.version),
+            staged: state.staged.map(|m| m.version),
+            observations: state.observations.into_values().collect(),
+            pending_targets,
+            next_action,
+            activity: record.activity,
+            failures: state.failures,
+            failure: state.failure,
+            withdrawn: state.withdrawn,
+            revocations: state
+                .revocations
+                .into_iter()
+                .map(|(id, r)| (id, r.confirmed_at))
+                .collect(),
+        }))
+    }
 }

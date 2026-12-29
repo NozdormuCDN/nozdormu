@@ -56,11 +56,10 @@ use nozdormu_ctrl_api::dto::{
 };
 use nozdormu_ctrl_api::{CtrlApiConfig, CtrlApiServer, CtrlApiServerHandle};
 use nozdormu_ctrl_hub::{
-    ChallengeQuorumPolicy, HubServer, HubServerConfig, HubServerHandle, HubTlsIdentity, WatchHub,
-    WatchHubConfig,
+    ChallengeQuorumPolicy, HubServer, HubServerConfig, HubServerHandle, WatchHub, WatchHubConfig,
 };
 use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig};
-use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore, SecretAad, sha256_bytes};
+use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore, sha256_bytes};
 use nozdormu_dns::{
     DnsClusterConfig, DnsConfig, DnsListenersConfig, DnsMode, DnsProberConfig, DnsRrlConfig,
     DnsRuntime, DnsTlsConfig, DnsTlsIdentityEntry,
@@ -81,10 +80,9 @@ use nozdormu_proto::{
     SiteMetricsSummary, TenantId, encode_frame,
 };
 use rcgen::{
-    BasicConstraints, CertificateParams, CertificateSigningRequestParams, DistinguishedName,
-    DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose,
-    PKCS_ECDSA_P256_SHA256, PKCS_ML_DSA_44, PKCS_ML_DSA_65, PKCS_ML_DSA_87, PublicKeyData, SanType,
-    SignatureAlgorithm,
+    BasicConstraints, CertificateParams, CertificateSigningRequestParams, DnType,
+    ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, PKCS_ECDSA_P256_SHA256, PKCS_ML_DSA_44,
+    PKCS_ML_DSA_65, PKCS_ML_DSA_87, PublicKeyData, SanType, SignatureAlgorithm,
 };
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, CertificateSigningRequestDer, PrivateKeyDer, ServerName};
@@ -207,32 +205,6 @@ async fn wait_until(timeout: Duration, step: &str, mut cond: impl AsyncFnMut() -
     }
 }
 
-async fn build_hub_tls_identity(store: &dyn CtrlStore, cipher: &EnvelopeCipher) -> HubTlsIdentity {
-    let ca_state = store.get_cluster_ca().await.unwrap().unwrap();
-    let ca_key_secret = cipher
-        .open_text(SecretAad::cluster_ca(), &ca_state.encrypted_ca_key)
-        .unwrap();
-    let ca_key = KeyPair::from_pem(ca_key_secret.expose_secret()).unwrap();
-    let issuer = Issuer::from_ca_cert_pem(&ca_state.ca_cert_pem, ca_key).unwrap();
-
-    let leaf_key = Zeroizing::new(KeyPair::generate_for(&PKCS_ML_DSA_65).unwrap());
-    let mut params =
-        CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()]).unwrap();
-    params.distinguished_name = DistinguishedName::new();
-    params
-        .distinguished_name
-        .push(DnType::CommonName, "nozdormu-ctrl-hub");
-    params.is_ca = IsCa::NoCa;
-    params.key_usages = vec![
-        KeyUsagePurpose::DigitalSignature,
-        KeyUsagePurpose::KeyEncipherment,
-    ];
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let leaf_cert = params.signed_by(&*leaf_key, &issuer).unwrap();
-    let chain_pem = format!("{}\n{}", leaf_cert.pem(), ca_state.ca_cert_pem);
-    HubTlsIdentity::from_pem(chain_pem, SecretText::new(leaf_key.serialize_pem()))
-}
-
 struct CtrlHarness {
     _dir: TempDir,
     store: Arc<dyn CtrlStore>,
@@ -291,7 +263,13 @@ impl CtrlHarness {
                 ..WatchHubConfig::default()
             },
         );
-        let tls_identity = build_hub_tls_identity(store.as_ref(), &cipher).await;
+        let tls_identity = ca
+            .service(
+                nozdormu_ctrl_pki::Service::WatchHub,
+                ["localhost", "127.0.0.1"],
+            )
+            .await
+            .unwrap();
         let hub_handle = HubServer::new(
             hub.clone(),
             HubServerConfig {
@@ -369,6 +347,7 @@ fn cluster_dns_config(
         (Some(c), Some(k)) => (
             vec![SocketAddr::from(([127, 0, 0, 1], 0))],
             DnsTlsConfig {
+                automatic: None,
                 pqc_strict: true,
                 identities: vec![DnsTlsIdentityEntry {
                     cert_pem: Some(c),
@@ -428,13 +407,16 @@ async fn connect_mock_edge_stream(
     node_id: &NodeId,
 ) -> (mpsc::Sender<Bytes>, tokio::task::JoinHandle<()>) {
     let jt = ca
-        .issue_join_token(Some(node_id.clone()), 300)
+        .issue_join_token(Some(node_id.clone()), nozdormu_proto::NodeRole::Edge, 300)
         .await
         .unwrap();
-    let enrolled = ca
-        .enroll_node(node_id, jt.raw_token.expose_secret())
-        .await
-        .unwrap();
+    let (request, enrolled_key) = nozdormu_test_pki::enrollment(
+        ca.node_algorithm(),
+        node_id,
+        nozdormu_proto::NodeRole::Edge,
+        jt.raw_token.expose_secret(),
+    );
+    let enrolled = ca.enroll_node(request).await.unwrap();
 
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_slice_iter(enrolled.cluster_ca_pem.as_bytes()) {
@@ -445,7 +427,7 @@ async fn connect_mock_edge_stream(
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
     let client_key =
-        PrivateKeyDer::from_pem_slice(enrolled.node_key_pem.expose_secret().as_bytes()).unwrap();
+        PrivateKeyDer::from_pem_slice(enrolled_key.expose_secret().as_bytes()).unwrap();
 
     let mut tls_cfg = ClientConfig::builder_with_provider(cluster_mtls_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -474,7 +456,7 @@ async fn connect_mock_edge_stream(
         .method(Method::POST)
         .uri("/hub/v1/stream")
         .header("host", "localhost")
-        .header(CONTENT_TYPE, "application/octet-stream")
+        .header(CONTENT_TYPE, nozdormu_proto::framing::WATCH_CONTENT_TYPE)
         .body(ChannelBody { rx })
         .unwrap();
     let resp = sender.send_request(req).await.unwrap();
@@ -514,6 +496,7 @@ async fn cluster_cli_apply_pqc_mtls_delta_health_cert_rotation_and_nozdnss1_offl
 
     let manifest = ApplyManifest {
         tenants: vec![UpsertTenantRequest {
+            certificates: None,
             id: TenantId::new("t-dns"),
             name: "DNS E2E Tenant".to_owned(),
             enabled: true,
@@ -686,17 +669,15 @@ async fn cluster_cli_apply_pqc_mtls_delta_health_cert_rotation_and_nozdnss1_offl
     // 2. Enroll & cold-start real `nozdormu-dns` cluster node
     let dns_node_id = NodeId::new("dns-cluster-01");
     let jt = client
-        .create_join_token(Some(dns_node_id.clone()), Some(300))
+        .create_join_token(
+            Some(dns_node_id.clone()),
+            nozdormu_proto::NodeRole::Dns,
+            Some(300),
+        )
         .await
         .unwrap();
 
-    let doh_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let doh_cert = CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
-        .unwrap()
-        .self_signed(&doh_key)
-        .unwrap();
-    let doh_cert_pem = doh_cert.pem();
-    let doh_key_pem = doh_key.serialize_pem();
+    let (doh, doh_ca) = nozdormu_test_pki::server(["localhost", "127.0.0.1"]);
 
     let dns_dir = TempDir::new().unwrap();
     let state_dir = dns_dir.path().join("state");
@@ -707,8 +688,8 @@ async fn cluster_cli_apply_pqc_mtls_delta_health_cert_rotation_and_nozdnss1_offl
         ctrl.hub_handle.mtls_addr(),
         Some(jt.join_token.expose_secret().to_owned()),
         Some(ctrl.ca.ca_cert_pem().to_owned()),
-        Some(doh_cert_pem.clone()),
-        Some(doh_key_pem.clone()),
+        Some(doh.chain.pem().to_owned()),
+        Some(doh.key_pem().to_owned()),
     );
     let dns = DnsRuntime::start(&cfg).await.unwrap();
     let udp_addr = dns.udp_addrs()[0];
@@ -732,7 +713,11 @@ async fn cluster_cli_apply_pqc_mtls_delta_health_cert_rotation_and_nozdnss1_offl
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        for fname in ["node_key.pem", "dns_snapshot.key", "dns_snapshot.enc"] {
+        for fname in [
+            "identity/current/key.pem",
+            "dns_snapshot.key",
+            "dns_snapshot.enc",
+        ] {
             let mode = fs::metadata(state_dir.join(fname))
                 .unwrap()
                 .permissions()
@@ -747,7 +732,7 @@ async fn cluster_cli_apply_pqc_mtls_delta_health_cert_rotation_and_nozdnss1_offl
     let zone_name = name("cluster.noz.test.");
     let dk_resp = pqc_doh_post(
         doh_addr,
-        &doh_cert_pem,
+        &doh_ca,
         &make_query(0x5001, "cluster.noz.test.", RecordType::DNSKEY, true),
     )
     .await;
@@ -859,13 +844,14 @@ async fn cluster_cli_apply_pqc_mtls_delta_health_cert_rotation_and_nozdnss1_offl
     .await;
 
     // 5. RenewNodeCert rotation -> atomic disk update + immediate reconnect + subsequent DeltaBatch
-    let cert_before = fs::read_to_string(state_dir.join("node_cert.pem")).unwrap();
+    let cert_before = fs::read_to_string(state_dir.join("identity/current/fullchain.pem")).unwrap();
     let _renewed = client.renew_node_cert(&dns_node_id).await.unwrap();
     wait_until(
         Duration::from_secs(5),
-        "RenewNodeCert rotated node_cert.pem on DNS node",
+        "RenewNodeCert rotated identity/current/fullchain.pem on DNS node",
         async || {
-            fs::read_to_string(state_dir.join("node_cert.pem")).is_ok_and(|cur| cur != cert_before)
+            fs::read_to_string(state_dir.join("identity/current/fullchain.pem"))
+                .is_ok_and(|cur| cur != cert_before)
                 && agent.is_connected()
         },
     )
@@ -1698,6 +1684,10 @@ async fn cname_delegated_acme_dns01_wildcard_issuance_and_lease_cleanup() {
         .apply_manifest(
             ApplyManifest {
                 tenants: vec![UpsertTenantRequest {
+                    certificates: Some(nozdormu_proto::CertificatePolicy {
+                        domains: ["customer.test".to_owned()].into(),
+                        targets: None,
+                    }),
                     id: TenantId::new("t-acme"),
                     name: "ACME DNS-01 Tenant".to_owned(),
                     enabled: true,
@@ -1728,7 +1718,11 @@ async fn cname_delegated_acme_dns01_wildcard_issuance_and_lease_cleanup() {
     // Start real `nozdormu-dns` cluster node
     let dns_node_id = NodeId::new("dns-acme-01");
     let jt = client
-        .create_join_token(Some(dns_node_id.clone()), Some(300))
+        .create_join_token(
+            Some(dns_node_id.clone()),
+            nozdormu_proto::NodeRole::Dns,
+            Some(300),
+        )
         .await
         .unwrap();
     let dns_dir = TempDir::new().unwrap();
@@ -1762,12 +1756,21 @@ async fn cname_delegated_acme_dns01_wildcard_issuance_and_lease_cleanup() {
     // Start local RFC 8555 Mock ACME CA that directly queries `dns_udp_addr` for TXT
     let mock_acme = MockDns01AcmeServer::start(customer_dns_addr, dns_udp_addr).await;
 
-    let mut acme_cfg = AcmeManagerConfig::default();
-    acme_cfg.transport_options.trust_anchors =
-        TrustAnchors::Only(vec![mock_acme.ca_cert_der.clone()]);
+    let mut acme_cfg = AcmeManagerConfig {
+        leaf_roots: vec![mock_acme.ca_cert_der.clone()],
+        ..AcmeManagerConfig::default()
+    };
+    acme_cfg.transport_options.trust_anchors = TrustAnchors::Only(acme_cfg.leaf_roots.clone());
     acme_cfg.issue_options.poll_interval = Duration::from_millis(10);
     acme_cfg.issue_options.max_poll_interval = Duration::from_millis(50);
 
+    acme_cfg
+        .set_resolver(
+            "t-acme",
+            &["*.customer.test".into()],
+            Some(&mock_acme.directory_url),
+        )
+        .unwrap();
     let acme = AcmeManager::with_reqwest_transport(ctrl.hub.clone(), acme_cfg)
         .unwrap()
         .with_self_hosted_dns01_locator(Arc::new(
@@ -1831,6 +1834,41 @@ async fn cname_delegated_acme_dns01_wildcard_issuance_and_lease_cleanup() {
     )
     .await;
 
+    let rev = ctrl.store.current_revision().await.unwrap();
+    acme.check_renewals().await;
+    let resolver = ctrl
+        .store
+        .list_certificate_lifecycles(None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(nozdormu_ctrl_store::CertificateLifecycle::is_resolver)
+        .unwrap();
+    assert!(
+        resolver.state.serving().is_some(),
+        "{:?}",
+        resolver.state.failure
+    );
+    assert!(resolver.state.proofs.is_empty());
+    assert_eq!(ctrl.store.current_revision().await.unwrap(), rev);
+    assert!(
+        ctrl.store
+            .get_certificate(&resolver.id())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let idle = AcmeManager::with_reqwest_transport(ctrl.hub.clone(), AcmeManagerConfig::default())
+        .unwrap();
+    idle.check_renewals().await;
+    let removed = ctrl
+        .store
+        .get_certificate_lifecycle(&resolver.id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(removed.state.withdrawn);
+    assert!(removed.state.serving().is_none());
     mock_acme.shutdown().await;
     let _ = cust_stop_tx.send(true);
     let _ = cust_task.await;

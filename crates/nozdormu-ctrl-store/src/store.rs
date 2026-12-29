@@ -3,16 +3,17 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use crate::UpstreamPoolConfig;
 use nozdormu_proto::{
     ApiTokenDto, CAPACITY_WARN_PERCENT, CertId, CertificateBundleDto, CtrlToEdgeFrame,
     DnsClusterSnapshot, DnsClusterSnapshotV2, DnsConfigDeltaOp, DnsRecordConfig, DnsRecordId,
     DnsRevisionEvent, DnsZoneConfig, DnsZoneId, DnssecKeyMaterial, EdgeCertificateBundle,
     EdgeClusterSnapshot, EdgeClusterSnapshotV2, EdgeConfigDeltaOp, EdgeDnssecKeyMaterial,
-    EdgeOriginMtls, EdgeRevisionEvent, EdgeSiteConfig, EdgeUpstreamPoolConfig, EdgeUrlAuthConfig,
-    GeoOverrideRule, GslbPoolConfig, GslbPoolId, JoinTokenInfo, MAX_AGENT_ENC_FILE_BYTES,
+    EdgeRevisionEvent, EdgeSiteConfig, EdgeUpstreamPoolConfig, EdgeUrlAuthConfig, GeoOverrideRule,
+    GslbPoolConfig, GslbPoolId, JoinTokenInfo, MAX_AGENT_ENC_FILE_BYTES,
     MAX_DELTA_BATCH_WIRE_BYTES, MAX_HUB_WIRE_FRAME_BYTES, NodeId, NodeStatusDto, PrefetchRequest,
     PurgeRequest, Revision, SecretBytes, SecretText, SiteConfig, SiteId, TenantConfig, TenantId,
-    UpstreamPoolConfig, UpstreamPoolId, WafProfileConfig, WafProfileId, check_agent_enc_file_limit,
+    UpstreamPoolId, WafProfileConfig, WafProfileId, check_agent_enc_file_limit,
     check_delta_batch_wire_limit, check_full_snapshot_wire_limit,
 };
 use tokio::sync::broadcast;
@@ -80,7 +81,44 @@ pub trait CtrlStore: Send + Sync {
     // ── Sites ────────────────────────────────────────────────────────────────
 
     /// Atomically upserts a site and appends an `UpsertSite` changelog entry.
-    fn upsert_site(&self, site: SiteConfig) -> StoreFuture<'_, Revision>;
+    fn upsert_site(&self, site: SiteConfig) -> StoreFuture<'_, Revision> {
+        self.upsert_site_with_intents(site, Vec::new())
+    }
+
+    #[doc = "Commit approved site bindings and their lifecycle references with the site."]
+    fn upsert_site_with_intents(
+        &self,
+        site: SiteConfig,
+        intents: Vec<zilliax::hosted::Intent>,
+    ) -> StoreFuture<'_, Revision>;
+
+    #[doc = "Read the durable lifecycle including pending and withdrawn operations."]
+    fn get_certificate_lifecycle(
+        &self,
+        id: &CertId,
+    ) -> StoreFuture<'_, Option<crate::CertificateLifecycle>>;
+
+    #[doc = "Enumerate managed bindings in tenant scope."]
+    fn list_certificate_lifecycles(
+        &self,
+        tenant: Option<&TenantId>,
+    ) -> StoreFuture<'_, Vec<crate::CertificateLifecycle>>;
+
+    #[doc = "Committed certificate counters and rejected stale writers for this controller."]
+    fn certificate_metrics(&self) -> crate::CertificateSamples;
+
+    #[doc = "Conditionally persist a lifecycle and publish serving changes atomically."]
+    fn commit_certificate_lifecycle(
+        &self,
+        record: crate::CertificateLifecycle,
+    ) -> StoreFuture<'_, crate::CertificateLifecycle>;
+
+    #[doc = "Take over an existing ACME projection only while the verified copy still matches."]
+    fn adopt_certificate(
+        &self,
+        record: crate::CertificateLifecycle,
+        prior: CertificateBundleDto,
+    ) -> StoreFuture<'_, crate::CertificateLifecycle>;
 
     /// Fetches a site configuration by identifier.
     fn get_site(&self, id: &SiteId) -> StoreFuture<'_, Option<SiteConfig>>;
@@ -94,7 +132,19 @@ pub trait CtrlStore: Send + Sync {
     // ── Upstream Pools ───────────────────────────────────────────────────────
 
     /// Atomically upserts an upstream pool and appends an `UpsertUpstream` changelog entry.
-    fn upsert_upstream_pool(&self, pool: UpstreamPoolConfig) -> StoreFuture<'_, Revision>;
+    fn upsert_upstream_pool(&self, pool: UpstreamPoolConfig) -> StoreFuture<'_, Revision> {
+        Box::pin(async move {
+            let previous = self.get_upstream_pool(&pool.id).await?;
+            self.exchange_upstream_pool(previous, Some(pool)).await
+        })
+    }
+
+    #[doc = "Publish, replace or withdraw an origin only if its prior configuration still matches."]
+    fn exchange_upstream_pool(
+        &self,
+        previous: Option<UpstreamPoolConfig>,
+        next: Option<UpstreamPoolConfig>,
+    ) -> StoreFuture<'_, Revision>;
 
     /// Fetches an upstream pool by identifier.
     fn get_upstream_pool(&self, id: &UpstreamPoolId)
@@ -105,9 +155,6 @@ pub trait CtrlStore: Send + Sync {
         &self,
         tenant_id: Option<&TenantId>,
     ) -> StoreFuture<'_, Vec<UpstreamPoolConfig>>;
-
-    /// Atomically deletes an upstream pool and appends `DeleteUpstream` if it existed.
-    fn delete_upstream_pool(&self, id: &UpstreamPoolId) -> StoreFuture<'_, Option<Revision>>;
 
     // ── WAF Profiles ─────────────────────────────────────────────────────────
 
@@ -173,23 +220,56 @@ pub trait CtrlStore: Send + Sync {
     /// Lists all join tokens (metadata only; never exposes raw secrets or hashes).
     fn list_join_tokens(&self) -> StoreFuture<'_, Vec<JoinTokenInfo>>;
 
-    /// Atomically validates and consumes a single-use unexpired join token, enrolling `node_id`
-    /// in the node registry inside the same transaction.
-    fn consume_join_token_and_enroll(
-        &self,
-        raw_join_token: &str,
-        node_id: &NodeId,
-        now_ms: u64,
-    ) -> StoreFuture<'_, JoinTokenInfo>;
+    #[doc = "Notify active streams to re-read committed node authorization and rotation requests."]
+    fn subscribe_node_changes(&self) -> broadcast::Receiver<NodeId>;
 
-    /// Inserts or updates a node's runtime status and certificate expiry metadata.
-    fn upsert_node_status(&self, status: NodeStatusDto) -> StoreFuture<'_, ()>;
+    #[doc = "Serialize enrollment, rotation, stream authorization and telemetry for a node."]
+    fn update_node(
+        &self,
+        node_id: &NodeId,
+        update: crate::NodeUpdate,
+    ) -> StoreFuture<'_, Option<crate::NodeCertificate>>;
+
+    #[doc = "Merge runtime status with the current certificate and role."]
+    fn upsert_node_status(&self, status: NodeStatusDto) -> StoreFuture<'_, ()> {
+        let node_id = status.node_id.clone();
+        Box::pin(async move {
+            self.update_node(&node_id, crate::NodeUpdate::Status(status))
+                .await
+                .map(|_| ())
+        })
+    }
 
     /// Fetches an enrolled node's status by `node_id`.
     fn get_node(&self, node_id: &NodeId) -> StoreFuture<'_, Option<NodeStatusDto>>;
 
     /// Lists all enrolled edge nodes ordered by `node_id`.
     fn list_nodes(&self) -> StoreFuture<'_, Vec<NodeStatusDto>>;
+
+    #[doc = "Resolve the authorized deployment set, retaining explicit targets pending enrollment."]
+    fn certificate_targets(
+        &self,
+        targets: Option<std::collections::BTreeSet<String>>,
+    ) -> StoreFuture<'_, std::collections::BTreeSet<String>> {
+        Box::pin(async move {
+            let mut recipients = targets;
+            let mut defaults = std::collections::BTreeSet::new();
+            for node in self.list_nodes().await? {
+                let eligible =
+                    node.role == nozdormu_proto::NodeRole::Edge && !node.certificate_revoked;
+                match &mut recipients {
+                    Some(explicit) if !eligible => {
+                        explicit.remove(node.node_id.as_str());
+                    }
+                    None if eligible => {
+                        defaults.insert(node.node_id.into_inner());
+                    }
+                    _ => {}
+                }
+            }
+            Ok(recipients.unwrap_or(defaults))
+        })
+    }
 
     // ── ACME Accounts / Certs / Renewal State ────────────────────────────────
 
@@ -199,14 +279,11 @@ pub trait CtrlStore: Send + Sync {
         account_id: &str,
     ) -> StoreFuture<'_, Option<StoredAcmeAccountRecord>>;
 
-    /// Saves or overwrites an encrypted ACME account record.
+    #[doc = "Reserve an account key or bind its registration URL once."]
     fn save_acme_account(&self, record: StoredAcmeAccountRecord) -> StoreFuture<'_, ()>;
 
     /// Loads an encrypted ACME certificate bundle record by logical cert name.
     fn load_acme_cert(&self, cert_name: &str) -> StoreFuture<'_, Option<StoredAcmeCertRecord>>;
-
-    /// Saves or overwrites an encrypted ACME certificate bundle record.
-    fn save_acme_cert(&self, record: StoredAcmeCertRecord) -> StoreFuture<'_, ()>;
 
     /// Lists saved ACME certificate names sorted lexicographically.
     fn list_acme_certs(&self) -> StoreFuture<'_, Vec<String>>;
@@ -214,20 +291,31 @@ pub trait CtrlStore: Send + Sync {
     /// Loads serialized `lers::storage::RenewalState` JSON by certificate name.
     fn load_acme_renewal_state(&self, cert_name: &str) -> StoreFuture<'_, Option<String>>;
 
-    /// Saves serialized `lers::storage::RenewalState` JSON by certificate name.
-    fn save_acme_renewal_state(&self, cert_name: &str, state_json: &str) -> StoreFuture<'_, ()>;
-
     // ── Cluster CA Secret State ──────────────────────────────────────────────
 
     /// Fetches the persisted internal cluster CA state if initialized.
-    fn get_cluster_ca(&self) -> StoreFuture<'_, Option<ClusterCaState>>;
+    fn get_cluster_ca(&self) -> StoreFuture<'_, Option<ClusterCaState>> {
+        Box::pin(async move {
+            Ok(self
+                .get_authority(crate::AuthorityScope::Cluster)
+                .await?
+                .map(|state| state.current))
+        })
+    }
 
-    /// Atomically persists `state` if no cluster CA has been initialized yet, returning the
-    /// canonical persisted [`ClusterCaState`] (either `state` or the pre-existing winner).
-    fn save_cluster_ca_if_absent(&self, state: ClusterCaState) -> StoreFuture<'_, ClusterCaState>;
+    #[doc = "Read one private trust domain."]
+    fn get_authority(
+        &self,
+        scope: crate::AuthorityScope,
+    ) -> StoreFuture<'_, Option<crate::AuthorityState>>;
 
-    /// Overwrites the persisted internal cluster CA state.
-    fn set_cluster_ca(&self, state: ClusterCaState) -> StoreFuture<'_, ()>;
+    #[doc = "Install the next authority state if the full prior generation still matches."]
+    fn exchange_authority(
+        &self,
+        scope: crate::AuthorityScope,
+        previous: Option<crate::AuthorityState>,
+        next: crate::AuthorityState,
+    ) -> StoreFuture<'_, ()>;
 
     // ── Revision Changelog & Edge Snapshot ───────────────────────────────────
 
@@ -478,40 +566,19 @@ pub fn project_site(
         compression: site.compression.clone(),
         waf: site.waf.clone(),
         h3_alt_svc: site.h3_alt_svc,
+        automatic_https: site.automatic_https.clone(),
     })
 }
 
-/// Projects a control-plane [`UpstreamPoolConfig`] into an edge-ready
-/// [`EdgeUpstreamPoolConfig`] by decrypting any sealed origin client mTLS key with `cipher`.
-///
-/// # Errors
-///
-/// Returns [`StoreError`] if decrypting `origin_mtls.encrypted_client_key` fails.
+#[doc = "Open a pool's sealed origin key, withholding pools pending a managed identity."]
+#[doc = "# Errors"]
+#[doc = "Fails if the key does not authenticate under this tenant and pool."]
 pub fn project_upstream(
     pool: &UpstreamPoolConfig,
     cipher: &EnvelopeCipher,
-) -> Result<EdgeUpstreamPoolConfig, StoreError> {
-    let origin_mtls = match &pool.origin_mtls {
-        Some(mtls) => {
-            let aad = SecretAad::upstream_origin_mtls(pool.tenant_id.as_str(), pool.id.as_str());
-            let client_key_pem = cipher.open_text(aad, &mtls.encrypted_client_key)?;
-            Some(EdgeOriginMtls {
-                client_cert_pem: mtls.client_cert_pem.clone(),
-                client_key_pem,
-                ca_pem: mtls.ca_pem.clone(),
-            })
-        }
-        None => None,
-    };
-    Ok(EdgeUpstreamPoolConfig {
-        id: pool.id.clone(),
-        endpoints: pool.endpoints.clone(),
-        lb_policy: pool.lb_policy,
-        health_check: pool.health_check.clone(),
-        origin_sni: pool.origin_sni.clone(),
-        origin_mtls,
-        pqc_strict: pool.pqc_strict,
-    })
+) -> Result<Option<EdgeUpstreamPoolConfig>, StoreError> {
+    let aad = SecretAad::upstream_origin_mtls(pool.tenant_id.as_str(), pool.id.as_str());
+    pool.project(|key| cipher.open_text(aad, key))
 }
 
 /// Projects a control-plane [`CertificateBundleDto`] into an edge-ready
@@ -526,7 +593,14 @@ pub fn project_certificate(
 ) -> Result<EdgeCertificateBundle, StoreError> {
     let aad = SecretAad::certificate_key(cert.tenant_id.as_str(), cert.id.as_str());
     let key_pem = cipher.open_text(aad, &cert.encrypted_key)?;
-    Ok(EdgeCertificateBundle {
+    Ok(edge_certificate(cert, key_pem))
+}
+
+pub(crate) fn edge_certificate(
+    cert: &CertificateBundleDto,
+    key_pem: SecretText,
+) -> EdgeCertificateBundle {
+    EdgeCertificateBundle {
         id: cert.id.clone(),
         tenant_id: cert.tenant_id.clone(),
         subjects: cert.subjects.clone(),
@@ -534,7 +608,18 @@ pub fn project_certificate(
         key_pem,
         not_after_unix: cert.not_after_unix,
         source: cert.source,
-    })
+        delivery: cert.delivery.clone(),
+    }
+}
+
+fn upstream_event(
+    pool: &UpstreamPoolConfig,
+    projection: Option<EdgeUpstreamPoolConfig>,
+) -> EdgeConfigDeltaOp {
+    match projection {
+        Some(ready) => EdgeConfigDeltaOp::UpsertUpstream(Box::new(ready)),
+        None => EdgeConfigDeltaOp::DeleteUpstream(pool.id.clone()),
+    }
 }
 
 pub(crate) fn project_revision_event(
@@ -546,9 +631,7 @@ pub(crate) fn project_revision_event(
             EdgeConfigDeltaOp::UpsertSite(Box::new(project_site(site, cipher)?))
         }
         CtrlDeltaOp::DeleteSite(id) => EdgeConfigDeltaOp::DeleteSite(id.clone()),
-        CtrlDeltaOp::UpsertUpstream(pool) => {
-            EdgeConfigDeltaOp::UpsertUpstream(Box::new(project_upstream(pool, cipher)?))
-        }
+        CtrlDeltaOp::UpsertUpstream(pool) => upstream_event(pool, project_upstream(pool, cipher)?),
         CtrlDeltaOp::DeleteUpstream(id) => EdgeConfigDeltaOp::DeleteUpstream(id.clone()),
         CtrlDeltaOp::UpsertWafProfile(profile) => {
             EdgeConfigDeltaOp::UpsertWafProfile(profile.clone())
@@ -653,34 +736,22 @@ pub(crate) fn project_site_for_limit(site: &SiteConfig) -> EdgeSiteConfig {
         compression: site.compression.clone(),
         waf: site.waf.clone(),
         h3_alt_svc: site.h3_alt_svc,
+        automatic_https: site.automatic_https.clone(),
     }
 }
 
 /// Projects an [`UpstreamPoolConfig`] into an [`EdgeUpstreamPoolConfig`] with exact plaintext
 /// secret length for capacity-gate validation.
 #[must_use]
-pub(crate) fn project_upstream_for_limit(pool: &UpstreamPoolConfig) -> EdgeUpstreamPoolConfig {
-    let origin_mtls = pool.origin_mtls.as_ref().map(|mtls| {
-        let key_len = mtls
-            .encrypted_client_key
-            .ciphertext
-            .len()
-            .saturating_sub(16);
-        EdgeOriginMtls {
-            client_cert_pem: mtls.client_cert_pem.clone(),
-            client_key_pem: SecretText::new("x".repeat(key_len)),
-            ca_pem: mtls.ca_pem.clone(),
-        }
+pub(crate) fn project_upstream_for_limit(
+    pool: &UpstreamPoolConfig,
+) -> Option<EdgeUpstreamPoolConfig> {
+    let Ok(projected) = pool.project(|key| {
+        Ok::<_, std::convert::Infallible>(SecretText::new(
+            "x".repeat(key.ciphertext.len().saturating_sub(16)),
+        ))
     });
-    EdgeUpstreamPoolConfig {
-        id: pool.id.clone(),
-        endpoints: pool.endpoints.clone(),
-        lb_policy: pool.lb_policy,
-        health_check: pool.health_check.clone(),
-        origin_sni: pool.origin_sni.clone(),
-        origin_mtls,
-        pqc_strict: pool.pqc_strict,
-    }
+    projected
 }
 
 /// Projects a [`CertificateBundleDto`] into an [`EdgeCertificateBundle`] with exact plaintext
@@ -688,15 +759,7 @@ pub(crate) fn project_upstream_for_limit(pool: &UpstreamPoolConfig) -> EdgeUpstr
 #[must_use]
 pub(crate) fn project_certificate_for_limit(cert: &CertificateBundleDto) -> EdgeCertificateBundle {
     let key_len = cert.encrypted_key.ciphertext.len().saturating_sub(16);
-    EdgeCertificateBundle {
-        id: cert.id.clone(),
-        tenant_id: cert.tenant_id.clone(),
-        subjects: cert.subjects.clone(),
-        chain_pem: cert.chain_pem.clone(),
-        key_pem: SecretText::new("x".repeat(key_len)),
-        not_after_unix: cert.not_after_unix,
-        source: cert.source,
-    }
+    edge_certificate(cert, SecretText::new("x".repeat(key_len)))
 }
 
 /// Projects a [`StoredRevisionEvent`] into an [`EdgeRevisionEvent`] with exact plaintext
@@ -708,9 +771,7 @@ pub(crate) fn project_event_for_limit(event: &StoredRevisionEvent) -> EdgeRevisi
             EdgeConfigDeltaOp::UpsertSite(Box::new(project_site_for_limit(site)))
         }
         CtrlDeltaOp::DeleteSite(id) => EdgeConfigDeltaOp::DeleteSite(id.clone()),
-        CtrlDeltaOp::UpsertUpstream(pool) => {
-            EdgeConfigDeltaOp::UpsertUpstream(Box::new(project_upstream_for_limit(pool)))
-        }
+        CtrlDeltaOp::UpsertUpstream(pool) => upstream_event(pool, project_upstream_for_limit(pool)),
         CtrlDeltaOp::DeleteUpstream(id) => EdgeConfigDeltaOp::DeleteUpstream(id.clone()),
         CtrlDeltaOp::UpsertWafProfile(profile) => {
             EdgeConfigDeltaOp::UpsertWafProfile(profile.clone())

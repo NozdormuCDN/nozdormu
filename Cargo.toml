@@ -3,7 +3,9 @@ resolver = "3"
 exclude = ["fuzz"]
 members = [
     "crates/xtask",
+    "crates/nozdormu-test-pki",
     "crates/nozdormu-proto",
+    "crates/nozdormu-node",
     "crates/nozdormu-k8s-client",
     "crates/nozdormu-gateway-ir",
     "crates/nozdormu-dns-wire",
@@ -47,6 +49,8 @@ publish = false
 
 [workspace.dependencies]
 # Internal workspace crates
+nozdormu-test-pki = { path = "crates/nozdormu-test-pki" }
+nozdormu-node = { path = "crates/nozdormu-node", default-features = false }
 nozdormu-proto = { path = "crates/nozdormu-proto" }
 nozdormu-k8s-client = { path = "crates/nozdormu-k8s-client" }
 nozdormu-gateway-ir = { path = "crates/nozdormu-gateway-ir" }
@@ -82,6 +86,7 @@ nozdormu-mesh-te = { path = "crates/nozdormu-mesh-te" }
 nozdormu-edge = { path = "crates/nozdormu-edge" }
 
 # External proprietary WAF repository (private SSH Git; zero `../` path coupling)
+zilliax = { git = "ssh://git@github.com/NozdormuCDN/zilliax.git", rev = "9b6605d35ae721b6b63993b6f97f008ee2eab258", default-features = false }
 zephrys = { git = "ssh://git@github.com/NozdormuCDN/zephrys.git", branch = "main" }
 
 # Open-source ecosystem single-crate packages managed via crates.io
@@ -120,6 +125,7 @@ bytes = "1.12"
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc", "std"] }
 h3 = "0.0.9"
 h3-quinn = "0.0.12"
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["tokio", "system-config"] }
 http = "1.4"
 http-body-util = "0.1.5"
 httparse = "1.10"

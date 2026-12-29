@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 bytes.workspace = true
 clap.workspace = true
+futures-util.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
@@ -18,17 +19,19 @@ mimalloc.workspace = true
 nozdormu-gateway-ir.workspace = true
 nozdormu-gateway-k8s.workspace = true
 nozdormu-k8s-client.workspace = true
+nozdormu-node.workspace = true
 nozdormu-proto = { workspace = true, features = ["tls"] }
-parking_lot.workspace = true
 rustls.workspace = true
-rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+time.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls.workspace = true
+toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+zilliax = { workspace = true, features = ["listener"] }
 
 [lints]
 workspace = true

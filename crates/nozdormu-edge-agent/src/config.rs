@@ -13,6 +13,8 @@ use rustls::sign::CertifiedKey;
 pub trait EdgeMeshAgentBridge: Send + Sync {
     /// Applies a control-plane [`MeshRosterPayloadV1`] received over `WatchHub`.
     fn apply_roster(&self, roster: MeshRosterPayloadV1);
+    #[doc = "Refresh the peer identity after the replacement WatchHub session is confirmed."]
+    fn identity_changed(&self);
 
     /// Builds a periodic [`MeshNodeTelemetryDto`] report to push over `WatchHub`.
     fn build_telemetry(&self) -> Option<MeshNodeTelemetryDto>;
@@ -26,8 +28,7 @@ pub trait EdgeMeshAgentBridge: Send + Sync {
 pub struct AgentConfig {
     /// Unique edge node identifier matching the enrolled certificate SAN.
     pub node_id: NodeId,
-    /// Persistent directory storing `cluster_ca.pem`, `node_cert.pem`, `node_key.pem`,
-    /// `snapshot.key`, and `snapshot.enc`.
+    #[doc = "Private directory for credential generations and encrypted snapshots."]
     pub state_dir: PathBuf,
     /// Control-plane enrollment endpoint URL (e.g. `"https://127.0.0.1:9443"`).
     pub enroll_url: String,
@@ -60,8 +61,6 @@ pub struct AgentConfig {
     pub capabilities: Vec<String>,
     /// Optional fallback TLS certificate preserved across cluster certificate reloads.
     pub fallback_cert: Option<Arc<CertifiedKey>>,
-    /// Optional channel receiving decoded V3 Gateway API IR snapshots and fast endpoint deltas.
-    pub gateway_event_tx: Option<tokio::sync::mpsc::Sender<nozdormu_gateway_ir::ProviderEvent>>,
     /// Optional bridge to `nozdormu-mesh-te` for `MeshRosterV1` and telemetry reporting.
     pub mesh_bridge: Option<Arc<dyn EdgeMeshAgentBridge>>,
 }
@@ -85,6 +84,22 @@ impl std::fmt::Debug for AgentConfig {
 }
 
 impl AgentConfig {
+    #[doc = "Use this agent's principal and stream role for all credential operations."]
+    #[must_use]
+    pub fn node_client(&self) -> nozdormu_node::Client<'_> {
+        nozdormu_node::Client {
+            node_id: &self.node_id,
+            role: nozdormu_proto::NodeRole::Edge,
+            state_dir: &self.state_dir,
+            enroll_url: &self.enroll_url,
+            watch_url: &self.watch_url,
+            join_token: self.join_token.as_deref(),
+            join_token_path: self.join_token_path.as_deref(),
+            ctrl_ca_pem: self.ctrl_ca_pem.as_deref(),
+            ctrl_ca_path: self.ctrl_ca_path.as_deref(),
+        }
+    }
+
     /// Creates an [`AgentConfig`] with production-safe defaults.
     #[must_use]
     pub fn new(
@@ -111,7 +126,6 @@ impl AgentConfig {
             reconnect_max_delay: Duration::from_secs(30),
             capabilities: vec!["waf".to_owned(), "l2-cache".to_owned()],
             fallback_cert: None,
-            gateway_event_tx: None,
             mesh_bridge: None,
         }
     }

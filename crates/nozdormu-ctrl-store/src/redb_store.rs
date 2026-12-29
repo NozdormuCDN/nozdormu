@@ -4,16 +4,22 @@
 //! atomically updates the entity table, increments the monotonic [`Revision`], and appends a
 //! changelog event inside a single `redb::WriteTransaction`.
 
+mod certificates;
+mod upstreams;
+use crate::nodes::{NodeCertificate, NodeRecord, NodeUpdate};
+
+use crate::certificates::{CertificateLifecycle, CertificateMetrics, Change};
 use std::path::Path;
 use std::sync::Arc;
+use zilliax::hosted::Intent;
 
+use crate::UpstreamPoolConfig;
 use nozdormu_proto::{
     ApiTokenDto, ApiTokenRole, CertId, CertificateBundleDto, DnsClusterSnapshot,
     DnsClusterSnapshotV2, DnsRecordConfig, DnsRecordId, DnsZoneConfig, DnsZoneId,
     DnssecKeyMaterial, EdgeClusterSnapshot, EdgeClusterSnapshotV2, GeoOverrideRule, GslbPoolConfig,
     GslbPoolId, JoinTokenInfo, NodeId, NodeStatusDto, PrefetchRequest, PurgeRequest, Revision,
-    SiteConfig, SiteId, TenantConfig, TenantId, UpstreamPoolConfig, UpstreamPoolId,
-    WafProfileConfig, WafProfileId,
+    SiteConfig, SiteId, TenantConfig, TenantId, UpstreamPoolId, WafProfileConfig, WafProfileId,
 };
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
 use tokio::sync::{Mutex, broadcast};
@@ -27,8 +33,8 @@ use crate::store::{
     project_upstream_for_limit, validate_edge_commit_limits,
 };
 use crate::types::{
-    ClusterCaState, ClusterMeta, CreateJoinToken, CtrlDeltaOp, DeltaResult, DnsDeltaResult,
-    LeaseRecord, MigrationState, StoredAcmeAccountRecord, StoredAcmeCertRecord, StoredApiToken,
+    ClusterMeta, CreateJoinToken, CtrlDeltaOp, DeltaResult, DnsDeltaResult, LeaseRecord,
+    MigrationState, StoredAcmeAccountRecord, StoredAcmeCertRecord, StoredApiToken,
     StoredDnsDeltaOp, StoredDnsRevisionEvent, StoredJoinToken, StoredRevisionEvent, now_unix_ms,
 };
 
@@ -39,6 +45,7 @@ const API_TOKEN_HASHES: TableDefinition<'_, [u8; 32], &str> =
 const SITES: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("sites");
 const UPSTREAMS: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("upstreams");
 const WAF_PROFILES: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("waf_profiles");
+const LIFECYCLES: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("certificate_lifecycles");
 const CERTS: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("certs");
 const PURGES: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("purges");
 const PREFETCHES: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("prefetches");
@@ -61,7 +68,6 @@ const DNS_CHANGELOG: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("dns
 const MIGRATION_STATE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("migration_state");
 
 const META_KEY: &str = "meta";
-const CA_KEY: &str = "cluster_ca";
 const MIGRATION_KEY: &str = "migration";
 
 /// Pure-Rust embedded [`CtrlStore`] implementation backed by `redb`.
@@ -70,7 +76,9 @@ pub struct RedbCtrlStore {
     db: Arc<Database>,
     rev_tx: broadcast::Sender<Revision>,
     dns_rev_tx: broadcast::Sender<Revision>,
+    node_tx: broadcast::Sender<NodeId>,
     edge_commit_lock: Arc<Mutex<()>>,
+    certificate_metrics: Arc<CertificateMetrics>,
 }
 
 impl RedbCtrlStore {
@@ -91,6 +99,7 @@ impl RedbCtrlStore {
                 let _ = txn.open_table(SITES)?;
                 let _ = txn.open_table(UPSTREAMS)?;
                 let _ = txn.open_table(WAF_PROFILES)?;
+                let _ = txn.open_table(LIFECYCLES)?;
                 let _ = txn.open_table(CERTS)?;
                 let _ = txn.open_table(PURGES)?;
                 let _ = txn.open_table(PREFETCHES)?;
@@ -130,7 +139,9 @@ impl RedbCtrlStore {
             db: Arc::new(db),
             rev_tx,
             dns_rev_tx,
+            node_tx: broadcast::channel(256).0,
             edge_commit_lock: Arc::new(Mutex::new(())),
+            certificate_metrics: Arc::default(),
         })
     }
 
@@ -221,7 +232,7 @@ fn validate_edge_commit_in_txn(
     for entry in upstreams_tbl.iter()? {
         let (_, v) = entry?;
         let u = serde_json::from_slice::<UpstreamPoolConfig>(v.value())?;
-        upstreams.push(project_upstream_for_limit(&u));
+        upstreams.extend(project_upstream_for_limit(&u));
     }
 
     let waf_tbl = txn.open_table(WAF_PROFILES)?;
@@ -325,13 +336,9 @@ fn append_dns_changelog_in_txn(
 impl CtrlStore for RedbCtrlStore {
     fn upsert_tenant(&self, tenant: TenantConfig) -> StoreFuture<'_, ()> {
         Box::pin(async move {
-            self.write_task(move |txn| {
-                let bytes = serde_json::to_vec(&tenant)?;
-                let mut tbl = txn.open_table(TENANTS)?;
-                tbl.insert(tenant.id.as_str(), bytes.as_slice())?;
-                Ok(())
-            })
-            .await
+            self.change_tenant(tenant.id.clone(), Some(tenant))
+                .await
+                .map(|_| ())
         })
     }
 
@@ -365,15 +372,7 @@ impl CtrlStore for RedbCtrlStore {
     }
 
     fn delete_tenant(&self, id: &TenantId) -> StoreFuture<'_, bool> {
-        let id = id.clone();
-        Box::pin(async move {
-            self.write_task(move |txn| {
-                let mut tbl = txn.open_table(TENANTS)?;
-                let existed = tbl.remove(id.as_str())?.is_some();
-                Ok(existed)
-            })
-            .await
-        })
+        Box::pin(self.change_tenant(id.clone(), None))
     }
 
     fn create_token(
@@ -545,24 +544,15 @@ impl CtrlStore for RedbCtrlStore {
         })
     }
 
-    fn upsert_site(&self, site: SiteConfig) -> StoreFuture<'_, Revision> {
+    fn upsert_site_with_intents(
+        &self,
+        site: SiteConfig,
+        intents: Vec<Intent>,
+    ) -> StoreFuture<'_, Revision> {
         Box::pin(async move {
-            let _commit_guard = self.edge_commit_lock.lock().await;
-            let rev = self
-                .write_task(move |txn| {
-                    let bytes = serde_json::to_vec(&site)?;
-                    {
-                        let mut tbl = txn.open_table(SITES)?;
-                        tbl.insert(site.id.as_str(), bytes.as_slice())?;
-                    }
-                    let event =
-                        append_changelog_in_txn(txn, CtrlDeltaOp::UpsertSite(Box::new(site)))?;
-                    validate_edge_commit_in_txn(txn, &event)?;
-                    Ok(event.revision)
-                })
-                .await?;
-            self.notify_revision(rev);
-            Ok(rev)
+            self.change_site(site.id.clone(), Some(site), intents)
+                .await?
+                .ok_or(StoreError::Conflict)
         })
     }
 
@@ -600,49 +590,15 @@ impl CtrlStore for RedbCtrlStore {
     }
 
     fn delete_site(&self, id: &SiteId) -> StoreFuture<'_, Option<Revision>> {
-        let id = id.clone();
-        Box::pin(async move {
-            let _commit_guard = self.edge_commit_lock.lock().await;
-            let rev = self
-                .write_task(move |txn| {
-                    let existed = {
-                        let mut tbl = txn.open_table(SITES)?;
-                        tbl.remove(id.as_str())?.is_some()
-                    };
-                    if !existed {
-                        return Ok(None);
-                    }
-                    let event = append_changelog_in_txn(txn, CtrlDeltaOp::DeleteSite(id))?;
-                    validate_edge_commit_in_txn(txn, &event)?;
-                    Ok(Some(event.revision))
-                })
-                .await?;
-            if let Some(r) = rev {
-                self.notify_revision(r);
-            }
-            Ok(rev)
-        })
+        Box::pin(self.change_site(id.clone(), None, Vec::new()))
     }
 
-    fn upsert_upstream_pool(&self, pool: UpstreamPoolConfig) -> StoreFuture<'_, Revision> {
-        Box::pin(async move {
-            let _commit_guard = self.edge_commit_lock.lock().await;
-            let rev = self
-                .write_task(move |txn| {
-                    let bytes = serde_json::to_vec(&pool)?;
-                    {
-                        let mut tbl = txn.open_table(UPSTREAMS)?;
-                        tbl.insert(pool.id.as_str(), bytes.as_slice())?;
-                    }
-                    let event =
-                        append_changelog_in_txn(txn, CtrlDeltaOp::UpsertUpstream(Box::new(pool)))?;
-                    validate_edge_commit_in_txn(txn, &event)?;
-                    Ok(event.revision)
-                })
-                .await?;
-            self.notify_revision(rev);
-            Ok(rev)
-        })
+    fn exchange_upstream_pool(
+        &self,
+        previous: Option<UpstreamPoolConfig>,
+        next: Option<UpstreamPoolConfig>,
+    ) -> StoreFuture<'_, Revision> {
+        Box::pin(self.change_upstream(previous, next))
     }
 
     fn get_upstream_pool(
@@ -681,31 +637,6 @@ impl CtrlStore for RedbCtrlStore {
                 Ok(out)
             })
             .await
-        })
-    }
-
-    fn delete_upstream_pool(&self, id: &UpstreamPoolId) -> StoreFuture<'_, Option<Revision>> {
-        let id = id.clone();
-        Box::pin(async move {
-            let _commit_guard = self.edge_commit_lock.lock().await;
-            let rev = self
-                .write_task(move |txn| {
-                    let existed = {
-                        let mut tbl = txn.open_table(UPSTREAMS)?;
-                        tbl.remove(id.as_str())?.is_some()
-                    };
-                    if !existed {
-                        return Ok(None);
-                    }
-                    let event = append_changelog_in_txn(txn, CtrlDeltaOp::DeleteUpstream(id))?;
-                    validate_edge_commit_in_txn(txn, &event)?;
-                    Ok(Some(event.revision))
-                })
-                .await?;
-            if let Some(r) = rev {
-                self.notify_revision(r);
-            }
-            Ok(rev)
         })
     }
 
@@ -796,24 +727,90 @@ impl CtrlStore for RedbCtrlStore {
         })
     }
 
+    fn get_certificate_lifecycle(
+        &self,
+        id: &CertId,
+    ) -> StoreFuture<'_, Option<CertificateLifecycle>> {
+        let id = id.clone();
+        Box::pin(async move {
+            self.read_task(move |txn| {
+                let tbl = txn.open_table(LIFECYCLES)?;
+                match tbl.get(id.as_str())? {
+                    Some(v) => Ok(Some(serde_json::from_slice(v.value())?)),
+                    None => Ok(None),
+                }
+            })
+            .await
+        })
+    }
+
+    fn list_certificate_lifecycles(
+        &self,
+        tenant_id: Option<&TenantId>,
+    ) -> StoreFuture<'_, Vec<CertificateLifecycle>> {
+        let tenant_id = tenant_id.cloned();
+        Box::pin(async move {
+            self.read_task(move |txn| {
+                let tbl = txn.open_table(LIFECYCLES)?;
+                let mut out = Vec::new();
+                for entry in tbl.iter()? {
+                    let (_, val) = entry?;
+                    let cert: CertificateLifecycle = serde_json::from_slice(val.value())?;
+                    if tenant_id.as_ref().is_none_or(|t| &cert.tenant() == t) {
+                        out.push(cert);
+                    }
+                }
+                Ok(out)
+            })
+            .await
+        })
+    }
+
+    fn certificate_metrics(&self) -> crate::CertificateSamples {
+        self.certificate_metrics.snapshot()
+    }
+
+    fn commit_certificate_lifecycle(
+        &self,
+        record: CertificateLifecycle,
+    ) -> StoreFuture<'_, CertificateLifecycle> {
+        Box::pin(async move {
+            let before = record.activity;
+            let saved = self
+                .change_certificate(
+                    record.id(),
+                    Change::Save(Box::new(record), Arc::clone(&self.certificate_metrics)),
+                )
+                .await?
+                .0
+                .ok_or(StoreError::Conflict)?;
+            self.certificate_metrics.committed(before, saved.activity);
+            Ok(saved)
+        })
+    }
+
+    fn adopt_certificate(
+        &self,
+        record: CertificateLifecycle,
+        prior: CertificateBundleDto,
+    ) -> StoreFuture<'_, CertificateLifecycle> {
+        Box::pin(async move {
+            self.change_certificate(
+                record.id(),
+                Change::Adopt(Box::new(record), Box::new(prior)),
+            )
+            .await?
+            .0
+            .ok_or(StoreError::Conflict)
+        })
+    }
+
     fn upsert_certificate(&self, cert: CertificateBundleDto) -> StoreFuture<'_, Revision> {
         Box::pin(async move {
-            let _commit_guard = self.edge_commit_lock.lock().await;
-            let rev = self
-                .write_task(move |txn| {
-                    let bytes = serde_json::to_vec(&cert)?;
-                    {
-                        let mut tbl = txn.open_table(CERTS)?;
-                        tbl.insert(cert.id.as_str(), bytes.as_slice())?;
-                    }
-                    let event =
-                        append_changelog_in_txn(txn, CtrlDeltaOp::UpsertCert(Box::new(cert)))?;
-                    validate_edge_commit_in_txn(txn, &event)?;
-                    Ok(event.revision)
-                })
-                .await?;
-            self.notify_revision(rev);
-            Ok(rev)
+            self.change_certificate(cert.id.clone(), Change::External(Some(Box::new(cert))))
+                .await?
+                .1
+                .ok_or(StoreError::Conflict)
         })
     }
 
@@ -855,27 +852,7 @@ impl CtrlStore for RedbCtrlStore {
 
     fn delete_certificate(&self, id: &CertId) -> StoreFuture<'_, Option<Revision>> {
         let id = id.clone();
-        Box::pin(async move {
-            let _commit_guard = self.edge_commit_lock.lock().await;
-            let rev = self
-                .write_task(move |txn| {
-                    let existed = {
-                        let mut tbl = txn.open_table(CERTS)?;
-                        tbl.remove(id.as_str())?.is_some()
-                    };
-                    if !existed {
-                        return Ok(None);
-                    }
-                    let event = append_changelog_in_txn(txn, CtrlDeltaOp::DeleteCert(id))?;
-                    validate_edge_commit_in_txn(txn, &event)?;
-                    Ok(Some(event.revision))
-                })
-                .await?;
-            if let Some(r) = rev {
-                self.notify_revision(r);
-            }
-            Ok(rev)
-        })
+        Box::pin(async move { Ok(self.change_certificate(id, Change::External(None)).await?.1) })
     }
 
     fn record_purge(&self, purge: PurgeRequest) -> StoreFuture<'_, Revision> {
@@ -987,6 +964,7 @@ impl CtrlStore for RedbCtrlStore {
                     )));
                 }
                 let info = JoinTokenInfo {
+                    role: token.role,
                     token_id: token.token_id,
                     node_id: token.node_id,
                     created_at_ms: token.created_at_ms,
@@ -1022,89 +1000,73 @@ impl CtrlStore for RedbCtrlStore {
         })
     }
 
-    fn consume_join_token_and_enroll(
-        &self,
-        raw_join_token: &str,
-        node_id: &NodeId,
-        now_ms: u64,
-    ) -> StoreFuture<'_, JoinTokenInfo> {
-        let digest = sha256_bytes(raw_join_token.as_bytes());
-        let node_id = node_id.clone();
-        Box::pin(async move {
-            self.write_task(move |txn| {
-                let token_id = {
-                    let hashes = txn.open_table(JOIN_TOKEN_HASHES)?;
-                    let Some(guard) = hashes.get(digest)? else {
-                        return Err(StoreError::InvalidJoinToken);
-                    };
-                    guard.value().to_owned()
-                };
-
-                let mut tokens = txn.open_table(JOIN_TOKENS)?;
-                let Some(tok_guard) = tokens.get(token_id.as_str())? else {
-                    return Err(StoreError::InvalidJoinToken);
-                };
-                let mut rec: StoredJoinToken = serde_json::from_slice(tok_guard.value())?;
-                drop(tok_guard);
-
-                if rec.info.consumed {
-                    return Err(StoreError::JoinTokenAlreadyUsed);
-                }
-                if now_ms > rec.info.expires_at_ms {
-                    return Err(StoreError::JoinTokenExpired);
-                }
-                if let Some(ref expected) = rec.info.node_id
-                    && expected != &node_id
-                {
-                    return Err(StoreError::JoinTokenNodeMismatch {
-                        expected: expected.to_string(),
-                        actual: node_id.to_string(),
-                    });
-                }
-
-                rec.info.consumed = true;
-                let tok_bytes = serde_json::to_vec(&rec)?;
-                tokens.insert(token_id.as_str(), tok_bytes.as_slice())?;
-
-                let mut nodes = txn.open_table(NODES)?;
-                let existing = nodes
-                    .get(node_id.as_str())?
-                    .map(|g| serde_json::from_slice::<NodeStatusDto>(g.value()))
-                    .transpose()?;
-                let node_status = match existing {
-                    Some(mut prev) => {
-                        prev.last_seen_ms = now_ms;
-                        prev
-                    }
-                    None => NodeStatusDto {
-                        node_id: node_id.clone(),
-                        applied_rev: Revision::ZERO,
-                        uptime_secs: 0,
-                        active_conns: 0,
-                        last_seen_ms: now_ms,
-                        connected: false,
-                        cert_not_after_unix: None,
-                        capabilities: Vec::new(),
-                    },
-                };
-                let node_bytes = serde_json::to_vec(&node_status)?;
-                nodes.insert(node_id.as_str(), node_bytes.as_slice())?;
-
-                Ok(rec.info)
-            })
-            .await
-        })
+    fn subscribe_node_changes(&self) -> broadcast::Receiver<NodeId> {
+        self.node_tx.subscribe()
     }
 
-    fn upsert_node_status(&self, status: NodeStatusDto) -> StoreFuture<'_, ()> {
+    fn update_node(
+        &self,
+        node_id: &NodeId,
+        update: NodeUpdate,
+    ) -> StoreFuture<'_, Option<NodeCertificate>> {
+        let node_id = node_id.clone();
         Box::pin(async move {
-            self.write_task(move |txn| {
-                let bytes = serde_json::to_vec(&status)?;
-                let mut tbl = txn.open_table(NODES)?;
-                tbl.insert(status.node_id.as_str(), bytes.as_slice())?;
-                Ok(())
-            })
-            .await
+            let (receipt, changed) = self
+                .write_task(move |txn| {
+                    if let Some(issuer) = update.issuer() {
+                        let table = txn.open_table(CLUSTER_META)?;
+                        let stored = table
+                            .get(crate::AuthorityScope::Cluster.key().as_str())?
+                            .ok_or(StoreError::Conflict)?;
+                        serde_json::from_slice::<crate::ClusterCaState>(stored.value())?
+                            .check_issuer(issuer)?;
+                    }
+                    let mut nodes = txn.open_table(NODES)?;
+                    let previous = nodes.get(node_id.as_str())?;
+                    let mut record = match &previous {
+                        Some(bytes) => serde_json::from_slice::<NodeRecord>(bytes.value())?,
+                        None => NodeRecord::new(node_id.clone()),
+                    };
+                    let token = if let NodeUpdate::Enroll { token_sha256, .. } = &update {
+                        let hashes = txn.open_table(JOIN_TOKEN_HASHES)?;
+                        let id = hashes
+                            .get(*token_sha256)?
+                            .ok_or(StoreError::InvalidJoinToken)?;
+                        let tokens = txn.open_table(JOIN_TOKENS)?;
+                        let bytes = tokens
+                            .get(id.value())?
+                            .ok_or(StoreError::InvalidJoinToken)?;
+                        Some(serde_json::from_slice::<StoredJoinToken>(bytes.value())?)
+                    } else {
+                        None
+                    };
+                    let (receipt, notify) =
+                        record.apply(update, token.as_ref().map(|t| &t.info))?;
+                    if let Some(mut token) = token
+                        && !token.info.consumed
+                    {
+                        token.info.consumed = true;
+                        let mut tokens = txn.open_table(JOIN_TOKENS)?;
+                        tokens.insert(
+                            token.info.token_id.as_str(),
+                            serde_json::to_vec(&token)?.as_slice(),
+                        )?;
+                    }
+                    let bytes = serde_json::to_vec(&record)?;
+                    let changed = previous
+                        .as_ref()
+                        .is_none_or(|p| p.value() != bytes.as_slice());
+                    if changed {
+                        drop(previous);
+                        nodes.insert(node_id.as_str(), bytes.as_slice())?;
+                    }
+                    Ok((receipt, (changed && notify).then_some(node_id)))
+                })
+                .await?;
+            if let Some(id) = changed {
+                let _ = self.node_tx.send(id);
+            }
+            Ok(receipt)
         })
     }
 
@@ -1159,6 +1121,11 @@ impl CtrlStore for RedbCtrlStore {
             self.write_task(move |txn| {
                 let bytes = serde_json::to_vec(&record)?;
                 let mut tbl = txn.open_table(ACME_ACCOUNTS)?;
+                record.check_binding(
+                    tbl.get(record.account_id.as_str())?
+                        .map(|v| serde_json::from_slice(v.value()))
+                        .transpose()?,
+                )?;
                 tbl.insert(record.account_id.as_str(), bytes.as_slice())?;
                 Ok(())
             })
@@ -1175,18 +1142,6 @@ impl CtrlStore for RedbCtrlStore {
                     Some(v) => Ok(Some(serde_json::from_slice(v.value())?)),
                     None => Ok(None),
                 }
-            })
-            .await
-        })
-    }
-
-    fn save_acme_cert(&self, record: StoredAcmeCertRecord) -> StoreFuture<'_, ()> {
-        Box::pin(async move {
-            self.write_task(move |txn| {
-                let bytes = serde_json::to_vec(&record)?;
-                let mut tbl = txn.open_table(ACME_CERTS)?;
-                tbl.insert(record.cert_name.as_str(), bytes.as_slice())?;
-                Ok(())
             })
             .await
         })
@@ -1218,53 +1173,40 @@ impl CtrlStore for RedbCtrlStore {
         })
     }
 
-    fn save_acme_renewal_state(&self, cert_name: &str, state_json: &str) -> StoreFuture<'_, ()> {
-        let cert_name = cert_name.to_owned();
-        let state_json = state_json.to_owned();
+    fn get_authority(
+        &self,
+        scope: crate::AuthorityScope,
+    ) -> StoreFuture<'_, Option<crate::AuthorityState>> {
         Box::pin(async move {
-            self.write_task(move |txn| {
-                let mut tbl = txn.open_table(ACME_RENEWAL)?;
-                tbl.insert(cert_name.as_str(), state_json.as_str())?;
-                Ok(())
+            self.read_task(move |txn| {
+                let table = txn.open_table(CLUSTER_META)?;
+                table
+                    .get(scope.key().as_str())?
+                    .map(|v| serde_json::from_slice(v.value()).map_err(StoreError::from))
+                    .transpose()
             })
             .await
         })
     }
 
-    fn get_cluster_ca(&self) -> StoreFuture<'_, Option<ClusterCaState>> {
+    fn exchange_authority(
+        &self,
+        scope: crate::AuthorityScope,
+        previous: Option<crate::AuthorityState>,
+        next: crate::AuthorityState,
+    ) -> StoreFuture<'_, ()> {
         Box::pin(async move {
-            self.read_task(|txn| {
-                let tbl = txn.open_table(CLUSTER_META)?;
-                match tbl.get(CA_KEY)? {
-                    Some(v) => Ok(Some(serde_json::from_slice(v.value())?)),
-                    None => Ok(None),
+            self.write_task(move |txn| {
+                let mut table = txn.open_table(CLUSTER_META)?;
+                let key = scope.key();
+                let prior: Option<crate::AuthorityState> = table
+                    .get(key.as_str())?
+                    .map(|v| serde_json::from_slice(v.value()))
+                    .transpose()?;
+                if prior != previous {
+                    return Err(StoreError::Conflict);
                 }
-            })
-            .await
-        })
-    }
-
-    fn save_cluster_ca_if_absent(&self, state: ClusterCaState) -> StoreFuture<'_, ClusterCaState> {
-        Box::pin(async move {
-            self.write_task(move |txn| {
-                let mut tbl = txn.open_table(CLUSTER_META)?;
-                if let Some(existing) = tbl.get(CA_KEY)? {
-                    return Ok(serde_json::from_slice(existing.value())?);
-                }
-                let bytes = serde_json::to_vec(&state)?;
-                tbl.insert(CA_KEY, bytes.as_slice())?;
-                Ok(state)
-            })
-            .await
-        })
-    }
-
-    fn set_cluster_ca(&self, state: ClusterCaState) -> StoreFuture<'_, ()> {
-        Box::pin(async move {
-            self.write_task(move |txn| {
-                let mut tbl = txn.open_table(CLUSTER_META)?;
-                let bytes = serde_json::to_vec(&state)?;
-                tbl.insert(CA_KEY, bytes.as_slice())?;
+                table.insert(key.as_str(), serde_json::to_vec(&next)?.as_slice())?;
                 Ok(())
             })
             .await
@@ -1398,7 +1340,7 @@ impl CtrlStore for RedbCtrlStore {
             }
             let mut upstreams = Vec::with_capacity(raw_upstreams.len());
             for u in &raw_upstreams {
-                upstreams.push(project_upstream(u, cipher)?);
+                upstreams.extend(project_upstream(u, cipher)?);
             }
             let mut certificates = Vec::with_capacity(raw_certs.len());
             for c in &raw_certs {
@@ -2238,7 +2180,7 @@ impl CtrlStore for RedbCtrlStore {
                             .get(node.node_id.as_str())
                             .copied()
                             .unwrap_or(0);
-                        if acked < state.cache_epoch {
+                        if node.role == nozdormu_proto::NodeRole::Edge && acked < state.cache_epoch {
                             unconfirmed.push(node.node_id.as_str().to_owned());
                         }
                     }
@@ -2369,7 +2311,9 @@ mod revision_write_tests {
                 db: Arc::new(Database::builder().create_with_backend(backend)?),
                 rev_tx,
                 dns_rev_tx,
+                node_tx: broadcast::channel(1).0,
                 edge_commit_lock: Arc::new(Mutex::new(())),
+                certificate_metrics: Arc::default(),
             };
             armed.store(true, Ordering::Relaxed);
             let result = if dns {

@@ -34,9 +34,9 @@ use http_body_util::{BodyExt as _, Full};
 use hyper::body::{Body, Frame};
 use hyper::client::conn::http2;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use nozdormu_ctrl_hub::{HubServer, HubServerConfig, HubTlsIdentity, WatchHub, WatchHubConfig};
+use nozdormu_ctrl_hub::{HubServer, HubServerConfig, WatchHub, WatchHubConfig};
 use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig};
-use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore, SecretAad};
+use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore};
 use nozdormu_dns::{
     DnsClusterConfig, DnsConfig, DnsGeoConfig, DnsLimitsConfig, DnsListenersConfig, DnsMode,
     DnsProberConfig, DnsRrlConfig, DnsRuntime, DnsTlsConfig, DnsTlsIdentityEntry,
@@ -52,13 +52,10 @@ use nozdormu_dns_wire::{
 use nozdormu_proto::tls::{cluster_mtls_provider, pqc_strict_provider};
 use nozdormu_proto::{
     DnsRecordConfig, DnsRecordData, DnsRecordId, DnsZoneConfig, DnsZoneId, EdgeToCtrlFrame,
-    GslbEndpoint, GslbPoolConfig, GslbPoolId, HealthCheckConfig, NodeId, Revision, SecretText,
-    SiteId, SiteMetricsSummary, TenantConfig, TenantId, encode_frame,
+    GslbEndpoint, GslbPoolConfig, GslbPoolId, HealthCheckConfig, NodeId, Revision, SiteId,
+    SiteMetricsSummary, TenantConfig, TenantId, encode_frame,
 };
-use rcgen::{
-    CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PKCS_ML_DSA_65,
-};
+
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
@@ -67,7 +64,6 @@ use tempfile::TempDir;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
-use zeroize::Zeroizing;
 
 type BenchResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -170,7 +166,7 @@ fn run_bench(cli: &BenchCli) -> BenchResult<()> {
 
     rt.block_on(async move {
         let dir = TempDir::new()?;
-        let (handle, cert_pem) = start_standalone_bench_dns(&dir, requests, warmup).await?;
+        let (handle, ca) = start_standalone_bench_dns(&dir, requests, warmup).await?;
         let udp_addr = *handle.udp_addrs().first().ok_or("missing UDP listener")?;
         let doh_addr = *handle.doh_addrs().first().ok_or("missing DoH listener")?;
 
@@ -285,7 +281,7 @@ fn run_bench(cli: &BenchCli) -> BenchResult<()> {
             bench_doh_scenario(
                 "doh_pqc_h2_dns_query",
                 doh_addr,
-                &cert_pem,
+                &ca,
                 doh_wire,
                 requests,
                 concurrency,
@@ -362,11 +358,7 @@ async fn start_standalone_bench_dns(
     fs::write(&ksk_path, &*ksk.to_pkcs8_der()?)?;
     fs::write(&zsk_path, &*zsk.to_pkcs8_der()?)?;
 
-    let tls_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
-    let tls_cert = CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])?
-        .self_signed(&tls_key)?;
-    let cert_pem = tls_cert.pem();
-    let key_pem = tls_key.serialize_pem();
+    let (cert, ca) = nozdormu_test_pki::server(["localhost", "127.0.0.1"]);
 
     let mut records = vec![
         StandaloneRecordConfig {
@@ -442,10 +434,11 @@ async fn start_standalone_bench_dns(
             admin: None,
         },
         tls: DnsTlsConfig {
+            automatic: None,
             pqc_strict: true,
             identities: vec![DnsTlsIdentityEntry {
-                cert_pem: Some(cert_pem.clone()),
-                key_pem: Some(key_pem),
+                cert_pem: Some(cert.chain.pem().to_owned()),
+                key_pem: Some(cert.key_pem().to_owned()),
                 subjects: vec!["localhost".to_owned(), "127.0.0.1".to_owned()],
                 is_fallback: true,
                 ..Default::default()
@@ -549,7 +542,7 @@ async fn start_standalone_bench_dns(
     };
 
     let handle = DnsRuntime::start(&cfg).await?;
-    Ok((handle, cert_pem))
+    Ok((handle, ca))
 }
 
 async fn bench_udp_scenario(
@@ -731,14 +724,14 @@ async fn bench_udp_pipelined_scenario(
 async fn bench_doh_scenario(
     scenario: &'static str,
     addr: SocketAddr,
-    cert_pem: &str,
+    ca_pem: &str,
     query_wire: Bytes,
     total_requests: usize,
     concurrency: usize,
     warmup: usize,
 ) -> BenchResult<ScenarioReport> {
     let mut roots = RootCertStore::empty();
-    for cert in CertificateDer::pem_slice_iter(cert_pem.as_bytes()) {
+    for cert in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
         roots.add(cert?)?;
     }
     let mut tls_cfg = ClientConfig::builder_with_provider(pqc_strict_provider())
@@ -866,30 +859,12 @@ async fn measure_gslb_failover_convergence() -> BenchResult<ConvergenceReport> {
         },
     );
 
-    let ca_state = store
-        .get_cluster_ca()
-        .await?
-        .ok_or("missing cluster CA state")?;
-    let ca_key_sec = cipher.open_text(SecretAad::cluster_ca(), &ca_state.encrypted_ca_key)?;
-    let ca_key = KeyPair::from_pem(ca_key_sec.expose_secret())?;
-    let issuer = Issuer::from_ca_cert_pem(&ca_state.ca_cert_pem, ca_key)?;
-    let leaf_key = Zeroizing::new(KeyPair::generate_for(&PKCS_ML_DSA_65)?);
-    let mut params = CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])?;
-    params.distinguished_name = DistinguishedName::new();
-    params
-        .distinguished_name
-        .push(DnType::CommonName, "bench-hub");
-    params.is_ca = IsCa::NoCa;
-    params.key_usages = vec![
-        KeyUsagePurpose::DigitalSignature,
-        KeyUsagePurpose::KeyEncipherment,
-    ];
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let leaf_cert = params.signed_by(&*leaf_key, &issuer)?;
-    let chain_pem = format!("{}\n{}", leaf_cert.pem(), ca_state.ca_cert_pem);
-    let tls_identity =
-        HubTlsIdentity::from_pem(chain_pem, SecretText::new(leaf_key.serialize_pem()));
-
+    let tls_identity = ca
+        .service(
+            nozdormu_ctrl_pki::Service::WatchHub,
+            ["localhost", "127.0.0.1"],
+        )
+        .await?;
     let hub_handle = HubServer::new(
         hub.clone(),
         HubServerConfig {
@@ -905,10 +880,20 @@ async fn measure_gslb_failover_convergence() -> BenchResult<ConvergenceReport> {
     .await?;
 
     let edge_node_id = NodeId::new("edge-bench-01");
-    let edge_jt = ca.issue_join_token(Some(edge_node_id.clone()), 300).await?;
-    let edge_enrolled = ca
-        .enroll_node(&edge_node_id, edge_jt.raw_token.expose_secret())
+    let edge_jt = ca
+        .issue_join_token(
+            Some(edge_node_id.clone()),
+            nozdormu_proto::NodeRole::Edge,
+            300,
+        )
         .await?;
+    let (request, edge_enrolled_key) = nozdormu_test_pki::enrollment(
+        ca.node_algorithm(),
+        &edge_node_id,
+        nozdormu_proto::NodeRole::Edge,
+        edge_jt.raw_token.expose_secret(),
+    );
+    let edge_enrolled = ca.enroll_node(request).await?;
 
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_slice_iter(edge_enrolled.cluster_ca_pem.as_bytes()) {
@@ -917,8 +902,7 @@ async fn measure_gslb_failover_convergence() -> BenchResult<ConvergenceReport> {
     let client_certs: Vec<CertificateDer<'static>> =
         CertificateDer::pem_slice_iter(edge_enrolled.node_cert_pem.as_bytes())
             .collect::<Result<Vec<_>, _>>()?;
-    let client_key =
-        PrivateKeyDer::from_pem_slice(edge_enrolled.node_key_pem.expose_secret().as_bytes())?;
+    let client_key = PrivateKeyDer::from_pem_slice(edge_enrolled_key.expose_secret().as_bytes())?;
     let mut edge_tls_cfg = ClientConfig::builder_with_provider(cluster_mtls_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_root_certificates(roots)
@@ -939,7 +923,7 @@ async fn measure_gslb_failover_convergence() -> BenchResult<ConvergenceReport> {
         .method(Method::POST)
         .uri("/hub/v1/stream")
         .header("host", "localhost")
-        .header(CONTENT_TYPE, "application/octet-stream")
+        .header(CONTENT_TYPE, nozdormu_proto::framing::WATCH_CONTENT_TYPE)
         .body(ChannelBody { rx: edge_rx })?;
     let edge_resp = edge_sender.send_request(edge_req).await?;
     let mut edge_in = edge_resp.into_body();
@@ -968,6 +952,7 @@ async fn measure_gslb_failover_convergence() -> BenchResult<ConvergenceReport> {
     let tenant_id = TenantId::new("t-bench");
     store
         .upsert_tenant(TenantConfig {
+            certificates: None,
             id: tenant_id.clone(),
             name: "Bench".to_owned(),
             enabled: true,
@@ -1071,7 +1056,13 @@ async fn measure_gslb_failover_convergence() -> BenchResult<ConvergenceReport> {
         .await?;
 
     let dns_node_id = NodeId::new("dns-bench-01");
-    let dns_jt = ca.issue_join_token(Some(dns_node_id.clone()), 300).await?;
+    let dns_jt = ca
+        .issue_join_token(
+            Some(dns_node_id.clone()),
+            nozdormu_proto::NodeRole::Dns,
+            300,
+        )
+        .await?;
     let dns_cfg = DnsConfig {
         mode: DnsMode::Cluster,
         workers: Some(2),

@@ -37,7 +37,62 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+enum TrustCommand {
+    Show,
+    Prepare,
+    Activate {
+        #[arg(long)]
+        digest: String,
+    },
+    Rollback {
+        #[arg(long)]
+        digest: String,
+    },
+    Retire {
+        #[arg(long)]
+        digest: String,
+    },
+}
+
+impl TrustCommand {
+    async fn execute(&self, cfg: &CtrlConfig) -> Result<(), String> {
+        use nozdormu_ctrl_pki::{TrustAction, change_cluster_trust};
+        let store = nozdormu_ctrl::open_store(cfg)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !cfg.kek_path.exists() && !cfg.resolved_kek_kem_path().exists() {
+            return Err("missing envelope key".into());
+        }
+        let cipher = nozdormu_ctrl::load_or_generate_kek_with_kem(
+            &cfg.kek_path,
+            &cfg.resolved_kek_kem_path(),
+            cfg.kek_key_id,
+        )
+        .map_err(|e| e.to_string())?;
+        let action = match self {
+            TrustCommand::Show => TrustAction::Show,
+            TrustCommand::Prepare => TrustAction::Prepare,
+            TrustCommand::Activate { digest } => TrustAction::Activate(digest),
+            TrustCommand::Rollback { digest } => TrustAction::Rollback(digest),
+            TrustCommand::Retire { digest } => TrustAction::Retire(digest),
+        };
+        let roots = change_cluster_trust(store.as_ref(), &cipher, &cfg.cluster_policy(), action)
+            .await
+            .map_err(|e| e.to_string())?;
+        std::io::stdout()
+            .lock()
+            .write_all(roots.as_bytes())
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Debug, Subcommand)]
 enum Command {
+    #[command(about = "Manage the cluster trust bundle and active signer offline")]
+    Trust {
+        #[command(subcommand)]
+        action: TrustCommand,
+    },
     /// Start the control-plane daemon (default when no subcommand is given).
     Run,
     /// Create or ensure an Admin API token in the store without starting network servers.
@@ -105,6 +160,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
     }
 
     match cli.command {
+        Some(Command::Trust { action }) => action.execute(&cfg).await,
         Some(Command::BootstrapToken {
             name,
             token_hash,

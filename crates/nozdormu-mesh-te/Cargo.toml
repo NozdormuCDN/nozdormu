@@ -15,26 +15,26 @@ http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 nozdormu-edge-upstream.workspace = true
+nozdormu-node.workspace = true
 nozdormu-proto = { workspace = true, features = ["tls"] }
 parking_lot.workspace = true
 postcard.workspace = true
 quinn.workspace = true
 rustc-hash.workspace = true
 rustls.workspace = true
-rustls-pki-types.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+time.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tracing.workspace = true
 windlord.workspace = true
 zeroize.workspace = true
+zilliax = { workspace = true, features = ["listener"] }
 
 [dev-dependencies]
 hyper-util.workspace = true
-lers = { workspace = true, features = ["solver"] }
 nozdormu-edge-cache.workspace = true
 nozdormu-edge-proxy.workspace = true
-rcgen.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 

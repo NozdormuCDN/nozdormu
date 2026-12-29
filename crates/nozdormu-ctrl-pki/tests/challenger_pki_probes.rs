@@ -49,16 +49,20 @@ async fn legacy_ecdsa_ca_validates_existing_ecdsa_node_cert_and_enrolls_new_ml_d
         .await
         .unwrap();
     let jt_legacy = legacy_ca
-        .issue_join_token(Some(NodeId::new("edge-legacy-ecdsa")), 300)
-        .await
-        .unwrap();
-    let enrolled_legacy = legacy_ca
-        .enroll_node(
-            &NodeId::new("edge-legacy-ecdsa"),
-            jt_legacy.raw_token.expose_secret(),
+        .issue_join_token(
+            Some(NodeId::new("edge-legacy-ecdsa")),
+            nozdormu_proto::NodeRole::Edge,
+            300,
         )
         .await
         .unwrap();
+    let (request, enrolled_legacy_key) = nozdormu_test_pki::enrollment(
+        legacy_ca.node_algorithm(),
+        &NodeId::new("edge-legacy-ecdsa"),
+        nozdormu_proto::NodeRole::Edge,
+        jt_legacy.raw_token.expose_secret(),
+    );
+    let enrolled_legacy = legacy_ca.enroll_node(request).await.unwrap();
     let legacy_node_der =
         CertificateDer::from_pem_slice(enrolled_legacy.node_cert_pem.as_bytes()).unwrap();
     assert_eq!(
@@ -81,16 +85,20 @@ async fn legacy_ecdsa_ca_validates_existing_ecdsa_node_cert_and_enrolls_new_ml_d
     );
 
     let jt_pqc = reloaded
-        .issue_join_token(Some(NodeId::new("edge-new-mldsa")), 300)
-        .await
-        .unwrap();
-    let enrolled_pqc = reloaded
-        .enroll_node(
-            &NodeId::new("edge-new-mldsa"),
-            jt_pqc.raw_token.expose_secret(),
+        .issue_join_token(
+            Some(NodeId::new("edge-new-mldsa")),
+            nozdormu_proto::NodeRole::Edge,
+            300,
         )
         .await
         .unwrap();
+    let (request, enrolled_pqc_key) = nozdormu_test_pki::enrollment(
+        reloaded.node_algorithm(),
+        &NodeId::new("edge-new-mldsa"),
+        nozdormu_proto::NodeRole::Edge,
+        jt_pqc.raw_token.expose_secret(),
+    );
+    let enrolled_pqc = reloaded.enroll_node(request).await.unwrap();
     let pqc_node_der =
         CertificateDer::from_pem_slice(enrolled_pqc.node_cert_pem.as_bytes()).unwrap();
     assert_eq!(
@@ -102,10 +110,14 @@ async fn legacy_ecdsa_ca_validates_existing_ecdsa_node_cert_and_enrolls_new_ml_d
     // the pre-upgrade ECDSA node cert AND the new ML-DSA-65 node cert authenticate cleanly.
     let pqc_provider = cluster_mtls_provider();
     let server_cert = reloaded
-        .sign_server_cert("hub", &["hub.internal".to_owned()], 30)
+        .service(
+            nozdormu_ctrl_pki::Service::WatchHub,
+            &["hub.internal".to_owned()],
+        )
+        .await
         .unwrap();
     let server_chain: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_slice_iter(server_cert.chain_pem.as_bytes())
+        CertificateDer::pem_slice_iter(server_cert.cert_chain_pem.as_bytes())
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
     assert_eq!(
@@ -147,16 +159,18 @@ async fn legacy_ecdsa_ca_validates_existing_ecdsa_node_cert_and_enrolls_new_ml_d
         verified_nodes
     });
 
-    for (cert_der, key_pem) in [
-        (legacy_node_der, enrolled_legacy.node_key_pem),
-        (pqc_node_der, enrolled_pqc.node_key_pem),
+    for (chain, key_pem) in [
+        (enrolled_legacy.node_cert_pem, enrolled_legacy_key),
+        (enrolled_pqc.node_cert_pem, enrolled_pqc_key),
     ] {
         let client_cfg = ClientConfig::builder_with_provider(Arc::clone(&pqc_provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_root_certificates(reloaded.root_cert_store().unwrap())
             .with_client_auth_cert(
-                vec![cert_der],
+                CertificateDer::pem_slice_iter(chain.as_bytes())
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap(),
                 PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap(),
             )
             .unwrap();
@@ -239,7 +253,7 @@ async fn cluster_cert_algorithm_and_x509_boundary_probes() {
     ));
 
     // 3. verify_edge_peer_san negative boundary probes on ML-DSA-65 / ML-DSA-87 certificates
-    let ca_key = KeyPair::generate_for(ClusterCertAlgorithm::MlDsa87.rcgen_algorithm()).unwrap();
+    let ca_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).unwrap();
     let mut ca_params = CertificateParams::default();
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
@@ -247,7 +261,7 @@ async fn cluster_cert_algorithm_and_x509_boundary_probes() {
 
     // Missing EKU
     {
-        let key = KeyPair::generate_for(ClusterCertAlgorithm::MlDsa65.rcgen_algorithm()).unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
         let mut params = CertificateParams::default();
         params.subject_alt_names = vec![SanType::URI(
             Ia5String::try_from("urn:nozdormu:node:edge-no-eku").unwrap(),
@@ -261,7 +275,7 @@ async fn cluster_cert_algorithm_and_x509_boundary_probes() {
 
     // ServerAuth-only EKU (no ClientAuth)
     {
-        let key = KeyPair::generate_for(ClusterCertAlgorithm::MlDsa65.rcgen_algorithm()).unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
         let mut params = CertificateParams::default();
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.subject_alt_names = vec![SanType::URI(
@@ -276,7 +290,7 @@ async fn cluster_cert_algorithm_and_x509_boundary_probes() {
 
     // Missing SAN extension
     {
-        let key = KeyPair::generate_for(ClusterCertAlgorithm::MlDsa65.rcgen_algorithm()).unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
         let mut params = CertificateParams::default();
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         let cert = params.signed_by(&key, &issuer).unwrap();
@@ -288,7 +302,7 @@ async fn cluster_cert_algorithm_and_x509_boundary_probes() {
 
     // Multiple node URI SANs
     {
-        let key = KeyPair::generate_for(ClusterCertAlgorithm::MlDsa65.rcgen_algorithm()).unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
         let mut params = CertificateParams::default();
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         params.subject_alt_names = vec![
@@ -304,7 +318,7 @@ async fn cluster_cert_algorithm_and_x509_boundary_probes() {
 
     // Invalid NodeId characters or empty NodeId inside URI SAN
     for bad_uri in ["urn:nozdormu:node:", "urn:nozdormu:node:bad/node"] {
-        let key = KeyPair::generate_for(ClusterCertAlgorithm::MlDsa65.rcgen_algorithm()).unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
         let mut params = CertificateParams::default();
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         params.subject_alt_names = vec![SanType::URI(Ia5String::try_from(bad_uri).unwrap())];
@@ -328,11 +342,26 @@ async fn cluster_cert_algorithm_and_x509_boundary_probes() {
         .unwrap();
     for bad_nid in ["", "bad/node", "bad:node", &"x".repeat(254)] {
         assert!(matches!(
-            ca.issue_join_token(Some(NodeId::new(bad_nid)), 60).await,
+            ca.issue_join_token(
+                Some(NodeId::new(bad_nid)),
+                nozdormu_proto::NodeRole::Edge,
+                60
+            )
+            .await,
             Err(PkiError::InvalidNodeId(_))
         ));
         assert!(matches!(
-            ca.enroll_node(&NodeId::new(bad_nid), "tok").await,
+            ca.enroll_node({
+                let (mut req, _) = nozdormu_test_pki::enrollment(
+                    ca.node_algorithm(),
+                    &NodeId::new("valid"),
+                    nozdormu_proto::NodeRole::Edge,
+                    "tok",
+                );
+                req.request.node_id = NodeId::new(bad_nid);
+                req
+            })
+            .await,
             Err(PkiError::InvalidNodeId(_))
         ));
     }

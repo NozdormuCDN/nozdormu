@@ -1,7 +1,7 @@
 //! Control-plane daemon lifecycle, KEK `0o600` management, Cluster CA server-cert signing,
 //! bootstrap admin token provisioning, and graceful shutdown.
 
-use std::collections::BTreeSet;
+use crate::services::Services;
 use std::fs;
 use std::io::Write as _;
 use std::net::SocketAddr;
@@ -10,24 +10,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lers::http::TrustAnchors;
-use nozdormu_ctrl_acme::{AcmeManager, AcmeManagerConfig, RenewalLoopHandle, parse_key_algorithm};
-use nozdormu_ctrl_api::{ApiTlsIdentity, CtrlApiConfig, CtrlApiServer, CtrlApiServerHandle};
-use nozdormu_ctrl_hub::{HubServer, HubServerConfig, HubTlsIdentity, WatchHub, WatchHubConfig};
-use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig};
+use nozdormu_ctrl_acme::{AcmeManager, AcmeManagerConfig, RenewalLoopHandle};
+use nozdormu_ctrl_api::{CtrlApiConfig, CtrlApiServer, CtrlApiServerHandle};
+use nozdormu_ctrl_hub::{HubServer, HubServerConfig, WatchHub, WatchHubConfig};
+use nozdormu_ctrl_pki::ClusterCa;
 use nozdormu_ctrl_store::{
-    CtrlStore, EnvelopeCipher, RedbCtrlStore, SecretAad, bytes_to_hex, now_unix_ms, random_bytes,
-    sha256_bytes,
+    CtrlStore, EnvelopeCipher, RedbCtrlStore, bytes_to_hex, now_unix_ms, random_bytes, sha256_bytes,
 };
 use nozdormu_proto::{ApiTokenDto, ApiTokenRole, SecretText};
-use rcgen::{
-    CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose, SanType, string::Ia5String,
-};
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject as _;
-use time::{Duration as TimeDuration, OffsetDateTime};
-use tracing::{info, warn};
-use url::Url;
+use tracing::info;
 use zeroize::Zeroizing;
 
 use crate::config::{CtrlConfig, CtrlError, StoreConfig, decode_hex_32, decode_sha256_hex};
@@ -230,6 +223,12 @@ pub async fn open_store(cfg: &CtrlConfig) -> Result<Arc<dyn CtrlStore>, CtrlErro
             let store = RedbCtrlStore::open(&path).await?;
             Ok(Arc::new(store))
         }
+        #[cfg(not(feature = "postgres"))]
+        StoreConfig::Postgres { .. } => Err(CtrlError::Config(
+            "postgres store backend requires compiling nozdormu-ctrl with `--features postgres`"
+                .to_owned(),
+        )),
+        #[cfg(feature = "postgres")]
         StoreConfig::Postgres {
             url,
             tls_ca_cert_path,
@@ -268,20 +267,6 @@ async fn open_postgres_store(
     pg_cfg.enable_listen_notify = enable_listen_notify;
     let store = PgCtrlStore::connect(pg_cfg).await?;
     Ok(Arc::new(store))
-}
-
-#[cfg(not(feature = "postgres"))]
-async fn open_postgres_store(
-    _url: &str,
-    _tls_ca_cert_path: Option<&Path>,
-    _max_connections: usize,
-    _enable_listen_notify: bool,
-    _pqc_strict: bool,
-) -> Result<Arc<dyn CtrlStore>, CtrlError> {
-    Err(CtrlError::Config(
-        "postgres store backend requires compiling nozdormu-ctrl with `--features postgres`"
-            .to_owned(),
-    ))
 }
 
 /// Ensures or creates an `Admin` API token in the configured [`CtrlStore`] without starting any
@@ -372,7 +357,7 @@ async fn apply_bootstrap_admin_token(
 /// Running `nozdormu-ctrl` daemon holding all active control-plane servers and background tasks.
 pub struct CtrlDaemonHandle {
     store: Arc<dyn CtrlStore>,
-    cluster_ca: Arc<ClusterCa>,
+    services: tokio::task::JoinSet<()>,
     hub: WatchHub,
     hub_handle: Option<nozdormu_ctrl_hub::HubServerHandle>,
     #[cfg(feature = "embedded-dns")]
@@ -430,8 +415,8 @@ impl CtrlDaemonHandle {
 
     /// Returns the internal Cluster Root CA certificate PEM.
     #[must_use]
-    pub fn cluster_ca_pem(&self) -> &str {
-        self.cluster_ca.ca_cert_pem()
+    pub fn cluster_ca_pem(&self) -> String {
+        self.hub.cluster_ca().ca_cert_pem().to_owned()
     }
 
     /// Returns a handle to the underlying [`CtrlStore`].
@@ -494,6 +479,7 @@ impl CtrlDaemonHandle {
     /// Gracefully shuts down the REST API server, ACME renewal loop, optional embedded DNS server,
     /// and `WatchHub` server.
     pub async fn shutdown(mut self) {
+        self.services.shutdown().await;
         if let Some(api) = self.api_handle.take() {
             api.shutdown().await;
         }
@@ -524,6 +510,8 @@ impl CtrlDaemon {
     /// TLS setup, or socket binding fails.
     pub async fn start(cfg: CtrlConfig) -> Result<CtrlDaemonHandle, CtrlError> {
         cfg.validate()?;
+        let (mut acme_cfg, default_acme_directory_url) = cfg.acme_policy()?;
+        load_acme_roots(&cfg, &mut acme_cfg)?;
         let store = open_store(&cfg).await?;
         let kek_kem_path = cfg.resolved_kek_kem_path();
         let cipher = Arc::new(load_or_generate_kek_with_kem(
@@ -531,15 +519,9 @@ impl CtrlDaemon {
             &kek_kem_path,
             cfg.kek_key_id,
         )?);
-        let ca_cfg = ClusterCaConfig {
-            ca_algorithm: cfg.hub.ca_algorithm,
-            hub_cert_algorithm: cfg.hub.hub_cert_algorithm,
-            node_cert_algorithm: cfg.hub.node_cert_algorithm,
-            ..ClusterCaConfig::default()
-        };
+        let ca_cfg = cfg.cluster_policy();
         let cluster_ca = Arc::new(
-            ClusterCa::load_or_init_with_config(Arc::clone(&store), Arc::clone(&cipher), ca_cfg)
-                .await?,
+            ClusterCa::load_or_init(Arc::clone(&store), Arc::clone(&cipher), ca_cfg).await?,
         );
 
         apply_bootstrap_config(&cfg, store.as_ref()).await?;
@@ -558,15 +540,15 @@ impl CtrlDaemon {
             hub_cfg,
         );
 
-        let hub_tls_identity = resolve_hub_tls_identity(&cfg, store.as_ref(), &cipher).await?;
+        let services = Services::load(&cfg, &cluster_ca).await?;
         let hub_server = HubServer::new(
             hub.clone(),
             HubServerConfig {
                 enroll_addr: cfg.hub.enroll_addr,
                 mtls_addr: cfg.hub.mtls_addr,
                 http01_addr: cfg.hub.http01_addr,
-                tls_identity: hub_tls_identity.clone(),
-                mtls_tls_identity: None,
+                tls_identity: services.enrollment(),
+                mtls_tls_identity: Some(services.stream()),
                 provider: None,
             },
         );
@@ -574,35 +556,21 @@ impl CtrlDaemon {
 
         #[cfg(feature = "embedded-dns")]
         let embedded_dns_handle = match cfg.embedded_dns.as_ref().filter(|c| c.enabled) {
-            Some(dns_cfg) => Some(start_embedded_dns(&hub, &hub_tls_identity, dns_cfg).await?),
+            Some(dns_cfg) => Some(start_embedded_dns(&hub, &services, dns_cfg).await?),
             None => None,
         };
-        #[cfg(not(feature = "embedded-dns"))]
-        let _ = hub_tls_identity;
 
-        let acme_cfg = build_acme_config(&cfg)?;
         let acme = Arc::new(AcmeManager::with_reqwest_transport(hub.clone(), acme_cfg)?);
+        let mut watchers = tokio::task::JoinSet::new();
+        #[cfg(feature = "embedded-dns")]
+        if let Some(server) = &embedded_dns_handle {
+            acme.watch_resolver(server, &mut watchers)?;
+        }
         let renewal_handle = acme.spawn_renewal_loop();
-
-        let api_tls = match (&cfg.api.tls_cert_path, &cfg.api.tls_key_path) {
-            (Some(cert_path), Some(key_path)) => {
-                let cert_pem = fs::read_to_string(cert_path)?;
-                let key_pem = SecretText::new(fs::read_to_string(key_path)?);
-                Some(ApiTlsIdentity::from_pem(cert_pem, key_pem))
-            }
-            _ => None,
-        };
-        let default_acme_directory_url = cfg
-            .acme
-            .default_directory_url
-            .as_deref()
-            .map(Url::parse)
-            .transpose()
-            .map_err(|e| CtrlError::Config(format!("invalid acme.default_directory_url: {e}")))?;
 
         let api_cfg = CtrlApiConfig {
             listen_addr: cfg.api.listen_addr,
-            tls: api_tls,
+            tls: services.api(),
             default_acme_directory_url,
             max_body_bytes: cfg.api.max_body_bytes,
             provider: None,
@@ -612,9 +580,15 @@ impl CtrlDaemon {
             .serve()
             .await?;
 
+        services.watch(
+            hub.clone(),
+            hub_handle.tls(),
+            api_handle.tls(),
+            &mut watchers,
+        );
         Ok(CtrlDaemonHandle {
             store,
-            cluster_ca,
+            services: watchers,
             hub,
             hub_handle: Some(hub_handle),
             #[cfg(feature = "embedded-dns")]
@@ -628,7 +602,7 @@ impl CtrlDaemon {
 #[cfg(feature = "embedded-dns")]
 async fn start_embedded_dns(
     hub: &WatchHub,
-    hub_tls_identity: &HubTlsIdentity,
+    services: &Services,
     dns_cfg: &crate::config::EmbeddedDnsConfig,
 ) -> Result<nozdormu_ctrl_hub::EmbeddedDnsHandle, CtrlError> {
     let mut svc_cfg = nozdormu_ctrl_hub::EmbeddedDnsServiceConfig {
@@ -639,6 +613,15 @@ async fn start_embedded_dns(
         doh_addrs: dns_cfg.doh_addrs.clone(),
         admin_addr: dns_cfg.admin_addr,
         pqc_strict: dns_cfg.pqc_strict,
+        tls_resolver: if dns_cfg.tls_acme_tenant.is_some() {
+            Some(Arc::new(
+                nozdormu_ctrl_hub::embedded_dns::HotReloadableCertResolver::pending(
+                    dns_cfg.pqc_strict,
+                ),
+            ))
+        } else {
+            services.resolver()
+        },
         mmdb_path: dns_cfg.mmdb_path.clone(),
         drain_timeout: Duration::from_secs(dns_cfg.drain_timeout_secs.max(1)),
         prober_enabled: true,
@@ -653,17 +636,8 @@ async fn start_embedded_dns(
         dns_cfg.rrl.ipv6_prefix_len,
         dns_cfg.rrl.max_entries_per_shard,
     );
-    match (&dns_cfg.tls_cert_path, &dns_cfg.tls_key_path) {
-        (Some(cert_path), Some(key_path)) => {
-            svc_cfg.push_tls_files(cert_path.clone(), key_path.clone());
-        }
-        (None, None) if !dns_cfg.dot_addrs.is_empty() || !dns_cfg.doh_addrs.is_empty() => {
-            svc_cfg.push_tls_pem(
-                hub_tls_identity.cert_chain_pem.clone(),
-                hub_tls_identity.key_pem.clone(),
-            );
-        }
-        _ => {}
+    if let (Some(cert), Some(key)) = (&dns_cfg.tls_cert_path, &dns_cfg.tls_key_path) {
+        svc_cfg.push_tls_files(cert.clone(), key.clone());
     }
     Ok(nozdormu_ctrl_hub::EmbeddedDnsService::start(hub, svc_cfg).await?)
 }
@@ -695,99 +669,16 @@ async fn apply_bootstrap_config(cfg: &CtrlConfig, store: &dyn CtrlStore) -> Resu
     Ok(())
 }
 
-async fn resolve_hub_tls_identity(
-    cfg: &CtrlConfig,
-    store: &dyn CtrlStore,
-    cipher: &EnvelopeCipher,
-) -> Result<HubTlsIdentity, CtrlError> {
-    if let (Some(cert_path), Some(key_path)) = (&cfg.hub.tls_cert_path, &cfg.hub.tls_key_path) {
-        let cert_pem = fs::read_to_string(cert_path)?;
-        let key_pem = SecretText::new(fs::read_to_string(key_path)?);
-        return Ok(HubTlsIdentity::from_pem(cert_pem, key_pem));
-    }
-
-    let ca_state = store
-        .get_cluster_ca()
-        .await?
-        .ok_or_else(|| CtrlError::Config("cluster CA missing after initialization".to_owned()))?;
-    let ca_key_secret = cipher.open_text(SecretAad::cluster_ca(), &ca_state.encrypted_ca_key)?;
-    let ca_key = KeyPair::from_pem(ca_key_secret.expose_secret())?;
-    let issuer = Issuer::from_ca_cert_pem(&ca_state.ca_cert_pem, ca_key)?;
-
-    let mut sans = BTreeSet::new();
-    sans.insert("localhost".to_owned());
-    sans.insert("127.0.0.1".to_owned());
-    if !cfg.hub.enroll_addr.ip().is_unspecified() {
-        sans.insert(cfg.hub.enroll_addr.ip().to_string());
-    }
-    if !cfg.hub.mtls_addr.ip().is_unspecified() {
-        sans.insert(cfg.hub.mtls_addr.ip().to_string());
-    }
-    for s in &cfg.hub.tls_sans {
-        if !s.trim().is_empty() {
-            sans.insert(s.trim().to_owned());
+fn load_acme_roots(cfg: &CtrlConfig, out: &mut AcmeManagerConfig) -> Result<(), CtrlError> {
+    if let Some(path) = &cfg.acme.leaf_ca_cert_path {
+        let roots = fs::read(path)?;
+        out.leaf_roots = CertificateDer::pem_slice_iter(&roots)
+            .collect::<Result<_, _>>()
+            .map_err(|err| CtrlError::Config(err.to_string()))?;
+        if out.leaf_roots.is_empty() {
+            return Err(CtrlError::Config("empty ACME leaf trust bundle".into()));
         }
     }
-
-    let leaf_key = Zeroizing::new(KeyPair::generate_for(
-        cfg.hub.hub_cert_algorithm.rcgen_algorithm(),
-    )?);
-    let now = OffsetDateTime::now_utc();
-    let mut params = CertificateParams::default();
-    params.distinguished_name = DistinguishedName::new();
-    params
-        .distinguished_name
-        .push(DnType::CommonName, "nozdormu-ctrl-hub");
-    params.is_ca = IsCa::NoCa;
-    params.key_usages = vec![
-        KeyUsagePurpose::DigitalSignature,
-        KeyUsagePurpose::KeyEncipherment,
-    ];
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    params.not_before = now - TimeDuration::minutes(5);
-    params.not_after = now + TimeDuration::days(365);
-
-    for san in sans {
-        if let Ok(ip) = san.parse() {
-            params.subject_alt_names.push(SanType::IpAddress(ip));
-        } else if let Ok(dns) = Ia5String::try_from(san.as_str()) {
-            params.subject_alt_names.push(SanType::DnsName(dns));
-        } else {
-            warn!(san, "ignoring invalid hub TLS SAN entry");
-        }
-    }
-
-    let leaf_cert = params.signed_by(&*leaf_key, &issuer)?;
-    let chain_pem = format!("{}\n{}", leaf_cert.pem(), ca_state.ca_cert_pem);
-    Ok(HubTlsIdentity::from_pem(
-        chain_pem,
-        SecretText::new(leaf_key.serialize_pem()),
-    ))
-}
-
-fn build_acme_config(cfg: &CtrlConfig) -> Result<AcmeManagerConfig, CtrlError> {
-    let contact_urls = cfg
-        .acme
-        .contact_urls
-        .iter()
-        .map(|s| {
-            Url::parse(s).map_err(|e| CtrlError::Config(format!("invalid acme contact URL: {e}")))
-        })
-        .collect::<Result<Vec<Url>, _>>()?;
-
-    let mut out = AcmeManagerConfig {
-        renewal_check_interval: Duration::from_secs(cfg.acme.renewal_interval_secs.max(1)),
-        contact_urls,
-        pqc_strict: cfg.acme.pqc_strict,
-        ..AcmeManagerConfig::default()
-    };
-    if let Some(ref alg) = cfg.acme.default_account_key_algorithm {
-        out.default_account_key_algorithm = parse_key_algorithm(alg)?;
-    }
-    if let Some(ref alg) = cfg.acme.default_cert_key_algorithm {
-        out.default_cert_key_algorithm = Some(parse_key_algorithm(alg)?);
-    }
-
     if let Some(ref ca_path) = cfg.acme.ca_cert_path {
         let ca_pem = fs::read(ca_path)?;
         let certs = CertificateDer::pem_slice_iter(&ca_pem)
@@ -798,7 +689,7 @@ fn build_acme_config(cfg: &CtrlConfig) -> Result<AcmeManagerConfig, CtrlError> {
         out.transport_options.trust_anchors = TrustAnchors::PlatformWith(certs);
     }
 
-    Ok(out)
+    Ok(())
 }
 
 /// Waits until `SIGINT` (Ctrl-C) or `SIGTERM` is received.

@@ -28,11 +28,11 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use nozdormu_ctrl_hub::{
-    ChallengeQuorumPolicy, DnsSyncSink, HubServer, HubServerConfig, HubTlsIdentity, WatchHub,
-    WatchHubConfig,
+    ChallengeQuorumPolicy, DnsSyncSink, HubServer, HubServerConfig, WatchHub, WatchHubConfig,
 };
 use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig};
-use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore, SecretAad};
+use nozdormu_ctrl_store::UpstreamPoolConfig;
+use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore};
 use nozdormu_dns_geo::GeoEngine;
 use nozdormu_dns_gslb::{AuthoritativeEngine, QueryContext};
 use nozdormu_dns_wire::{DnsMessage, DnsName, DnsQuestion, RData, RecordType};
@@ -45,16 +45,11 @@ use nozdormu_proto::{
     DnsRecordData, DnsRecordId, DnsRevisionEvent, DnsZoneConfig, DnsZoneId, EdgeUpstreamPoolConfig,
     GslbEndpoint, GslbHealthSnapshot, GslbPoolConfig, GslbPoolId, HealthCheckConfig, IpAclConfig,
     LbPolicy, MeshExecutionMode, MeshGslbHealthSnapshotV1, MeshGslbNodeHealthDto, NodeId, Revision,
-    SecretText, SiteConfig, SiteId, SiteWafBinding, TenantConfig, TenantId, UpstreamEndpoint,
-    UpstreamPoolConfig, UpstreamPoolId, WafMode,
-};
-use rcgen::{
-    BasicConstraints, CertificateParams, CertifiedIssuer, DistinguishedName, DnType,
-    ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, PKCS_ML_DSA_65,
+    SiteConfig, SiteId, SiteWafBinding, TenantConfig, TenantId, UpstreamEndpoint, UpstreamPoolId,
+    WafMode,
 };
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
-use zeroize::Zeroizing;
 
 struct TestDnsSink {
     engine: Arc<AuthoritativeEngine>,
@@ -91,56 +86,6 @@ impl DnsSyncSink for TestDnsSink {
     ) -> Result<(), String> {
         Ok(())
     }
-}
-
-async fn build_hub_tls_identity(store: &dyn CtrlStore, cipher: &EnvelopeCipher) -> HubTlsIdentity {
-    let ca_state = store.get_cluster_ca().await.unwrap().unwrap();
-    let ca_key_secret = cipher
-        .open_text(SecretAad::cluster_ca(), &ca_state.encrypted_ca_key)
-        .unwrap();
-    let ca_key = KeyPair::from_pem(ca_key_secret.expose_secret()).unwrap();
-    let issuer = Issuer::from_ca_cert_pem(&ca_state.ca_cert_pem, ca_key).unwrap();
-
-    let leaf_key = Zeroizing::new(KeyPair::generate_for(&PKCS_ML_DSA_65).unwrap());
-    let mut params =
-        CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()]).unwrap();
-    params.distinguished_name = DistinguishedName::new();
-    params
-        .distinguished_name
-        .push(DnType::CommonName, "nozdormu-ctrl-hub");
-    params.is_ca = IsCa::NoCa;
-    params.key_usages = vec![
-        KeyUsagePurpose::DigitalSignature,
-        KeyUsagePurpose::KeyEncipherment,
-    ];
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let leaf_cert = params.signed_by(&*leaf_key, &issuer).unwrap();
-    let chain_pem = format!("{}\n{}", leaf_cert.pem(), ca_state.ca_cert_pem);
-    HubTlsIdentity::from_pem(chain_pem, SecretText::new(leaf_key.serialize_pem()))
-}
-
-fn make_mesh_certs() -> (String, String, SecretText) {
-    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    ca_params.distinguished_name = DistinguishedName::new();
-    let ca_key = KeyPair::generate().unwrap();
-    let ca_issuer = CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
-
-    let mut leaf_params =
-        CertificateParams::new(vec!["nozdormu-mesh.internal".to_owned()]).unwrap();
-    leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    leaf_params.extended_key_usages = vec![
-        ExtendedKeyUsagePurpose::ServerAuth,
-        ExtendedKeyUsagePurpose::ClientAuth,
-    ];
-    let leaf_key = KeyPair::generate().unwrap();
-    let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_issuer).unwrap();
-    (
-        ca_issuer.pem(),
-        leaf_cert.pem(),
-        SecretText::new(leaf_key.serialize_pem()),
-    )
 }
 
 async fn spawn_origin(hits: Arc<AtomicUsize>) -> SocketAddr {
@@ -227,7 +172,6 @@ fn dns_query_a(engine: &AuthoritativeEngine) -> (Vec<Ipv4Addr>, u32) {
     (ips, ttl)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_mesh_cluster_edge_cfg(
     node_id: &str,
     state_dir: std::path::PathBuf,
@@ -235,9 +179,6 @@ fn build_mesh_cluster_edge_cfg(
     mtls_addr: SocketAddr,
     join_token: String,
     ctrl_ca_pem: String,
-    mesh_ca: String,
-    mesh_cert: String,
-    mesh_key: SecretText,
 ) -> EdgeConfig {
     EdgeConfig {
         mode: EdgeMode::Cluster,
@@ -278,10 +219,6 @@ fn build_mesh_cluster_edge_cfg(
             max_relay_hops: 2,
             probe_bind_addr: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
             relay_bind_addr: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
-            ca_pem: Some(mesh_ca),
-            cert_pem: Some(mesh_cert),
-            key_pem: Some(mesh_key),
-            server_name: Some("nozdormu-mesh.internal".to_owned()),
             ..MeshConfig::default()
         },
         ..EdgeConfig::default()
@@ -315,6 +252,7 @@ async fn stage7_mesh_roster_convergence_ctrl_kill_self_heal_and_gslb_loop() {
     let pool_id = UpstreamPoolId::new("pool-origin");
     store
         .upsert_tenant(TenantConfig {
+            certificates: None,
             id: tenant_id.clone(),
             name: "mesh".to_owned(),
             created_at_ms: 1_000,
@@ -344,6 +282,7 @@ async fn stage7_mesh_roster_convergence_ctrl_kill_self_heal_and_gslb_loop() {
         .unwrap();
     store
         .upsert_site(SiteConfig {
+            automatic_https: std::collections::BTreeMap::new(),
             id: SiteId::new("site-cdn"),
             tenant_id: tenant_id.clone(),
             hosts: vec!["cdn.example.com".to_owned()],
@@ -445,7 +384,13 @@ async fn stage7_mesh_roster_convergence_ctrl_kill_self_heal_and_gslb_loop() {
         .unwrap();
     let _watcher = hub.spawn_revision_watcher();
 
-    let tls_id = build_hub_tls_identity(store.as_ref(), &cipher).await;
+    let tls_id = ca
+        .service(
+            nozdormu_ctrl_pki::Service::WatchHub,
+            ["localhost", "127.0.0.1"],
+        )
+        .await
+        .unwrap();
     let hub_handle = HubServer::new(
         hub.clone(),
         HubServerConfig {
@@ -463,14 +408,13 @@ async fn stage7_mesh_roster_convergence_ctrl_kill_self_heal_and_gslb_loop() {
     let enroll_addr = hub_handle.enroll_addr();
     let mtls_addr = hub_handle.mtls_addr();
     let ctrl_ca_pem = ca.ca_cert_pem().to_owned();
-    let (mesh_ca, mesh_cert, mesh_key) = make_mesh_certs();
 
     let mut edges = Vec::new();
     let mut edge_dirs = Vec::new();
-    for name in ["pop-tyo", "pop-sjc", "pop-fra"] {
+    for name in ["pop-tyo", "pop-sjc", "pop-fra", "pop-retired"] {
         let dir = TempDir::new().unwrap();
         let tok = ca
-            .issue_join_token(Some(NodeId::new(name)), 60)
+            .issue_join_token(Some(NodeId::new(name)), nozdormu_proto::NodeRole::Edge, 60)
             .await
             .unwrap();
         let cfg = build_mesh_cluster_edge_cfg(
@@ -480,16 +424,24 @@ async fn stage7_mesh_roster_convergence_ctrl_kill_self_heal_and_gslb_loop() {
             mtls_addr,
             tok.raw_token.expose_secret().to_owned(),
             ctrl_ca_pem.clone(),
-            mesh_ca.clone(),
-            mesh_cert.clone(),
-            mesh_key.clone(),
         );
         let h = EdgeRuntime::start_async(&cfg).await.unwrap();
+        assert!(h.mesh_relay().is_some());
+        let agent = zilliax::Credentials::current(&dir.path().join("identity"))
+            .unwrap()
+            .unwrap();
+        let peer = zilliax::Credentials::current(&dir.path().join("mesh"))
+            .unwrap()
+            .unwrap();
+        assert_ne!(agent.bundle.key_pem(), peer.bundle.key_pem());
+        assert_eq!(peer.identity.profile, zilliax::Profile::Peer);
+        assert_eq!(peer.identity.uri, Some(NodeId::new(name).identity_uri()));
         edges.push(h);
         edge_dirs.push(dir);
     }
 
     // 1. Wait for WatchHub to auto-distribute MeshRosterV1 and P2P probes to converge.
+    let retiring = edges.pop().unwrap();
     let tyo_admin = edges[0].admin_addr().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -498,7 +450,10 @@ async fn stage7_mesh_roster_convergence_ctrl_kill_self_heal_and_gslb_loop() {
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         if v["enabled"] == true
             && v["mode"] == "enforce"
-            && v["active_peer_links"].as_u64().unwrap_or(0) >= 2
+            && v["relay_fingerprint"]
+                .as_str()
+                .is_some_and(|f| f.len() == 64)
+            && v["active_peer_links"].as_u64().unwrap_or(0) >= 3
             && mesh_dns_updates.load(Ordering::Relaxed) >= 1
         {
             break;
@@ -512,6 +467,26 @@ async fn stage7_mesh_roster_convergence_ctrl_kill_self_heal_and_gslb_loop() {
     }
 
     // Verify Prometheus exposes nozdormu_mesh_* metrics.
+    let tyo = NodeId::new("pop-tyo");
+    let fingerprint = || edges[0].mesh_relay().unwrap().certificate().fingerprint;
+    let first = fingerprint();
+    hub.renew_node_cert(&tyo).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let current = fingerprint();
+            if current != first
+                && hub.current_mesh_roster().await.peers.iter().any(|peer| {
+                    peer.node_id == tyo
+                        && peer.relay_fingerprint.as_deref() == Some(current.as_str())
+                })
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
     let (mst, mbody) = http_get(tyo_admin, "127.0.0.1", "/metrics").await;
     assert_eq!(mst, StatusCode::OK);
     let mtext = String::from_utf8_lossy(&mbody);
@@ -520,11 +495,49 @@ async fn stage7_mesh_roster_convergence_ctrl_kill_self_heal_and_gslb_loop() {
     assert!(mtext.contains("nozdormu_mesh_owd_shift_us"));
     assert!(mtext.contains("nozdormu_mesh_data_liveness_saves_total"));
 
-    // 2. Kill WatchHub/HubServer completely!
+    let retired = NodeId::new("pop-retired");
+    let tyo_mesh = edges[0].mesh_engine().unwrap();
+    let before = hub.current_mesh_roster().await;
+    assert_eq!(before.peers.len(), 4);
+    let certificate = store
+        .get_node(&retired)
+        .await
+        .unwrap()
+        .unwrap()
+        .certificate_fingerprint
+        .unwrap();
+    retiring.shutdown().await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while hub.is_node_connected(&retired).await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(tyo_mesh.peer_relay_addr(&retired).is_some());
+    store
+        .update_node(
+            &retired,
+            nozdormu_ctrl_store::NodeUpdate::Revoke {
+                fingerprint: certificate,
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while tyo_mesh.peer_relay_addr(&retired).is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("offline revocation must reach other relays");
+    let after = hub.current_mesh_roster().await;
+    assert!(after.generation > before.generation);
+    assert_ne!(after.cluster_secret, before.cluster_secret);
+    assert_eq!(after.peers.len(), 3);
     hub_handle.shutdown().await;
-
-    // Wait briefly so sibling LSAs advertising healthy origin are already in pop-tyo's LSDB.
     tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(!hub.is_node_connected(&tyo).await);
 
     // 3. Break ONLY pop-tyo's direct origin leg (closed port), keeping pop-sjc/pop-fra healthy.
     let broken_cfg = EdgeUpstreamPoolConfig {
@@ -670,4 +683,55 @@ async fn stage7_mesh_roster_convergence_ctrl_kill_self_heal_and_gslb_loop() {
     for e in edges {
         e.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn stage7_mesh_external_pem_reload_keeps_last_valid_peer_generation() {
+    use nozdormu_node::CredentialKind;
+    use time::OffsetDateTime;
+    use zilliax::{Algorithm, Authority};
+    let now = OffsetDateTime::now_utc();
+    let ca = Authority::generate("peers", Algorithm::P256, now).unwrap();
+    let id = CredentialKind::MeshPeer
+        .identity(&NodeId::new("a"), Algorithm::P256)
+        .unwrap();
+    let active = ca.issuer.issue(&id, now).unwrap();
+    let next = ca.issuer.issue(&id, now).unwrap();
+    let dir = TempDir::new().unwrap();
+    let cert = dir.path().join("chain.pem");
+    let key = dir.path().join("key.pem");
+    std::fs::write(&cert, active.chain.pem()).unwrap();
+    std::fs::write(&key, active.key_pem()).unwrap();
+    let mut config: EdgeConfig =
+        toml::from_str("[listeners]\nhttp=['127.0.0.1:0']\nhttps=[]").unwrap();
+    config.mesh = MeshConfig {
+        enabled: true,
+        node_id: Some("b".into()),
+        relay_bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+        probe_bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+        ca_pem: Some(ca.root_pem().to_owned()),
+        cert_path: Some(cert.clone()),
+        key_path: Some(key.clone()),
+        ..MeshConfig::default()
+    };
+    assert!(config.validate_check().is_err());
+    config.mesh.node_id = Some("a".into());
+    config.validate_check().unwrap();
+    let edge = EdgeRuntime::start_async(&config).await.unwrap();
+    let relay = edge.mesh_relay().unwrap();
+    let endpoint = relay.local_addr();
+    std::fs::write(&cert, next.chain.pem()).unwrap();
+    tokio::time::sleep(Duration::from_millis(1250)).await;
+    assert_eq!(relay.certificate(), active.chain.info().unwrap());
+    std::fs::write(&key, next.key_pem()).unwrap();
+    let expected = next.chain.info().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while relay.certificate() != expected {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(relay.local_addr(), endpoint);
+    edge.shutdown().await;
 }

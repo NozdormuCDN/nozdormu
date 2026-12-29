@@ -3,6 +3,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,7 +19,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use nozdormu_edge_upstream::{
     DEFAULT_TCP_NOTSENT_LOWAT_BYTES, H2WindowTuning, SendOptions, TcpTransportTuning, UpstreamPool,
-    apply_tcp_tuning, empty_body, full_body,
+    UpstreamPoolManager, apply_tcp_tuning, empty_body, full_body,
 };
 use nozdormu_gateway_ir::{
     GatewayEndpointSpec, GatewayHealthCheckSpec, GatewayLbPolicy, UpstreamPoolSpec,
@@ -27,13 +29,6 @@ use nozdormu_proto::{EdgeOriginMtls, SecretText, UpstreamPoolId};
 use quinn::crypto::rustls::QuicServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-
-fn gen_localhost_cert() -> (String, String) {
-    let cert =
-        rcgen::generate_simple_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
-            .expect("rcgen cert");
-    (cert.cert.pem(), cert.signing_key.serialize_pem())
-}
 
 fn test_pool_spec(
     id: &str,
@@ -48,14 +43,7 @@ fn test_pool_spec(
         protocol,
         health_check: GatewayHealthCheckSpec::default(),
         origin_sni: Some("localhost".to_owned()),
-        origin_mtls: ca_pem.map(|ca| {
-            let (cert_pem, key_pem) = gen_localhost_cert();
-            EdgeOriginMtls {
-                client_cert_pem: cert_pem,
-                client_key_pem: SecretText::new(key_pem),
-                ca_pem: Some(ca),
-            }
-        }),
+        origin_mtls: ca_pem.map(EdgeOriginMtls::ServerAuth),
         pqc_strict: false,
         outlier_detection: None,
         session_affinity: nozdormu_gateway_ir::SessionAffinityPolicy::None,
@@ -220,17 +208,29 @@ async fn h2_adaptive_window_multiplexes_large_and_small_streams() {
 fn spawn_h3_echo_server(
     cert_pem: &str,
     key_pem: &str,
+    client_root: Option<&str>,
 ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .expect("certs");
     let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("key");
-    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(
-        nozdormu_proto::tls::provider_for_pqc_strict(false),
-    )
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .expect("tls13")
-    .with_no_client_auth()
+    let provider = nozdormu_proto::tls::provider_for_pqc_strict(false);
+    let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("tls13");
+    let mut tls_cfg = match client_root {
+        None => builder.with_no_client_auth(),
+        Some(pem) => {
+            let roots = zilliax::Trust::rustls_roots(pem).unwrap();
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots),
+                provider,
+            )
+            .build()
+            .unwrap();
+            builder.with_client_cert_verifier(verifier)
+        }
+    }
     .with_single_cert(certs, key)
     .expect("single cert");
     tls_cfg.alpn_protocols = vec![b"h3".to_vec()];
@@ -247,12 +247,20 @@ fn spawn_h3_echo_server(
                 let Ok(conn) = incoming.await else {
                     return;
                 };
+                let fingerprint = conn
+                    .peer_identity()
+                    .map(|identity| {
+                        let chain = identity.downcast::<Vec<CertificateDer<'static>>>().unwrap();
+                        zilliax::fingerprint(&chain[0])
+                    })
+                    .unwrap_or_default();
                 let Ok(mut h3_conn) =
                     h3::server::Connection::new(h3_quinn::Connection::new(conn)).await
                 else {
                     return;
                 };
                 while let Ok(Some(resolver)) = h3_conn.accept().await {
+                    let fingerprint = fingerprint.clone();
                     tokio::spawn(async move {
                         let Ok((_req, mut stream)) = resolver.resolve_request().await else {
                             return;
@@ -260,6 +268,7 @@ fn spawn_h3_echo_server(
                         let resp = Response::builder()
                             .status(StatusCode::OK)
                             .header("x-proto", "h3")
+                            .header("x-client", fingerprint)
                             .body(())
                             .expect("resp");
                         if stream.send_response(resp).await.is_ok() {
@@ -274,11 +283,78 @@ fn spawn_h3_echo_server(
     (addr, handle)
 }
 
+#[tokio::test]
+async fn upstream_h3_mtls_reload_replaces_the_quic_session() {
+    let (server, root) = nozdormu_test_pki::server(["localhost"]);
+    let issuer = nozdormu_test_pki::issuer();
+    let (addr, task) = spawn_h3_echo_server(
+        server.chain.pem(),
+        server.key_pem(),
+        Some(issuer.root_pem()),
+    );
+    let mut spec = test_pool_spec(
+        "rotating",
+        UpstreamProtocol::H3,
+        vec![GatewayEndpointSpec {
+            addr: addr.to_string(),
+            weight: 1,
+            tls: true,
+            status: nozdormu_gateway_ir::EndpointStatus::Ready,
+        }],
+        None,
+    );
+    let manager = UpstreamPoolManager::new();
+    for managed in [false, true] {
+        let client = issuer
+            .issue(
+                &zilliax::Identity::new(zilliax::Profile::Client)
+                    .with_uri("urn:nozdormu:origin:customer:rotating")
+                    .unwrap(),
+                time::OffsetDateTime::now_utc(),
+            )
+            .unwrap();
+        spec.origin_mtls = Some(if managed {
+            common::managed(&client, &root, "rotating")
+        } else {
+            EdgeOriginMtls::Mutual {
+                client_cert_pem: client.chain.pem().to_owned(),
+                client_key_pem: SecretText::new(client.key_pem()),
+                ca_pem: Some(root.clone()),
+            }
+        });
+        manager
+            .reload_gateway_specs(std::slice::from_ref(&spec))
+            .unwrap();
+        let req = Request::builder().uri("/ping").body(empty_body()).unwrap();
+        let resp = manager
+            .send_request(&spec.id, "", req, SendOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.response.headers()["x-client"],
+            client.chain.info().unwrap().fingerprint
+        );
+        if managed {
+            let pool = manager.get(&spec.id).unwrap();
+            let evidence = pool
+                .origin_deployment()
+                .unwrap()
+                .receipt(nozdormu_proto::Revision::new(8))
+                .unwrap();
+            assert_eq!(evidence.listener, addr);
+            assert_eq!(evidence.protocol, "h3");
+            assert_eq!(evidence.fingerprint, resp.response.headers()["x-client"]);
+        }
+        resp.response.into_body().collect().await.unwrap();
+    }
+    task.abort();
+}
+
 #[allow(clippy::too_many_lines)]
 #[tokio::test]
 async fn upstream_h3_pool_speaks_quic_and_auto_h3_falls_back_on_udp_blackhole() {
-    let (cert_pem, key_pem) = gen_localhost_cert();
-    let (h3_addr, h3_task) = spawn_h3_echo_server(&cert_pem, &key_pem);
+    let (server, root) = nozdormu_test_pki::server(["localhost", "127.0.0.1"]);
+    let (h3_addr, h3_task) = spawn_h3_echo_server(server.chain.pem(), server.key_pem(), None);
 
     // 1. Forced UpstreamProtocol::H3 against real QUIC + h3 server.
     let h3_pool = UpstreamPool::from_gateway_spec(&test_pool_spec(
@@ -290,7 +366,7 @@ async fn upstream_h3_pool_speaks_quic_and_auto_h3_falls_back_on_udp_blackhole() 
             tls: true,
             status: nozdormu_gateway_ir::EndpointStatus::Ready,
         }],
-        Some(cert_pem.clone()),
+        Some(root.clone()),
     ))
     .expect("h3 pool");
 
@@ -362,7 +438,7 @@ async fn upstream_h3_pool_speaks_quic_and_auto_h3_falls_back_on_udp_blackhole() 
             tls: false,
             status: nozdormu_gateway_ir::EndpointStatus::Ready,
         }],
-        Some(cert_pem),
+        Some(root),
     ))
     .expect("auto h3 pool");
 

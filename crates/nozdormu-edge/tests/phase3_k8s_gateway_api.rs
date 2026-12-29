@@ -4,7 +4,6 @@
 //! - `EdgeRuntime::start_async` in `EdgeMode::Kubernetes`: `/readyz` barrier, `Gateway`/`HTTPRoute`,
 //!   `GRPCRoute` (`h2c` trailers), `cert-manager`-style `Secret` TLS, `ReferenceGrant` live
 //!   unlock, and `EndpointSlice` `terminating && serving -> Draining` fast `EndpointDelta`
-//! - `KubeSecretLersStore` CRUD + fail-closed protection of unmanaged (`cert-manager`) Secrets
 
 #![allow(
     clippy::expect_used,
@@ -32,23 +31,16 @@ use hyper::client::conn::{http1 as client_h1, http2 as client_h2};
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use lers::proto::SubjectId;
-use lers::storage::{
-    AccountId, AccountStore as _, CertName, CertStore as _, CertificateBundle, RenewalState,
-    RenewalStateStore as _, StoredAccount,
-};
 use nozdormu_edge::{EdgeConfig, EdgeMode, EdgeRuntime, KubernetesConfig};
 use nozdormu_gateway_ir::GlobalFeatureGates;
-use nozdormu_gateway_k8s::{KubeSecretLersStore, MANAGED_BY_ANNOTATION, MANAGED_BY_LERS, Service};
+use nozdormu_gateway_k8s::Service;
 use nozdormu_k8s_client::{
     KubeAuthMode, KubeCaSource, KubeClient, KubeClientConfig, LeaseConfig, LeaseElector, Reflector,
     ReflectorStore, StatusDeduplicator,
 };
 use parking_lot::Mutex;
-use rcgen::generate_simple_self_signed;
 use rustls::ClientConfig;
 use rustls::pki_types::{CertificateDer, ServerName};
-use secrecy::SecretString;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
@@ -315,6 +307,7 @@ async fn handle_mock_req(
         st.rv += 1;
         let mut stored = payload;
         stored["metadata"]["resourceVersion"] = json!(st.rv.to_string());
+        stored["metadata"]["uid"] = json!(format!("generated-{}", st.rv));
         st.objects.insert(item_path.clone(), stored.clone());
         drop(st);
         let _ = watch_tx.send((
@@ -361,6 +354,16 @@ async fn handle_mock_req(
 
     if method == Method::DELETE {
         let mut st = state.lock();
+        if let Some(preconditions) = payload.get("preconditions")
+            && let Some(existing) = st.objects.get(&path)
+            && (preconditions["uid"] != existing["metadata"]["uid"]
+                || preconditions["resourceVersion"] != existing["metadata"]["resourceVersion"])
+        {
+            return json_resp(
+                StatusCode::CONFLICT,
+                &json!({"code":409, "reason":"Conflict", "message":"precondition mismatch"}),
+            );
+        }
         st.objects.remove(&path);
         return json_resp(StatusCode::OK, &json!({ "status": "Success" }));
     }
@@ -489,6 +492,30 @@ async fn k8s_client_reflector_bookmark_410_relist_and_token_reload() {
 }
 
 #[tokio::test]
+async fn conditional_delete_leaves_replaced_and_modified_objects_intact() {
+    let api = MockApiServer::start().await;
+    let client = KubeClient::new(KubeClientConfig::plain(api.base_url())).unwrap();
+    let collection = "/api/v1/namespaces/app/secrets";
+    let path = format!("{collection}/managed");
+    let secret = json!({"metadata":{"name":"managed", "ownerReferences":[{"apiVersion":"gateway.networking.k8s.io/v1", "kind":"Gateway", "name":"web", "uid":"gw-1", "controller":true}]}});
+    let live: nozdormu_gateway_k8s::Secret = client.create_json(collection, &secret).await.unwrap();
+    assert_eq!(live.metadata.owner_references[0].uid, "gw-1");
+    let uid = live.metadata.uid.unwrap();
+    let rv = live.metadata.resource_version.unwrap();
+    assert!(client.delete_version(&path, "old-uid", &rv).await.is_err());
+    assert!(client.delete_version(&path, &uid, "old-rv").await.is_err());
+    client.get_json::<Value>(&path).await.unwrap();
+    client.delete_version(&path, &uid, &rv).await.unwrap();
+    assert!(
+        client
+            .get_json::<Value>(&path)
+            .await
+            .unwrap_err()
+            .is_not_found()
+    );
+}
+
+#[tokio::test]
 async fn lease_elector_failover_and_status_deduplication() {
     let api = MockApiServer::start().await;
     let client = KubeClient::new(KubeClientConfig::plain(api.base_url())).unwrap();
@@ -500,8 +527,8 @@ async fn lease_elector_failover_and_status_deduplication() {
     let mut cfg2 = LeaseConfig::new("gateway-system", "leader", "pod-2");
     cfg2.renew_interval = Duration::from_millis(80);
 
-    let l1 = LeaseElector::spawn(client.clone(), cfg1, rx1);
-    let l2 = LeaseElector::spawn(client.clone(), cfg2, rx2);
+    let l1 = LeaseElector::spawn(client.clone(), cfg1.clone(), rx1);
+    let l2 = LeaseElector::spawn(client.clone(), cfg2.clone(), rx2);
 
     for _ in 0..40 {
         if l1.is_leader() || l2.is_leader() {
@@ -512,6 +539,13 @@ async fn lease_elector_failover_and_status_deduplication() {
     assert_ne!(l1.is_leader(), l2.is_leader(), "exactly one replica leads");
 
     // Shut down active leader -> standby must take over after step-down!
+    let (active, standby) = if l1.is_leader() {
+        (cfg1, cfg2)
+    } else {
+        (cfg2, cfg1)
+    };
+    let initial = active.current_term(&client).await.unwrap().unwrap();
+    assert!(standby.current_term(&client).await.unwrap().is_none());
     let (active_tx, active_h, standby_tx, standby_h) = if l1.is_leader() {
         (tx1, l1, tx2, l2)
     } else {
@@ -527,6 +561,11 @@ async fn lease_elector_failover_and_status_deduplication() {
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
     assert!(standby_h.is_leader());
+    assert!(active.current_term(&client).await.unwrap().is_none());
+    assert_ne!(
+        standby.current_term(&client).await.unwrap().unwrap(),
+        initial
+    );
     let _ = standby_tx.send(true);
     standby_h.join().await;
 
@@ -609,15 +648,15 @@ async fn kube_embedded_provider_gateway_api_reference_grant_draining_and_readyz(
     });
 
     // TLS cert Secret simulating cert-manager output.
-    let rc = generate_simple_self_signed(vec!["gw.k8s.local".to_owned()]).unwrap();
+    let (server, _) = nozdormu_test_pki::server(["gw.k8s.local"]);
     api.seed(
         "/api/v1/namespaces/app/secrets/gw-tls",
         json!({
             "metadata": { "name": "gw-tls", "namespace": "app" },
             "type": "kubernetes.io/tls",
             "data": {
-                "tls.crt": BASE64_STANDARD.encode(rc.cert.pem().as_bytes()),
-                "tls.key": BASE64_STANDARD.encode(rc.signing_key.serialize_pem().as_bytes())
+                "tls.crt": BASE64_STANDARD.encode(server.chain.pem().as_bytes()),
+                "tls.key": BASE64_STANDARD.encode(server.key_pem().as_bytes())
             }
         }),
     );
@@ -995,88 +1034,4 @@ async fn kube_embedded_provider_gateway_api_reference_grant_draining_and_readyz(
     );
 
     handle.shutdown().await;
-}
-
-#[tokio::test]
-async fn kube_secret_lers_store_crud_and_cert_manager_guard() {
-    let api = MockApiServer::start().await;
-    let client = KubeClient::new(KubeClientConfig::plain(api.base_url())).unwrap();
-    let store = KubeSecretLersStore::new(client, "gateway-system");
-
-    // 1. Account roundtrip
-    let acc_id = AccountId::try_new("prod-acme").unwrap();
-    let acc = StoredAccount {
-        directory: url::Url::parse("https://acme.invalid/dir").unwrap(),
-        account_url: url::Url::parse("https://acme.invalid/acct/1").unwrap(),
-        contact: vec![url::Url::parse("mailto:ops@example.com").unwrap()],
-        private_key_pem: SecretString::from("PEM-KEY"),
-        pending_private_key_pem: None,
-        created_at: time::OffsetDateTime::now_utc(),
-    };
-    store.save_account(&acc_id, &acc).await.unwrap();
-    let loaded_acc = store.load_account(&acc_id).await.unwrap().unwrap();
-    assert_eq!(loaded_acc.account_url, acc.account_url);
-
-    // 2. Cert save/load/list with `managed-by: lers` annotation
-    let rc = generate_simple_self_signed(vec!["lers.k8s.local".to_owned()]).unwrap();
-    let cn = CertName::from_subject(&SubjectId::try_new("lers.k8s.local").unwrap());
-    let bundle = CertificateBundle::try_new(
-        cn.clone(),
-        rc.cert.pem(),
-        SecretString::from(rc.signing_key.serialize_pem()),
-    )
-    .unwrap();
-    store.save_certificate(&bundle).await.unwrap();
-    let loaded_cert = store.load_certificate(&cn).await.unwrap().unwrap();
-    assert_eq!(loaded_cert.name(), &cn);
-    assert_eq!(store.list_certificates().await.unwrap(), vec![cn.clone()]);
-    let saved_obj = api
-        .state
-        .lock()
-        .objects
-        .get("/api/v1/namespaces/gateway-system/secrets/nozdormu-lers-cert-lers.k8s.local")
-        .unwrap()
-        .clone();
-    assert_eq!(
-        saved_obj["metadata"]["annotations"][MANAGED_BY_ANNOTATION].as_str(),
-        Some(MANAGED_BY_LERS)
-    );
-
-    // 3. Renewal state roundtrip
-    let rs = RenewalState::default();
-    store.save_renewal_state(&cn, &rs).await.unwrap();
-    assert!(store.load_renewal_state(&cn).await.unwrap().is_some());
-
-    // 4. Pre-existing unmanaged (cert-manager) Secret MUST NOT be overwritten!
-    let ext_cn = CertName::from_subject(&SubjectId::try_new("ext.k8s.local").unwrap());
-    api.seed(
-        "/api/v1/namespaces/gateway-system/secrets/nozdormu-lers-cert-ext.k8s.local",
-        json!({
-            "metadata": {
-                "name": "nozdormu-lers-cert-ext.k8s.local",
-                "namespace": "gateway-system",
-                "annotations": { "cert-manager.io/issuer-name": "letsencrypt" }
-            },
-            "type": "kubernetes.io/tls",
-            "data": { "tls.crt": "T0xE", "tls.key": "S0VZ" }
-        }),
-    );
-    let ext_rc = generate_simple_self_signed(vec!["ext.k8s.local".to_owned()]).unwrap();
-    let ext_bundle = CertificateBundle::try_new(
-        ext_cn,
-        ext_rc.cert.pem(),
-        SecretString::from(ext_rc.signing_key.serialize_pem()),
-    )
-    .unwrap();
-    assert!(store.save_certificate(&ext_bundle).await.is_err());
-    let still_old = api
-        .state
-        .lock()
-        .objects
-        .get("/api/v1/namespaces/gateway-system/secrets/nozdormu-lers-cert-ext.k8s.local")
-        .unwrap()["data"]["tls.crt"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert_eq!(still_old, "T0xE", "cert-manager Secret must stay untouched");
 }

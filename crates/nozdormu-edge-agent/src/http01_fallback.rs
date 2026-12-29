@@ -1,5 +1,4 @@
-//! Control-plane HTTP-01 fallback client querying `nozdormu-ctrl-hub` when an edge node lacks
-//! a local `Http01Responder` lease for `/.well-known/acme-challenge/<token>`.
+#![doc = "Control-plane fallback for host-bound HTTP-01 proofs."]
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,7 +6,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http::header::HOST;
 use http::{Method, Request, StatusCode};
-use http_body_util::{BodyExt as _, Empty};
+use http_body_util::{BodyExt as _, Empty, Limited};
 use hyper_util::rt::TokioIo;
 use nozdormu_edge_proxy::{BoxFuture, Http01FallbackClient};
 use rustls::ClientConfig;
@@ -15,7 +14,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 use crate::error::AgentError;
-use crate::identity::{ParsedEndpoint, build_server_auth_client_config};
+use nozdormu_node::{ParsedEndpoint, build_server_auth_client_config};
 
 const FALLBACK_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_KEY_AUTH_BYTES: usize = 8192;
@@ -57,12 +56,19 @@ impl HubHttp01FallbackClient {
         })
     }
 
-    async fn fetch_inner(&self, token: &str) -> Option<String> {
+    async fn fetch_inner(&self, host: &str, token: &str) -> Option<String> {
         let path = format!("/.well-known/acme-challenge/{token}");
         let req = Request::builder()
             .method(Method::GET)
             .uri(&path)
-            .header(HOST, &self.endpoint.host_header)
+            .header(
+                HOST,
+                if host.contains(':') {
+                    format!("[{host}]")
+                } else {
+                    host.to_owned()
+                },
+            )
             .body(Empty::<Bytes>::new())
             .ok()?;
 
@@ -107,11 +113,14 @@ impl HubHttp01FallbackClient {
         if resp.status() != StatusCode::OK {
             return None;
         }
-        let body = tokio::time::timeout(FALLBACK_TIMEOUT, resp.into_body().collect())
-            .await
-            .ok()?
-            .ok()?
-            .to_bytes();
+        let body = tokio::time::timeout(
+            FALLBACK_TIMEOUT,
+            Limited::new(resp.into_body(), MAX_KEY_AUTH_BYTES).collect(),
+        )
+        .await
+        .ok()?
+        .ok()?
+        .to_bytes();
         if body.is_empty() || body.len() > MAX_KEY_AUTH_BYTES {
             return None;
         }
@@ -120,7 +129,11 @@ impl HubHttp01FallbackClient {
 }
 
 impl Http01FallbackClient for HubHttp01FallbackClient {
-    fn fetch_key_authorization<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Option<String>> {
-        Box::pin(async move { self.fetch_inner(token).await })
+    fn fetch_key_authorization<'a>(
+        &'a self,
+        host: &'a str,
+        token: &'a str,
+    ) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move { self.fetch_inner(host, token).await })
     }
 }

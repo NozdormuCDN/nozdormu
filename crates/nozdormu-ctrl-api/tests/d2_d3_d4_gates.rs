@@ -16,8 +16,9 @@ use hyper::body::{Body, Frame};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use nozdormu_ctrl_acme::{AcmeManager, AcmeManagerConfig};
 use nozdormu_ctrl_api::{CtrlApiConfig, CtrlApiServer, CtrlApiServerHandle};
-use nozdormu_ctrl_hub::{HubServer, HubServerConfig, HubTlsIdentity, WatchHub, WatchHubConfig};
+use nozdormu_ctrl_hub::{HubServer, HubServerConfig, WatchHub, WatchHubConfig};
 use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig};
+use nozdormu_ctrl_store::UpstreamPoolConfig;
 use nozdormu_ctrl_store::{
     CtrlStore, EnvelopeCipher, RedbCtrlStore, StoreError, bytes_to_hex, now_unix_ms, random_bytes,
     sha256_bytes,
@@ -25,20 +26,19 @@ use nozdormu_ctrl_store::{
 use nozdormu_proto::{
     ApiTokenDto, ApiTokenRole, CachePolicyConfig, CompressionConfig, CtrlToEdgeFrame,
     EdgeClusterSnapshot, EdgeClusterSnapshotV2, EdgeConfigDeltaOp, EdgeRevisionEvent,
-    EdgeToCtrlFrame, EnrollRequest, EnrollResponse, HealthCheckConfig, IpAclConfig, LbPolicy,
+    EdgeToCtrlFrame, EnrollResponse, HealthCheckConfig, IpAclConfig, LbPolicy,
     MAX_AGENT_ENC_FILE_BYTES, MAX_DELTA_BATCH_WIRE_BYTES, MAX_HUB_WIRE_FRAME_BYTES,
     MAX_SNAPSHOT_ENC_OVERHEAD_BYTES, NodeId, ObservationSessionSnapshot, PurgeKind, PurgeMode,
     PurgeRequest, Revision, SiteConfig, SiteId, SiteWafBinding, TenantConfig, TenantId,
-    UpstreamEndpoint, UpstreamPoolConfig, UpstreamPoolId, check_agent_enc_file_limit,
-    check_delta_batch_wire_limit, check_full_snapshot_wire_limit, encode_frame,
-    encode_frame_with_limit, snapshot_enc_len_upper_bound, wire_frame_total_len,
+    UpstreamEndpoint, UpstreamPoolId, check_agent_enc_file_limit, check_delta_batch_wire_limit,
+    check_full_snapshot_wire_limit, encode_frame, encode_frame_with_limit,
+    snapshot_enc_len_upper_bound, wire_frame_total_len,
 };
 use reqwest::StatusCode;
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::ClientConfig;
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tempfile::TempDir;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -61,52 +61,6 @@ impl Body for ChannelBody {
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
         }
-    }
-}
-
-#[derive(Debug)]
-struct TrustSpecificCert {
-    expected_der: Vec<u8>,
-}
-
-impl ServerCertVerifier for TrustSpecificCert {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        if end_entity.as_ref() == self.expected_der.as_slice() {
-            Ok(ServerCertVerified::assertion())
-        } else {
-            Err(rustls::Error::General("server cert mismatch".to_owned()))
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        aws_lc_rs::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
     }
 }
 
@@ -171,12 +125,9 @@ async fn setup_ctrl() -> Harness {
         ca.clone(),
         WatchHubConfig::default(),
     );
-    let dummy_ca = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
     let mut acme_cfg = AcmeManagerConfig::default();
     acme_cfg.transport_options.trust_anchors =
-        lers::core::TrustAnchors::Only(vec![rustls_pki_types::CertificateDer::from(
-            dummy_ca.cert.der().to_vec(),
-        )]);
+        lers::core::TrustAnchors::Only(vec![ca.ca_cert_der().clone()]);
     let acme = Arc::new(AcmeManager::with_reqwest_transport(hub.clone(), acme_cfg).unwrap());
     let cfg = CtrlApiConfig::plaintext(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
     let handle = CtrlApiServer::new(hub.clone(), acme, cfg)
@@ -201,6 +152,7 @@ fn make_tenant_and_pool() -> (TenantConfig, UpstreamPoolConfig) {
     let tid = TenantId::new("t1");
     (
         TenantConfig {
+            certificates: None,
             id: tid.clone(),
             name: "Tenant 1".to_owned(),
             enabled: true,
@@ -384,6 +336,7 @@ async fn d2_64mib_three_length_limits_boundary_negatives_and_recovery() {
         .map(|i| format!("host-{i:07}.very-long-cdn-domain-exceeding-limit.example.com"))
         .collect();
     let big_site = SiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("s-oversize"),
         tenant_id: TenantId::new("t1"),
         hosts: big_hosts,
@@ -539,15 +492,19 @@ async fn d4_ctrl_observation_session_id_tracks_high_water_without_zeroing() {
 
     // Spin up HubServer on loopback so we can exercise real mTLS WatchHub session connect/disconnect
     let tls_identity =
-        HubTlsIdentity::generate_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
-            .unwrap();
+        h.ca.service(
+            nozdormu_ctrl_pki::Service::WatchHub,
+            ["localhost", "127.0.0.1"],
+        )
+        .await
+        .unwrap();
     let hub_handle = HubServer::new(
         h.hub.clone(),
         HubServerConfig {
             enroll_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             mtls_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             http01_addr: None,
-            tls_identity: tls_identity.clone(),
+            tls_identity,
             mtls_tls_identity: None,
             provider: None,
         },
@@ -559,19 +516,20 @@ async fn d4_ctrl_observation_session_id_tracks_high_water_without_zeroing() {
     let mtls_addr = hub_handle.mtls_addr();
 
     let join =
-        h.ca.issue_join_token(Some(NodeId::new("edge-obs-1")), 300)
-            .await
-            .unwrap();
+        h.ca.issue_join_token(
+            Some(NodeId::new("edge-obs-1")),
+            nozdormu_proto::NodeRole::Edge,
+            300,
+        )
+        .await
+        .unwrap();
 
     // Enroll edge node before opening observation window
-    let enroll_cert_der =
-        CertificateDer::from_pem_slice(tls_identity.cert_chain_pem.as_bytes()).unwrap();
-    let mut roots = RootCertStore::empty();
-    roots.add(enroll_cert_der.clone()).unwrap();
+    let roots = h.ca.root_cert_store().unwrap();
     let enroll_tls = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()
-        .with_root_certificates(roots)
+        .with_root_certificates(roots.clone())
         .with_no_client_auth();
     let enroll_conn = TlsConnector::from(Arc::new(enroll_tls))
         .connect(
@@ -587,17 +545,19 @@ async fn d4_ctrl_observation_session_id_tracks_high_water_without_zeroing() {
     tokio::spawn(async move {
         let _ = enroll_driver.await;
     });
+    let (request, key) = nozdormu_test_pki::enrollment(
+        h.ca.node_algorithm(),
+        &NodeId::new("edge-obs-1"),
+        nozdormu_proto::NodeRole::Edge,
+        join.raw_token.expose_secret(),
+    );
     let enroll_req = hyper::Request::builder()
         .method(Method::POST)
         .uri("/hub/v1/enroll")
         .header("host", "localhost")
         .header("content-type", "application/json")
         .body(Full::new(Bytes::from(
-            serde_json::to_vec(&EnrollRequest {
-                join_token: join.raw_token.expose_secret().to_owned(),
-                node_id: NodeId::new("edge-obs-1"),
-            })
-            .unwrap(),
+            serde_json::to_vec(&request).unwrap(),
         )))
         .unwrap();
     let enroll_resp = enroll_sender.send_request(enroll_req).await.unwrap();
@@ -633,14 +593,11 @@ async fn d4_ctrl_observation_session_id_tracks_high_water_without_zeroing() {
     let node_certs = CertificateDer::pem_slice_iter(enrolled.node_cert_pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
-    let node_key = PrivateKeyDer::from_pem_slice(enrolled.node_key_pem.as_bytes()).unwrap();
+    let node_key = PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap();
     let mut mtls_cfg = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(TrustSpecificCert {
-            expected_der: enroll_cert_der.as_ref().to_vec(),
-        }))
+        .with_root_certificates(roots)
         .with_client_auth_cert(node_certs, node_key)
         .unwrap();
     mtls_cfg.alpn_protocols = vec![b"h2".to_vec()];
@@ -663,6 +620,7 @@ async fn d4_ctrl_observation_session_id_tracks_high_water_without_zeroing() {
         .method(Method::POST)
         .uri("/hub/v1/stream")
         .header("host", "localhost")
+        .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
         .body(ChannelBody { rx })
         .unwrap();
     let _stream_resp = h2_sender.send_request(stream_req).await.unwrap();
@@ -713,6 +671,7 @@ async fn d4_ctrl_observation_session_id_tracks_high_water_without_zeroing() {
         .unwrap();
     h.store
         .upsert_site(SiteConfig {
+            automatic_https: std::collections::BTreeMap::new(),
             id: SiteId::new("obs-site"),
             tenant_id: TenantId::new("obs-t"),
             hosts: vec!["obs.example.test".to_owned()],

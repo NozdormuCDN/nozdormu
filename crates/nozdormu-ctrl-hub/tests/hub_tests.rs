@@ -14,13 +14,10 @@ use http_body_util::{BodyExt as _, Full};
 use hyper::body::{Body, Frame, Incoming};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use nozdormu_ctrl_hub::{
-    ChallengeQuorumPolicy, DnsSyncSink, HubError, HubServer, HubServerConfig, HubTlsIdentity,
-    WatchHub, WatchHubConfig,
+    ChallengeQuorumPolicy, DnsSyncSink, HubError, HubServer, HubServerConfig, WatchHub,
+    WatchHubConfig,
 };
-use nozdormu_ctrl_pki::{
-    ClusterCa, ClusterCaConfig, ClusterCertAlgorithm, detect_cert_algorithm,
-    parse_cert_not_after_unix, verify_edge_peer_san,
-};
+use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig, ClusterCertAlgorithm, detect_cert_algorithm};
 use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore, SecretAad};
 use nozdormu_proto::tls::{PQC_KX_GROUPS, cluster_mtls_provider};
 use nozdormu_proto::{
@@ -32,13 +29,10 @@ use nozdormu_proto::{
     SecretText, SiteConfig, SiteId, SiteMetricsSummary, SiteWafBinding, TenantConfig, TenantId,
     UpstreamPoolId, UrlAuthConfig, UrlAuthMode, encode_frame, try_decode_frame,
 };
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use rustls::{
-    ClientConfig, DigitallySignedStruct, ProtocolVersion, RootCertStore, SignatureScheme,
-};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::{ClientConfig, ProtocolVersion};
 use tempfile::TempDir;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -64,61 +58,12 @@ impl Body for ChannelBody {
     }
 }
 
-#[derive(Debug)]
-struct TrustSpecificCert {
-    expected_der: Vec<u8>,
-}
-
-impl ServerCertVerifier for TrustSpecificCert {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        if end_entity.as_ref() == self.expected_der.as_slice() {
-            Ok(ServerCertVerified::assertion())
-        } else {
-            Err(rustls::Error::General(
-                "unexpected server cert DER".to_owned(),
-            ))
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        aws_lc_rs::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
 async fn setup_hub() -> (
     TempDir,
     Arc<dyn CtrlStore>,
     Arc<EnvelopeCipher>,
     Arc<ClusterCa>,
     WatchHub,
-    HubTlsIdentity,
     nozdormu_ctrl_hub::HubServerHandle,
 ) {
     let dir = TempDir::new().unwrap();
@@ -138,9 +83,13 @@ async fn setup_hub() -> (
         .unwrap(),
     );
 
-    let tls_identity =
-        HubTlsIdentity::generate_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
-            .unwrap();
+    let tls_identity = ca
+        .service(
+            nozdormu_ctrl_pki::Service::WatchHub,
+            ["localhost", "127.0.0.1"],
+        )
+        .await
+        .unwrap();
     let hub = WatchHub::new(
         Arc::clone(&store),
         Arc::clone(&cipher),
@@ -157,7 +106,7 @@ async fn setup_hub() -> (
         enroll_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
         mtls_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
         http01_addr: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
-        tls_identity: tls_identity.clone(),
+        tls_identity,
         mtls_tls_identity: None,
         provider: None,
     };
@@ -166,41 +115,33 @@ async fn setup_hub() -> (
         .await
         .unwrap();
 
-    (dir, store, cipher, ca, hub, tls_identity, handle)
+    (dir, store, cipher, ca, hub, handle)
 }
 
-fn tls_client_no_client_auth(hub_cert_pem: &str) -> Arc<ClientConfig> {
-    let cert_der = CertificateDer::from_pem_slice(hub_cert_pem.as_bytes()).unwrap();
-    let mut roots = RootCertStore::empty();
-    roots.add(cert_der).unwrap();
+fn tls_client_no_client_auth(ca: &ClusterCa) -> Arc<ClientConfig> {
     let mut cfg = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()
-        .with_root_certificates(roots)
+        .with_root_certificates(ca.root_cert_store().unwrap())
         .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     Arc::new(cfg)
 }
 
 fn tls_client_with_mtls(
-    hub_cert_pem: &str,
+    ca: &ClusterCa,
     node_cert_pem: &str,
     node_key_pem: &str,
 ) -> Arc<ClientConfig> {
-    let hub_cert_der = CertificateDer::from_pem_slice(hub_cert_pem.as_bytes()).unwrap();
     let node_certs = CertificateDer::pem_slice_iter(node_cert_pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     let node_key = PrivateKeyDer::from_pem_slice(node_key_pem.as_bytes()).unwrap();
 
-    let verifier = Arc::new(TrustSpecificCert {
-        expected_der: hub_cert_der.as_ref().to_vec(),
-    });
     let mut cfg = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
+        .with_root_certificates(ca.root_cert_store().unwrap())
         .with_client_auth_cert(node_certs, node_key)
         .unwrap();
     cfg.alpn_protocols = vec![b"h2".to_vec()];
@@ -209,10 +150,10 @@ fn tls_client_with_mtls(
 
 async fn enroll_via_https(
     addr: SocketAddr,
-    hub_cert_pem: &str,
+    ca: &ClusterCa,
     req_body: &EnrollRequest,
 ) -> (StatusCode, Vec<u8>) {
-    let connector = TlsConnector::from(tls_client_no_client_auth(hub_cert_pem));
+    let connector = TlsConnector::from(tls_client_no_client_auth(ca));
     let tcp = TcpStream::connect(addr).await.unwrap();
     let server_name = ServerName::try_from("localhost").unwrap();
     let tls = connector.connect(server_name, tcp).await.unwrap();
@@ -245,15 +186,11 @@ async fn enroll_via_https(
 
 async fn connect_h2_stream(
     addr: SocketAddr,
-    hub_cert_pem: &str,
+    ca: &ClusterCa,
     node_cert_pem: &str,
     node_key_pem: &str,
 ) -> (mpsc::Sender<EdgeToCtrlFrame>, FrameReader) {
-    let connector = TlsConnector::from(tls_client_with_mtls(
-        hub_cert_pem,
-        node_cert_pem,
-        node_key_pem,
-    ));
+    let connector = TlsConnector::from(tls_client_with_mtls(ca, node_cert_pem, node_key_pem));
     let tcp = TcpStream::connect(addr).await.unwrap();
     let server_name = ServerName::try_from("localhost").unwrap();
     let tls = connector.connect(server_name, tcp).await.unwrap();
@@ -266,6 +203,26 @@ async fn connect_h2_stream(
         let _ = conn.await;
     });
 
+    let (closed, rx) = mpsc::channel(1);
+    drop(closed);
+    let request = Request::post("/hub/v1/dns-stream")
+        .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
+        .body(ChannelBody { rx })
+        .unwrap();
+    assert_eq!(
+        sender.send_request(request).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let (wrong_tx, wrong_rx) = mpsc::channel::<Bytes>(1);
+    drop(wrong_tx);
+    let wrong = Request::builder()
+        .method(Method::POST)
+        .uri("/hub/v1/stream")
+        .header("content-type", "application/octet-stream")
+        .body(ChannelBody { rx: wrong_rx })
+        .unwrap();
+    let response = sender.send_request(wrong).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     let (raw_tx, raw_rx) = mpsc::channel::<Bytes>(64);
     let (frame_tx, mut frame_rx) = mpsc::channel::<EdgeToCtrlFrame>(64);
     tokio::spawn(async move {
@@ -281,6 +238,7 @@ async fn connect_h2_stream(
         .method(Method::POST)
         .uri("/hub/v1/stream")
         .header("host", "localhost")
+        .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
         .body(ChannelBody { rx: raw_rx })
         .unwrap();
     let resp = sender.send_request(req).await.unwrap();
@@ -325,6 +283,7 @@ fn sample_site(id: &str, cipher: &EnvelopeCipher) -> SiteConfig {
         .seal_text(aad, &SecretText::new("super-secret-hmac"))
         .unwrap();
     SiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new(id),
         tenant_id: TenantId::new("t1"),
         hosts: vec![format!("{id}.example.com")],
@@ -349,11 +308,12 @@ fn sample_site(id: &str, cipher: &EnvelopeCipher) -> SiteConfig {
 
 #[tokio::test]
 async fn enroll_h2_stream_snapshot_delta_telemetry_renew_and_http01_fallback() {
-    let (_dir, store, cipher, ca, hub, tls_identity, handle) = setup_hub().await;
+    let (_dir, store, cipher, ca, hub, handle) = setup_hub().await;
 
     // Seed initial tenant & site (rev 1) before edge connects.
     store
         .upsert_tenant(TenantConfig {
+            certificates: None,
             id: TenantId::new("t1"),
             name: "Tenant One".to_owned(),
             enabled: true,
@@ -370,38 +330,35 @@ async fn enroll_h2_stream_snapshot_delta_telemetry_renew_and_http01_fallback() {
     // 1. Node Enrollment via HTTPS POST /hub/v1/enroll (no client cert).
     let node_id = NodeId::new("edge-hk-01");
     let join_token = ca
-        .issue_join_token(Some(node_id.clone()), 300)
+        .issue_join_token(Some(node_id.clone()), nozdormu_proto::NodeRole::Edge, 300)
         .await
         .unwrap();
-    let enroll_req = EnrollRequest {
-        node_id: node_id.clone(),
-        join_token: join_token.raw_token.expose_secret().to_owned(),
-    };
-    let (status, body) = enroll_via_https(
-        handle.enroll_addr(),
-        &tls_identity.cert_chain_pem,
-        &enroll_req,
-    )
-    .await;
+    let (enroll_req, enrolled_key) = nozdormu_test_pki::enrollment(
+        ca.node_algorithm(),
+        &node_id,
+        nozdormu_proto::NodeRole::Edge,
+        join_token.raw_token.expose_secret(),
+    );
+    let (status, body) = enroll_via_https(handle.enroll_addr(), &ca, &enroll_req).await;
     assert_eq!(status, StatusCode::OK);
     let enrolled: EnrollResponse = serde_json::from_slice(&body).unwrap();
     assert_eq!(enrolled.cluster_ca_pem, ca.ca_cert_pem());
 
     // Single-use token replay must be rejected with 401.
-    let (replay_status, _) = enroll_via_https(
-        handle.enroll_addr(),
-        &tls_identity.cert_chain_pem,
-        &enroll_req,
-    )
-    .await;
-    assert_eq!(replay_status, StatusCode::UNAUTHORIZED);
+    let (replay_status, replay_body) =
+        enroll_via_https(handle.enroll_addr(), &ca, &enroll_req).await;
+    assert_eq!(replay_status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<EnrollResponse>(&replay_body).unwrap(),
+        enrolled
+    );
 
     // 2. Bidirectional mTLS H2 stream: Hello(rev=0) -> FullSnapshot.
     let (tx, mut rx) = connect_h2_stream(
         handle.mtls_addr(),
-        &tls_identity.cert_chain_pem,
+        &ca,
         &enrolled.node_cert_pem,
-        &enrolled.node_key_pem,
+        enrolled_key.expose_secret(),
     )
     .await;
 
@@ -529,22 +486,20 @@ async fn enroll_h2_stream_snapshot_delta_telemetry_renew_and_http01_fallback() {
     assert!(String::from_utf8_lossy(&waf_events[3].ocsf_json).contains("\"seq\":2"));
 
     // 5. RenewNodeCert pushes rotated leaf cert over the live stream.
-    let renewed = hub.renew_node_cert(&node_id).await.unwrap();
+    hub.renew_node_cert(&node_id).await.unwrap();
     let renew_frame = tokio::time::timeout(Duration::from_secs(2), rx.next_frame())
         .await
         .unwrap()
         .unwrap();
-    match renew_frame {
-        CtrlToEdgeFrame::RenewNodeCert { chain_pem, key_pem } => {
-            assert_eq!(chain_pem, renewed.chain_pem);
-            assert_eq!(key_pem.expose_secret(), renewed.key_pem.expose_secret());
-            let der = CertificateDer::from_pem_slice(chain_pem.as_bytes()).unwrap();
-            assert_eq!(verify_edge_peer_san(der.as_ref()).unwrap(), node_id);
-        }
-        other => panic!("expected RenewNodeCert, got {other:?}"),
-    }
-
-    // 6. ChallengeCommand + ChallengeAck over the live stream.
+    assert_eq!(renew_frame, CtrlToEdgeFrame::RenewNodeCert);
+    assert!(
+        hub.store()
+            .get_node(&node_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .renewal_requested
+    );
     let hub_clone = hub.clone();
     let challenge_task = tokio::spawn(async move {
         hub_clone
@@ -553,7 +508,8 @@ async fn enroll_h2_stream_snapshot_delta_telemetry_renew_and_http01_fallback() {
                 ChallengeOp::UpsertHttp01 {
                     subject: "cdn.example.com".to_owned(),
                     token: "tok-abc".to_owned(),
-                    key_authorization: "tok-abc.thumb".to_owned(),
+                    key_authorization: "tok-abc.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                        .to_owned(),
                     ttl_secs: 60,
                 },
             )
@@ -589,6 +545,15 @@ async fn enroll_h2_stream_snapshot_delta_telemetry_renew_and_http01_fallback() {
         let _ = conn.await;
     });
 
+    let wrong_req = Request::builder()
+        .method(Method::GET)
+        .uri("/.well-known/acme-challenge/tok-abc")
+        .header("host", "other.example.com")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let wrong = http_sender.send_request(wrong_req).await.unwrap();
+    assert_eq!(wrong.status(), StatusCode::NOT_FOUND);
+    let _ = wrong.into_body().collect().await.unwrap();
     let get_req = Request::builder()
         .method(Method::GET)
         .uri("/.well-known/acme-challenge/tok-abc")
@@ -598,7 +563,10 @@ async fn enroll_h2_stream_snapshot_delta_telemetry_renew_and_http01_fallback() {
     let resp = http_sender.send_request(get_req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = resp.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(body.as_ref(), b"tok-abc.thumb");
+    assert_eq!(
+        body.as_ref(),
+        b"tok-abc.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    );
 
     // Removing the challenge clears the HTTP-01 fallback map.
     hub.remove_challenge("ch-1").await.unwrap();
@@ -622,7 +590,23 @@ async fn enroll_h2_stream_snapshot_delta_telemetry_renew_and_http01_fallback() {
         .unwrap();
     let resp = http_sender.send_request(get_missing).await.unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-
+    let fingerprint = node_status.certificate_fingerprint.unwrap();
+    hub.revoke_node_cert(&node_id, fingerprint).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while hub.is_node_connected(&node_id).await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        store
+            .get_node(&node_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .certificate_revoked
+    );
     drop(tx);
     drop(rx);
     handle.shutdown().await;
@@ -630,17 +614,20 @@ async fn enroll_h2_stream_snapshot_delta_telemetry_renew_and_http01_fallback() {
 
 #[tokio::test]
 async fn reconnect_delta_catchup_compacted_snapshot_fallback_and_san_enforcement() {
-    let (_dir, store, cipher, ca, _hub, tls_identity, handle) = setup_hub().await;
+    let (_dir, store, cipher, ca, _hub, handle) = setup_hub().await;
 
     let node_id = NodeId::new("edge-sg-01");
     let jt = ca
-        .issue_join_token(Some(node_id.clone()), 300)
+        .issue_join_token(Some(node_id.clone()), nozdormu_proto::NodeRole::Edge, 300)
         .await
         .unwrap();
-    let enrolled = ca
-        .enroll_node(&node_id, jt.raw_token.expose_secret())
-        .await
-        .unwrap();
+    let (request, enrolled_key) = nozdormu_test_pki::enrollment(
+        ca.node_algorithm(),
+        &node_id,
+        nozdormu_proto::NodeRole::Edge,
+        jt.raw_token.expose_secret(),
+    );
+    let enrolled = ca.enroll_node(request).await.unwrap();
 
     // Commit rev 1, rev 2, rev 3.
     let _ = store
@@ -660,9 +647,9 @@ async fn reconnect_delta_catchup_compacted_snapshot_fallback_and_san_enforcement
     {
         let (tx, mut rx) = connect_h2_stream(
             handle.mtls_addr(),
-            &tls_identity.cert_chain_pem,
+            &ca,
             &enrolled.node_cert_pem,
-            enrolled.node_key_pem.expose_secret(),
+            enrolled_key.expose_secret(),
         )
         .await;
         tx.send(EdgeToCtrlFrame::Hello {
@@ -698,9 +685,9 @@ async fn reconnect_delta_catchup_compacted_snapshot_fallback_and_san_enforcement
     {
         let (tx, mut rx) = connect_h2_stream(
             handle.mtls_addr(),
-            &tls_identity.cert_chain_pem,
+            &ca,
             &enrolled.node_cert_pem,
-            enrolled.node_key_pem.expose_secret(),
+            enrolled_key.expose_secret(),
         )
         .await;
         tx.send(EdgeToCtrlFrame::Hello {
@@ -727,9 +714,9 @@ async fn reconnect_delta_catchup_compacted_snapshot_fallback_and_san_enforcement
     {
         let (tx, mut rx) = connect_h2_stream(
             handle.mtls_addr(),
-            &tls_identity.cert_chain_pem,
+            &ca,
             &enrolled.node_cert_pem,
-            enrolled.node_key_pem.expose_secret(),
+            enrolled_key.expose_secret(),
         )
         .await;
         tx.send(EdgeToCtrlFrame::Hello {
@@ -750,26 +737,51 @@ async fn reconnect_delta_catchup_compacted_snapshot_fallback_and_san_enforcement
 
 #[tokio::test]
 async fn zero_node_http01_fallback_vs_required_quorum_and_rejection() {
-    let (_dir, _store, _cipher, _ca, hub, _tls_identity, handle) = setup_hub().await;
+    let (_dir, _store, _cipher, _ca, hub, handle) = setup_hub().await;
 
     // 0 nodes connected: HTTP-01 fallback succeeds under AllConnectedOrHttp01Fallback.
+    let proof = |thumb: &str| ChallengeOp::UpsertHttp01 {
+        subject: "Fallback.Example.Com".to_owned(),
+        token: "tok-zero".to_owned(),
+        key_authorization: format!("tok-zero.{thumb}"),
+        ttl_secs: 60,
+    };
+    let thumb = "a".repeat(43);
+    hub.broadcast_challenge("ch-http-0".to_owned(), proof(&thumb))
+        .await
+        .unwrap();
+    assert!(
+        hub.broadcast_challenge("other".to_owned(), proof(&"b".repeat(43)))
+            .await
+            .is_err()
+    );
+    assert!(
+        hub.broadcast_challenge("ch-http-0".to_owned(), proof("invalid"))
+            .await
+            .is_err()
+    );
+    hub.remove_challenge("other").await.unwrap();
+    assert_eq!(
+        hub.lookup_http01_challenge("fallback.example.com", "tok-zero"),
+        Some(format!("tok-zero.{thumb}"))
+    );
+    assert!(
+        hub.lookup_http01_challenge("wrong.example.com", "tok-zero")
+            .is_none()
+    );
     hub.broadcast_challenge(
-        "ch-http-0".to_owned(),
-        ChallengeOp::UpsertHttp01 {
-            subject: "fallback.example.com".to_owned(),
-            token: "tok-zero".to_owned(),
-            key_authorization: "tok-zero.key".to_owned(),
-            ttl_secs: 60,
+        "release".to_owned(),
+        ChallengeOp::Remove {
+            challenge_id: "ch-http-0".to_owned(),
         },
     )
     .await
     .unwrap();
-    assert_eq!(
-        hub.lookup_http01_challenge("tok-zero").await.as_deref(),
-        Some("tok-zero.key")
+    assert!(
+        hub.lookup_http01_challenge("fallback.example.com", "tok-zero")
+            .is_none()
     );
 
-    // 0 nodes connected: TLS-ALPN-01 requires edge nodes -> NoConnectedNodes.
     let alpn_err = hub
         .broadcast_challenge(
             "ch-alpn-0".to_owned(),
@@ -806,7 +818,7 @@ async fn zero_node_http01_fallback_vs_required_quorum_and_rejection() {
 
 #[tokio::test]
 async fn concurrent_hello_and_revision_push_orders_snapshot_before_deltas() {
-    let (_dir, store, cipher, ca, hub, tls_identity, handle) = setup_hub().await;
+    let (_dir, store, cipher, ca, hub, handle) = setup_hub().await;
 
     let _ = store
         .upsert_site(sample_site("seed-0", &cipher))
@@ -816,19 +828,22 @@ async fn concurrent_hello_and_revision_push_orders_snapshot_before_deltas() {
     for idx in 1..=6u64 {
         let node_id = NodeId::new(format!("edge-race-{idx:02}"));
         let jt = ca
-            .issue_join_token(Some(node_id.clone()), 300)
+            .issue_join_token(Some(node_id.clone()), nozdormu_proto::NodeRole::Edge, 300)
             .await
             .unwrap();
-        let enrolled = ca
-            .enroll_node(&node_id, jt.raw_token.expose_secret())
-            .await
-            .unwrap();
+        let (request, enrolled_key) = nozdormu_test_pki::enrollment(
+            ca.node_algorithm(),
+            &node_id,
+            nozdormu_proto::NodeRole::Edge,
+            jt.raw_token.expose_secret(),
+        );
+        let enrolled = ca.enroll_node(request).await.unwrap();
 
         let (tx, mut rx) = connect_h2_stream(
             handle.mtls_addr(),
-            &tls_identity.cert_chain_pem,
+            &ca,
             &enrolled.node_cert_pem,
-            enrolled.node_key_pem.expose_secret(),
+            enrolled_key.expose_secret(),
         )
         .await;
 
@@ -889,38 +904,13 @@ async fn hub_mtls_enforces_pqc_ml_dsa_ml_kem_aes256_and_rejects_classical_kx_and
     );
 
     // Self-signed HubTlsIdentity defaults to ML-DSA-65 (and supports ML-DSA-87).
-    let self_signed_65 =
-        HubTlsIdentity::generate_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
-            .unwrap();
-    let self_signed_65_der =
-        CertificateDer::from_pem_slice(self_signed_65.cert_chain_pem.as_bytes()).unwrap();
-    assert_eq!(
-        detect_cert_algorithm(self_signed_65_der.as_ref()).unwrap(),
-        ClusterCertAlgorithm::MlDsa65
-    );
-    assert!(parse_cert_not_after_unix(self_signed_65_der.as_ref()).unwrap() > 0);
-
-    let self_signed_87 = HubTlsIdentity::generate_self_signed_with_algorithm(
-        vec!["localhost".to_owned()],
-        ClusterCertAlgorithm::MlDsa87,
-    )
-    .unwrap();
-    let self_signed_87_der =
-        CertificateDer::from_pem_slice(self_signed_87.cert_chain_pem.as_bytes()).unwrap();
-    assert_eq!(
-        detect_cert_algorithm(self_signed_87_der.as_ref()).unwrap(),
-        ClusterCertAlgorithm::MlDsa87
-    );
-
-    // Sign Hub server cert with ClusterCa (ML-DSA-87 CA -> ML-DSA-65 Hub cert)
-    let signed_hub = ca
-        .sign_server_cert(
-            "nozdormu-ctrl-hub",
-            &["localhost".to_owned(), "127.0.0.1".to_owned()],
-            365,
+    let hub_tls_identity = ca
+        .service(
+            nozdormu_ctrl_pki::Service::WatchHub,
+            ["localhost", "127.0.0.1"],
         )
+        .await
         .unwrap();
-    let hub_tls_identity = HubTlsIdentity::from_pem(signed_hub.chain_pem, signed_hub.key_pem);
     let hub_leaf_der =
         CertificateDer::from_pem_slice(hub_tls_identity.cert_chain_pem.as_bytes()).unwrap();
     assert_eq!(
@@ -952,13 +942,16 @@ async fn hub_mtls_enforces_pqc_ml_dsa_ml_kem_aes256_and_rejects_classical_kx_and
     // Enroll edge node -> ML-DSA-65 leaf cert
     let node_id = NodeId::new("edge-pqc-hub-01");
     let jt = ca
-        .issue_join_token(Some(node_id.clone()), 300)
+        .issue_join_token(Some(node_id.clone()), nozdormu_proto::NodeRole::Edge, 300)
         .await
         .unwrap();
-    let enrolled = ca
-        .enroll_node(&node_id, jt.raw_token.expose_secret())
-        .await
-        .unwrap();
+    let (request, enrolled_key) = nozdormu_test_pki::enrollment(
+        ca.node_algorithm(),
+        &node_id,
+        nozdormu_proto::NodeRole::Edge,
+        jt.raw_token.expose_secret(),
+    );
+    let enrolled = ca.enroll_node(request).await.unwrap();
     let node_certs: Vec<CertificateDer<'static>> =
         CertificateDer::pem_slice_iter(enrolled.node_cert_pem.as_bytes())
             .collect::<Result<Vec<_>, _>>()
@@ -967,7 +960,7 @@ async fn hub_mtls_enforces_pqc_ml_dsa_ml_kem_aes256_and_rejects_classical_kx_and
         detect_cert_algorithm(node_certs[0].as_ref()).unwrap(),
         ClusterCertAlgorithm::MlDsa65
     );
-    let node_key = PrivateKeyDer::from_pem_slice(enrolled.node_key_pem.as_bytes()).unwrap();
+    let node_key = PrivateKeyDer::from_pem_slice(enrolled_key.as_bytes()).unwrap();
 
     // 1. Positive test: pure PQC mTLS handshake (ML-DSA + ML-KEM + TLS13_AES_256_GCM_SHA384)
     let mut pqc_client_cfg = ClientConfig::builder_with_provider(cluster_mtls_provider())
@@ -1082,15 +1075,11 @@ async fn hub_mtls_enforces_pqc_ml_dsa_ml_kem_aes256_and_rejects_classical_kx_and
 
 async fn connect_dns_h2_stream(
     addr: SocketAddr,
-    hub_cert_pem: &str,
+    ca: &ClusterCa,
     node_cert_pem: &str,
     node_key_pem: &str,
 ) -> (mpsc::Sender<DnsToCtrlFrame>, FrameReader) {
-    let connector = TlsConnector::from(tls_client_with_mtls(
-        hub_cert_pem,
-        node_cert_pem,
-        node_key_pem,
-    ));
+    let connector = TlsConnector::from(tls_client_with_mtls(ca, node_cert_pem, node_key_pem));
     let tcp = TcpStream::connect(addr).await.unwrap();
     let server_name = ServerName::try_from("localhost").unwrap();
     let tls = connector.connect(server_name, tcp).await.unwrap();
@@ -1104,6 +1093,16 @@ async fn connect_dns_h2_stream(
     });
 
     let (raw_tx, raw_rx) = mpsc::channel::<Bytes>(64);
+    let (closed, rx) = mpsc::channel(1);
+    drop(closed);
+    let request = Request::post("/hub/v1/stream")
+        .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
+        .body(ChannelBody { rx })
+        .unwrap();
+    assert_eq!(
+        sender.send_request(request).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
     let (frame_tx, mut frame_rx) = mpsc::channel::<DnsToCtrlFrame>(64);
     tokio::spawn(async move {
         while let Some(frame) = frame_rx.recv().await {
@@ -1118,6 +1117,7 @@ async fn connect_dns_h2_stream(
         .method(Method::POST)
         .uri("/hub/v1/dns-stream")
         .header("host", "localhost")
+        .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
         .body(ChannelBody { rx: raw_rx })
         .unwrap();
     let resp = sender.send_request(req).await.unwrap();
@@ -1157,7 +1157,7 @@ async fn next_dns_frame(reader: &mut FrameReader) -> CtrlToDnsFrame {
 
 #[tokio::test]
 async fn dns_stream_deltas_gslb_health_fusion_probing_and_dns01_quorum() {
-    let (_dir, store, _cipher, ca, hub, tls_id, handle) = setup_hub().await;
+    let (_dir, store, _cipher, ca, hub, handle) = setup_hub().await;
 
     // Start a real local TCP listener for VIP probing.
     let vip_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1168,32 +1168,31 @@ async fn dns_stream_deltas_gslb_health_fusion_probing_and_dns01_quorum() {
     // Enroll edge-1 and dns-1.
     let edge_id = NodeId::new("edge-1");
     let edge_jt = ca
-        .issue_join_token(Some(edge_id.clone()), 60)
+        .issue_join_token(Some(edge_id.clone()), nozdormu_proto::NodeRole::Edge, 60)
         .await
         .unwrap();
-    let (status, edge_bytes) = enroll_via_https(
-        handle.enroll_addr(),
-        &tls_id.cert_chain_pem,
-        &EnrollRequest {
-            node_id: edge_id.clone(),
-            join_token: edge_jt.raw_token.expose_secret().to_owned(),
-        },
-    )
-    .await;
+    let (request, edge_enroll_key) = nozdormu_test_pki::enrollment(
+        ca.node_algorithm(),
+        &edge_id,
+        nozdormu_proto::NodeRole::Edge,
+        edge_jt.raw_token.expose_secret(),
+    );
+    let (status, edge_bytes) = enroll_via_https(handle.enroll_addr(), &ca, &request).await;
     assert_eq!(status, StatusCode::OK);
     let edge_enroll: EnrollResponse = serde_json::from_slice(&edge_bytes).unwrap();
 
     let dns_id = NodeId::new("dns-1");
-    let dns_jt = ca.issue_join_token(Some(dns_id.clone()), 60).await.unwrap();
-    let (status, dns_bytes) = enroll_via_https(
-        handle.enroll_addr(),
-        &tls_id.cert_chain_pem,
-        &EnrollRequest {
-            node_id: dns_id.clone(),
-            join_token: dns_jt.raw_token.expose_secret().to_owned(),
-        },
-    )
-    .await;
+    let dns_jt = ca
+        .issue_join_token(Some(dns_id.clone()), nozdormu_proto::NodeRole::Dns, 60)
+        .await
+        .unwrap();
+    let (request, dns_enroll_key) = nozdormu_test_pki::enrollment(
+        ca.node_algorithm(),
+        &dns_id,
+        nozdormu_proto::NodeRole::Dns,
+        dns_jt.raw_token.expose_secret(),
+    );
+    let (status, dns_bytes) = enroll_via_https(handle.enroll_addr(), &ca, &request).await;
     assert_eq!(status, StatusCode::OK);
     let dns_enroll: EnrollResponse = serde_json::from_slice(&dns_bytes).unwrap();
 
@@ -1260,9 +1259,9 @@ async fn dns_stream_deltas_gslb_health_fusion_probing_and_dns01_quorum() {
     // Connect edge-1 on /hub/v1/stream and send Hello + Heartbeat.
     let (edge_tx, _edge_rx) = connect_h2_stream(
         handle.mtls_addr(),
-        &tls_id.cert_chain_pem,
+        &ca,
         &edge_enroll.node_cert_pem,
-        &edge_enroll.node_key_pem,
+        edge_enroll_key.expose_secret(),
     )
     .await;
     edge_tx
@@ -1288,9 +1287,9 @@ async fn dns_stream_deltas_gslb_health_fusion_probing_and_dns01_quorum() {
     // Connect dns-1 on /hub/v1/dns-stream.
     let (dns_tx, mut dns_rx) = connect_dns_h2_stream(
         handle.mtls_addr(),
-        &tls_id.cert_chain_pem,
+        &ca,
         &dns_enroll.node_cert_pem,
-        &dns_enroll.node_key_pem,
+        dns_enroll_key.expose_secret(),
     )
     .await;
     dns_tx
@@ -1451,16 +1450,10 @@ async fn dns_stream_deltas_gslb_health_fusion_probing_and_dns01_quorum() {
 
     // Verify RenewNodeCert pushes rotated leaf cert over the live DNS stream.
     assert!(hub.is_dns_node_connected(&dns_id).await);
-    let renewed_dns = hub.renew_node_cert(&dns_id).await.unwrap();
+    hub.renew_node_cert(&dns_id).await.unwrap();
     let mut got_dns_renew = false;
     for _ in 0..5 {
-        if let CtrlToDnsFrame::RenewNodeCert { chain_pem, key_pem } =
-            next_dns_frame(&mut dns_rx).await
-        {
-            assert_eq!(chain_pem, renewed_dns.chain_pem);
-            assert_eq!(key_pem.expose_secret(), renewed_dns.key_pem.expose_secret());
-            let der = CertificateDer::from_pem_slice(chain_pem.as_bytes()).unwrap();
-            assert_eq!(verify_edge_peer_san(der.as_ref()).unwrap(), dns_id);
+        if let CtrlToDnsFrame::RenewNodeCert = next_dns_frame(&mut dns_rx).await {
             got_dns_renew = true;
             break;
         }
@@ -1522,7 +1515,7 @@ impl DnsSyncSink for MockDnsSyncSink {
 
 #[tokio::test]
 async fn dns_sync_sink_receives_updates_and_satisfies_dns01_quorum_without_external_nodes() {
-    let (_dir, store, _cipher, _ca, hub, _tls_id, handle) = setup_hub().await;
+    let (_dir, store, _cipher, _ca, hub, handle) = setup_hub().await;
 
     // Without any DNS nodes or sink, DNS-01 upsert fails with NoConnectedNodes.
     let err = hub
@@ -1598,7 +1591,7 @@ async fn embedded_dns_service_serves_live_snapshot_deltas_and_dns01_quorum() {
     use nozdormu_proto::{DnsRecordConfig, DnsRecordData, DnsRecordId};
     use tokio::net::UdpSocket;
 
-    let (_dir, store, _cipher, _ca, hub, _tls_id, handle) = setup_hub().await;
+    let (_dir, store, _cipher, _ca, hub, handle) = setup_hub().await;
 
     // Seed initial zone + A record before starting EmbeddedDnsService.
     let zone = DnsZoneConfig {

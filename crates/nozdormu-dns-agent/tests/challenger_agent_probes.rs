@@ -25,7 +25,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use nozdormu_dns_agent::{
     AgentError, DNS_SNAPSHOT_MAGIC_V1, DnsAgent, DnsAgentConfig, DnsSnapshotCipher,
-    DnsStateApplier, KEM_KEY_V1_LEN, KEY_MAGIC_V1, NodeIdentity, NodeIdentityStore,
+    DnsStateApplier, KEM_KEY_V1_LEN, KEY_MAGIC_V1,
 };
 use nozdormu_dns_dnssec::{
     DNSSEC_ALG_ECDSAP256SHA256, DnssecKeyPair, compute_key_tag, dnskey_rdata_from_public_key,
@@ -37,13 +37,10 @@ use nozdormu_proto::tls::cluster_mtls_provider;
 use nozdormu_proto::{
     CtrlToDnsFrame, DEFAULT_MAX_FRAME_BYTES, DnsClusterSnapshot, DnsConfigDeltaOp, DnsRecordConfig,
     DnsRecordData, DnsRecordId, DnsRevisionEvent, DnsToCtrlFrame, DnsZoneConfig, DnsZoneId,
-    EdgeDnssecKeyMaterial, EnrollResponse, NodeId, Revision, SecretBytes, TenantId, encode_frame,
-    try_decode_frame,
+    EdgeDnssecKeyMaterial, NodeId, Revision, SecretBytes, TenantId, encode_frame, try_decode_frame,
 };
-use rcgen::{
-    CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, PKCS_ML_DSA_65, SanType,
-    string::Ia5String,
-};
+#[path = "../../nozdormu-node/tests/support/mod.rs"]
+mod support;
 use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -660,39 +657,7 @@ async fn dns_agent_recovers_via_full_resync_when_hub_sends_gapped_delta_batch() 
     fs::create_dir_all(&state_dir).unwrap();
 
     // Build self-contained PQC ML-DSA-65 CA, server cert, and node-dns-resync client cert
-    let ca_key = KeyPair::generate_for(&PKCS_ML_DSA_65).unwrap();
-    let mut ca_params = CertificateParams::default();
-    ca_params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-    let ca_pem = ca_cert.pem();
-    let issuer = Issuer::from_ca_cert_pem(&ca_pem, ca_key).unwrap();
-
-    let srv_key = KeyPair::generate_for(&PKCS_ML_DSA_65).unwrap();
-    let mut srv_params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
-    srv_params
-        .subject_alt_names
-        .push(SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)));
-    let srv_cert = srv_params.signed_by(&srv_key, &issuer).unwrap();
-
-    let node_key = KeyPair::generate_for(&PKCS_ML_DSA_65).unwrap();
-    let mut node_params = CertificateParams::default();
-    node_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-    node_params.subject_alt_names = vec![SanType::URI(
-        Ia5String::try_from("urn:nozdormu:node:dns-resync-1").unwrap(),
-    )];
-    let node_cert = node_params.signed_by(&node_key, &issuer).unwrap();
-
-    let id_store = NodeIdentityStore::new(state_dir.clone());
-    id_store
-        .save_enrolled(&EnrollResponse {
-            cluster_ca_pem: ca_pem.clone(),
-            node_cert_pem: node_cert.pem(),
-            node_key_pem: node_key.serialize_pem(),
-        })
-        .unwrap();
-    let _loaded: NodeIdentity = id_store.load().unwrap().unwrap();
-
-    // Build PQC mTLS H2 server
+    let (ca_pem, server) = support::provision(&state_dir, "dns-resync-1");
     let mut root_store = rustls::RootCertStore::empty();
     for c in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
         root_store.add(c.unwrap()).unwrap();
@@ -701,11 +666,8 @@ async fn dns_agent_recovers_via_full_resync_when_hub_sends_gapped_delta_batch() 
         WebPkiClientVerifier::builder_with_provider(Arc::new(root_store), cluster_mtls_provider())
             .build()
             .unwrap();
-    let srv_certs: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_slice_iter(srv_cert.pem().as_bytes())
-            .map(|c| c.unwrap())
-            .collect();
-    let srv_key_der = PrivateKeyDer::from_pem_slice(srv_key.serialize_pem().as_bytes()).unwrap();
+    let srv_certs = server.chain.der().unwrap();
+    let srv_key_der = PrivateKeyDer::from_pem_slice(server.key_pem().as_bytes()).unwrap();
     let mut srv_cfg = ServerConfig::builder_with_provider(cluster_mtls_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
@@ -826,6 +788,7 @@ async fn dns_agent_recovers_via_full_resync_when_hub_sends_gapped_delta_batch() 
                         });
                         let resp = Response::builder()
                             .status(StatusCode::OK)
+                            .header("content-type", nozdormu_proto::framing::WATCH_CONTENT_TYPE)
                             .body(StubOutboundBody { rx })
                             .unwrap();
                         Ok::<_, Infallible>(resp)

@@ -18,7 +18,6 @@ use http_body_util::{BodyExt as _, Full};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
-use lers::solver::Http01Responder;
 use nozdormu_edge_cache::{CacheConfig, CacheEngine, X_CACHE_HEADER};
 use nozdormu_edge_proxy::{ConnContext, IngressProtocol, ProxyPipeline, SiteTable};
 use nozdormu_edge_upstream::{
@@ -34,43 +33,28 @@ use nozdormu_proto::{
     HealthCheckConfig, IpAclConfig, LbPolicy, MeshExecutionMode, MeshPeerEndpointDto, NodeId,
     SiteId, SiteWafBinding, TenantId, UpstreamEndpoint, UpstreamPoolId, WafMode,
 };
-use rcgen::{
-    BasicConstraints, CertificateParams, CertifiedIssuer, DistinguishedName,
-    ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
-};
+use time::OffsetDateTime;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, UdpSocket};
 use zeroize::Zeroizing;
+use zilliax::listener::Challenges;
+use zilliax::{Algorithm, Authority};
 
-fn make_cluster_certs() -> (String, MeshRelayTlsConfig) {
-    let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("ca params");
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    ca_params.distinguished_name = DistinguishedName::new();
-    let ca_key = KeyPair::generate().expect("ca key");
-    let ca_issuer = CertifiedIssuer::self_signed(ca_params, ca_key).expect("ca issuer");
-    let ca_pem = ca_issuer.pem();
-
-    let mut leaf_params =
-        CertificateParams::new(vec!["nozdormu-mesh.internal".to_owned()]).expect("leaf params");
-    leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    leaf_params.extended_key_usages = vec![
-        ExtendedKeyUsagePurpose::ServerAuth,
-        ExtendedKeyUsagePurpose::ClientAuth,
-    ];
-    let leaf_key = KeyPair::generate().expect("leaf key");
-    let leaf_cert = leaf_params
-        .signed_by(&leaf_key, &ca_issuer)
-        .expect("leaf cert");
-
-    let tls = MeshRelayTlsConfig {
-        ca_pem: ca_pem.clone(),
-        cert_pem: leaf_cert.pem(),
-        key_pem: Zeroizing::new(leaf_key.serialize_pem()),
-        server_name: Some("nozdormu-mesh.internal".to_owned()),
+fn mesh_tls(ca: &Authority, id: &str) -> MeshRelayTlsConfig {
+    let identity = nozdormu_node::CredentialKind::MeshPeer
+        .identity(&NodeId::new(id), Algorithm::P256)
+        .unwrap();
+    let leaf = ca
+        .issuer
+        .issue(&identity, OffsetDateTime::now_utc())
+        .unwrap();
+    MeshRelayTlsConfig {
+        ca_pem: ca.root_pem().into(),
+        cert_pem: leaf.chain.pem().into(),
+        key_pem: Zeroizing::new(leaf.key_pem().into()),
+        server_name: None,
         pqc_strict: false,
-    };
-    (ca_pem, tls)
+    }
 }
 
 async fn spawn_http_origin(
@@ -190,12 +174,14 @@ fn peer_dto(id: &str, relay_addr: SocketAddr) -> MeshPeerEndpointDto {
         probe_addr: relay_addr.to_string(),
         relay_addr: relay_addr.to_string(),
         region: Some("test".to_owned()),
+        relay_fingerprint: None,
         can_relay: true,
     }
 }
 
 fn make_cached_site(pool_id: &str) -> EdgeSiteConfig {
     EdgeSiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("site-mesh"),
         tenant_id: TenantId::new("tenant-mesh"),
         hosts: vec!["cdn.example.com".to_owned()],
@@ -237,7 +223,7 @@ fn setup_three_pops(
     MeshQuicRelay,
     Arc<ProxyPipeline>,
 ) {
-    let (_, tls) = make_cluster_certs();
+    let ca = Authority::generate("mesh", Algorithm::P256, OffsetDateTime::now_utc()).unwrap();
     let secret = [0x42u8; 32];
 
     let up_a = Arc::new(
@@ -277,7 +263,7 @@ fn setup_three_pops(
         NodeId::new("pop-a"),
         Arc::clone(&eng_a),
         Arc::clone(&up_a),
-        &tls,
+        &mesh_tls(&ca, "pop-a"),
     )
     .expect("relay_a");
     let relay_b = MeshQuicRelay::bind(
@@ -285,7 +271,7 @@ fn setup_three_pops(
         NodeId::new("pop-b"),
         Arc::clone(&eng_b),
         Arc::clone(&up_b),
-        &tls,
+        &mesh_tls(&ca, "pop-b"),
     )
     .expect("relay_b");
     let relay_c = MeshQuicRelay::bind(
@@ -293,7 +279,7 @@ fn setup_three_pops(
         NodeId::new("pop-c"),
         Arc::clone(&eng_c),
         Arc::clone(&up_c),
-        &tls,
+        &mesh_tls(&ca, "pop-c"),
     )
     .expect("relay_c");
 
@@ -321,17 +307,14 @@ fn setup_three_pops(
         .expect("cache_c"),
     );
     let pipe_c =
-        Arc::new(ProxyPipeline::new(Arc::clone(&up_c), Http01Responder::new()).with_cache(cache_c));
+        Arc::new(ProxyPipeline::new(Arc::clone(&up_c), Challenges::default()).with_cache(cache_c));
     pipe_c.reload_sites(SiteTable::from_sites(&[make_cached_site(pool_id)]));
     let terminal_c: Arc<dyn MeshTerminalL7Handler> = pipe_c;
     relay_c.set_terminal_l7_handler(Some(terminal_c));
 
     up_a.set_mesh_relay(Some(Arc::new(relay_a.clone())));
 
-    let pipe_a = Arc::new(ProxyPipeline::new(
-        Arc::clone(&up_a),
-        Http01Responder::new(),
-    ));
+    let pipe_a = Arc::new(ProxyPipeline::new(Arc::clone(&up_a), Challenges::default()));
     pipe_a.reload_sites(SiteTable::from_sites(&[make_cached_site(pool_id)]));
 
     (eng_a, eng_b, eng_c, up_a, relay_a, relay_b, relay_c, pipe_a)
@@ -626,7 +609,7 @@ async fn e2e_l7_asymmetric_strip_two_hop_cache_fallback_and_loop_guard() {
         headers: vec![],
         remaining_hops: vec![],
         hop_budget: 2,
-        visited: vec!["pop-a".to_owned(), "pop-b".to_owned()],
+        visited: vec!["pop-b".to_owned(), "pop-a".to_owned()],
         force_h1: false,
     };
     let loop_resp = relay_a
@@ -684,7 +667,7 @@ async fn e2e_l4_tcp_half_close_and_udp_datagram_fallback_cleanup() {
 
     let pool_tcp = "pool-l4-tcp";
     let pool_udp = "pool-l4-udp";
-    let (_, tls) = make_cluster_certs();
+    let ca = Authority::generate("mesh", Algorithm::P256, OffsetDateTime::now_utc()).unwrap();
     let secret = [0x99u8; 32];
 
     let up_a = Arc::new(
@@ -721,7 +704,7 @@ async fn e2e_l4_tcp_half_close_and_udp_datagram_fallback_cleanup() {
         NodeId::new("pop-a"),
         Arc::clone(&eng_a),
         Arc::clone(&up_a),
-        &tls,
+        &mesh_tls(&ca, "pop-a"),
     )
     .expect("relay_a");
     let relay_b = MeshQuicRelay::bind(
@@ -729,7 +712,7 @@ async fn e2e_l4_tcp_half_close_and_udp_datagram_fallback_cleanup() {
         NodeId::new("pop-b"),
         Arc::clone(&eng_b),
         Arc::clone(&up_b),
-        &tls,
+        &mesh_tls(&ca, "pop-b"),
     )
     .expect("relay_b");
 
@@ -859,4 +842,101 @@ async fn e2e_l4_tcp_half_close_and_udp_datagram_fallback_cleanup() {
 
     relay_a.shutdown().await;
     relay_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_quic_binds_both_tls_roles_to_the_live_roster_and_rotates_keys() {
+    let ca = Authority::generate("mesh", Algorithm::P256, OffsetDateTime::now_utc()).unwrap();
+    let bind = |id: &str, tls: &MeshRelayTlsConfig| {
+        let engine = Arc::new(MeshEngineState::new(
+            NodeId::new(id),
+            1,
+            [13; 32],
+            MeshExecutionMode::Enforce,
+            2,
+        ));
+        MeshQuicRelay::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            NodeId::new(id),
+            engine.clone(),
+            Arc::new(UpstreamPoolManager::new()),
+            tls,
+        )
+        .map(|relay| (engine, relay))
+    };
+    let tls_a = mesh_tls(&ca, "a");
+    let tls_b = mesh_tls(&ca, "b");
+    assert!(bind("a", &tls_b).is_err());
+    let (engine_a, a) = bind("a", &tls_a).unwrap();
+    let (engine_b, b) = bind("b", &tls_b).unwrap();
+    let mut peer_a = peer_dto("a", a.local_addr());
+    let mut peer_b = peer_dto("b", b.local_addr());
+    peer_a.relay_fingerprint = Some(a.certificate().fingerprint);
+    peer_b.relay_fingerprint = Some(b.certificate().fingerprint);
+    let apply = |engine: &MeshEngineState, roster: &[MeshPeerEndpointDto]| {
+        engine
+            .apply_roster(None, roster, MeshExecutionMode::Enforce, 2)
+            .unwrap();
+    };
+    let send = |from: &MeshQuicRelay, to: &MeshQuicRelay, last: &str| {
+        let relay = from.clone();
+        let addr = to.local_addr();
+        let header = L7RelayRequestHeaderV1 {
+            pool_id: "missing".into(),
+            host: "unit.test".into(),
+            method: "GET".into(),
+            uri: "/".into(),
+            headers: vec![],
+            remaining_hops: vec![],
+            hop_budget: 2,
+            visited: vec![last.to_owned()],
+            force_h1: false,
+        };
+        async move {
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                relay.send_l7_raw_header(addr, &header),
+            )
+            .await
+            .unwrap()
+            .map(|response| response.status)
+        }
+    };
+    apply(&engine_a, std::slice::from_ref(&peer_b));
+    assert!(send(&a, &b, "a").await.is_err());
+    apply(&engine_b, std::slice::from_ref(&peer_a));
+    assert_eq!(send(&a, &b, "unknown").await.unwrap(), 403);
+    assert_eq!(b.total_l7_relayed(), 0);
+    assert_eq!(send(&a, &b, "a").await.unwrap(), 502);
+    assert_eq!(send(&b, &a, "b").await.unwrap(), 502);
+    let mut next = mesh_tls(&ca, "b");
+    let bad = MeshRelayTlsConfig {
+        key_pem: tls_a.key_pem.clone(),
+        ..next.clone()
+    };
+    assert!(b.reload_tls(&bad).is_err());
+    assert!(b.reload_tls(&tls_a).is_err());
+    assert_eq!(Some(b.certificate().fingerprint), peer_b.relay_fingerprint);
+    assert_eq!(send(&a, &b, "a").await.unwrap(), 502);
+    next.pqc_strict = true;
+    b.reload_tls(&next).unwrap();
+    assert_ne!(Some(b.certificate().fingerprint), peer_b.relay_fingerprint);
+    assert!(send(&a, &b, "a").await.is_err());
+    assert!(send(&b, &a, "b").await.is_err());
+    peer_b.relay_fingerprint = Some(b.certificate().fingerprint);
+    apply(&engine_a, std::slice::from_ref(&peer_b));
+    assert_eq!(send(&a, &b, "a").await.unwrap(), 502);
+    assert_eq!(send(&b, &a, "b").await.unwrap(), 502);
+    let mut alias = peer_b.clone();
+    alias.node_id = NodeId::new("other");
+    apply(&engine_a, &[alias]);
+    assert!(send(&a, &b, "a").await.is_err());
+    apply(&engine_a, &[peer_b]);
+    assert_eq!(send(&a, &b, "a").await.unwrap(), 502);
+    let before = b.total_l7_relayed();
+    apply(&engine_b, &[]);
+    assert!(send(&a, &b, "a").await.is_err());
+    assert_eq!(b.total_l7_relayed(), before);
+    a.shutdown().await;
+    b.shutdown().await;
 }

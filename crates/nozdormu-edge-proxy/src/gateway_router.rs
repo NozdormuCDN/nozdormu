@@ -1176,6 +1176,7 @@ fn site_to_l7_route(site: &EdgeSiteConfig) -> L7RouteSpec {
         timeouts: None,
         retry: None,
         policy: nozdormu_gateway_ir::RouteFeaturePolicy {
+            automatic_https: site.automatic_https.clone(),
             waf: site.waf.clone(),
             cache_policy: site.cache_policy.clone(),
             origin_shield_pool: site.origin_shield.clone(),
@@ -1206,6 +1207,7 @@ fn l7_route_to_site(route: &L7RouteSpec) -> EdgeSiteConfig {
         hosts.push("*".to_owned());
     }
     EdgeSiteConfig {
+        automatic_https: route.policy.automatic_https.clone(),
         id: route.site_id.clone(),
         tenant_id: TenantId::new(if route.namespace.is_empty() {
             "default".to_owned()

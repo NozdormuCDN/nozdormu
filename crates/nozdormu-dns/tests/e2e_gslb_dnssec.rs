@@ -34,10 +34,10 @@ use http_body_util::{BodyExt as _, Full};
 use hyper::client::conn::{http1, http2};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use nozdormu_dns::{
-    DnsConfig, DnsDaemonHandle, DnsGeoConfig, DnsLimitsConfig, DnsListenersConfig, DnsMode,
-    DnsProberConfig, DnsRrlConfig, DnsRuntime, DnsTlsConfig, DnsTlsIdentityEntry,
-    StandaloneGeoOverride, StandaloneGslbEndpointConfig, StandaloneGslbHealthCheckConfig,
-    StandaloneGslbPoolConfig, StandaloneRecordConfig, StandaloneRecordData, StandaloneZoneConfig,
+    DnsAutomaticTls, DnsConfig, DnsDaemonHandle, DnsGeoConfig, DnsLimitsConfig, DnsListenersConfig,
+    DnsMode, DnsProberConfig, DnsRrlConfig, DnsRuntime, DnsTlsConfig, StandaloneGeoOverride,
+    StandaloneGslbEndpointConfig, StandaloneGslbHealthCheckConfig, StandaloneGslbPoolConfig,
+    StandaloneRecordConfig, StandaloneRecordData, StandaloneZoneConfig,
 };
 use nozdormu_dns_dnssec::{
     DNSKEY_FLAGS_KSK, DNSKEY_FLAGS_ZSK, DenialProofKind, DnssecKeyPair, compute_ds_data,
@@ -52,7 +52,6 @@ use nozdormu_dns_wire::{
 };
 use nozdormu_proto::tls::{CLASSICAL_KX_GROUPS, pqc_strict_provider};
 use nozdormu_proto::{GslbEndpointHealth, GslbHealthSnapshot, GslbPoolId, NodeId};
-use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
@@ -242,14 +241,6 @@ fn parse_prom_metric(metrics_text: &str, name: &str) -> u64 {
     0
 }
 
-fn generate_self_signed_tls() -> (String, String) {
-    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let params = CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
-        .expect("cert params");
-    let cert = params.self_signed(&key).unwrap();
-    (cert.pem(), key.serialize_pem())
-}
-
 fn build_deterministic_mmdb(path: &std::path::Path) {
     let mut builder = MmdbBuilder::new().with_database_type("Nozdormu-M9-E2E-Geo");
     // CN-BJ (ASN 4134 ChinaNet)
@@ -367,7 +358,7 @@ async fn start_gslb_dnssec_runtime(
     fs::write(&ksk_path, &*ksk.to_pkcs8_der().unwrap()).unwrap();
     fs::write(&zsk_path, &*zsk.to_pkcs8_der().unwrap()).unwrap();
 
-    let (cert_pem, key_pem) = generate_self_signed_tls();
+    let state_dir = dir.path().join("resolver");
 
     let cfg = DnsConfig {
         mode: DnsMode::Standalone,
@@ -386,13 +377,12 @@ async fn start_gslb_dnssec_runtime(
         },
         tls: DnsTlsConfig {
             pqc_strict: true,
-            identities: vec![DnsTlsIdentityEntry {
-                cert_pem: Some(cert_pem.clone()),
-                key_pem: Some(key_pem),
-                subjects: vec!["localhost".to_owned(), "127.0.0.1".to_owned()],
-                is_fallback: true,
-                ..Default::default()
-            }],
+            automatic: Some(DnsAutomaticTls {
+                names: vec!["localhost".into(), "127.0.0.1".into()],
+                state_dir: state_dir.clone(),
+                acme: None,
+            }),
+            identities: Vec::new(),
         },
         rrl: DnsRrlConfig {
             enabled: false,
@@ -651,8 +641,34 @@ async fn start_gslb_dnssec_runtime(
         }],
     };
 
+    cfg.validate_check().unwrap();
+    assert!(!state_dir.exists());
     let handle = DnsRuntime::start(&cfg).await.unwrap();
-    (handle, cert_pem, ksk, zsk)
+    let store = zilliax::Store::open(&state_dir).unwrap();
+    let slot = cfg
+        .tls
+        .automatic
+        .as_ref()
+        .unwrap()
+        .service()
+        .unwrap()
+        .slot()
+        .clone();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if store
+                .status(&slot)
+                .is_ok_and(|status| status.active.is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let root = fs::read_to_string(state_dir.join("trust/resolver/root.pem")).unwrap();
+    (handle, root, ksk, zsk)
 }
 
 #[tokio::test]
@@ -1281,4 +1297,26 @@ async fn e2e_gslb_prober_eviction_health_eviction_backup_fallback_and_fail_open(
 
     let report = handle.shutdown().await;
     assert!(report.clean);
+}
+
+#[test]
+fn resolver_preflight_rejects_missing_proof_and_conflicting_ownership() {
+    let cfg = DnsConfig::from_toml_str(
+        r#"
+[listeners]
+dot=["127.0.0.1:0"]
+[tls.automatic]
+names=["dns.example.org"]
+[tls.automatic.acme]
+"#,
+    )
+    .unwrap();
+    assert!(cfg.validate_check().is_err());
+    let mut cfg = cfg;
+    cfg.tls.automatic.as_mut().unwrap().acme = None;
+    cfg.validate_check().unwrap();
+    cfg.tls
+        .identities
+        .push(nozdormu_dns::DnsTlsIdentityEntry::default());
+    assert!(cfg.validate_check().is_err());
 }

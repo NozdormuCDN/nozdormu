@@ -3,17 +3,19 @@ kind: ClusterRole
 metadata:
   name: {{ include "nozdormu-gateway.fullname" . }}
 rules:
+  {{- if .Values.watchHub.enabled }}
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+  {{- end }}
   - apiGroups: [""]
-    resources: ["services", "secrets", "configmaps", "namespaces"]
+    resources: ["services", "configmaps", "namespaces"]
     verbs: ["get", "list", "watch"]
   {{- if and .Values.autoProvisionService .Values.autoProvisionService.enabled }}
   - apiGroups: [""]
     resources: ["services"]
     verbs: ["create", "update", "patch", "delete"]
   {{- end }}
-  - apiGroups: [""]
-    resources: ["secrets"]
-    verbs: ["create", "update", "patch"]
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]
     verbs: ["get", "list", "watch"]
@@ -40,9 +42,6 @@ rules:
       - "udproutes/status"
       - "backendtlspolicies/status"
     verbs: ["update", "patch"]
-  - apiGroups: ["coordination.k8s.io"]
-    resources: ["leases"]
-    verbs: ["get", "list", "watch", "create", "update"]
   - apiGroups: ["gateway.nozdormu.io"]
     resources:
       - "nozdormuwafpolicies"
@@ -70,5 +69,46 @@ roleRef:
   name: {{ include "nozdormu-gateway.fullname" . }}
 subjects:
   - kind: ServiceAccount
-    name: {{ include "nozdormu-gateway.fullname" . }}
+    name: {{ include "nozdormu-gateway.controller" . }}
     namespace: {{ .Release.Namespace }}
+{{- range $ns := prepend .Values.extraSecretNamespaces .Release.Namespace | uniq }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "nozdormu-gateway.fullname" $ }}
+  namespace: {{ $ns }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch"]
+  {{- if eq $ns $.Release.Namespace }}
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update"]
+  {{- if $.Values.watchHub.enabled }}
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get"]
+  {{- end }}
+  {{- if or $.Values.watchHub.enabled (include "nozdormu-gateway.automaticHttps" $) }}
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "update"{{ if include "nozdormu-gateway.automaticHttps" $ }}, "delete"{{ end }}]
+  {{- end }}
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "nozdormu-gateway.fullname" $ }}
+  namespace: {{ $ns }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "nozdormu-gateway.fullname" $ }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "nozdormu-gateway.controller" $ }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}

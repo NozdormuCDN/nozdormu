@@ -28,6 +28,7 @@ fn sample_snapshot(rev: u64) -> EdgeClusterSnapshot {
     EdgeClusterSnapshot {
         revision: Revision::new(rev),
         sites: vec![EdgeSiteConfig {
+            automatic_https: std::collections::BTreeMap::new(),
             id: SiteId::new("site-offline"),
             tenant_id: TenantId::new("t1"),
             hosts: vec!["offline.example.com".to_owned()],
@@ -75,7 +76,7 @@ fn make_applier(
     let waf_pool = Arc::new(WafProfilePool::new());
     let cache = Arc::new(CacheEngine::open(CacheConfig::default()).unwrap());
     let pipeline = Arc::new(
-        ProxyPipeline::new(Arc::clone(&upstreams), tls_state.http01_responder().clone())
+        ProxyPipeline::new(Arc::clone(&upstreams), tls_state.challenges().clone())
             .with_cache(Arc::clone(&cache))
             .with_waf_pool(Arc::clone(&waf_pool)),
     );
@@ -190,15 +191,16 @@ async fn mixed_delta_publishes_only_after_save_and_can_retry() {
     let (applier, tls, pipeline) = make_applier(Arc::clone(&cipher), path.clone());
     let mut snapshot = sample_snapshot(5);
     let host = "offline.example.com";
-    let cert = rcgen::generate_simple_self_signed(vec![host.to_owned()]).unwrap();
+    let (cert, _) = nozdormu_test_pki::server([host]);
     let cert_id = CertId::new("test-cert");
     snapshot.certificates.push(EdgeCertificateBundle {
+        delivery: None,
         id: cert_id.clone(),
         tenant_id: TenantId::new("t1"),
         subjects: vec![host.to_owned()],
-        chain_pem: cert.cert.pem(),
-        key_pem: SecretText::new(cert.signing_key.serialize_pem()),
-        not_after_unix: 2_000_000_000,
+        chain_pem: cert.chain.pem().to_owned(),
+        key_pem: SecretText::new(cert.key_pem()),
+        not_after_unix: cert.chain.info().unwrap().not_after,
         source: CertSource::Custom,
     });
     let profile = WafProfileId::new("test");
@@ -271,7 +273,7 @@ async fn mixed_delta_publishes_only_after_save_and_can_retry() {
     assert_eq!(disk.purge_watermarks, vec![purge]);
     assert_eq!(disk.certificates, []);
     assert!(disk.sites.is_empty() && disk.upstreams.is_empty() && disk.waf_profiles.is_empty());
-    tls.shutdown().await;
+    tls.shutdown();
 }
 
 #[tokio::test]
@@ -348,7 +350,7 @@ async fn failed_full_snapshot_keeps_routes_until_retry_and_forward_rollback() {
             .get(&disk.sites[0].upstream_pool)
             .is_some()
     );
-    tls.shutdown().await;
+    tls.shutdown();
 }
 
 #[tokio::test]
@@ -392,7 +394,7 @@ async fn offline_restarts_preserve_legacy_key_and_nozsnap1_until_write_then_upgr
                 .resolve("offline.example.com")
                 .is_some()
         );
-        tls_state.shutdown().await;
+        tls_state.shutdown();
     }
 
     // Boot #4: restore NOZSNAP1, then write a DeltaBatch -> upgrades snapshot.enc (NOZSNAP2) + snapshot.key (NOZKEMK1)
@@ -422,7 +424,7 @@ async fn offline_restarts_preserve_legacy_key_and_nozsnap1_until_write_then_upgr
         .await
         .unwrap();
     assert_eq!(new_rev, Revision::new(11));
-    tls_state_w.shutdown().await;
+    tls_state_w.shutdown();
 
     let key_after_write = std::fs::read(&key_path).unwrap();
     assert_eq!(key_after_write.len(), 4744);
@@ -459,7 +461,7 @@ async fn offline_restarts_preserve_legacy_key_and_nozsnap1_until_write_then_upgr
             cipher.open(&legacy_blob),
             Err(AgentError::Crypto(_))
         ));
-        tls_state.shutdown().await;
+        tls_state.shutdown();
     }
 }
 
@@ -596,4 +598,37 @@ fn corrupt_nozkemk1_and_truncated_nozsnap2_boundaries() {
             "expected Crypto error for NOZSNAP1 truncated to {trunc_len} bytes"
         );
     }
+}
+
+#[tokio::test]
+async fn unversioned_snapshot_requires_a_full_resync_before_serving() {
+    use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("snapshot.enc");
+    let key = [0x13; 32];
+    let cipher = Arc::new(SnapshotCipher::from_raw_key(&key).unwrap());
+    let aead = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key).unwrap());
+    let mut unversioned = postcard::to_stdvec(&sample_snapshot(2)).unwrap();
+    let nonce = [0x42; 12];
+    aead.seal_in_place_append_tag(
+        Nonce::assume_unique_for_key(nonce),
+        Aad::from(b"nozdormu-edge-snapshot-v1"),
+        &mut unversioned,
+    )
+    .unwrap();
+    let encrypted = [b"NOZSNAP1".as_slice(), &nonce, &unversioned].concat();
+    std::fs::write(&path, &encrypted).unwrap();
+    let (applier, _, pipeline) = make_applier(cipher, path.clone());
+    assert_eq!(applier.restore_from_disk().await.unwrap(), None);
+    assert!(!pipeline.is_data_plane_ready());
+    assert_eq!(std::fs::read(&path).unwrap(), encrypted);
+    applier
+        .apply_full_snapshot(sample_snapshot(3))
+        .await
+        .unwrap();
+    assert!(pipeline.is_data_plane_ready());
+    assert_eq!(
+        applier.restore_from_disk().await.unwrap(),
+        Some(Revision::new(3))
+    );
 }

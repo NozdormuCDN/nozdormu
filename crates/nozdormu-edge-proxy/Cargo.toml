@@ -30,13 +30,12 @@ parking_lot.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
 tempfile.workspace = true
-lers = { workspace = true, features = ["solver"] }
+zilliax = { workspace = true, features = ["listener"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
-rcgen.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }

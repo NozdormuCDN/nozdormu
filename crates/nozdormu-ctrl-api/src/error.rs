@@ -76,6 +76,7 @@ impl IntoResponse for ApiError {
             Self::BadRequest(_) => (StatusCode::BAD_REQUEST, "bad_request"),
             Self::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
             Self::Store(err) => match err {
+                StoreError::Conflict => (StatusCode::CONFLICT, "revision_conflict"),
                 StoreError::InvalidInput(_) => (StatusCode::BAD_REQUEST, "invalid_input"),
                 StoreError::CapacityLimit(_) => {
                     (StatusCode::PAYLOAD_TOO_LARGE, "capacity_limit_exceeded")
@@ -89,6 +90,9 @@ impl IntoResponse for ApiError {
                 _ => (StatusCode::INTERNAL_SERVER_ERROR, "pki_error"),
             },
             Self::Hub(err) => match err {
+                HubError::Store(StoreError::Conflict) => {
+                    (StatusCode::CONFLICT, "stale_node_certificate")
+                }
                 HubError::Pki(PkiError::NodeNotEnrolled(_)) => {
                     (StatusCode::NOT_FOUND, "node_not_enrolled")
                 }
@@ -98,6 +102,19 @@ impl IntoResponse for ApiError {
                 _ => (StatusCode::INTERNAL_SERVER_ERROR, "hub_error"),
             },
             Self::Acme(err) => match err {
+                AcmeError::Unauthorized(_) => (StatusCode::FORBIDDEN, "unauthorized_identity"),
+                AcmeError::Lifecycle(zilliax::Error::Policy(_) | zilliax::Error::Invalid(_)) => {
+                    (StatusCode::BAD_REQUEST, "invalid_certificate_operation")
+                }
+                AcmeError::Lifecycle(zilliax::Error::Missing(_)) => {
+                    (StatusCode::NOT_FOUND, "missing_certificate")
+                }
+                AcmeError::Lifecycle(
+                    zilliax::Error::Busy | zilliax::Error::Conflict | zilliax::Error::Uncertain(_),
+                )
+                | AcmeError::Store(StoreError::Conflict) => {
+                    (StatusCode::CONFLICT, "revision_conflict")
+                }
                 AcmeError::InvalidInput(_)
                 | AcmeError::InvalidCertificate(_)
                 | AcmeError::UnsupportedChallenge(_)

@@ -8,11 +8,12 @@ use std::time::Duration;
 
 use nozdormu_ctrl_api::ApiErrorBody;
 use nozdormu_ctrl_api::dto::{
-    CertMutationResponse, CertSummaryDto, CreateJoinTokenRequest, CreateJoinTokenResponse,
-    DeleteRevisionResponse, DnsRecordUpsertRequest, DnsZoneUpsertRequest, EnableDnssecRequest,
-    EnableDnssecResponse, GeoOverrideUpsertRequest, GslbPoolUpsertRequest, HealthResponse,
-    IssueCertRequest, MetricsSummaryResponse, PrefetchApiRequest, PrefetchApiResponse,
-    PurgeApiRequest, PurgeApiResponse, RenewNodeCertResponse, SiteResponse, UploadCertRequest,
+    CertMutationResponse, CertSummaryDto, CertificateAction, CertificateStatus,
+    CreateJoinTokenRequest, CreateJoinTokenResponse, DeleteRevisionResponse,
+    DnsRecordUpsertRequest, DnsZoneUpsertRequest, EnableDnssecRequest, EnableDnssecResponse,
+    GeoOverrideUpsertRequest, GslbPoolUpsertRequest, HealthResponse, IssueCertRequest,
+    MetricsSummaryResponse, PrefetchApiRequest, PrefetchApiResponse, PurgeApiRequest,
+    PurgeApiResponse, RenewNodeCertResponse, SiteResponse, TenantTrustBundle, UploadCertRequest,
     UpsertRevisionResponse, UpstreamPoolResponse, WafAuditEventDto, ZoneDnssecDsResponse,
 };
 use nozdormu_proto::tls::provider_for_pqc_strict;
@@ -175,11 +176,17 @@ impl CtrlClient {
         }
 
         let mut upstreams_applied = 0usize;
+        let mut origin_clients = std::collections::BTreeMap::new();
         for upstream in manifest.upstreams {
             let resp: UpsertRevisionResponse<UpstreamPoolResponse> = self
                 .send_json(Method::POST, "/api/v1/upstreams", Some(&upstream))
                 .await?;
             latest_revision = Some(resp.revision);
+            if let Some(id) = resp.item.origin_mtls.and_then(|tls| tls.managed) {
+                origin_clients.insert(resp.item.id, id);
+            } else {
+                origin_clients.remove(&resp.item.id);
+            }
             upstreams_applied += 1;
         }
 
@@ -203,12 +210,14 @@ impl CtrlClient {
             certs_applied += 1;
         }
 
+        let mut automatic_https = std::collections::BTreeMap::new();
         let mut sites_applied = 0usize;
         for site in manifest.sites {
             let resp: UpsertRevisionResponse<SiteResponse> = self
                 .send_json(Method::POST, "/api/v1/sites", Some(&site))
                 .await?;
             latest_revision = Some(resp.revision);
+            automatic_https.extend(resp.item.automatic_https);
             sites_applied += 1;
         }
 
@@ -242,6 +251,8 @@ impl CtrlClient {
         }
 
         Ok(ApplyReport {
+            origin_clients,
+            automatic_https,
             tenants_applied,
             upstreams_applied,
             waf_profiles_applied,
@@ -263,12 +274,17 @@ impl CtrlClient {
     pub async fn create_join_token(
         &self,
         node_id: Option<NodeId>,
+        role: nozdormu_proto::NodeRole,
         ttl_secs: Option<u64>,
     ) -> Result<CreateJoinTokenResponse, CliError> {
         self.send_json(
             Method::POST,
             "/api/v1/nodes/join-tokens",
-            Some(&CreateJoinTokenRequest { node_id, ttl_secs }),
+            Some(&CreateJoinTokenRequest {
+                node_id,
+                role,
+                ttl_secs,
+            }),
         )
         .await
     }
@@ -281,6 +297,21 @@ impl CtrlClient {
     pub async fn list_nodes(&self) -> Result<Vec<NodeStatusDto>, CliError> {
         self.send_json::<(), _>(Method::GET, "/api/v1/nodes", None)
             .await
+    }
+
+    #[doc = "Withdraw an exact node certificate and its unconfirmed successor."]
+    #[doc = "# Errors"]
+    #[doc = "Returns a controller or network error if revocation fails."]
+    pub async fn revoke_node_cert(
+        &self,
+        node_id: &NodeId,
+        fingerprint: &str,
+    ) -> Result<NodeStatusDto, CliError> {
+        let mut url = self.endpoint_url("/api/v1/nodes")?;
+        url.path_segments_mut()
+            .map_err(|()| CliError::InvalidInput("invalid base URL".into()))?
+            .extend([node_id.as_str(), "certs", fingerprint]);
+        self.send_url::<(), _>(Method::DELETE, url, None).await
     }
 
     /// Rotates the mTLS certificate for an enrolled edge node (`POST /api/v1/nodes/{id}/renew-cert`).
@@ -337,7 +368,49 @@ impl CtrlClient {
         .await
     }
 
-    /// Issues an ACME certificate (`POST /api/v1/certs/issue`).
+    #[doc = "Get a binding or apply a single lifecycle operation."]
+    #[doc = "# Errors"]
+    #[doc = "Returns an error if the controller rejects the request."]
+    pub async fn certificate(
+        &self,
+        id: &str,
+        action: Option<CertificateAction>,
+    ) -> Result<CertificateStatus, CliError> {
+        let mut url = self.endpoint_url("/api/v1/certs")?;
+        url.path_segments_mut()
+            .map_err(|()| CliError::InvalidInput("invalid base URL".into()))?
+            .push(id);
+        let method = if action.is_some() {
+            Method::POST
+        } else {
+            Method::GET
+        };
+        self.send_url(method, url, action.as_ref()).await
+    }
+
+    #[doc = "Export private trust and revocation data for one tenant."]
+    #[doc = "# Errors"]
+    #[doc = "Returns an error if the authority does not exist or access is denied."]
+    pub async fn tenant_trust(
+        &self,
+        tenant: &str,
+        origins: bool,
+    ) -> Result<TenantTrustBundle, CliError> {
+        let mut url = self.endpoint_url("/api/v1/tenants")?;
+        url.path_segments_mut()
+            .map_err(|()| CliError::InvalidInput("invalid base URL".into()))?
+            .extend([
+                tenant,
+                if origins {
+                    "origin-trust"
+                } else {
+                    "site-trust"
+                },
+            ]);
+        self.send_url::<(), _>(Method::GET, url, None).await
+    }
+
+    #[doc = "Ensure a private or public certificate."]
     ///
     /// # Errors
     ///

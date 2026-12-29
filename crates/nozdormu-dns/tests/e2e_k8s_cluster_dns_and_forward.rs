@@ -29,10 +29,10 @@ use nozdormu_dns_wire::{
     RecordType, decode_message, encode_message, encode_tcp_frame,
 };
 use parking_lot::Mutex;
-use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
+
 use rustls::ServerConfig;
+use rustls::pki_types::PrivateKeyDer;
 use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -692,27 +692,14 @@ async fn cluster_dns_v110_and_forward_cache_singleflight_and_tc_fallback() {
 
 #[tokio::test]
 async fn dot_encrypted_upstream_forwarding_works() {
-    // Generate self-signed cert for SAN IP 127.0.0.1 and DNS dot.upstream.local.
-    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let params = CertificateParams::new(vec![
-        "dot.upstream.local".to_owned(),
-        "127.0.0.1".to_owned(),
-    ])
-    .unwrap();
-    let cert = params.self_signed(&key).unwrap();
-    let cert_pem = cert.pem();
-    let key_pem = key.serialize_pem();
-
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
-    let priv_key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
+    let (server, root) = nozdormu_test_pki::server(["dot.upstream.local", "127.0.0.1"]);
+    let priv_key = PrivateKeyDer::from_pem_slice(server.key_pem().as_bytes()).unwrap();
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut tls_cfg = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
-        .with_single_cert(certs, priv_key)
+        .with_single_cert(server.chain.der().unwrap(), priv_key)
         .unwrap();
     tls_cfg.alpn_protocols = vec![b"dot".to_vec()];
     let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
@@ -753,7 +740,7 @@ async fn dot_encrypted_upstream_forwarding_works() {
     });
 
     let tmp_ca = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(tmp_ca.path(), cert_pem.as_bytes()).unwrap();
+    std::fs::write(tmp_ca.path(), root).unwrap();
 
     let cfg = DnsConfig {
         mode: DnsMode::Standalone,

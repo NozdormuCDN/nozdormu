@@ -371,26 +371,12 @@ def run_h2load(gw_kind: str, url: str, host: str, c: int = 64, m: int = 16, dur_
 def setup_base_resources() -> None:
     log("Setting up bench-gw namespace, backends, loadgen, TLS secret, and GatewayClasses...")
     script = f"""
+bench_tls=$(mktemp -d)
+trap 'rm -rf "$bench_tls"' EXIT
+zilliax --state "$bench_tls/state" init --algorithm p256
+zilliax --state "$bench_tls/state" issue bench --algorithm p256 --name '*.bench.local' --name bench.local --name {VIP} --out "$bench_tls/tls"
 kubectl create namespace {NS} --dry-run=client -o yaml | kubectl apply -f -
-
-TMPDIR=$(mktemp -d)
-trap "rm -rf $TMPDIR" EXIT
-cat > "$TMPDIR/openssl.cnf" <<CFG
-[req]
-distinguished_name = dn
-x509_extensions = v3_ext
-prompt = no
-[dn]
-CN = bench.local
-[v3_ext]
-basicConstraints = critical,CA:FALSE
-keyUsage = critical,digitalSignature
-extendedKeyUsage = serverAuth
-subjectAltName = DNS:*.bench.local,DNS:bench.local,IP:{VIP}
-CFG
-openssl ecparam -name prime256v1 -genkey -noout -out "$TMPDIR/tls.key"
-openssl req -new -x509 -sha256 -days 365 -key "$TMPDIR/tls.key" -out "$TMPDIR/tls.crt" -config "$TMPDIR/openssl.cnf"
-kubectl -n {NS} create secret tls bench-tls --cert="$TMPDIR/tls.crt" --key="$TMPDIR/tls.key" --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n {NS} create secret tls bench-tls --cert="$bench_tls/tls/current/fullchain.pem" --key="$bench_tls/tls/current/key.pem" --dry-run=client -o yaml | kubectl apply -f -
 
 cat <<'YAML' | kubectl apply -f -
 apiVersion: v1

@@ -1,63 +1,28 @@
 //! Outbound mTLS HTTP/2 `WatchHub` client, node identity enrollment/rotation, ACME challenge
 //! orchestration, and telemetry streaming.
 
-use std::convert::Infallible;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use bytes::{Bytes, BytesMut};
-use http::header::{CONTENT_TYPE, HOST};
-use http::{Method, Request, StatusCode};
-use hyper::body::{Body, Frame, Incoming};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use bytes::Bytes;
 use nozdormu_edge_cache::CacheEngine;
 use nozdormu_edge_proxy::ProxyPipeline;
 use nozdormu_edge_tls::TlsIngressState;
 use nozdormu_edge_upstream::UpstreamPoolManager;
 use nozdormu_edge_waf::WafProfilePool;
-use nozdormu_proto::{
-    CAP_GATEWAY_V3, CAP_MESH_ROUTE_V1, CtrlToEdgeFrame, DEFAULT_MAX_FRAME_BYTES, EdgeToCtrlFrame,
-    Revision, SiteId, encode_frame, try_decode_frame,
-};
-use tokio::net::TcpStream;
+use nozdormu_node::send_frame;
+use nozdormu_proto::{CAP_MESH_ROUTE_V1, CtrlToEdgeFrame, EdgeToCtrlFrame, Revision, SiteId};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
-use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
 
 use crate::admin::AgentStatus;
 use crate::applier::ClusterStateApplier;
 use crate::config::AgentConfig;
 use crate::error::AgentError;
-use crate::identity::{
-    NodeIdentityStore, ParsedEndpoint, build_mtls_h2_client_config, ensure_node_identity,
-    resolve_ctrl_ca_pem,
-};
 use crate::metrics::MetricsRegistry;
 use crate::snapshot::SnapshotCipher;
-
-struct ChannelBody {
-    rx: mpsc::Receiver<Bytes>,
-}
-
-impl Body for ChannelBody {
-    type Data = Bytes;
-    type Error = Infallible;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        match self.rx.poll_recv(cx) {
-            Poll::Ready(Some(bytes)) => Poll::Ready(Some(Ok(Frame::data(bytes)))),
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
 
 /// Lifecycle handle for the running [`EdgeAgent`] `WatchHub` client.
 #[derive(Debug)]
@@ -126,13 +91,6 @@ impl EdgeAgent {
         metrics: Arc<MetricsRegistry>,
         waf_audit_rx: mpsc::Receiver<(SiteId, Vec<u8>)>,
     ) -> Result<EdgeAgentHandle, AgentError> {
-        let watch_endpoint = ParsedEndpoint::parse(&config.watch_url, true)?;
-        if !watch_endpoint.is_tls {
-            return Err(AgentError::Config(
-                "watch_url must use https:// for mTLS WatchHub stream".to_owned(),
-            ));
-        }
-
         let snapshot_cipher = Arc::new(SnapshotCipher::load_or_generate_for_snapshot(
             &config.resolved_snapshot_key_path(),
             &config.snapshot_enc_path(),
@@ -166,29 +124,18 @@ impl EdgeAgent {
             );
         }
 
-        let identity_store = NodeIdentityStore::new(config.state_dir.clone());
-        if !identity_store.exists() {
-            match ensure_node_identity(&config).await {
-                Ok(_) => {
-                    info!(node_id = %config.node_id, "enrolled node identity via POST /hub/v1/enroll");
-                }
-                Err(err) if recovered_rev.is_some() => {
-                    warn!(
-                        error = %err,
-                        "enrollment failed on startup, continuing autonomously from snapshot.enc"
-                    );
-                }
-                Err(err) => return Err(err),
+        if let Err(error) = config.node_client().ensure().await {
+            if recovered_rev.is_none() {
+                return Err(error.into());
             }
+            warn!(%error,"node identity unavailable, serving encrypted snapshot while retrying enrollment");
         }
-
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let status_clone = Arc::clone(&status);
         let applier_clone = Arc::clone(&applier);
-        let task = tokio::spawn(run_agent_loop(
+        let observer = Arc::clone(&applier);
+        let session = run_agent_loop(
             config,
-            watch_endpoint,
-            identity_store,
             applier,
             tls_state,
             pipeline,
@@ -196,8 +143,13 @@ impl EdgeAgent {
             status_clone,
             waf_audit_rx,
             shutdown_rx,
-        ));
-
+        );
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                () = session => {},
+                () = observer.observe_certificates() => {},
+            }
+        });
         Ok(EdgeAgentHandle {
             status,
             applier: applier_clone,
@@ -210,8 +162,7 @@ impl EdgeAgent {
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn run_agent_loop(
     config: AgentConfig,
-    watch_endpoint: ParsedEndpoint,
-    identity_store: NodeIdentityStore,
+
     applier: Arc<ClusterStateApplier>,
     tls_state: Arc<TlsIngressState>,
     pipeline: Arc<ProxyPipeline>,
@@ -229,21 +180,8 @@ async fn run_agent_loop(
             break;
         }
 
-        if !identity_store.exists()
-            && let Err(err) = ensure_node_identity(&config).await
-        {
-            warn!(error = %err, "deferred node enrollment failed; retrying");
-            if sleep_or_shutdown(backoff, &mut shutdown_rx).await {
-                break;
-            }
-            backoff = (backoff * 2).min(max_backoff);
-            continue;
-        }
-
         let conn_outcome = run_single_session(
             &config,
-            &watch_endpoint,
-            &identity_store,
             &applier,
             &tls_state,
             &pipeline,
@@ -259,10 +197,6 @@ async fn run_agent_loop(
 
         match conn_outcome {
             SessionExit::Shutdown => break,
-            SessionExit::RotatedCredentials => {
-                info!(node_id = %config.node_id, "reconnecting immediately with rotated mTLS credentials");
-                backoff = config.reconnect_base_delay.max(Duration::from_millis(50));
-            }
             SessionExit::Disconnected(reason) => {
                 warn!(node_id = %config.node_id, error = %reason, "WatchHub stream disconnected; backing off");
                 if sleep_or_shutdown(backoff, &mut shutdown_rx).await {
@@ -276,15 +210,14 @@ async fn run_agent_loop(
 
 enum SessionExit {
     Shutdown,
-    RotatedCredentials,
+
     Disconnected(String),
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn run_single_session(
     config: &AgentConfig,
-    watch_endpoint: &ParsedEndpoint,
-    identity_store: &NodeIdentityStore,
+
     applier: &Arc<ClusterStateApplier>,
     tls_state: &Arc<TlsIngressState>,
     pipeline: &Arc<ProxyPipeline>,
@@ -294,109 +227,20 @@ async fn run_single_session(
     shutdown_rx: &mut watch::Receiver<bool>,
     started_at: Instant,
 ) -> SessionExit {
-    let identity = match identity_store.load() {
-        Ok(Some(id)) => id,
-        Ok(None) => return SessionExit::Disconnected("node identity files missing".to_owned()),
-        Err(err) => return SessionExit::Disconnected(format!("failed to load identity: {err}")),
-    };
-
-    let extra_ca = resolve_ctrl_ca_pem(config).ok().flatten();
-    let tls_cfg = match build_mtls_h2_client_config(
-        &identity.cluster_ca_pem,
-        extra_ca.as_deref(),
-        &identity.node_cert_pem,
-        &identity.node_key_pem,
-    ) {
-        Ok(cfg) => cfg,
-        Err(err) => return SessionExit::Disconnected(format!("mTLS client config error: {err}")),
-    };
-
-    let tcp = match TcpStream::connect(watch_endpoint.socket_target()).await {
-        Ok(s) => s,
-        Err(err) => return SessionExit::Disconnected(format!("TCP connect error: {err}")),
-    };
-    let _ = tcp.set_nodelay(true);
-
-    let server_name = match watch_endpoint.server_name() {
-        Ok(sn) => sn,
-        Err(err) => return SessionExit::Disconnected(format!("invalid server name: {err}")),
-    };
-
-    let connector = TlsConnector::from(tls_cfg);
-    let tls_stream = match connector.connect(server_name, tcp).await {
-        Ok(s) => s,
-        Err(err) => return SessionExit::Disconnected(format!("mTLS handshake error: {err}")),
-    };
-
-    let (mut sender, h2_conn) =
-        match hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls_stream))
-            .await
-        {
-            Ok(pair) => pair,
-            Err(err) => return SessionExit::Disconnected(format!("HTTP/2 handshake error: {err}")),
-        };
-    let h2_task = tokio::spawn(async move {
-        if let Err(err) = h2_conn.await {
-            debug!(error = %err, "WatchHub H2 connection ended");
-        }
-    });
-
-    let (raw_tx, raw_rx) = mpsc::channel::<Bytes>(128);
-    let req = match Request::builder()
-        .method(Method::POST)
-        .uri("/hub/v1/stream")
-        .header(HOST, &watch_endpoint.host_header)
-        .header(CONTENT_TYPE, "application/octet-stream")
-        .body(ChannelBody { rx: raw_rx })
-    {
-        Ok(r) => r,
-        Err(err) => {
-            h2_task.abort();
-            return SessionExit::Disconnected(format!("failed to build stream request: {err}"));
-        }
-    };
-
-    let resp = match sender.send_request(req).await {
-        Ok(r) => r,
-        Err(err) => {
-            h2_task.abort();
-            return SessionExit::Disconnected(format!("stream request error: {err}"));
-        }
-    };
-    if resp.status() != StatusCode::OK {
-        h2_task.abort();
-        return SessionExit::Disconnected(format!(
-            "WatchHub returned unexpected HTTP {}",
-            resp.status()
-        ));
-    }
-
+    let client = config.node_client();
     let last_seen_rev = applier.current_revision().await;
     let mut capabilities = config.capabilities.clone();
-    if config.gateway_event_tx.is_some() && !capabilities.iter().any(|c| c == CAP_GATEWAY_V3) {
-        capabilities.push(CAP_GATEWAY_V3.to_owned());
-    }
     if config.mesh_bridge.is_some() && !capabilities.iter().any(|c| c == CAP_MESH_ROUTE_V1) {
         capabilities.push(CAP_MESH_ROUTE_V1.to_owned());
     }
-    if let Err(err) = send_edge_frame(
-        &raw_tx,
-        &EdgeToCtrlFrame::Hello {
-            node_id: config.node_id.clone(),
-            last_seen_rev,
-            capabilities,
-        },
-    )
-    .await
+    let mut stream = match client
+        .watch::<CtrlToEdgeFrame>(last_seen_rev, &capabilities)
+        .await
     {
-        h2_task.abort();
-        return SessionExit::Disconnected(format!("failed to send Hello: {err}"));
-    }
-
+        Ok(stream) => stream,
+        Err(error) => return SessionExit::Disconnected(error.to_string()),
+    };
     status.connected.store(true, Ordering::Relaxed);
-    let mut in_body: Incoming = resp.into_body();
-    let mut decode_buf = BytesMut::with_capacity(8192);
-
     let hb_interval = config.heartbeat_interval.max(Duration::from_millis(100));
     let mut hb_tick = tokio::time::interval(hb_interval);
     hb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -412,7 +256,10 @@ async fn run_single_session(
     let mut waf_tick = tokio::time::interval(waf_interval);
     waf_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    let exit = loop {
+    let mut sent = std::collections::HashMap::new();
+    let mut receipts = applier.receipts();
+    receipts.mark_changed();
+    loop {
         tokio::select! {
             biased;
             changed = shutdown_rx.changed() => {
@@ -420,56 +267,53 @@ async fn run_single_session(
                     break SessionExit::Shutdown;
                 }
             }
-            maybe_frame = http_body_util::BodyExt::frame(&mut in_body) => {
-                match maybe_frame {
-                    Some(Ok(frame)) => {
-                        if let Ok(data) = frame.into_data() {
-                            if decode_buf.len().saturating_add(data.len()) > DEFAULT_MAX_FRAME_BYTES * 2 {
-                                break SessionExit::Disconnected("inbound frame buffer overflow".to_owned());
-                            }
-                            decode_buf.extend_from_slice(&data);
-                            loop {
-                                match try_decode_frame::<CtrlToEdgeFrame>(&mut decode_buf, DEFAULT_MAX_FRAME_BYTES) {
-                                    Ok(Some(ctrl_frame)) => {
-                                        match handle_ctrl_frame(
-                                            config.node_id.as_str(),
-                                            ctrl_frame,
-                                            applier,
-                                            tls_state,
-                                            identity_store,
-                                            status,
-                                            &raw_tx,
-                                            config.gateway_event_tx.as_ref(),
-                                            config.mesh_bridge.as_deref(),
-                                        ).await {
-                                            Ok(true) => return_rotated(&h2_task),
-                                            Ok(false) => {}
-                                            Err(FrameControl::Rotate) => {
-                                                break_with_rotate(&h2_task);
-                                                return SessionExit::RotatedCredentials;
-                                            }
-                                            Err(FrameControl::Disconnect(msg)) => {
-                                                h2_task.abort();
-                                                return SessionExit::Disconnected(msg);
-                                            }
-                                        }
-                                    }
-                                    Ok(None) => break,
-                                    Err(err) => {
-                                        h2_task.abort();
-                                        return SessionExit::Disconnected(format!("frame decode error: {err}"));
-                                    }
-                                }
-                            }
+            () = tokio::time::sleep_until(stream.renew_at()) => {
+                let revision = applier.current_revision().await;
+                match stream.rotate(&client, revision, &capabilities).await {
+                    Ok(()) => {
+                        sent.clear();
+                        receipts.mark_changed();
+                        if let Some(bridge) = &config.mesh_bridge {
+                            bridge.identity_changed();
                         }
+                        info!(node_id = %config.node_id, "rotated WatchHub client certificate");
                     }
-                    Some(Err(err)) => {
-                        break SessionExit::Disconnected(format!("stream read error: {err}"));
+                    Err(error) => warn!(%error, "node certificate rotation deferred"),
+                }
+            }
+            frame = stream.receive() => {
+                let frame = match frame {
+                    Ok(frame) => frame,
+                    Err(error) => break SessionExit::Disconnected(error.to_string()),
+                };
+                match handle_ctrl_frame(
+                    config.node_id.as_str(),
+                    frame,
+                    applier,
+                    tls_state,
+                    status,
+                    stream.sender(),
+                    config.mesh_bridge.as_deref(),
+                ).await {
+                    Ok(()) => {}
+                    Err(FrameControl::Rotate) => stream.request_rotation(),
+                    Err(FrameControl::Disconnect(message)) => break SessionExit::Disconnected(message),
+                }
+            }
+            Ok(()) = receipts.changed() => {
+                let published = Arc::clone(&receipts.borrow_and_update());
+                let mut next = std::collections::HashMap::with_capacity(published.len());
+                for receipt in published.iter() {
+                    next.insert(receipt.id.clone(), Arc::clone(receipt));
+                    if sent.get(&receipt.id).is_some_and(|prior| Arc::ptr_eq(prior, receipt)) {
+                        continue;
                     }
-                    None => {
-                        break SessionExit::Disconnected("WatchHub closed H2 stream".to_owned());
+                    let frame = EdgeToCtrlFrame::CertificateReceiptV1((**receipt).clone());
+                    if let Err(error) = send_frame(stream.sender(), &frame).await {
+                        return SessionExit::Disconnected(format!("failed to send certificate receipt: {error}"));
                     }
                 }
+                sent = next;
             }
             maybe_waf = waf_audit_rx.recv() => {
                 if let Some(first) = maybe_waf {
@@ -481,8 +325,8 @@ async fn run_single_session(
                             Err(_) => break,
                         }
                     }
-                    if let Err(err) = send_edge_frame(
-                        &raw_tx,
+                    if let Err(err) = send_frame(
+                        stream.sender(),
                         &EdgeToCtrlFrame::WafAuditBatch {
                             node_id: config.node_id.clone(),
                             ocsf_events: batch,
@@ -495,8 +339,8 @@ async fn run_single_session(
             _ = hb_tick.tick() => {
                 let applied_rev = Revision::new(status.applied_rev.load(Ordering::Relaxed));
                 let active_conns = pipeline.active_connections();
-                if let Err(err) = send_edge_frame(
-                    &raw_tx,
+                if let Err(err) = send_frame(
+                    stream.sender(),
                     &EdgeToCtrlFrame::Heartbeat {
                         node_id: config.node_id.clone(),
                         applied_rev,
@@ -510,8 +354,8 @@ async fn run_single_session(
             _ = metrics_tick.tick() => {
                 if let Some(bridge) = config.mesh_bridge.as_ref()
                     && let Some(report) = bridge.build_telemetry()
-                    && let Err(err) = send_edge_frame(
-                        &raw_tx,
+                    && let Err(err) = send_frame(
+                        stream.sender(),
                         &EdgeToCtrlFrame::MeshTelemetryReportV1(report),
                     ).await
                 {
@@ -519,8 +363,8 @@ async fn run_single_session(
                 }
                 let sites = metrics.snapshot_site_summaries();
                 if !sites.is_empty()
-                    && let Err(err) = send_edge_frame(
-                        &raw_tx,
+                    && let Err(err) = send_frame(
+                        stream.sender(),
                         &EdgeToCtrlFrame::MetricsAggregate {
                             node_id: config.node_id.clone(),
                             window_secs: metrics_window_secs,
@@ -540,8 +384,8 @@ async fn run_single_session(
                     }
                 }
                 if !batch.is_empty()
-                    && let Err(err) = send_edge_frame(
-                        &raw_tx,
+                    && let Err(err) = send_frame(
+                        stream.sender(),
                         &EdgeToCtrlFrame::WafAuditBatch {
                             node_id: config.node_id.clone(),
                             ocsf_events: batch,
@@ -552,11 +396,7 @@ async fn run_single_session(
                 }
             }
         }
-    };
-
-    drop(raw_tx);
-    h2_task.abort();
-    exit
+    }
 }
 
 enum FrameControl {
@@ -564,38 +404,31 @@ enum FrameControl {
     Disconnect(String),
 }
 
-fn return_rotated(_task: &JoinHandle<()>) {}
-
-fn break_with_rotate(task: &JoinHandle<()>) {
-    task.abort();
-}
-
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 async fn handle_ctrl_frame(
     node_id: &str,
     frame: CtrlToEdgeFrame,
     applier: &Arc<ClusterStateApplier>,
     tls_state: &Arc<TlsIngressState>,
-    identity_store: &NodeIdentityStore,
+
     status: &Arc<AgentStatus>,
     raw_tx: &mpsc::Sender<Bytes>,
-    gateway_event_tx: Option<&mpsc::Sender<nozdormu_gateway_ir::ProviderEvent>>,
     mesh_bridge: Option<&dyn crate::config::EdgeMeshAgentBridge>,
-) -> Result<bool, FrameControl> {
+) -> Result<(), FrameControl> {
     match frame {
         CtrlToEdgeFrame::FullSnapshot(snapshot) => {
             match applier.apply_full_snapshot(snapshot).await {
                 Ok(rev) => {
                     sync_applier_status(applier, status, rev);
                     info!(rev = rev.as_u64(), "applied cluster FullSnapshot");
-                    Ok(false)
+                    Ok(())
                 }
                 Err(err) if is_oversize_error(&err) => {
                     warn!(error = %err, "FullSnapshot exceeded limit; entering oversize_isolated");
                     applier.enter_oversize_isolation().await;
                     status.oversize_isolated.store(true, Ordering::Relaxed);
                     status.data_plane_ready.store(false, Ordering::Relaxed);
-                    Ok(false)
+                    Ok(())
                 }
                 Err(err) => Err(FrameControl::Disconnect(format!(
                     "FullSnapshot apply error: {err}"
@@ -617,14 +450,14 @@ async fn handle_ctrl_frame(
                         cache_epoch = applier.cache_epoch(),
                         "applied cluster FullSnapshotV2"
                     );
-                    Ok(false)
+                    Ok(())
                 }
                 Err(err) if is_oversize_error(&err) => {
                     warn!(error = %err, "FullSnapshotV2 exceeded limit; entering oversize_isolated");
                     applier.enter_oversize_isolation().await;
                     status.oversize_isolated.store(true, Ordering::Relaxed);
                     status.data_plane_ready.store(false, Ordering::Relaxed);
-                    Ok(false)
+                    Ok(())
                 }
                 Err(err) => Err(FrameControl::Disconnect(format!(
                     "FullSnapshotV2 apply error: {err}"
@@ -643,14 +476,14 @@ async fn handle_ctrl_frame(
                     to = rev.as_u64(),
                     "applied cluster DeltaBatch"
                 );
-                Ok(false)
+                Ok(())
             }
             Err(err) if is_oversize_error(&err) => {
                 warn!(error = %err, "DeltaBatch exceeded limit; entering oversize_isolated");
                 applier.enter_oversize_isolation().await;
                 status.oversize_isolated.store(true, Ordering::Relaxed);
                 status.data_plane_ready.store(false, Ordering::Relaxed);
-                Ok(false)
+                Ok(())
             }
             Err(err) => Err(FrameControl::Disconnect(format!(
                 "DeltaBatch apply error: {err}"
@@ -687,14 +520,14 @@ async fn handle_ctrl_frame(
                         cache_epoch = applier.cache_epoch(),
                         "applied cluster DeltaBatchV2"
                     );
-                    Ok(false)
+                    Ok(())
                 }
                 Err(err) if is_oversize_error(&err) => {
                     warn!(error = %err, "DeltaBatchV2 exceeded limit; entering oversize_isolated");
                     applier.enter_oversize_isolation().await;
                     status.oversize_isolated.store(true, Ordering::Relaxed);
                     status.data_plane_ready.store(false, Ordering::Relaxed);
-                    Ok(false)
+                    Ok(())
                 }
                 Err(err) => Err(FrameControl::Disconnect(format!(
                     "DeltaBatchV2 apply error: {err}"
@@ -730,7 +563,7 @@ async fn handle_ctrl_frame(
                 .confirm_published_before_ack()
                 .map_err(|e| FrameControl::Disconnect(e.to_string()))?;
             send_cache_epoch_ack(node_id, applier.cache_epoch(), rev, raw_tx).await?;
-            Ok(false)
+            Ok(())
         }
         CtrlToEdgeFrame::ChallengeCommand { challenge_id, op } => {
             let res = tls_state.apply_challenge(&challenge_id, &op).await;
@@ -738,7 +571,7 @@ async fn handle_ctrl_frame(
                 Ok(()) => (true, None),
                 Err(err) => (false, Some(err.to_string())),
             };
-            send_edge_frame(
+            send_frame(
                 raw_tx,
                 &EdgeToCtrlFrame::ChallengeAck {
                     challenge_id,
@@ -748,65 +581,18 @@ async fn handle_ctrl_frame(
             )
             .await
             .map_err(|e| FrameControl::Disconnect(format!("ChallengeAck send error: {e}")))?;
-            Ok(false)
+            Ok(())
         }
-        CtrlToEdgeFrame::RenewNodeCert { chain_pem, key_pem } => {
-            identity_store
-                .save_rotated_cert(&chain_pem, &key_pem)
-                .map_err(|e| {
-                    FrameControl::Disconnect(format!("failed to persist rotated node cert: {e}"))
-                })?;
-            Err(FrameControl::Rotate)
-        }
-        CtrlToEdgeFrame::Pong(_) => Ok(false),
-        CtrlToEdgeFrame::GatewaySnapshotV3 {
-            revision,
-            payload_json,
-            ..
-        } => {
-            if let Some(tx) = gateway_event_tx {
-                let snap: nozdormu_gateway_ir::GatewaySnapshot =
-                    serde_json::from_slice(&payload_json).map_err(|err| {
-                        FrameControl::Disconnect(format!("invalid GatewaySnapshotV3 JSON: {err}"))
-                    })?;
-                if tx
-                    .send(nozdormu_gateway_ir::ProviderEvent::FullSnapshot(Box::new(
-                        snap,
-                    )))
-                    .await
-                    .is_ok()
-                {
-                    status.applied_rev.store(revision, Ordering::Relaxed);
-                    status.initial_sync_complete.store(true, Ordering::Release);
-                    status.data_plane_ready.store(true, Ordering::Release);
-                }
-            }
-            Ok(false)
-        }
-        CtrlToEdgeFrame::EndpointDeltaV3 {
-            revision,
-            payload_json,
-        } => {
-            if let Some(tx) = gateway_event_tx {
-                let delta: nozdormu_gateway_ir::EndpointDelta =
-                    serde_json::from_slice(&payload_json).map_err(|err| {
-                        FrameControl::Disconnect(format!("invalid EndpointDeltaV3 JSON: {err}"))
-                    })?;
-                if tx
-                    .send(nozdormu_gateway_ir::ProviderEvent::EndpointDelta(delta))
-                    .await
-                    .is_ok()
-                {
-                    status.applied_rev.store(revision, Ordering::Relaxed);
-                }
-            }
-            Ok(false)
-        }
+        CtrlToEdgeFrame::RenewNodeCert => Err(FrameControl::Rotate),
+        CtrlToEdgeFrame::Pong(_) => Ok(()),
+        CtrlToEdgeFrame::GatewaySnapshotV3 { .. } | CtrlToEdgeFrame::EndpointDeltaV3 { .. } => Err(
+            FrameControl::Disconnect("unexpected gateway frame on a CDN stream".into()),
+        ),
         CtrlToEdgeFrame::MeshRosterV1(roster) => {
             if let Some(bridge) = mesh_bridge {
                 bridge.apply_roster(roster);
             }
-            Ok(false)
+            Ok(())
         }
     }
 }
@@ -844,7 +630,7 @@ async fn send_cache_epoch_ack(
     applied_rev: Revision,
     raw_tx: &mpsc::Sender<Bytes>,
 ) -> Result<(), FrameControl> {
-    send_edge_frame(
+    send_frame(
         raw_tx,
         &EdgeToCtrlFrame::CacheEpochAck {
             node_id: nozdormu_proto::NodeId::new(node_id),
@@ -854,17 +640,6 @@ async fn send_cache_epoch_ack(
     )
     .await
     .map_err(|e| FrameControl::Disconnect(format!("CacheEpochAck send error: {e}")))
-}
-
-async fn send_edge_frame(
-    raw_tx: &mpsc::Sender<Bytes>,
-    frame: &EdgeToCtrlFrame,
-) -> Result<(), AgentError> {
-    let encoded = encode_frame(frame)?;
-    raw_tx
-        .send(Bytes::from(encoded))
-        .await
-        .map_err(|_| AgentError::Http("outbound WatchHub H2 body channel closed".to_owned()))
 }
 
 async fn sleep_or_shutdown(duration: Duration, shutdown_rx: &mut watch::Receiver<bool>) -> bool {

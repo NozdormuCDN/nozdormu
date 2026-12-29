@@ -19,54 +19,15 @@ use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use nozdormu_edge_h3::{H3CongestionAlgo, H3TransportOptions, build_controller_factory};
+use nozdormu_test_pki::ServerDer;
 use quinn_proto::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn_proto::{
     ClientConfig, Dir, Endpoint, EndpointConfig, MtuDiscoveryConfig, ServerConfig, TransportConfig,
     VarInt,
 };
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, SignatureScheme};
 
 const MAX_WIN: u64 = 64 * 1024 * 1024;
 const PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
-
-#[derive(Debug)]
-struct SkipVerify;
-
-impl ServerCertVerifier for SkipVerify {
-    fn verify_server_cert(
-        &self,
-        _: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
-        _: &ServerName<'_>,
-        _: &[u8],
-        _: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-    fn verify_tls12_signature(
-        &self,
-        _: &[u8],
-        _: &CertificateDer<'_>,
-        _: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-    fn verify_tls13_signature(
-        &self,
-        _: &[u8],
-        _: &CertificateDer<'_>,
-        _: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::aws_lc_rs::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
 
 struct SplitMix64(u64);
 impl SplitMix64 {
@@ -150,16 +111,13 @@ fn make_transport(algo: H3CongestionAlgo) -> Arc<TransportConfig> {
 
 fn simulate_transfer(algo: H3CongestionAlgo, mode: LinkMode, base_rtt_ms: f64, dur_s: f64) -> f64 {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
-        .unwrap_or_else(|e| panic!("rcgen failed: {e}"));
-    let cert_der = CertificateDer::from(cert.cert.der().to_vec());
-    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
+    let server = ServerDer::new(["localhost"]);
 
     let mut srv_tls = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap_or_else(|e| panic!("tls srv: {e}"))
         .with_no_client_auth()
-        .with_single_cert(vec![cert_der], key_der)
+        .with_single_cert(server.chain, server.key)
         .unwrap_or_else(|e| panic!("cert: {e}"));
     srv_tls.alpn_protocols = vec![b"h3".to_vec()];
     let mut srv_cfg = ServerConfig::with_crypto(Arc::new(
@@ -167,11 +125,14 @@ fn simulate_transfer(algo: H3CongestionAlgo, mode: LinkMode, base_rtt_ms: f64, d
     ));
     srv_cfg.transport_config(make_transport(algo));
 
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(server.root)
+        .unwrap_or_else(|e| panic!("test CA: {e}"));
     let mut cli_tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap_or_else(|e| panic!("tls cli: {e}"))
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(SkipVerify))
+        .with_root_certificates(roots)
         .with_no_client_auth();
     cli_tls.alpn_protocols = vec![b"h3".to_vec()];
     let mut cli_cfg = ClientConfig::new(Arc::new(

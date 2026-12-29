@@ -11,6 +11,7 @@ publish.workspace = true
 arc-swap.workspace = true
 aws-lc-rs.workspace = true
 bytes.workspace = true
+futures-util.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
@@ -21,7 +22,7 @@ nozdormu-edge-rules.workspace = true
 nozdormu-edge-tls.workspace = true
 nozdormu-edge-upstream.workspace = true
 nozdormu-edge-waf.workspace = true
-nozdormu-gateway-ir.workspace = true
+nozdormu-node = { workspace = true, features = ["client"] }
 nozdormu-proto = { workspace = true, features = ["tls"] }
 parking_lot.workspace = true
 postcard.workspace = true
@@ -34,11 +35,15 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls.workspace = true
 tracing.workspace = true
-webpki-roots.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-rcgen.workspace = true
+nozdormu-ctrl-hub.workspace = true
+nozdormu-ctrl-store.workspace = true
+nozdormu-ctrl-pki.workspace = true
+zilliax = { workspace = true, features = ["credentials"] }
+nozdormu-test-pki.workspace = true
+time.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 

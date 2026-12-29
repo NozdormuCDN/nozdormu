@@ -11,19 +11,20 @@ use nozdormu_proto::{
     DnsRecordId, DnsRevisionEvent, DnsToCtrlFrame, DnsZoneConfig, DnsZoneId, DnssecKeyMaterial,
     EdgeCertificateBundle, EdgeClusterSnapshot, EdgeConfigDeltaOp, EdgeDnssecKeyMaterial,
     EdgeOriginMtls, EdgeRevisionEvent, EdgeRuleAction, EdgeRuleConfig, EdgeSiteConfig,
-    EdgeToCtrlFrame, EdgeUpstreamPoolConfig, EdgeUrlAuthConfig, EncryptedOriginMtls, EnrollRequest,
-    EnrollResponse, FRAME_HEADER_BYTES, GeoOverrideRule, GslbEndpoint, GslbEndpointHealth,
-    GslbHealthSnapshot, GslbPoolConfig, GslbPoolId, HealthCheckConfig, IpAclConfig, JoinTokenInfo,
-    LbPolicy, NodeId, NodeStatusDto, PrefetchRequest, ProtoError, PurgeKind, PurgeMode,
-    PurgeRequest, RateLimitConfig, RateLimitKey, Revision, SealedBlob, SecretBytes, SecretText,
-    SiteConfig, SiteId, SiteMetricsSummary, SiteWafBinding, TenantConfig, TenantId,
-    UpstreamEndpoint, UpstreamPoolConfig, UpstreamPoolId, UrlAuthConfig, UrlAuthMode, WafMode,
-    WafProfileConfig, WafProfileId, canonicalize_origin, decode_frame, decode_frame_with_limit,
-    encode_frame, encode_frame_into, encode_frame_with_limit, try_decode_frame,
+    EdgeToCtrlFrame, EdgeUpstreamPoolConfig, EdgeUrlAuthConfig, EnrollRequest, EnrollResponse,
+    FRAME_HEADER_BYTES, GeoOverrideRule, GslbEndpoint, GslbEndpointHealth, GslbHealthSnapshot,
+    GslbPoolConfig, GslbPoolId, HealthCheckConfig, IpAclConfig, JoinTokenInfo, LbPolicy, NodeId,
+    NodeStatusDto, PrefetchRequest, ProtoError, PurgeKind, PurgeMode, PurgeRequest,
+    RateLimitConfig, RateLimitKey, Revision, SealedBlob, SecretBytes, SecretText, SiteConfig,
+    SiteId, SiteMetricsSummary, SiteWafBinding, TenantConfig, TenantId, UpstreamEndpoint,
+    UpstreamPoolId, UrlAuthConfig, UrlAuthMode, WafMode, WafProfileConfig, WafProfileId,
+    canonicalize_origin, decode_frame, decode_frame_with_limit, encode_frame, encode_frame_into,
+    encode_frame_with_limit, try_decode_frame,
 };
 
 fn sample_edge_site() -> EdgeSiteConfig {
     EdgeSiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("site-1"),
         tenant_id: TenantId::new("tenant-a"),
         hosts: vec![
@@ -113,7 +114,7 @@ fn sample_snapshot() -> EdgeClusterSnapshot {
         lb_policy: LbPolicy::P2cEwma,
         health_check: HealthCheckConfig::default(),
         origin_sni: Some("origin.example.com".to_owned()),
-        origin_mtls: Some(EdgeOriginMtls {
+        origin_mtls: Some(EdgeOriginMtls::Mutual {
             client_cert_pem: "-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----"
                 .to_owned(),
             client_key_pem: SecretText::new(
@@ -132,6 +133,7 @@ fn sample_snapshot() -> EdgeClusterSnapshot {
     };
 
     let cert = EdgeCertificateBundle {
+        delivery: None,
         id: CertId::new("cert-1"),
         tenant_id: TenantId::new("tenant-a"),
         subjects: vec!["cdn.example.com".to_owned()],
@@ -218,10 +220,7 @@ fn sample_ctrl_frames(snapshot: &EdgeClusterSnapshot) -> Vec<CtrlToEdgeFrame> {
                 challenge_id: "ch-1".to_owned(),
             },
         },
-        CtrlToEdgeFrame::RenewNodeCert {
-            chain_pem: "NEW-CERT".to_owned(),
-            key_pem: SecretText::new("NEW-KEY"),
-        },
+        CtrlToEdgeFrame::RenewNodeCert,
         CtrlToEdgeFrame::Pong(99),
         CtrlToEdgeFrame::GatewaySnapshotV3 {
             generation: 7,
@@ -285,6 +284,7 @@ fn sample_edge_frames(applied_rev: Revision) -> Vec<EdgeToCtrlFrame> {
 #[test]
 fn tenant_and_rbac_models_json_roundtrip() {
     let tenant = TenantConfig {
+        certificates: None,
         id: TenantId::new("tenant-a"),
         name: "Acme Corp".to_owned(),
         enabled: true,
@@ -299,6 +299,7 @@ fn tenant_and_rbac_models_json_roundtrip() {
         expires_at_ms: None,
     };
     let join = JoinTokenInfo {
+        role: nozdormu_proto::NodeRole::Dns,
         token_id: "jt-1".to_owned(),
         node_id: Some(NodeId::new("edge-fra-01")),
         created_at_ms: 1_750_000_000_000,
@@ -306,6 +307,10 @@ fn tenant_and_rbac_models_json_roundtrip() {
         consumed: false,
     };
     let status = NodeStatusDto {
+        certificate_fingerprint: None,
+        renewal_requested: false,
+        certificate_revoked: false,
+        role: nozdormu_proto::NodeRole::Dns,
         node_id: NodeId::new("edge-fra-01"),
         applied_rev: Revision::new(7),
         uptime_secs: 1234,
@@ -322,11 +327,16 @@ fn tenant_and_rbac_models_json_roundtrip() {
         serde_json::from_str(&json).expect("deserialize governance tuple");
     assert_eq!(decoded.0.id.as_str(), "tenant-a");
     assert_eq!(decoded.3.applied_rev, Revision::new(7));
+    assert_eq!(decoded.2.role, nozdormu_proto::NodeRole::Dns);
+    assert_eq!(decoded.3.role, decoded.2.role);
+    assert_eq!(decoded.2.role.to_string(), "dns");
+    assert!("invalid".parse::<nozdormu_proto::NodeRole>().is_err());
 }
 
 #[test]
-fn site_pool_and_cert_models_json_roundtrip() {
+fn site_and_cert_models_json_roundtrip() {
     let site = SiteConfig {
+        automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("site-1"),
         tenant_id: TenantId::new("tenant-a"),
         hosts: vec!["cdn.example.com".to_owned()],
@@ -354,32 +364,8 @@ fn site_pool_and_cert_models_json_roundtrip() {
         waf: SiteWafBinding::default(),
         h3_alt_svc: false,
     };
-    let pool = UpstreamPoolConfig {
-        id: UpstreamPoolId::new("pool-1"),
-        tenant_id: TenantId::new("tenant-a"),
-        endpoints: vec![UpstreamEndpoint {
-            addr: "203.0.113.5:443".to_owned(),
-            weight: 1,
-            tls: true,
-        }],
-        lb_policy: LbPolicy::KetamaHash,
-        health_check: HealthCheckConfig::default(),
-        origin_sni: None,
-        origin_mtls: Some(EncryptedOriginMtls {
-            client_cert_pem: "CERT".to_owned(),
-            encrypted_client_key: SealedBlob {
-                key_id: 1,
-                nonce: [2; 12],
-                ciphertext: vec![5, 6, 7],
-                algorithm: None,
-                kem_ciphertext: None,
-                hkdf_salt: None,
-            },
-            ca_pem: None,
-        }),
-        pqc_strict: false,
-    };
     let cert = CertificateBundleDto {
+        delivery: None,
         id: CertId::new("cert-1"),
         tenant_id: TenantId::new("tenant-a"),
         subjects: vec!["cdn.example.com".to_owned()],
@@ -396,12 +382,11 @@ fn site_pool_and_cert_models_json_roundtrip() {
         source: CertSource::Custom,
     };
 
-    let json = serde_json::to_string(&(site, pool, cert)).expect("serialize resource tuple");
-    let decoded: (SiteConfig, UpstreamPoolConfig, CertificateBundleDto) =
+    let json = serde_json::to_string(&(site, cert)).expect("serialize resource tuple");
+    let decoded: (SiteConfig, CertificateBundleDto) =
         serde_json::from_str(&json).expect("deserialize resource tuple");
     assert_eq!(decoded.0.id.as_str(), "site-1");
-    assert_eq!(decoded.1.id.as_str(), "pool-1");
-    assert_eq!(decoded.2.id.as_str(), "cert-1");
+    assert_eq!(decoded.1.id.as_str(), "cert-1");
 }
 
 #[test]
@@ -412,8 +397,13 @@ fn secrets_and_enrollment_redact_debug_output() {
     assert!(dbg.contains("REDACTED"));
 
     let req = EnrollRequest {
-        node_id: NodeId::new("edge-01"),
-        join_token: "join-token-secret-xyz".to_owned(),
+        request: nozdormu_proto::NodeCsr {
+            node_id: NodeId::new("edge-01"),
+            role: nozdormu_proto::NodeRole::Edge,
+            operation: "renew".into(),
+            csr_pem: "REQUEST".into(),
+        },
+        join_token: SecretText::new("join-token-secret-xyz"),
     };
     let req_dbg = format!("{req:?}");
     assert!(!req_dbg.contains("join-token-secret-xyz"));
@@ -422,11 +412,15 @@ fn secrets_and_enrollment_redact_debug_output() {
     let resp = EnrollResponse {
         cluster_ca_pem: "CA".to_owned(),
         node_cert_pem: "CERT".to_owned(),
-        node_key_pem: "PRIVATE-KEY-SECRET".to_owned(),
+        operation: "renew".into(),
+        not_after_unix: 123,
     };
-    let resp_dbg = format!("{resp:?}");
-    assert!(!resp_dbg.contains("PRIVATE-KEY-SECRET"));
-    assert!(resp_dbg.contains("REDACTED"));
+    assert!(
+        serde_json::to_value(&resp)
+            .unwrap()
+            .get("node_key_pem")
+            .is_none()
+    );
 
     let req_json = serde_json::to_string(&req).expect("serialize enroll request");
     let req_back: EnrollRequest =
@@ -580,10 +574,6 @@ fn upstream_pool_pqc_strict_defaults_and_roundtrips() {
         "origin_sni": null,
         "origin_mtls": null
     }"#;
-    let decoded_ctrl: UpstreamPoolConfig =
-        serde_json::from_str(legacy_pool_json).expect("deserialize legacy UpstreamPoolConfig");
-    assert!(!decoded_ctrl.pqc_strict);
-
     let decoded_edge: EdgeUpstreamPoolConfig =
         serde_json::from_str(legacy_pool_json).expect("deserialize legacy EdgeUpstreamPoolConfig");
     assert!(!decoded_edge.pqc_strict);
@@ -1035,10 +1025,7 @@ fn sample_ctrl_to_dns_frames(snapshot: &DnsClusterSnapshot) -> Vec<CtrlToDnsFram
                 challenge_id: "dns01-1".to_owned(),
             },
         },
-        CtrlToDnsFrame::RenewNodeCert {
-            chain_pem: "NEW-DNS-CERT".to_owned(),
-            key_pem: SecretText::new("NEW-DNS-KEY"),
-        },
+        CtrlToDnsFrame::RenewNodeCert,
         CtrlToDnsFrame::Pong(777),
     ]
 }

@@ -14,4 +14,4 @@ pub use config::{ChallengeQuorumPolicy, HubServerConfig, HubTlsIdentity, WatchHu
 pub use embedded_dns::{EmbeddedDnsHandle, EmbeddedDnsService, EmbeddedDnsServiceConfig};
 pub use error::HubError;
 pub use hub::{DnsSyncSink, NodeSiteMetrics, RevisionWatcherHandle, StoredWafAuditEvent, WatchHub};
-pub use server::{HubServer, HubServerHandle};
+pub use server::{HubServer, HubServerHandle, HubTls};
