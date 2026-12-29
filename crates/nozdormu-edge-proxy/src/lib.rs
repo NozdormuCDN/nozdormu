@@ -62,9 +62,10 @@ pub use nozdormu_edge_upstream::{
 pub use pipeline::{ConnContext, IngressProtocol, ProxyPipeline, SHIELD_HOP_HEADER};
 pub use server::{
     ServerDrainConfig, serve_accepted_tls_stream, serve_accepted_tls_stream_with_tuning,
-    serve_http_listener, serve_http_listener_with_tuning, serve_http_stream,
-    serve_http_stream_with_tuning, serve_https_listener, serve_https_listener_with_tuning,
-    serve_https_stream, serve_https_stream_with_tuning,
+    serve_accepted_tls_tcp_stream_with_tuning, serve_http_listener,
+    serve_http_listener_with_tuning, serve_http_stream, serve_http_stream_with_tuning,
+    serve_https_listener, serve_https_listener_with_tuning, serve_https_stream,
+    serve_https_stream_with_tuning,
 };
 pub use site_table::SiteTable;
 pub use trace::{TRACEPARENT, parse_traceparent, propagate_traceparent};

@@ -335,7 +335,7 @@ impl HostRouteTable {
             .pop()
             .unwrap_or_else(|| db.alloc_scratch());
         let mut hits = Vec::new();
-        let _ = db.scan(path, &mut scratch, |m| {
+        nozdormu_edge_rules::dredge_scan_block(db, path, &mut scratch, &mut |m| {
             hits.push(usize::try_from(m.id.0).unwrap_or(usize::MAX));
             ScanControl::Continue
         });
@@ -1087,7 +1087,7 @@ fn compile_single_regex(pattern: &str) -> Result<Database<Block>, String> {
 fn regex_matches_bytes(db: &Database<Block>, input: &[u8]) -> bool {
     let mut scratch = db.alloc_scratch();
     let mut matched = false;
-    let _ = db.scan(input, &mut scratch, |_| {
+    nozdormu_edge_rules::dredge_scan_block(db, input, &mut scratch, &mut |_| {
         matched = true;
         ScanControl::Terminate
     });

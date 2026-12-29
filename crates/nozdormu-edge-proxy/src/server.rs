@@ -496,23 +496,21 @@ pub async fn serve_accepted_tls_stream<S>(
     .await;
 }
 
-/// Serves an already-accepted `tokio_rustls::server::TlsStream` (HTTP/1.1 or HTTP/2 via ALPN)
-/// with explicit H2 window tuning.
-pub async fn serve_accepted_tls_stream_with_tuning<S>(
-    tls_stream: nozdormu_edge_tls::TlsStream<S>,
+/// Serves an already-accepted TCP `tokio_rustls::server::TlsStream<TcpStream>` (HTTP/1.1 or
+/// HTTP/2 via ALPN) using the direct zero-`HeaderMap` H1 path when eligible.
+pub async fn serve_accepted_tls_tcp_stream_with_tuning(
+    tls_stream: nozdormu_edge_tls::TlsStream<tokio::net::TcpStream>,
     client_addr: SocketAddr,
     local_addr: SocketAddr,
     pipeline: Arc<ProxyPipeline>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
     tuning: &IngressTransportTuning,
-) where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let conn_guard = ConnGuard::new(Arc::clone(&pipeline));
+) {
     let (_, session) = tls_stream.get_ref();
-    let tls_sni = session.server_name().map(str::to_owned);
     let is_h2 = session.alpn_protocol() == Some(b"h2");
     if !is_h2 && pipeline.is_direct_h1_eligible() && !pipeline.has_automatic_https() {
+        let conn_guard = ConnGuard::new(Arc::clone(&pipeline));
+        let tls_sni = session.server_name().map(str::to_owned);
         Box::pin(serve_direct_h1_tls_connection(
             tls_stream,
             client_addr,
@@ -525,7 +523,33 @@ pub async fn serve_accepted_tls_stream_with_tuning<S>(
         .await;
         return;
     }
-    let _guard = conn_guard;
+    serve_accepted_tls_stream_with_tuning(
+        tls_stream,
+        client_addr,
+        local_addr,
+        pipeline,
+        shutdown,
+        tuning,
+    )
+    .await;
+}
+
+/// Serves an already-accepted `tokio_rustls::server::TlsStream` (HTTP/1.1 or HTTP/2 via ALPN)
+/// with explicit H2 window tuning.
+pub async fn serve_accepted_tls_stream_with_tuning<S>(
+    tls_stream: nozdormu_edge_tls::TlsStream<S>,
+    client_addr: SocketAddr,
+    local_addr: SocketAddr,
+    pipeline: Arc<ProxyPipeline>,
+    mut shutdown: watch::Receiver<bool>,
+    tuning: &IngressTransportTuning,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let _guard = ConnGuard::new(Arc::clone(&pipeline));
+    let (_, session) = tls_stream.get_ref();
+    let tls_sni = session.server_name().map(str::to_owned);
+    let is_h2 = session.alpn_protocol() == Some(b"h2");
     let client_xff = format_ip_header_value(client_addr.ip());
     let svc = service_fn(move |req: Request<Incoming>| {
         let pipeline = Arc::clone(&pipeline);

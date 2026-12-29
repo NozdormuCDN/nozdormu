@@ -124,10 +124,15 @@ impl MockOp {
             Self::Regex(db) => {
                 let mut scratch = db.alloc_scratch();
                 let mut hit = false;
-                let _ = db.scan(input.as_bytes(), &mut scratch, |_| {
-                    hit = true;
-                    ScanControl::Terminate
-                });
+                nozdormu_edge_rules::dredge_scan_block(
+                    db,
+                    input.as_bytes(),
+                    &mut scratch,
+                    &mut |_| {
+                        hit = true;
+                        ScanControl::Terminate
+                    },
+                );
                 hit
             }
         }

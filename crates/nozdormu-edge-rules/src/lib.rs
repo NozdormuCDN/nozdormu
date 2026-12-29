@@ -26,6 +26,6 @@ pub use error::RulesError;
 pub use rate_limit::{
     DEFAULT_SHARD_CAPACITY, GcraRateLimiter, RATE_LIMIT_SHARDS, RateLimitDecision,
 };
-pub use rules::{EdgeRuleEngine, RuleEvalOutcome};
+pub use rules::{EdgeRuleEngine, RuleEvalOutcome, dredge_scan_block};
 pub use table::{CompiledSiteGovernance, SiteGovernanceTable};
 pub use url_auth::{UrlAuthDecision, UrlAuthVerifier, build_signed_path, sign_url_token};

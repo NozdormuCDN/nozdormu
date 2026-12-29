@@ -9,8 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use arc_swap::ArcSwap;
 use nozdormu_edge_proxy::{
     ProxyPipeline, ServerDrainConfig, select_weighted_backend,
-    serve_accepted_tls_stream_with_tuning, serve_http_listener_with_tuning,
-    serve_http_stream_with_tuning,
+    serve_accepted_tls_stream_with_tuning, serve_accepted_tls_tcp_stream_with_tuning,
+    serve_http_listener_with_tuning, serve_http_stream_with_tuning,
 };
 use nozdormu_edge_rules::IpCidrAcl;
 use nozdormu_edge_tls::{SniCertRouter, TlsIngressState};
@@ -480,7 +480,7 @@ async fn handle_tls_or_https_conn(
                 }
             }
         };
-        serve_accepted_tls_stream_with_tuning(
+        serve_accepted_tls_tcp_stream_with_tuning(
             tls_stream,
             peer_addr,
             local_addr,

@@ -92,6 +92,7 @@ impl AcceptedEncodings {
 const MAX_ACCEPT_ENCODING_ITEMS: usize = 32;
 
 /// Parses a raw `Accept-Encoding` header value string into [`AcceptedEncodings`].
+#[inline]
 #[must_use]
 pub fn parse_accept_encoding_str(raw: &str) -> AcceptedEncodings {
     let mut acc = AcceptedEncodings::default();

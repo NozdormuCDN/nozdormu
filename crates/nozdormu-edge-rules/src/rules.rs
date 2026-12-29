@@ -6,7 +6,20 @@ use dredge::chimera::{
     CaptureEvent, CaptureMode, CaptureSpan, ChimeraCompiler, ChimeraDatabase, ChimeraPattern,
     ChimeraScratch,
 };
-use dredge::{Block, Compiler, Database, Pattern, PatternFlags, ScanControl, Scratch};
+use dredge::{Block, Compiler, Database, MatchEvent, Pattern, PatternFlags, ScanControl, Scratch};
+
+/// Executes a single non-generic `dredge::Database<Block>::scan` invocation across the
+/// workspace so downstream crates do not repeatedly monomorphize `dredge`'s multi-engine
+/// dispatcher.
+#[inline(never)]
+pub fn dredge_scan_block(
+    db: &Database<Block>,
+    data: &[u8],
+    scratch: &mut Scratch,
+    on_match: &mut dyn FnMut(MatchEvent) -> ScanControl,
+) {
+    let _ = db.scan(data, scratch, on_match);
+}
 use http::header::{HeaderName, HeaderValue};
 use http::{StatusCode, Uri};
 use nozdormu_proto::{EdgeRuleAction, EdgeRuleConfig};
@@ -330,7 +343,7 @@ impl EdgeRuleEngine {
                 .lock()
                 .pop()
                 .unwrap_or_else(|| db.alloc_scratch());
-            let _ = db.scan(path, &mut scratch, |ev| {
+            dredge_scan_block(db, path, &mut scratch, &mut |ev| {
                 block_hits.push(ev.id.0 as usize);
                 ScanControl::Continue
             });

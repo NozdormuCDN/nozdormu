@@ -50,52 +50,112 @@ use crate::server::{ReclaimableTlsIo, finish_reclaimed_tls_shutdown};
 
 const COALESCE_RESPONSE_MAX_BYTES: usize = 8 * 1024;
 
-/// Transport abstraction allowing `direct_ingress_h1` to serve both plain TCP and TLS HTTP/1.1
-/// connections with zero-timer optimistic non-blocking I/O.
-pub(crate) trait DirectH1Io: AsyncRead + AsyncWrite + Unpin + Send + 'static {
-    fn try_read_into(&mut self, buf: &mut BytesMut) -> io::Result<usize>;
-    fn try_write_slice(&mut self, data: &[u8]) -> io::Result<usize>;
+/// Concrete two-variant transport avoiding generic async state-machine monomorphization bloat
+/// across plain TCP and TLS HTTP/1.1 connections.
+pub(crate) enum DirectH1Stream {
+    Plain(TcpStream),
+    Tls(Box<nozdormu_edge_tls::TlsStream<TcpStream>>),
 }
 
-impl DirectH1Io for TcpStream {
+impl DirectH1Stream {
     #[inline]
     fn try_read_into(&mut self, buf: &mut BytesMut) -> io::Result<usize> {
-        self.try_read_buf(buf)
-    }
-
-    #[inline]
-    fn try_write_slice(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.try_write(data)
-    }
-}
-
-impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> DirectH1Io
-    for nozdormu_edge_tls::TlsStream<S>
-{
-    #[inline]
-    fn try_read_into(&mut self, buf: &mut BytesMut) -> io::Result<usize> {
-        let mut tmp = [0u8; 4096];
-        let mut rb = ReadBuf::new(&mut tmp);
-        let mut cx = Context::from_waker(Waker::noop());
-        match Pin::new(self).poll_read(&mut cx, &mut rb) {
-            Poll::Ready(Ok(())) => {
-                let filled = rb.filled();
-                if !filled.is_empty() {
-                    buf.extend_from_slice(filled);
+        match self {
+            Self::Plain(s) => s.try_read_buf(buf),
+            Self::Tls(s) => {
+                let mut tmp = [0u8; 4096];
+                let mut rb = ReadBuf::new(&mut tmp);
+                let mut cx = Context::from_waker(Waker::noop());
+                match Pin::new(s.as_mut()).poll_read(&mut cx, &mut rb) {
+                    Poll::Ready(Ok(())) => {
+                        let filled = rb.filled();
+                        if !filled.is_empty() {
+                            buf.extend_from_slice(filled);
+                        }
+                        Ok(filled.len())
+                    }
+                    Poll::Ready(Err(err)) => Err(err),
+                    Poll::Pending => Err(io::Error::from(io::ErrorKind::WouldBlock)),
                 }
-                Ok(filled.len())
             }
-            Poll::Ready(Err(err)) => Err(err),
-            Poll::Pending => Err(io::Error::from(io::ErrorKind::WouldBlock)),
         }
     }
 
     #[inline]
     fn try_write_slice(&mut self, data: &[u8]) -> io::Result<usize> {
-        let mut cx = Context::from_waker(Waker::noop());
-        match Pin::new(self).poll_write(&mut cx, data) {
-            Poll::Ready(res) => res,
-            Poll::Pending => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+        match self {
+            Self::Plain(s) => s.try_write(data),
+            Self::Tls(s) => {
+                let mut cx = Context::from_waker(Waker::noop());
+                match Pin::new(s.as_mut()).poll_write(&mut cx, data) {
+                    Poll::Ready(res) => res,
+                    Poll::Pending => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                }
+            }
+        }
+    }
+}
+
+impl AsyncRead for DirectH1Stream {
+    #[inline]
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for DirectH1Stream {
+    #[inline]
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    #[inline]
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    #[inline]
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Plain(s) => s.is_write_vectored(),
+            Self::Tls(s) => s.is_write_vectored(),
+        }
+    }
+
+    #[inline]
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    #[inline]
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
         }
     }
 }
@@ -222,58 +282,54 @@ pub(crate) async fn serve_direct_h1_connection<G>(
     drain_rx: watch::Receiver<bool>,
     conn_guard: G,
 ) {
+    let _guard = conn_guard;
     serve_direct_h1_stream(
-        client_stream,
+        DirectH1Stream::Plain(client_stream),
         client_addr,
         local_addr,
         false,
         None,
         pipeline,
         drain_rx,
-        conn_guard,
     )
     .await;
 }
 
-/// Serves an already-accepted TLS HTTP/1.1 connection using the direct zero-`HeaderMap` path,
+/// Serves an already-accepted TLS HTTP/1.1 TCP connection using the direct zero-`HeaderMap` path,
 /// guaranteeing TLS `close_notify` on exit and lossless Hyper fallback when required.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn serve_direct_h1_tls_connection<S, G>(
-    client_stream: nozdormu_edge_tls::TlsStream<S>,
+pub(crate) async fn serve_direct_h1_tls_connection<G>(
+    client_stream: nozdormu_edge_tls::TlsStream<TcpStream>,
     client_addr: SocketAddr,
     local_addr: SocketAddr,
     tls_sni: Option<String>,
     pipeline: Arc<ProxyPipeline>,
     drain_rx: watch::Receiver<bool>,
     conn_guard: G,
-) where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
+) {
+    let _guard = conn_guard;
     serve_direct_h1_stream(
-        client_stream,
+        DirectH1Stream::Tls(Box::new(client_stream)),
         client_addr,
         local_addr,
         true,
         tls_sni,
         pipeline,
         drain_rx,
-        conn_guard,
     )
     .await;
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn serve_direct_h1_stream<S: DirectH1Io, G>(
-    mut client_stream: S,
+async fn serve_direct_h1_stream(
+    mut client_stream: DirectH1Stream,
     client_addr: SocketAddr,
     local_addr: SocketAddr,
     is_tls: bool,
     tls_sni: Option<String>,
     pipeline: Arc<ProxyPipeline>,
     mut drain_rx: watch::Receiver<bool>,
-    conn_guard: G,
 ) {
-    let _guard = conn_guard;
     if let Some(prefix) = run_direct_h1_loop(
         &mut client_stream,
         client_addr,
@@ -302,8 +358,8 @@ async fn serve_direct_h1_stream<S: DirectH1Io, G>(
 }
 
 #[allow(clippy::too_many_lines)]
-async fn run_direct_h1_loop<S: DirectH1Io>(
-    client_stream: &mut S,
+async fn run_direct_h1_loop(
+    client_stream: &mut DirectH1Stream,
     client_addr: SocketAddr,
     local_addr: SocketAddr,
     is_tls: bool,
@@ -1394,8 +1450,8 @@ enum ReadReqHeadOutcome {
     Timeout,
 }
 
-async fn read_next_request_head<S: DirectH1Io>(
-    stream: &mut S,
+async fn read_next_request_head(
+    stream: &mut DirectH1Stream,
     buf: &mut BytesMut,
     target_cap: usize,
     drain_rx: &mut watch::Receiver<bool>,
@@ -2181,8 +2237,9 @@ enum ForwardError {
     ClientAbort,
 }
 
-async fn forward_large_fixed_request_body<S: DirectH1Io>(
-    client_stream: &mut S,
+#[inline(never)]
+async fn forward_large_fixed_request_body(
+    client_stream: &mut DirectH1Stream,
     client_read_buf: &mut BytesMut,
     hdr_len: usize,
     content_length: u64,
@@ -2240,8 +2297,9 @@ async fn forward_large_fixed_request_body<S: DirectH1Io>(
     Ok(())
 }
 
-async fn forward_chunked_request_body<S: DirectH1Io>(
-    client_stream: &mut S,
+#[inline(never)]
+async fn forward_chunked_request_body(
+    client_stream: &mut DirectH1Stream,
     client_read_buf: &mut BytesMut,
     hdr_len: usize,
     up_stream: &mut TcpStream,
@@ -2297,9 +2355,10 @@ enum RelayError {
     ClientDisconnect,
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-async fn read_and_relay_response<S: DirectH1Io>(
-    client_stream: &mut S,
+async fn read_and_relay_response(
+    client_stream: &mut DirectH1Stream,
     client_write_buf: &mut BytesMut,
     up_stream: &mut TcpStream,
     up_read_buf: &mut BytesMut,
@@ -2557,10 +2616,11 @@ async fn read_and_relay_response<S: DirectH1Io>(
     }
 }
 
-async fn stream_fixed_body<S: DirectH1Io>(
+#[inline(never)]
+async fn stream_fixed_body(
     up_stream: &mut TcpStream,
     up_read_buf: &mut BytesMut,
-    client_stream: &mut S,
+    client_stream: &mut DirectH1Stream,
     remaining: &mut u64,
     target_read_cap: usize,
 ) -> Result<(), RelayError> {
@@ -2825,8 +2885,8 @@ fn write_filtered_resp_from_parsed(
     out.extend_from_slice(b"\r\n");
 }
 
-async fn discard_request_body_after_early_reply<S: DirectH1Io>(
-    client_stream: &mut S,
+async fn discard_request_body_after_early_reply(
+    client_stream: &mut DirectH1Stream,
     read_buf: &mut BytesMut,
     hdr_len: usize,
     content_length: Option<u64>,
@@ -2855,8 +2915,9 @@ async fn discard_request_body_after_early_reply<S: DirectH1Io>(
     true
 }
 
-async fn write_waf_interruption<S: DirectH1Io>(
-    stream: &mut S,
+#[inline(never)]
+async fn write_waf_interruption(
+    stream: &mut DirectH1Stream,
     buf: &mut BytesMut,
     intr: &WafInterruption,
     close: bool,
@@ -2933,10 +2994,11 @@ enum DirectWafOutcome {
     FallbackToHyper,
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-async fn run_direct_inbound_waf<S: DirectH1Io>(
+async fn run_direct_inbound_waf(
     waf_handle: &dyn InboundWafFastHandle,
-    client_stream: &mut S,
+    client_stream: &mut DirectH1Stream,
     read_buf: &mut BytesMut,
     write_buf: &mut BytesMut,
     hdr_len: usize,
@@ -3419,7 +3481,7 @@ async fn run_direct_inbound_waf<S: DirectH1Io>(
     }
 }
 
-async fn read_until_len<S: DirectH1Io>(stream: &mut S, buf: &mut BytesMut, needed: usize) -> bool {
+async fn read_until_len(stream: &mut DirectH1Stream, buf: &mut BytesMut, needed: usize) -> bool {
     while buf.len() < needed {
         match stream.try_read_into(buf) {
             Ok(0) => return false,
@@ -3441,7 +3503,7 @@ async fn read_until_len<S: DirectH1Io>(stream: &mut S, buf: &mut BytesMut, neede
     true
 }
 
-async fn write_with_timeout<S: DirectH1Io>(stream: &mut S, data: &[u8]) -> io::Result<()> {
+async fn write_with_timeout(stream: &mut DirectH1Stream, data: &[u8]) -> io::Result<()> {
     let mut off = 0usize;
     while off < data.len() {
         match stream.try_write_slice(&data[off..]) {
@@ -3480,9 +3542,10 @@ enum LocalBodyOutcome {
 /// Hardened incremental HTTP/1.1 request body reader for local `Static`/`Module` targets.
 /// Never preallocates from `Content-Length`, strictly validates chunked framing, bounds
 /// chunk-extensions, trailers, and micro-chunk floods, and enforces total/stall timeouts.
+#[inline(never)]
 #[allow(clippy::too_many_lines)]
-async fn read_local_request_body<S: DirectH1Io>(
-    stream: &mut S,
+async fn read_local_request_body(
+    stream: &mut DirectH1Stream,
     buf: &mut BytesMut,
     content_length: Option<u64>,
     is_chunked: bool,
@@ -3685,8 +3748,8 @@ enum ReadStep {
     Timeout,
 }
 
-async fn read_buf_with_deadlines<S: DirectH1Io>(
-    stream: &mut S,
+async fn read_buf_with_deadlines(
+    stream: &mut DirectH1Stream,
     buf: &mut BytesMut,
     deadline: tokio::time::Instant,
 ) -> ReadStep {
@@ -3730,8 +3793,8 @@ fn trim_trailing_ows(mut s: &[u8]) -> &[u8] {
     s
 }
 
-async fn write_static_response<S: DirectH1Io>(
-    stream: &mut S,
+async fn write_static_response(
+    stream: &mut DirectH1Stream,
     hdr_buf: &mut BytesMut,
     sresp: &nozdormu_edge_static::StaticResponse,
     ver_11: bool,
@@ -3793,8 +3856,8 @@ async fn write_static_response<S: DirectH1Io>(
     write_pair_fast_with_timeout(stream, hdr_buf, &sresp.body).await
 }
 
-async fn write_module_response<S: DirectH1Io>(
-    stream: &mut S,
+async fn write_module_response(
+    stream: &mut DirectH1Stream,
     hdr_buf: &mut BytesMut,
     mresp: &ModuleResponse,
     is_head: bool,
@@ -3850,8 +3913,8 @@ async fn write_module_response<S: DirectH1Io>(
     write_pair_fast_with_timeout(stream, hdr_buf, body).await
 }
 
-async fn write_pair_fast_with_timeout<S: DirectH1Io>(
-    stream: &mut S,
+async fn write_pair_fast_with_timeout(
+    stream: &mut DirectH1Stream,
     a: &[u8],
     b: &[u8],
 ) -> io::Result<()> {
@@ -3902,8 +3965,8 @@ async fn write_pair_fast_with_timeout<S: DirectH1Io>(
     }
 }
 
-async fn write_plain_error<S: DirectH1Io>(
-    stream: &mut S,
+async fn write_plain_error(
+    stream: &mut DirectH1Stream,
     buf: &mut BytesMut,
     status: StatusCode,
     msg: &str,
@@ -4007,9 +4070,10 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for PrefixedIo<T> {
     }
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-async fn handoff_to_hyper<S: DirectH1Io>(
-    stream: S,
+async fn handoff_to_hyper(
+    stream: DirectH1Stream,
     prefix: BytesMut,
     client_addr: SocketAddr,
     local_addr: SocketAddr,
