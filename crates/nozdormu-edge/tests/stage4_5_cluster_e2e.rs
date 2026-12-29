@@ -42,6 +42,7 @@ use nozdormu_ctrl_hub::{
     ChallengeQuorumPolicy, HubServer, HubServerConfig, HubServerHandle, WatchHub, WatchHubConfig,
 };
 use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig};
+use nozdormu_ctrl_store::UpstreamPoolConfig;
 use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore, sha256_bytes};
 use nozdormu_edge::{
     AdminConfig, ClusterConfig, EdgeAccessLogConfig, EdgeConfig, EdgeMode, EdgeRuntime,
@@ -53,8 +54,8 @@ use nozdormu_proto::tls::{CLASSICAL_KX_GROUPS, pqc_priority_provider};
 use nozdormu_proto::{
     ApiTokenDto, ApiTokenRole, CachePolicyConfig, CompressionConfig, HealthCheckConfig,
     IpAclConfig, LbPolicy, NodeId, Revision, SecretText, SiteConfig, SiteId, SiteWafBinding,
-    TenantConfig, TenantId, UpstreamEndpoint, UpstreamPoolConfig, UpstreamPoolId, WafMode,
-    WafProfileConfig, WafProfileId,
+    TenantConfig, TenantId, UpstreamEndpoint, UpstreamPoolId, WafMode, WafProfileConfig,
+    WafProfileId,
 };
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateSigningRequestParams, DnType,

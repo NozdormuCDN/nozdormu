@@ -5,15 +5,15 @@ use nozdormu_ctrl_store::{
     DnsDeltaResult, EnvelopeCipher, RedbCtrlStore, SecretAad, StoreError, project_upstream,
     sha256_bytes,
 };
+use nozdormu_ctrl_store::{EncryptedOriginMtls, UpstreamPoolConfig};
 use nozdormu_proto::{
     ApiTokenDto, ApiTokenRole, CachePolicyConfig, CertId, CertSource, CertificateBundleDto,
     CompressionConfig, DnsConfigDeltaOp, DnsRecordConfig, DnsRecordData, DnsRecordId,
-    DnsZoneConfig, DnsZoneId, DnssecKeyMaterial, EdgeConfigDeltaOp, EncryptedOriginMtls,
-    GeoOverrideRule, GslbEndpoint, GslbPoolConfig, GslbPoolId, HealthCheckConfig, IpAclConfig,
-    LbPolicy, NodeId, PrefetchRequest, PurgeKind, PurgeMode, PurgeRequest, Revision, SealedBlob,
-    SecretText, SiteConfig, SiteId, SiteWafBinding, TenantConfig, TenantId, UpstreamEndpoint,
-    UpstreamPoolConfig, UpstreamPoolId, UrlAuthConfig, UrlAuthMode, WafMode, WafProfileConfig,
-    WafProfileId,
+    DnsZoneConfig, DnsZoneId, DnssecKeyMaterial, EdgeConfigDeltaOp, GeoOverrideRule, GslbEndpoint,
+    GslbPoolConfig, GslbPoolId, HealthCheckConfig, IpAclConfig, LbPolicy, NodeId, PrefetchRequest,
+    PurgeKind, PurgeMode, PurgeRequest, Revision, SealedBlob, SecretText, SiteConfig, SiteId,
+    SiteWafBinding, TenantConfig, TenantId, UpstreamEndpoint, UpstreamPoolId, UrlAuthConfig,
+    UrlAuthMode, WafMode, WafProfileConfig, WafProfileId,
 };
 use tempfile::TempDir;
 
@@ -72,7 +72,7 @@ fn sample_pool(cipher: &EnvelopeCipher) -> Result<UpstreamPoolConfig, StoreError
         lb_policy: LbPolicy::P2cEwma,
         health_check: HealthCheckConfig::default(),
         origin_sni: Some("origin.internal".to_owned()),
-        origin_mtls: Some(EncryptedOriginMtls {
+        origin_mtls: Some(EncryptedOriginMtls::External {
             client_cert_pem: "CERT-PEM".to_owned(),
             encrypted_client_key: cipher.seal_text(
                 SecretAad::upstream_origin_mtls("t1", "pool-1"),

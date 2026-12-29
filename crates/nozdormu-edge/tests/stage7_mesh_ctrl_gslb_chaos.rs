@@ -31,6 +31,7 @@ use nozdormu_ctrl_hub::{
     ChallengeQuorumPolicy, DnsSyncSink, HubServer, HubServerConfig, WatchHub, WatchHubConfig,
 };
 use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig};
+use nozdormu_ctrl_store::UpstreamPoolConfig;
 use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore};
 use nozdormu_dns_geo::GeoEngine;
 use nozdormu_dns_gslb::{AuthoritativeEngine, QueryContext};
@@ -44,8 +45,8 @@ use nozdormu_proto::{
     DnsRecordData, DnsRecordId, DnsRevisionEvent, DnsZoneConfig, DnsZoneId, EdgeUpstreamPoolConfig,
     GslbEndpoint, GslbHealthSnapshot, GslbPoolConfig, GslbPoolId, HealthCheckConfig, IpAclConfig,
     LbPolicy, MeshExecutionMode, MeshGslbHealthSnapshotV1, MeshGslbNodeHealthDto, NodeId, Revision,
-    SiteConfig, SiteId, SiteWafBinding, TenantConfig, TenantId, UpstreamEndpoint,
-    UpstreamPoolConfig, UpstreamPoolId, WafMode,
+    SiteConfig, SiteId, SiteWafBinding, TenantConfig, TenantId, UpstreamEndpoint, UpstreamPoolId,
+    WafMode,
 };
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};

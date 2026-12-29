@@ -1831,6 +1831,7 @@ dependencies = [
  "nozdormu-ctrl-pki",
  "nozdormu-ctrl-store",
  "nozdormu-proto",
+ "nozdormu-test-pki",
  "rcgen",
  "reqwest",
  "rustls",

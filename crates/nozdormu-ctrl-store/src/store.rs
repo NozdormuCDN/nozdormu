@@ -3,16 +3,17 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use crate::UpstreamPoolConfig;
 use nozdormu_proto::{
     ApiTokenDto, CAPACITY_WARN_PERCENT, CertId, CertificateBundleDto, CtrlToEdgeFrame,
     DnsClusterSnapshot, DnsClusterSnapshotV2, DnsConfigDeltaOp, DnsRecordConfig, DnsRecordId,
     DnsRevisionEvent, DnsZoneConfig, DnsZoneId, DnssecKeyMaterial, EdgeCertificateBundle,
     EdgeClusterSnapshot, EdgeClusterSnapshotV2, EdgeConfigDeltaOp, EdgeDnssecKeyMaterial,
-    EdgeOriginMtls, EdgeRevisionEvent, EdgeSiteConfig, EdgeUpstreamPoolConfig, EdgeUrlAuthConfig,
-    GeoOverrideRule, GslbPoolConfig, GslbPoolId, JoinTokenInfo, MAX_AGENT_ENC_FILE_BYTES,
+    EdgeRevisionEvent, EdgeSiteConfig, EdgeUpstreamPoolConfig, EdgeUrlAuthConfig, GeoOverrideRule,
+    GslbPoolConfig, GslbPoolId, JoinTokenInfo, MAX_AGENT_ENC_FILE_BYTES,
     MAX_DELTA_BATCH_WIRE_BYTES, MAX_HUB_WIRE_FRAME_BYTES, NodeId, NodeStatusDto, PrefetchRequest,
     PurgeRequest, Revision, SecretBytes, SecretText, SiteConfig, SiteId, TenantConfig, TenantId,
-    UpstreamPoolConfig, UpstreamPoolId, WafProfileConfig, WafProfileId, check_agent_enc_file_limit,
+    UpstreamPoolId, WafProfileConfig, WafProfileId, check_agent_enc_file_limit,
     check_delta_batch_wire_limit, check_full_snapshot_wire_limit,
 };
 use tokio::sync::broadcast;
@@ -551,27 +552,8 @@ pub fn project_upstream(
     pool: &UpstreamPoolConfig,
     cipher: &EnvelopeCipher,
 ) -> Result<EdgeUpstreamPoolConfig, StoreError> {
-    let origin_mtls = match &pool.origin_mtls {
-        Some(mtls) => {
-            let aad = SecretAad::upstream_origin_mtls(pool.tenant_id.as_str(), pool.id.as_str());
-            let client_key_pem = cipher.open_text(aad, &mtls.encrypted_client_key)?;
-            Some(EdgeOriginMtls::Mutual {
-                client_cert_pem: mtls.client_cert_pem.clone(),
-                client_key_pem,
-                ca_pem: mtls.ca_pem.clone(),
-            })
-        }
-        None => None,
-    };
-    Ok(EdgeUpstreamPoolConfig {
-        id: pool.id.clone(),
-        endpoints: pool.endpoints.clone(),
-        lb_policy: pool.lb_policy,
-        health_check: pool.health_check.clone(),
-        origin_sni: pool.origin_sni.clone(),
-        origin_mtls,
-        pqc_strict: pool.pqc_strict,
-    })
+    let aad = SecretAad::upstream_origin_mtls(pool.tenant_id.as_str(), pool.id.as_str());
+    pool.project(|key| cipher.open_text(aad, key))
 }
 
 /// Projects a control-plane [`CertificateBundleDto`] into an edge-ready
@@ -722,27 +704,12 @@ pub(crate) fn project_site_for_limit(site: &SiteConfig) -> EdgeSiteConfig {
 /// secret length for capacity-gate validation.
 #[must_use]
 pub(crate) fn project_upstream_for_limit(pool: &UpstreamPoolConfig) -> EdgeUpstreamPoolConfig {
-    let origin_mtls = pool.origin_mtls.as_ref().map(|mtls| {
-        let key_len = mtls
-            .encrypted_client_key
-            .ciphertext
-            .len()
-            .saturating_sub(16);
-        EdgeOriginMtls::Mutual {
-            client_cert_pem: mtls.client_cert_pem.clone(),
-            client_key_pem: SecretText::new("x".repeat(key_len)),
-            ca_pem: mtls.ca_pem.clone(),
-        }
+    let Ok(projected) = pool.project(|key| {
+        Ok::<_, std::convert::Infallible>(SecretText::new(
+            "x".repeat(key.ciphertext.len().saturating_sub(16)),
+        ))
     });
-    EdgeUpstreamPoolConfig {
-        id: pool.id.clone(),
-        endpoints: pool.endpoints.clone(),
-        lb_policy: pool.lb_policy,
-        health_check: pool.health_check.clone(),
-        origin_sni: pool.origin_sni.clone(),
-        origin_mtls,
-        pqc_strict: pool.pqc_strict,
-    }
+    projected
 }
 
 /// Projects a [`CertificateBundleDto`] into an [`EdgeCertificateBundle`] with exact plaintext

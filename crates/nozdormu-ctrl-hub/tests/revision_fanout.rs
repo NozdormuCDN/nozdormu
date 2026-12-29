@@ -717,9 +717,9 @@ async fn mesh_membership_catches_up_after_an_initial_snapshot_fills_the_queue() 
 #[tokio::test]
 async fn origin_keys_only_reach_current_tenant_targets() {
     use nozdormu_ctrl_store::SecretAad;
+    use nozdormu_ctrl_store::{EncryptedOriginMtls, UpstreamPoolConfig};
     use nozdormu_proto::{
-        CertificatePolicy, EncryptedOriginMtls, HealthCheckConfig, LbPolicy, TenantConfig,
-        UpstreamEndpoint, UpstreamPoolConfig,
+        CertificatePolicy, HealthCheckConfig, LbPolicy, TenantConfig, UpstreamEndpoint,
     };
     let (_dir, hub) = fixture().await;
     let store = hub.store();
@@ -745,7 +745,7 @@ async fn origin_keys_only_reach_current_tenant_targets() {
         lb_policy: LbPolicy::P2cEwma,
         health_check: HealthCheckConfig::default(),
         origin_sni: None,
-        origin_mtls: Some(EncryptedOriginMtls {
+        origin_mtls: Some(EncryptedOriginMtls::External {
             client_cert_pem: "first".into(),
             encrypted_client_key: hub
                 .cipher()
@@ -770,7 +770,13 @@ async fn origin_keys_only_reach_current_tenant_targets() {
         };
         assert_eq!(snap.upstreams.len(), count);
     }
-    pool.origin_mtls.as_mut().unwrap().client_cert_pem = "second".into();
+    let Some(EncryptedOriginMtls::External {
+        client_cert_pem, ..
+    }) = &mut pool.origin_mtls
+    else {
+        unreachable!()
+    };
+    *client_cert_pem = "second".into();
     store.upsert_upstream_pool(pool.clone()).await.unwrap();
     tenant.certificates.as_mut().unwrap().targets = Some(["Edge-2".into()].into());
     store.upsert_tenant(tenant).await.unwrap();

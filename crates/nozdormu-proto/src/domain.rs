@@ -160,29 +160,6 @@ pub struct SiteConfig {
     pub automatic_https: std::collections::BTreeMap<String, CertId>,
 }
 
-/// Control-plane representation of an upstream pool.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpstreamPoolConfig {
-    /// Unique upstream pool identifier.
-    pub id: UpstreamPoolId,
-    /// Owning tenant identifier.
-    #[serde(default)]
-    pub tenant_id: TenantId,
-    /// Upstream backend endpoints.
-    pub endpoints: Vec<UpstreamEndpoint>,
-    /// Load-balancing algorithm.
-    pub lb_policy: LbPolicy,
-    /// Active health check configuration.
-    pub health_check: HealthCheckConfig,
-    /// Optional SNI override sent during origin TLS handshakes.
-    pub origin_sni: Option<String>,
-    /// Optional origin client mTLS credentials (key sealed at rest).
-    pub origin_mtls: Option<EncryptedOriginMtls>,
-    /// When `true`, restrict outbound origin TLS handshakes strictly to post-quantum key exchange.
-    #[serde(default)]
-    pub pqc_strict: bool,
-}
-
 /// A single origin or shield endpoint inside an upstream pool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpstreamEndpoint {
@@ -235,17 +212,6 @@ impl Default for HealthCheckConfig {
             expected_statuses: vec![200],
         }
     }
-}
-
-/// Control-plane origin client mTLS bundle with sealed private key.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EncryptedOriginMtls {
-    /// Client certificate chain in PEM format.
-    pub client_cert_pem: String,
-    /// Client private key encrypted with the control-plane KEK.
-    pub encrypted_client_key: SealedBlob,
-    /// Optional custom root CA bundle in PEM format for verifying the origin certificate.
-    pub ca_pem: Option<String>,
 }
 
 /// Edge cache policy for a site.

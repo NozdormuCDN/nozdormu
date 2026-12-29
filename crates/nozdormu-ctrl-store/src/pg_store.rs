@@ -21,13 +21,13 @@ use std::future::poll_fn;
 use std::sync::Arc;
 use zilliax::hosted::Intent;
 
+use crate::UpstreamPoolConfig;
 use nozdormu_proto::{
     ApiTokenDto, ApiTokenRole, CertId, CertificateBundleDto, DnsClusterSnapshot,
     DnsClusterSnapshotV2, DnsRecordConfig, DnsRecordId, DnsZoneConfig, DnsZoneId,
     DnssecKeyMaterial, EdgeClusterSnapshot, EdgeClusterSnapshotV2, GeoOverrideRule, GslbPoolConfig,
     GslbPoolId, JoinTokenInfo, NodeId, NodeStatusDto, PrefetchRequest, PurgeRequest, Revision,
-    SiteConfig, SiteId, TenantConfig, TenantId, UpstreamPoolConfig, UpstreamPoolId,
-    WafProfileConfig, WafProfileId,
+    SiteConfig, SiteId, TenantConfig, TenantId, UpstreamPoolId, WafProfileConfig, WafProfileId,
 };
 use rustls::ClientConfig;
 use rustls_pki_types::CertificateDer;

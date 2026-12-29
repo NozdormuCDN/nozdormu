@@ -12,13 +12,13 @@ use nozdormu_ctrl_store::{
     SecretAad, StoreError, build_rustls_client_config, build_rustls_client_config_with_pqc,
     migration_sql, sha256_bytes,
 };
+use nozdormu_ctrl_store::{EncryptedOriginMtls, UpstreamPoolConfig};
 use nozdormu_proto::{
     ApiTokenDto, ApiTokenRole, CachePolicyConfig, CompressionConfig, DnsConfigDeltaOp,
     DnsRecordConfig, DnsRecordData, DnsRecordId, DnsZoneConfig, DnsZoneId, DnssecKeyMaterial,
-    EncryptedOriginMtls, GeoOverrideRule, GslbEndpoint, GslbPoolConfig, GslbPoolId,
-    HealthCheckConfig, IpAclConfig, LbPolicy, NodeId, Revision, SecretText, SiteConfig, SiteId,
-    SiteWafBinding, TenantConfig, TenantId, UpstreamEndpoint, UpstreamPoolConfig, UpstreamPoolId,
-    UrlAuthConfig, UrlAuthMode,
+    GeoOverrideRule, GslbEndpoint, GslbPoolConfig, GslbPoolId, HealthCheckConfig, IpAclConfig,
+    LbPolicy, NodeId, Revision, SecretText, SiteConfig, SiteId, SiteWafBinding, TenantConfig,
+    TenantId, UpstreamEndpoint, UpstreamPoolId, UrlAuthConfig, UrlAuthMode,
 };
 use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject as _};
@@ -531,7 +531,7 @@ async fn pg_live_crud_revisions_leases_concurrency_and_listen_notify() {
         lb_policy: LbPolicy::P2cEwma,
         health_check: HealthCheckConfig::default(),
         origin_sni: Some("origin.pg.internal".to_owned()),
-        origin_mtls: Some(EncryptedOriginMtls {
+        origin_mtls: Some(EncryptedOriginMtls::External {
             client_cert_pem: "PG-CLIENT-CERT".to_owned(),
             encrypted_client_key: kem_cipher
                 .seal_text(
@@ -553,7 +553,13 @@ async fn pg_live_crud_revisions_leases_concurrency_and_listen_notify() {
     let decrypted_key = kem_cipher
         .open_text(
             SecretAad::upstream_origin_mtls("pg-t1", "pg-kem-pool"),
-            &pool_fetched.origin_mtls.unwrap().encrypted_client_key,
+            pool_fetched
+                .origin_mtls
+                .as_ref()
+                .unwrap()
+                .client()
+                .unwrap()
+                .1,
         )
         .unwrap();
     assert_eq!(decrypted_key.expose_secret(), "PG-KEM-ORIGIN-KEY");

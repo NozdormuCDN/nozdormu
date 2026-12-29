@@ -537,7 +537,12 @@ async fn full_crud_purge_prefetch_nodes_telemetry_and_tls() {
     assert_eq!(tenants.len(), 1);
 
     // Upstream with origin mTLS (private key sealed at rest, omitted from response)
-    let (client_cert_pem, client_key_pem) = generate_self_signed_leaf("edge-client");
+    let client = nozdormu_test_pki::issuer()
+        .issue(
+            &zilliax::Identity::client("edge-client").unwrap(),
+            time::OffsetDateTime::now_utc(),
+        )
+        .unwrap();
     let up_resp: UpsertRevisionResponse<UpstreamPoolResponse> = h
         .client
         .post(format!("{}/api/v1/upstreams", h.base_url))
@@ -553,9 +558,9 @@ async fn full_crud_purge_prefetch_nodes_telemetry_and_tls() {
             lb_policy: LbPolicy::KetamaHash,
             health_check: HealthCheckConfig::default(),
             origin_sni: Some("origin.acme.test".to_owned()),
-            origin_mtls: Some(OriginMtlsInput {
-                client_cert_pem,
-                client_key_pem: SecretText::new(client_key_pem),
+            origin_mtls: Some(OriginMtlsInput::External {
+                client_cert_pem: client.chain.pem().to_owned(),
+                client_key_pem: SecretText::new(client.key_pem()),
                 ca_pem: None,
             }),
             pqc_strict: false,
@@ -2028,4 +2033,70 @@ async fn dns_zones_records_dnssec_gslb_geo_overrides_crud_and_rbac() {
     assert_eq!(store.list_dnssec_keys(None).await.unwrap(), Vec::new());
 
     handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn external_origin_authentication_is_validated_before_publication() {
+    let h = setup_server(None).await;
+    h.store
+        .upsert_tenant(TenantConfig {
+            id: "tenant".into(),
+            name: "tenant".into(),
+            enabled: true,
+            created_at_ms: 0,
+            certificates: None,
+        })
+        .await
+        .unwrap();
+    let (server, root) = nozdormu_test_pki::server(["origin.test"]);
+    let issuer = nozdormu_test_pki::issuer();
+    let client = issuer
+        .issue(
+            &zilliax::Identity::client("edge").unwrap(),
+            time::OffsetDateTime::now_utc(),
+        )
+        .unwrap();
+    let publish = async |origin: serde_json::Value, tls: bool| {
+        h.client.post(format!("{}/api/v1/upstreams",h.base_url))
+            .bearer_auth(&h.admin_token)
+            .json(&serde_json::json!({"id":"origin","tenant_id":"tenant","endpoints":[{"addr":"origin.test:443","weight":1,"tls":tls}],"origin_mtls":origin}))
+            .send().await.unwrap()
+    };
+    let external = serde_json::json!({"client_cert_pem":client.chain.pem(),"client_key_pem":client.key_pem(),"ca_pem":root});
+    for invalid in [
+        serde_json::json!({"client_cert_pem":server.chain.pem(),"client_key_pem":server.key_pem()}),
+        serde_json::json!({"client_cert_pem":client.chain.pem(),"client_key_pem":server.key_pem()}),
+        serde_json::json!({"ca_pem":server.chain.pem()}),
+        serde_json::json!({"client_key_pem":client.key_pem(),"ca_pem":root}),
+    ] {
+        assert!(publish(invalid, true).await.status().is_client_error());
+    }
+    assert!(
+        publish(external.clone(), false)
+            .await
+            .status()
+            .is_client_error()
+    );
+    assert_eq!(h.store.current_revision().await.unwrap(), Revision::ZERO);
+    let public = publish(serde_json::json!({"ca_pem":root}), true)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(public["item"]["origin_mtls"]["has_client_key"], false);
+    let response = publish(external, true)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert!(!response.to_string().contains("PRIVATE KEY"));
+    assert_eq!(
+        response["item"]["origin_mtls"]["client_cert_pem"],
+        client.chain.pem()
+    );
+    h.handle.shutdown().await;
 }

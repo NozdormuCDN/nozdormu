@@ -1,12 +1,13 @@
 //! REST API request, response, and query DTOs for [`nozdormu-ctrl-api`](crate).
 
+use nozdormu_ctrl_store::UpstreamPoolConfig;
 use nozdormu_proto::{
     ApiTokenDto, ApiTokenRole, CachePolicyConfig, CertId, CertSource, CertificateBundleDto,
     CompressionConfig, DnsRecordData, DnsRecordId, DnsZoneConfig, DnsZoneId, EdgeRuleConfig,
     GslbEndpoint, GslbPoolId, HealthCheckConfig, IpAclConfig, JoinTokenInfo, LbPolicy, NodeId,
     PrefetchRequest, PurgeKind, PurgeMode, PurgeRequest, RateLimitConfig, Revision, SecretText,
     SiteConfig, SiteId, SiteMetricsSummary, SiteWafBinding, TenantId, UpstreamEndpoint,
-    UpstreamPoolConfig, UpstreamPoolId, UrlAuthMode, WafProfileId,
+    UpstreamPoolId, UrlAuthMode, WafProfileId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -217,23 +218,31 @@ impl From<&SiteConfig> for SiteResponse {
     }
 }
 
-/// Plaintext origin client mTLS input sealed at rest by the control plane.
+#[doc = "Authentication for TLS connections to the upstream pool."]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OriginMtlsInput {
-    /// Client certificate chain in PEM format.
-    pub client_cert_pem: String,
-    /// Plaintext client private key in PEM format.
-    pub client_key_pem: SecretText,
-    /// Optional custom root CA bundle in PEM format.
-    #[serde(default)]
-    pub ca_pem: Option<String>,
+#[serde(untagged, deny_unknown_fields)]
+pub enum OriginMtlsInput {
+    #[doc = "Provide a client identity managed by an external issuer."]
+    External {
+        #[doc = "Client leaf and intermediate certificates in PEM format."]
+        client_cert_pem: String,
+        #[doc = "Matching private key, sealed at ingestion."]
+        client_key_pem: SecretText,
+        #[doc = "Custom trust for the upstream server."]
+        ca_pem: Option<String>,
+    },
+    #[doc = "Verify a private server without sending a client identity."]
+    ServerAuth {
+        #[doc = "PEM roots for the upstream server."]
+        ca_pem: String,
+    },
 }
 
 /// Public origin client mTLS metadata returned by upstream read endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OriginMtlsSummary {
-    /// Client certificate chain in PEM format.
-    pub client_cert_pem: String,
+    #[doc = "Client certificate chain when the origin requests mutual TLS."]
+    pub client_cert_pem: Option<String>,
     /// Optional custom root CA bundle in PEM format.
     pub ca_pem: Option<String>,
     /// Always `true` when client mTLS key is stored.
@@ -299,9 +308,9 @@ impl From<&UpstreamPoolConfig> for UpstreamPoolResponse {
             health_check: pool.health_check.clone(),
             origin_sni: pool.origin_sni.clone(),
             origin_mtls: pool.origin_mtls.as_ref().map(|m| OriginMtlsSummary {
-                client_cert_pem: m.client_cert_pem.clone(),
-                ca_pem: m.ca_pem.clone(),
-                has_client_key: true,
+                client_cert_pem: m.client().map(|(chain, _)| chain.to_owned()),
+                ca_pem: m.ca_pem().map(str::to_owned),
+                has_client_key: m.client().is_some(),
             }),
             pqc_strict: pool.pqc_strict,
         }

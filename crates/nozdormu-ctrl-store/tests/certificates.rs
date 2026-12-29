@@ -307,7 +307,8 @@ async fn origin_scope(
     store: &dyn CtrlStore,
     second: &dyn CtrlStore,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use nozdormu_proto::{HealthCheckConfig, LbPolicy, UpstreamEndpoint, UpstreamPoolConfig};
+    use nozdormu_ctrl_store::UpstreamPoolConfig;
+    use nozdormu_proto::{HealthCheckConfig, LbPolicy, UpstreamEndpoint};
     let pool = UpstreamPoolConfig {
         id: "pool".into(),
         tenant_id: "tenant".into(),
@@ -389,4 +390,64 @@ async fn pg_site_ownership_and_atomic_publication() -> Result<(), Box<dyn std::e
     let first = PgCtrlStore::connect(PgStoreConfig::new(url.clone(), PgTlsMode::Disable)).await?;
     let second = PgCtrlStore::connect(PgStoreConfig::new(url, PgTlsMode::Disable)).await?;
     exercise(&first, &second).await
+}
+
+#[test]
+fn stored_pool_tls_policy_and_legacy_client_key_roundtrip() -> Result<(), Box<dyn std::error::Error>>
+{
+    use nozdormu_ctrl_store::{EncryptedOriginMtls, UpstreamPoolConfig};
+    use nozdormu_proto::{
+        HealthCheckConfig, LbPolicy, SealedBlob, TenantId, UpstreamEndpoint, UpstreamPoolId,
+    };
+    let pool = UpstreamPoolConfig {
+        id: UpstreamPoolId::new("pool-1"),
+        tenant_id: TenantId::new("tenant-a"),
+        endpoints: vec![UpstreamEndpoint {
+            addr: "203.0.113.5:443".to_owned(),
+            weight: 1,
+            tls: true,
+        }],
+        lb_policy: LbPolicy::KetamaHash,
+        health_check: HealthCheckConfig::default(),
+        origin_sni: None,
+        origin_mtls: Some(EncryptedOriginMtls::External {
+            client_cert_pem: "CERT".to_owned(),
+            encrypted_client_key: SealedBlob {
+                key_id: 1,
+                nonce: [2; 12],
+                ciphertext: vec![5, 6, 7],
+                algorithm: None,
+                kem_ciphertext: None,
+                hkdf_salt: None,
+            },
+            ca_pem: None,
+        }),
+        pqc_strict: false,
+    };
+
+    let mut json = serde_json::to_value(&pool)?;
+    json.as_object_mut()
+        .ok_or("expected pool")?
+        .remove("pqc_strict");
+    assert_eq!(
+        serde_json::from_value::<UpstreamPoolConfig>(json.clone())?,
+        pool
+    );
+    json["origin_mtls"]["ca_pem"] = serde_json::json!("ca");
+    json["origin_mtls"]
+        .as_object_mut()
+        .ok_or("expected identity")?
+        .remove("encrypted_client_key");
+    assert!(serde_json::from_value::<UpstreamPoolConfig>(json).is_err());
+    let mut server_auth = pool;
+    server_auth.origin_mtls = Some(EncryptedOriginMtls::ServerAuth {
+        ca_pem: "roots".into(),
+    });
+    let cipher = EnvelopeCipher::generate_random(1)?;
+    let edge = nozdormu_ctrl_store::project_upstream(&server_auth, &cipher)?;
+    assert_eq!(
+        edge.origin_mtls,
+        Some(nozdormu_proto::EdgeOriginMtls::ServerAuth("roots".into()))
+    );
+    Ok(())
 }

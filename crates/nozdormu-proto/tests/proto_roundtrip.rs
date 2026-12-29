@@ -11,15 +11,15 @@ use nozdormu_proto::{
     DnsRecordId, DnsRevisionEvent, DnsToCtrlFrame, DnsZoneConfig, DnsZoneId, DnssecKeyMaterial,
     EdgeCertificateBundle, EdgeClusterSnapshot, EdgeConfigDeltaOp, EdgeDnssecKeyMaterial,
     EdgeOriginMtls, EdgeRevisionEvent, EdgeRuleAction, EdgeRuleConfig, EdgeSiteConfig,
-    EdgeToCtrlFrame, EdgeUpstreamPoolConfig, EdgeUrlAuthConfig, EncryptedOriginMtls, EnrollRequest,
-    EnrollResponse, FRAME_HEADER_BYTES, GeoOverrideRule, GslbEndpoint, GslbEndpointHealth,
-    GslbHealthSnapshot, GslbPoolConfig, GslbPoolId, HealthCheckConfig, IpAclConfig, JoinTokenInfo,
-    LbPolicy, NodeId, NodeStatusDto, PrefetchRequest, ProtoError, PurgeKind, PurgeMode,
-    PurgeRequest, RateLimitConfig, RateLimitKey, Revision, SealedBlob, SecretBytes, SecretText,
-    SiteConfig, SiteId, SiteMetricsSummary, SiteWafBinding, TenantConfig, TenantId,
-    UpstreamEndpoint, UpstreamPoolConfig, UpstreamPoolId, UrlAuthConfig, UrlAuthMode, WafMode,
-    WafProfileConfig, WafProfileId, canonicalize_origin, decode_frame, decode_frame_with_limit,
-    encode_frame, encode_frame_into, encode_frame_with_limit, try_decode_frame,
+    EdgeToCtrlFrame, EdgeUpstreamPoolConfig, EdgeUrlAuthConfig, EnrollRequest, EnrollResponse,
+    FRAME_HEADER_BYTES, GeoOverrideRule, GslbEndpoint, GslbEndpointHealth, GslbHealthSnapshot,
+    GslbPoolConfig, GslbPoolId, HealthCheckConfig, IpAclConfig, JoinTokenInfo, LbPolicy, NodeId,
+    NodeStatusDto, PrefetchRequest, ProtoError, PurgeKind, PurgeMode, PurgeRequest,
+    RateLimitConfig, RateLimitKey, Revision, SealedBlob, SecretBytes, SecretText, SiteConfig,
+    SiteId, SiteMetricsSummary, SiteWafBinding, TenantConfig, TenantId, UpstreamEndpoint,
+    UpstreamPoolId, UrlAuthConfig, UrlAuthMode, WafMode, WafProfileConfig, WafProfileId,
+    canonicalize_origin, decode_frame, decode_frame_with_limit, encode_frame, encode_frame_into,
+    encode_frame_with_limit, try_decode_frame,
 };
 
 fn sample_edge_site() -> EdgeSiteConfig {
@@ -334,7 +334,7 @@ fn tenant_and_rbac_models_json_roundtrip() {
 }
 
 #[test]
-fn site_pool_and_cert_models_json_roundtrip() {
+fn site_and_cert_models_json_roundtrip() {
     let site = SiteConfig {
         automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("site-1"),
@@ -364,31 +364,6 @@ fn site_pool_and_cert_models_json_roundtrip() {
         waf: SiteWafBinding::default(),
         h3_alt_svc: false,
     };
-    let pool = UpstreamPoolConfig {
-        id: UpstreamPoolId::new("pool-1"),
-        tenant_id: TenantId::new("tenant-a"),
-        endpoints: vec![UpstreamEndpoint {
-            addr: "203.0.113.5:443".to_owned(),
-            weight: 1,
-            tls: true,
-        }],
-        lb_policy: LbPolicy::KetamaHash,
-        health_check: HealthCheckConfig::default(),
-        origin_sni: None,
-        origin_mtls: Some(EncryptedOriginMtls {
-            client_cert_pem: "CERT".to_owned(),
-            encrypted_client_key: SealedBlob {
-                key_id: 1,
-                nonce: [2; 12],
-                ciphertext: vec![5, 6, 7],
-                algorithm: None,
-                kem_ciphertext: None,
-                hkdf_salt: None,
-            },
-            ca_pem: None,
-        }),
-        pqc_strict: false,
-    };
     let cert = CertificateBundleDto {
         delivery: None,
         id: CertId::new("cert-1"),
@@ -407,12 +382,11 @@ fn site_pool_and_cert_models_json_roundtrip() {
         source: CertSource::Custom,
     };
 
-    let json = serde_json::to_string(&(site, pool, cert)).expect("serialize resource tuple");
-    let decoded: (SiteConfig, UpstreamPoolConfig, CertificateBundleDto) =
+    let json = serde_json::to_string(&(site, cert)).expect("serialize resource tuple");
+    let decoded: (SiteConfig, CertificateBundleDto) =
         serde_json::from_str(&json).expect("deserialize resource tuple");
     assert_eq!(decoded.0.id.as_str(), "site-1");
-    assert_eq!(decoded.1.id.as_str(), "pool-1");
-    assert_eq!(decoded.2.id.as_str(), "cert-1");
+    assert_eq!(decoded.1.id.as_str(), "cert-1");
 }
 
 #[test]
@@ -600,10 +574,6 @@ fn upstream_pool_pqc_strict_defaults_and_roundtrips() {
         "origin_sni": null,
         "origin_mtls": null
     }"#;
-    let decoded_ctrl: UpstreamPoolConfig =
-        serde_json::from_str(legacy_pool_json).expect("deserialize legacy UpstreamPoolConfig");
-    assert!(!decoded_ctrl.pqc_strict);
-
     let decoded_edge: EdgeUpstreamPoolConfig =
         serde_json::from_str(legacy_pool_json).expect("deserialize legacy EdgeUpstreamPoolConfig");
     assert!(!decoded_edge.pqc_strict);

@@ -41,12 +41,13 @@ use nozdormu_ctrl_hub::{
     ChallengeQuorumPolicy, HubServer, HubServerConfig, WatchHub, WatchHubConfig,
 };
 use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig};
+use nozdormu_ctrl_store::UpstreamPoolConfig;
 use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore, sha256_bytes};
 use nozdormu_edge::ipc::{FrontToWorkerMsg, HandoverLogEntry, HandoverStage, WorkerToFrontMsg};
 use nozdormu_proto::{
     ApiTokenDto, ApiTokenRole, CachePolicyConfig, CompressionConfig, HealthCheckConfig,
     IpAclConfig, LbPolicy, NodeId, ObservationSessionSnapshot, SiteConfig, SiteId, SiteWafBinding,
-    TenantConfig, TenantId, UpstreamEndpoint, UpstreamPoolConfig, UpstreamPoolId,
+    TenantConfig, TenantId, UpstreamEndpoint, UpstreamPoolId,
 };
 use rustls::ClientConfig;
 use rustls::crypto::aws_lc_rs;

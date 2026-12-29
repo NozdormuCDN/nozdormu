@@ -21,6 +21,7 @@ use nozdormu_ctrl_acme::{AcmeManager, AcmeManagerConfig};
 use nozdormu_ctrl_api::{CtrlApiConfig, CtrlApiServer, CtrlApiServerHandle};
 use nozdormu_ctrl_hub::{HubServer, HubServerConfig, WatchHub, WatchHubConfig};
 use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig};
+use nozdormu_ctrl_store::UpstreamPoolConfig;
 use nozdormu_ctrl_store::{
     CtrlStore, EnvelopeCipher, RedbCtrlStore, StoreError, bytes_to_hex, now_unix_ms, random_bytes,
     sha256_bytes,
@@ -32,9 +33,9 @@ use nozdormu_proto::{
     MAX_AGENT_ENC_FILE_BYTES, MAX_DELTA_BATCH_WIRE_BYTES, MAX_HUB_WIRE_FRAME_BYTES,
     MAX_SNAPSHOT_ENC_OVERHEAD_BYTES, NodeId, ObservationSessionSnapshot, PurgeKind, PurgeMode,
     PurgeRequest, Revision, SiteConfig, SiteId, SiteWafBinding, TenantConfig, TenantId,
-    UpstreamEndpoint, UpstreamPoolConfig, UpstreamPoolId, check_agent_enc_file_limit,
-    check_delta_batch_wire_limit, check_full_snapshot_wire_limit, encode_frame,
-    encode_frame_with_limit, snapshot_enc_len_upper_bound, wire_frame_total_len,
+    UpstreamEndpoint, UpstreamPoolId, check_agent_enc_file_limit, check_delta_batch_wire_limit,
+    check_full_snapshot_wire_limit, encode_frame, encode_frame_with_limit,
+    snapshot_enc_len_upper_bound, wire_frame_total_len,
 };
 use reqwest::StatusCode;
 use rustls::ClientConfig;

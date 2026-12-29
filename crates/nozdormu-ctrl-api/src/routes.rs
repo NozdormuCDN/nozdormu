@@ -17,14 +17,14 @@ use axum::routing::{delete, get, post};
 use axum::{Router, response::IntoResponse};
 mod certificates;
 mod nodes;
+mod upstreams;
 use nozdormu_ctrl_hub::StoredWafAuditEvent;
 use nozdormu_ctrl_store::{SecretAad, bytes_to_hex, now_unix_ms, random_bytes, sha256_bytes};
 use nozdormu_proto::{
     ApiTokenDto, ApiTokenRole, DnsRecordConfig, DnsRecordData, DnsRecordId, DnsZoneConfig,
-    DnsZoneId, DnssecKeyMaterial, EncryptedOriginMtls, GeoOverrideRule, GslbHealthSnapshot,
-    GslbPoolConfig, GslbPoolId, PrefetchRequest, PurgeRequest, SecretText, SiteConfig, SiteId,
-    TenantConfig, TenantId, UpstreamPoolConfig, UpstreamPoolId, UrlAuthConfig, WafProfileConfig,
-    WafProfileId, canonicalize_origin,
+    DnsZoneId, DnssecKeyMaterial, GeoOverrideRule, GslbHealthSnapshot, GslbPoolConfig, GslbPoolId,
+    PrefetchRequest, PurgeRequest, SecretText, SiteConfig, SiteId, TenantConfig, TenantId,
+    UrlAuthConfig, WafProfileConfig, WafProfileId, canonicalize_origin,
 };
 
 use crate::auth::AuthContext;
@@ -34,8 +34,8 @@ use crate::dto::{
     EnableDnssecResponse, GeoOverrideUpsertRequest, GslbPoolUpsertRequest, HealthResponse,
     MetricsQuery, MetricsSummaryResponse, PrefetchApiRequest, PrefetchApiResponse, PurgeApiRequest,
     PurgeApiResponse, SiteResponse, SiteUpsertRequest, TenantFilterQuery, UpsertRevisionResponse,
-    UpsertTenantRequest, UpstreamPoolResponse, UpstreamPoolUpsertRequest, WafAuditEventDto,
-    WafAuditQuery, WafProfileUpsertRequest, ZoneDnssecDsResponse,
+    UpsertTenantRequest, WafAuditEventDto, WafAuditQuery, WafProfileUpsertRequest,
+    ZoneDnssecDsResponse,
 };
 use crate::error::ApiError;
 use crate::server::CtrlApiState;
@@ -54,11 +54,11 @@ pub(crate) fn build_router(state: Arc<CtrlApiState>) -> Router {
         .route("/api/v1/sites/{id}", get(get_site).delete(delete_site))
         .route(
             "/api/v1/upstreams",
-            get(list_upstreams).post(upsert_upstream),
+            get(upstreams::list_upstreams).post(upstreams::upsert_upstream),
         )
         .route(
             "/api/v1/upstreams/{id}",
-            get(get_upstream).delete(delete_upstream),
+            get(upstreams::get_upstream).delete(upstreams::delete_upstream),
         )
         .route(
             "/api/v1/waf-profiles",
@@ -569,126 +569,6 @@ async fn delete_site(
     let Some(rev) = revision else {
         return Err(ApiError::NotFound(format!("site `{id}` not found")));
     };
-    state.hub.notify_revision();
-    Ok(Json(DeleteRevisionResponse {
-        deleted: true,
-        id,
-        revision: Some(rev),
-    }))
-}
-
-// ── Upstream Pools ───────────────────────────────────────────────────────────
-
-async fn list_upstreams(
-    State(state): State<Arc<CtrlApiState>>,
-    headers: HeaderMap,
-    Query(query): Query<TenantFilterQuery>,
-) -> Result<Json<Vec<UpstreamPoolResponse>>, ApiError> {
-    let auth = AuthContext::authenticate(&headers, state.hub.store().as_ref()).await?;
-    let filter = auth.resolve_read_tenant_filter(query.tenant_id.as_ref())?;
-    let pools = state
-        .hub
-        .store()
-        .list_upstream_pools(filter.as_ref())
-        .await?;
-    Ok(Json(pools.iter().map(UpstreamPoolResponse::from).collect()))
-}
-
-async fn get_upstream(
-    State(state): State<Arc<CtrlApiState>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Json<UpstreamPoolResponse>, ApiError> {
-    let auth = AuthContext::authenticate(&headers, state.hub.store().as_ref()).await?;
-    let pid = UpstreamPoolId::new(&id);
-    let pool = state
-        .hub
-        .store()
-        .get_upstream_pool(&pid)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("upstream pool `{id}` not found")))?;
-    auth.require_read_entity_tenant(Some(&pool.tenant_id))?;
-    Ok(Json(UpstreamPoolResponse::from(&pool)))
-}
-
-async fn upsert_upstream(
-    State(state): State<Arc<CtrlApiState>>,
-    headers: HeaderMap,
-    Json(req): Json<UpstreamPoolUpsertRequest>,
-) -> Result<Json<UpsertRevisionResponse<UpstreamPoolResponse>>, ApiError> {
-    let auth = AuthContext::authenticate(&headers, state.hub.store().as_ref()).await?;
-    if req.id.is_empty() {
-        return Err(ApiError::BadRequest(
-            "upstream pool id must not be empty".to_owned(),
-        ));
-    }
-    let tenant_id = auth.resolve_write_tenant(req.tenant_id.as_ref())?;
-    let previous = state.hub.store().get_upstream_pool(&req.id).await?;
-    if let Some(existing) = &previous {
-        auth.require_existing_write_tenant(Some(&existing.tenant_id))?;
-        if existing.tenant_id != tenant_id {
-            return Err(ApiError::Forbidden(
-                "cannot reassign existing upstream pool to a different tenant".to_owned(),
-            ));
-        }
-    }
-
-    let origin_mtls = match req.origin_mtls {
-        Some(mtls) => {
-            let aad = SecretAad::upstream_origin_mtls(tenant_id.as_str(), req.id.as_str());
-            let encrypted_client_key = state.hub.cipher().seal_text(aad, &mtls.client_key_pem)?;
-            Some(EncryptedOriginMtls {
-                client_cert_pem: mtls.client_cert_pem,
-                encrypted_client_key,
-                ca_pem: mtls.ca_pem,
-            })
-        }
-        None => None,
-    };
-
-    let pool = UpstreamPoolConfig {
-        id: req.id,
-        tenant_id,
-        endpoints: req.endpoints,
-        lb_policy: req.lb_policy,
-        health_check: req.health_check,
-        origin_sni: req.origin_sni,
-        origin_mtls,
-        pqc_strict: req.pqc_strict,
-    };
-    let revision = state
-        .hub
-        .store()
-        .exchange_upstream_pool(previous, Some(pool.clone()))
-        .await?;
-    state.hub.notify_revision();
-
-    Ok(Json(UpsertRevisionResponse {
-        revision,
-        item: UpstreamPoolResponse::from(&pool),
-    }))
-}
-
-async fn delete_upstream(
-    State(state): State<Arc<CtrlApiState>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Json<DeleteRevisionResponse>, ApiError> {
-    let auth = AuthContext::authenticate(&headers, state.hub.store().as_ref()).await?;
-    let pid = UpstreamPoolId::new(&id);
-    let existing = state
-        .hub
-        .store()
-        .get_upstream_pool(&pid)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("upstream pool `{id}` not found")))?;
-    auth.require_existing_write_tenant(Some(&existing.tenant_id))?;
-
-    let rev = state
-        .hub
-        .store()
-        .exchange_upstream_pool(Some(existing), None)
-        .await?;
     state.hub.notify_revision();
     Ok(Json(DeleteRevisionResponse {
         deleted: true,

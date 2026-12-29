@@ -30,6 +30,7 @@ use nozdormu_ctrl_hub::{
     ChallengeQuorumPolicy, HubServer, HubServerConfig, WatchHub, WatchHubConfig,
 };
 use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig};
+use nozdormu_ctrl_store::UpstreamPoolConfig;
 use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore, now_unix_ms};
 use nozdormu_edge::{
     ClusterConfig, EdgeAccessLogConfig, EdgeConfig, EdgeMode, EdgeRuntime, ListenersConfig,
@@ -43,8 +44,7 @@ use nozdormu_edge_waf::WafProfilePool;
 use nozdormu_proto::{
     CachePolicyConfig, CompressionConfig, EdgeSiteConfig, EdgeUpstreamPoolConfig,
     HealthCheckConfig, IpAclConfig, LbPolicy, NodeId, PurgeKind, PurgeMode, PurgeRequest, Revision,
-    SiteConfig, SiteId, SiteWafBinding, TenantConfig, TenantId, UpstreamEndpoint,
-    UpstreamPoolConfig, UpstreamPoolId,
+    SiteConfig, SiteId, SiteWafBinding, TenantConfig, TenantId, UpstreamEndpoint, UpstreamPoolId,
 };
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};

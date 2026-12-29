@@ -3,12 +3,12 @@
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::UpstreamPoolConfig;
 use nozdormu_proto::{
     ApiTokenDto, CertId, CertificateBundleDto, DnsRecordConfig, DnsRecordId, DnsRevisionEvent,
     DnsZoneConfig, DnsZoneId, DnssecKeyMaterial, EdgeRevisionEvent, GeoOverrideRule,
     GslbPoolConfig, GslbPoolId, JoinTokenInfo, NodeId, PrefetchRequest, PurgeRequest, Revision,
-    SealedBlob, SiteConfig, SiteId, UpstreamPoolConfig, UpstreamPoolId, WafProfileConfig,
-    WafProfileId,
+    SealedBlob, SiteConfig, SiteId, UpstreamPoolId, WafProfileConfig, WafProfileId,
 };
 use serde::{Deserialize, Serialize};
 

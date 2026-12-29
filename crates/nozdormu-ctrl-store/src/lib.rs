@@ -7,6 +7,7 @@ pub use nodes::{NodeCertificate, NodeRequest, NodeUpdate};
 mod certificates;
 mod upstreams;
 pub use certificates::{CertificateLifecycle, detect_cert_key_algorithm_from_pem};
+pub use upstreams::{EncryptedOriginMtls, UpstreamPoolConfig};
 pub mod cipher;
 pub mod error;
 #[cfg(feature = "postgres")]
