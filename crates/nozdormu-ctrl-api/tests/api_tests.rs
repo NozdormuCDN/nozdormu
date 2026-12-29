@@ -2067,6 +2067,7 @@ async fn external_origin_authentication_is_validated_before_publication() {
         serde_json::json!({"client_cert_pem":server.chain.pem(),"client_key_pem":server.key_pem()}),
         serde_json::json!({"client_cert_pem":client.chain.pem(),"client_key_pem":server.key_pem()}),
         serde_json::json!({"ca_pem":server.chain.pem()}),
+        serde_json::json!({"ca_pem":format!("{root}{}", client.key_pem())}),
         serde_json::json!({"client_key_pem":client.key_pem(),"ca_pem":root}),
     ] {
         assert!(publish(invalid, true).await.status().is_client_error());
