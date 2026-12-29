@@ -256,7 +256,7 @@ impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
             };
             if record.state.due(now()) {
                 let prior = record.version;
-                match self.drive(record).await {
+                match Box::pin(self.drive(record)).await {
                     Err(AcmeError::Store(StoreError::Conflict))
                         if tokio::time::Instant::now() < deadline =>
                     {
@@ -532,7 +532,7 @@ impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
         }
         let before = record.state.serving().map(|m| m.version.generation);
         if record.state.due(now()) {
-            record = self.drive(record).await?;
+            record = Box::pin(self.drive(record)).await?;
         }
         let Some(next) = record
             .state
