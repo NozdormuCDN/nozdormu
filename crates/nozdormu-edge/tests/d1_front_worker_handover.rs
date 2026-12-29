@@ -51,7 +51,7 @@ use nozdormu_proto::{
 };
 use rustls::ClientConfig;
 use rustls::crypto::aws_lc_rs;
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject as _};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::sync::Notify;
@@ -80,12 +80,6 @@ fn free_tcp_addr() -> SocketAddr {
 fn free_udp_addr() -> SocketAddr {
     let u = StdUdpSocket::bind("127.0.0.1:0").unwrap();
     u.local_addr().unwrap()
-}
-
-fn gen_cert() -> (String, String, CertificateDer<'static>) {
-    let rcgen::CertifiedKey { cert, signing_key } =
-        rcgen::generate_simple_self_signed(vec![HOST.to_owned()]).unwrap();
-    (cert.pem(), signing_key.serialize_pem(), cert.der().clone())
 }
 
 fn make_h3_client(cert: &CertificateDer<'static>) -> quinn::Endpoint {
@@ -354,7 +348,8 @@ async fn d1_dual_process_front_and_workers_cutover_4_shards_and_5_lease_negative
             }
         });
 
-        let (cert_pem, key_pem, cert_der) = gen_cert();
+        let (server, ca) = nozdormu_test_pki::server([HOST]);
+        let root = CertificateDer::from_pem_slice(ca.as_bytes()).unwrap();
         let http_addr = free_tcp_addr();
         let https_addr = free_tcp_addr();
         let h3_addr = free_udp_addr();
@@ -365,8 +360,8 @@ async fn d1_dual_process_front_and_workers_cutover_4_shards_and_5_lease_negative
             https_addr,
             h3_addr,
             origin_addr,
-            &cert_pem,
-            &key_pem,
+            server.chain.pem(),
+            server.key_pem(),
             4,
         );
 
@@ -424,10 +419,10 @@ async fn d1_dual_process_front_and_workers_cutover_4_shards_and_5_lease_negative
         // Verify H1, HTTPS, and H3 work through Front -> Worker 1
         assert_eq!(http1_request(http_addr, "/ping").await, "edge-ok");
         assert_eq!(
-            https_request(https_addr, make_https_client_cfg(&cert_der), "/tls").await,
+            https_request(https_addr, make_https_client_cfg(&root), "/tls").await,
             "edge-ok"
         );
-        assert_eq!(h3_request(h3_addr, &cert_der, "/quic").await, "edge-ok");
+        assert_eq!(h3_request(h3_addr, &root, "/quic").await, "edge-ok");
 
         // Start an in-flight slow HTTP/1.1 request on Worker 1 BEFORE spawning Worker 2!
         let slow_fut = tokio::spawn(http1_request(http_addr, "/slow"));
@@ -460,7 +455,7 @@ async fn d1_dual_process_front_and_workers_cutover_4_shards_and_5_lease_negative
 
         // New HTTP / HTTPS / H3 traffic already hits Worker 2 while slow request is still open on Worker 1!
         assert_eq!(http1_request(http_addr, "/w2-http").await, "edge-ok");
-        assert_eq!(h3_request(h3_addr, &cert_der, "/w2-h3").await, "edge-ok");
+        assert_eq!(h3_request(h3_addr, &root, "/w2-h3").await, "edge-ok");
 
         // Release in-flight Worker 1 request -> completes cleanly & Worker 1 retires naturally (exit 0)!
         slow_release.notify_waiters();
@@ -672,8 +667,8 @@ async fn d1_dual_process_front_and_workers_cutover_4_shards_and_5_lease_negative
             https2_addr,
             h3_2_addr,
             origin_addr,
-            &cert_pem,
-            &key_pem,
+            server.chain.pem(),
+            server.key_pem(),
             1,
         );
         let _front2 = ChildGuard(Some(
@@ -1172,15 +1167,15 @@ reconnect_max_delay_ms = 250
         let ipc2 = dir.path().join("ipc_sync_abort");
         let abort_front_admin = free_tcp_addr();
         let abort_cfg = dir.path().join("abort_front.toml");
-        let (cert_pem, key_pem, _) = gen_cert();
+        let (server, _) = nozdormu_test_pki::server([HOST]);
         write_config(
             &abort_cfg,
             free_tcp_addr(),
             free_tcp_addr(),
             free_udp_addr(),
             origin_addr,
-            &cert_pem,
-            &key_pem,
+            server.chain.pem(),
+            server.key_pem(),
             2,
         );
         let _front_abort = ChildGuard(Some(

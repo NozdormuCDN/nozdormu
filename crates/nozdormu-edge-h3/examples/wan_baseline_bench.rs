@@ -24,56 +24,17 @@ use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use nozdormu_edge_h3::{H3CongestionAlgo, H3TransportOptions, build_controller_factory};
+use nozdormu_test_pki::ServerDer;
 use quinn_proto::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn_proto::{
     ClientConfig, Connection, ConnectionHandle, DatagramEvent, Dir, Endpoint, EndpointConfig,
     MtuDiscoveryConfig, ServerConfig, StreamId, TransportConfig, VarInt,
 };
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde_json::json;
 
 const MAX_WIN: u64 = 64 * 1024 * 1024;
 const INITIAL_MTU: u16 = 1280;
 const WIRE_OVERHEAD: f64 = 42.0;
-
-#[derive(Debug)]
-struct SkipVerify;
-
-impl ServerCertVerifier for SkipVerify {
-    fn verify_server_cert(
-        &self,
-        _: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
-        _: &ServerName<'_>,
-        _: &[u8],
-        _: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-    fn verify_tls12_signature(
-        &self,
-        _: &[u8],
-        _: &CertificateDer<'_>,
-        _: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-    fn verify_tls13_signature(
-        &self,
-        _: &[u8],
-        _: &CertificateDer<'_>,
-        _: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::aws_lc_rs::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
 
 #[derive(Clone)]
 struct SplitMix64(u64);
@@ -777,18 +738,14 @@ struct BenchResult {
 
 fn build_tls_configs(
     algo: H3CongestionAlgo,
-    cert_der: &CertificateDer<'static>,
-    key_der: &[u8],
+    server: &ServerDer,
 ) -> (Arc<ServerConfig>, ClientConfig) {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut srv_tls = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap_or_else(|e| panic!("srv tls: {e}"))
         .with_no_client_auth()
-        .with_single_cert(
-            vec![cert_der.clone()],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der.to_vec())),
-        )
+        .with_single_cert(server.chain.clone(), server.key.clone_key())
         .unwrap_or_else(|e| panic!("cert: {e}"));
     srv_tls.alpn_protocols = vec![b"h3".to_vec()];
     let mut srv_cfg = ServerConfig::with_crypto(Arc::new(
@@ -796,11 +753,14 @@ fn build_tls_configs(
     ));
     srv_cfg.transport_config(make_transport(algo));
 
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(server.root.clone())
+        .unwrap_or_else(|e| panic!("test CA: {e}"));
     let mut cli_tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap_or_else(|e| panic!("cli tls: {e}"))
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(SkipVerify))
+        .with_root_certificates(roots)
         .with_no_client_auth();
     cli_tls.alpn_protocols = vec![b"h3".to_vec()];
     let mut cli_cfg = ClientConfig::new(Arc::new(
@@ -815,10 +775,9 @@ fn run_scenario(
     traces_dir: &Path,
     sc: &Scenario,
     algo: H3CongestionAlgo,
-    cert_der: &CertificateDer<'static>,
-    key_der: &[u8],
+    server: &ServerDer,
 ) -> BenchResult {
-    let (srv_cfg, cli_cfg) = build_tls_configs(algo, cert_der, key_der);
+    let (srv_cfg, cli_cfg) = build_tls_configs(algo, server);
     let (trace_opt, base_rtt_ms, dur_s, bn_dn, n_long, n_short, staggered) = match sc.kind {
         ScenarioKind::Single {
             trace,
@@ -1388,10 +1347,7 @@ fn main() {
         }
     }
 
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
-        .unwrap_or_else(|e| panic!("rcgen: {e}"));
-    let cert_der = CertificateDer::from(cert.cert.der().to_vec());
-    let key_der = cert.signing_key.serialize_der();
+    let server = ServerDer::new(["localhost"]);
 
     let scenarios: Vec<Scenario> = all_scenarios()
         .into_iter()
@@ -1431,12 +1387,11 @@ fn main() {
         for chunk in tasks.chunks(chunk_size) {
             let td = &traces_dir;
             let scs = &scenarios;
-            let cd = &cert_der;
-            let kd = &key_der;
+            let server = &server;
             handles.push(scope.spawn(move || {
                 let mut local = Vec::with_capacity(chunk.len());
                 for &(si, algo) in chunk {
-                    let r = run_scenario(td, &scs[si], algo, cd, kd);
+                    let r = run_scenario(td, &scs[si], algo, server);
                     local.push((si, algo, r));
                 }
                 local

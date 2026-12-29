@@ -23,7 +23,7 @@ use nozdormu_proto::{
     UpstreamPoolId,
 };
 use rustls::crypto::aws_lc_rs;
-use rustls::pki_types::CertificateDer;
+use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, watch};
@@ -50,10 +50,9 @@ impl ProxyHooks for ObservedPeer {
 }
 
 fn identity() -> (TlsIngressState, CertificateDer<'static>) {
-    let rcgen::CertifiedKey { cert, signing_key } =
-        rcgen::generate_simple_self_signed(vec![HOST.to_owned()]).unwrap();
-    let key = certified_key_from_pem_strs(&cert.pem(), &signing_key.serialize_pem()).unwrap();
-    let der = cert.der().clone();
+    let (server, ca) = nozdormu_test_pki::server([HOST]);
+    let key = certified_key_from_pem_strs(server.chain.pem(), server.key_pem()).unwrap();
+    let der = CertificateDer::from_pem_slice(ca.as_bytes()).unwrap();
     let mut table = CertRoutingTable::new();
     table
         .insert_subject(HOST, key)

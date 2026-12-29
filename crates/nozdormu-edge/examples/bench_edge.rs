@@ -315,17 +315,8 @@ fn start_bench_edge(origin_addr: SocketAddr) -> BenchResult<EdgeServerHandle> {
         "miss.bench.local".to_owned(),
         "sec.bench.local".to_owned(),
     ];
-    let pqc_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65)?;
-    let pqc_cert = rcgen::CertificateParams::new(subjects.clone())?.self_signed(&pqc_key)?;
-    let pqc_cert_pem = pqc_cert.pem();
-    let pqc_key_pem = pqc_key.serialize_pem();
-
-    let rcgen::CertifiedKey {
-        cert: ecdsa_cert,
-        signing_key: ecdsa_key,
-    } = rcgen::generate_simple_self_signed(subjects.clone())?;
-    let ecdsa_cert_pem = ecdsa_cert.pem();
-    let ecdsa_key_pem = ecdsa_key.serialize_pem();
+    let (pqc, _) = nozdormu_test_pki::server_with(&subjects, zilliax::Algorithm::MlDsa65);
+    let (ecdsa, _) = nozdormu_test_pki::server(&subjects);
 
     let waf_directives = r#"
 SecRuleEngine On
@@ -355,17 +346,17 @@ SecRule REQUEST_URI "@contains /blocked-attack" "id:7001,phase:1,deny,status:403
                 StandaloneCertConfig {
                     id: "bench-cert-mldsa65".to_owned(),
                     subjects: subjects.clone(),
-                    cert_pem: Some(pqc_cert_pem),
+                    cert_pem: Some(pqc.chain.pem().to_owned()),
                     cert_path: None,
-                    key_pem: Some(pqc_key_pem),
+                    key_pem: Some(pqc.key_pem().to_owned()),
                     key_path: None,
                 },
                 StandaloneCertConfig {
                     id: "bench-cert-ecdsa".to_owned(),
                     subjects,
-                    cert_pem: Some(ecdsa_cert_pem),
+                    cert_pem: Some(ecdsa.chain.pem().to_owned()),
                     cert_path: None,
-                    key_pem: Some(ecdsa_key_pem),
+                    key_pem: Some(ecdsa.key_pem().to_owned()),
                     key_path: None,
                 },
             ],

@@ -24,8 +24,8 @@ use nozdormu_proto::{
     HealthCheckConfig, IpAclConfig, LbPolicy, SiteId, SiteWafBinding, TenantId, UpstreamEndpoint,
     UpstreamPoolId,
 };
+use nozdormu_test_pki::{Algorithm, server_leaf};
 use rustls::crypto::aws_lc_rs;
-use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -99,17 +99,6 @@ impl rustls::client::danger::ServerCertVerifier for CaptureServerCertVerifier {
     }
 }
 
-fn gen_cert(san: &str) -> (String, String, CertificateDer<'static>) {
-    let rcgen::CertifiedKey { cert, signing_key } =
-        rcgen::generate_simple_self_signed(vec![san.to_owned()]).unwrap();
-    let pem = cert.pem();
-    let der = CertificateDer::pem_slice_iter(pem.as_bytes())
-        .next()
-        .unwrap()
-        .unwrap();
-    (pem, signing_key.serialize_pem(), der)
-}
-
 fn make_h3_client_endpoint(verifier: Arc<CaptureServerCertVerifier>) -> quinn::Endpoint {
     let mut tls_cfg =
         rustls::ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
@@ -170,8 +159,8 @@ async fn h3_post_body_cert_hot_reload_and_graceful_drain() {
     let origin_addr =
         spawn_raw_echo_origin(Duration::from_millis(80), Some(Arc::clone(&started))).await;
 
-    let (pem1, key1, der1) = gen_cert("h3.example.com");
-    let (pem2, key2, der2) = gen_cert("h3.example.com");
+    let (pem1, key1, der1) = server_leaf("h3.example.com", Algorithm::P256);
+    let (pem2, key2, der2) = server_leaf("h3.example.com", Algorithm::P256);
     let cert1 = certified_key_from_pem_strs(&pem1, &key1).unwrap();
     let cert2 = certified_key_from_pem_strs(&pem2, &key2).unwrap();
 
@@ -402,20 +391,6 @@ impl rustls::client::danger::ServerCertVerifier for ClassicalOnlyH3Verifier {
     }
 }
 
-fn gen_mldsa65_cert(san: &str) -> (String, String, CertificateDer<'static>) {
-    let mut params = rcgen::CertificateParams::new(vec![san.to_owned()]).unwrap();
-    params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
-    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
-    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
-    let cert = params.self_signed(&key).unwrap();
-    let pem = cert.pem();
-    let der = CertificateDer::pem_slice_iter(pem.as_bytes())
-        .next()
-        .unwrap()
-        .unwrap();
-    (pem, key.serialize_pem(), der)
-}
-
 fn make_pqc_h3_client_endpoint(verifier: Arc<CaptureServerCertVerifier>) -> quinn::Endpoint {
     let mut tls_cfg =
         rustls::ClientConfig::builder_with_provider(nozdormu_proto::tls::pqc_priority_provider())
@@ -455,8 +430,8 @@ fn make_classical_h3_client_endpoint(verifier: Arc<ClassicalOnlyH3Verifier>) -> 
 async fn h3_pqc_kx_dual_cert_mldsa_and_pqc_strict() {
     let origin_addr = spawn_raw_echo_origin(Duration::ZERO, None).await;
 
-    let (ec_pem, ec_key, ec_der) = gen_cert("h3-dual.example.com");
-    let (pq_pem, pq_key, pq_der) = gen_mldsa65_cert("h3-dual.example.com");
+    let (ec_pem, ec_key, ec_der) = server_leaf("h3-dual.example.com", Algorithm::P256);
+    let (pq_pem, pq_key, pq_der) = server_leaf("h3-dual.example.com", Algorithm::MlDsa65);
     let ec_ck = certified_key_from_pem_strs(&ec_pem, &ec_key).unwrap();
     let pq_ck = certified_key_from_pem_strs(&pq_pem, &pq_key).unwrap();
 

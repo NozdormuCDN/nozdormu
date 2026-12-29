@@ -11,7 +11,7 @@ use std::time::Duration;
 use bytes::{Buf as _, Bytes};
 use http::Request;
 use rustls::crypto::aws_lc_rs;
-use rustls::pki_types::CertificateDer;
+use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
@@ -29,12 +29,6 @@ impl Drop for ChildGuard {
             let _ = child.wait();
         }
     }
-}
-
-fn identity() -> (String, String, CertificateDer<'static>) {
-    let rcgen::CertifiedKey { cert, signing_key } =
-        rcgen::generate_simple_self_signed(vec![HOST.to_owned()]).unwrap();
-    (cert.pem(), signing_key.serialize_pem(), cert.der().clone())
 }
 
 fn free_udp_port() -> u16 {
@@ -125,7 +119,10 @@ async fn standalone_bin_completes_same_connection_h3_streams() {
             }
         });
 
-        let (cert_pem, key_pem, cert_der) = identity();
+        let (server, ca) = nozdormu_test_pki::server([HOST]);
+        let cert_pem = server.chain.pem();
+        let key_pem = server.key_pem();
+        let root = CertificateDer::from_pem_slice(ca.as_bytes()).unwrap();
         let h3_port = free_udp_port();
         let h3_addr = SocketAddr::from(([127, 0, 0, 1], h3_port));
         let toml = format!(
@@ -194,7 +191,7 @@ h3_alt_svc = true
             .unwrap();
         let _guard = ChildGuard(Some(child));
 
-        let (client, conn) = connect_ready(&cert_der, h3_addr, &log_path).await;
+        let (client, conn) = connect_ready(&root, h3_addr, &log_path).await;
         let (mut driver, mut sender) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
             .await
             .unwrap();

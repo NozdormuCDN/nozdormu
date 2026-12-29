@@ -29,7 +29,7 @@ use nozdormu_proto::{
 };
 use quinn::{Connection, Endpoint};
 use rustls::crypto::aws_lc_rs;
-use rustls::pki_types::CertificateDer;
+use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
@@ -43,15 +43,15 @@ const HOST: &str = "h3.example.com";
 const LIMIT: Duration = Duration::from_secs(15);
 
 fn identity() -> (TlsIngressState, CertificateDer<'static>) {
-    let rcgen::CertifiedKey { cert, signing_key } =
-        rcgen::generate_simple_self_signed(vec![HOST.to_owned()]).unwrap();
-    let key = certified_key_from_pem_strs(&cert.pem(), &signing_key.serialize_pem()).unwrap();
+    let (server, ca) = nozdormu_test_pki::server([HOST]);
+    let key = certified_key_from_pem_strs(server.chain.pem(), server.key_pem()).unwrap();
+    let der = CertificateDer::from_pem_slice(ca.as_bytes()).unwrap();
     let mut table = CertRoutingTable::new();
     table
         .insert_subject(HOST, key)
         .expect("valid test identity");
     let router = Arc::new(SniCertRouter::with_table(table));
-    (TlsIngressState::new(router).unwrap(), cert.der().clone())
+    (TlsIngressState::new(router).unwrap(), der)
 }
 
 // Test-only response evidence: the origin supplies no identity fields. Read

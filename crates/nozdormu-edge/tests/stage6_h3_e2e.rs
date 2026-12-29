@@ -46,8 +46,8 @@ use nozdormu_proto::tls::{CLASSICAL_KX_GROUPS, pqc_priority_provider};
 use nozdormu_proto::{
     CompressionConfig, EdgeRuleAction, EdgeRuleConfig, SiteWafBinding, WafMode, WafProfileId,
 };
+use nozdormu_test_pki::{Algorithm, server_leaf};
 use rustls::ClientConfig;
-use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, ServerName};
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
@@ -144,31 +144,6 @@ impl rustls::client::danger::ServerCertVerifier for CaptureServerCertVerifier {
             schemes
         }
     }
-}
-
-fn gen_cert(san: &str) -> (String, String, CertificateDer<'static>) {
-    let rcgen::CertifiedKey { cert, signing_key } =
-        rcgen::generate_simple_self_signed(vec![san.to_owned()]).unwrap();
-    let pem = cert.pem();
-    let der = CertificateDer::pem_slice_iter(pem.as_bytes())
-        .next()
-        .unwrap()
-        .unwrap();
-    (pem, signing_key.serialize_pem(), der)
-}
-
-fn gen_mldsa65_cert(san: &str) -> (String, String, CertificateDer<'static>) {
-    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
-    let cert = rcgen::CertificateParams::new(vec![san.to_owned()])
-        .unwrap()
-        .self_signed(&key)
-        .unwrap();
-    let pem = cert.pem();
-    let der = CertificateDer::pem_slice_iter(pem.as_bytes())
-        .next()
-        .unwrap()
-        .unwrap();
-    (pem, key.serialize_pem(), der)
 }
 
 fn tls_client_config(
@@ -391,9 +366,9 @@ async fn stage6_h3_alt_svc_cache_rules_compression_waf_metrics_logs_and_drain() 
     let tmp = TempDir::new().unwrap();
     let access_log_path = tmp.path().join("edge-h3-access.log");
 
-    let (pem1, key1, der1) = gen_cert("h3.example.com");
-    let (pem2, key2, der2) = gen_cert("h3.example.com");
-    let (exempt_pem, exempt_key, _) = gen_cert("exempt.example.com");
+    let (pem1, key1, der1) = server_leaf("h3.example.com", Algorithm::P256);
+    let (pem2, key2, der2) = server_leaf("h3.example.com", Algorithm::P256);
+    let (exempt_pem, exempt_key, _) = server_leaf("exempt.example.com", Algorithm::P256);
     let cert2 = certified_key_from_pem_strs(&pem2, &key2).unwrap();
 
     let waf_directives = r#"
@@ -869,8 +844,8 @@ async fn stage6_h3_pqc_dual_cert_and_h3_pqc_strict_enforcement() {
     let slow_notify = Arc::new(Notify::new());
     let (origin_addr, _hits) = spawn_stage6_origin(slow_notify).await;
 
-    let (mldsa_pem, mldsa_key, mldsa_der) = gen_mldsa65_cert("h3-dual.example.com");
-    let (ecdsa_pem, ecdsa_key, ecdsa_der) = gen_cert("h3-dual.example.com");
+    let (mldsa_pem, mldsa_key, mldsa_der) = server_leaf("h3-dual.example.com", Algorithm::MlDsa65);
+    let (ecdsa_pem, ecdsa_key, ecdsa_der) = server_leaf("h3-dual.example.com", Algorithm::P256);
 
     let base_cfg = |h3_pqc_strict: bool| EdgeConfig {
         mode: EdgeMode::Standalone,
@@ -1055,8 +1030,8 @@ async fn stage6_h3_pqc_dual_cert_and_h3_pqc_strict_enforcement() {
 
 #[tokio::test]
 async fn edge_config_toml_pqc_flags_and_tcp_tls_pqc_strict_wiring() {
-    let (mldsa_pem, mldsa_key, _) = gen_mldsa65_cert("toml-dual.example.com");
-    let (ecdsa_pem, ecdsa_key, _) = gen_cert("toml-dual.example.com");
+    let (mldsa_pem, mldsa_key, _) = server_leaf("toml-dual.example.com", Algorithm::MlDsa65);
+    let (ecdsa_pem, ecdsa_key, _) = server_leaf("toml-dual.example.com", Algorithm::P256);
 
     let raw = format!(
         r#"

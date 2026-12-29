@@ -2268,10 +2268,10 @@ dependencies = [
  "nozdormu-edge-tls",
  "nozdormu-edge-upstream",
  "nozdormu-proto",
+ "nozdormu-test-pki",
  "parking_lot",
  "quinn",
  "quinn-proto",
- "rcgen",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -2614,6 +2614,7 @@ dependencies = [
 name = "nozdormu-test-pki"
 version = "0.9.0"
 dependencies = [
+ "rustls-pki-types",
  "time",
  "zilliax",
 ]
