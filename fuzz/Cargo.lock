@@ -1611,8 +1611,10 @@ name = "nozdormu-gateway-ir"
 version = "0.9.0"
 dependencies = [
  "nozdormu-proto",
+ "rustls",
  "serde",
  "thiserror",
+ "time",
  "zilliax",
 ]
 

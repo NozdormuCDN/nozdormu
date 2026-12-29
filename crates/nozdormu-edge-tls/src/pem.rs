@@ -29,25 +29,5 @@ pub fn certified_key_from_pem_strs(
     chain_pem: &str,
     key_pem: &str,
 ) -> Result<Arc<CertifiedKey>, TlsError> {
-    Ok(server_key(chain_pem, key_pem, &[])?.0)
-}
-
-pub(crate) fn server_key(
-    chain_pem: &str,
-    key_pem: &str,
-    subjects: &[String],
-) -> Result<(Arc<CertifiedKey>, zilliax::CertificateInfo), TlsError> {
-    let chain = zilliax::Chain::from_pem(chain_pem)?;
-    let server = chain.server_identity(time::OffsetDateTime::now_utc())?;
-    if subjects
-        .iter()
-        .any(|name| name != "*" && !server.covers(name))
-    {
-        return Err(zilliax::Error::Invalid(
-            "requested name is outside the server certificate SANs",
-        )
-        .into());
-    }
-    let key = chain.certified_key(key_pem, &nozdormu_proto::tls::pqc_priority_provider())?;
-    Ok((Arc::new(key), server.info))
+    Ok(nozdormu_gateway_ir::server_key(chain_pem, key_pem, &[])?.0)
 }

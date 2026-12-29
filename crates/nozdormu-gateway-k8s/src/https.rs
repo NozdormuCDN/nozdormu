@@ -16,7 +16,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use nozdormu_proto::{CertId, CertSource, EdgeCertificateBundle, SecretText, TenantId};
 use time::OffsetDateTime;
-use zilliax::{Chain, normalize_name};
+use zilliax::normalize_name;
 
 use crate::Secret;
 
@@ -56,14 +56,8 @@ fn decode_tls_secret(
         |key| String::from_utf8(BASE64_STANDARD.decode(secret.data.get(key)?.trim()).ok()?).ok();
     let chain_pem = decode("tls.crt")?;
     let key_pem = SecretText::new(decode("tls.key")?);
-    let chain = Chain::from_pem(&chain_pem).ok()?;
-    chain
-        .certified_key(
-            key_pem.expose_secret(),
-            &nozdormu_proto::tls::pqc_priority_provider(),
-        )
-        .ok()?;
-    let server = chain.server_identity(OffsetDateTime::now_utc()).ok()?;
+    let (_, server) =
+        nozdormu_gateway_ir::server_key(&chain_pem, key_pem.expose_secret(), &[]).ok()?;
     let subjects = if let Some(raw) = hostname {
         let name = normalize_name(raw).ok()?;
         if server.covers(&name) {

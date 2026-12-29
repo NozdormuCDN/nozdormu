@@ -21,6 +21,7 @@ tracing.workspace = true
 zilliax = { workspace = true, features = ["automation"] }
 
 [dev-dependencies]
+nozdormu-test-pki.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 

@@ -16,6 +16,8 @@ Grant access to the displayed TCP ports and to UDP on the HTTPS port for HTTP/3.
 
 For a full gateway configuration use `[auto_tls]`. For standalone Edge use `[tls.auto_tls]`. Set `enabled = true` and supply `storage_dir`. Omit `domains` for separate identities or specify one authorized SAN group. Keep a single owner per state directory. Use `[features]` with `auto_tls = "off"` to disable local management. [Policy fields](../crates/nozdormu-gateway-ir/src/types.rs) · [Ownership](../crates/nozdormu-edge-acme/src/subsystem.rs)
 
+For externally issued certificates, set `cert_path` and `key_path` in `[[certificates]]`. List each authorized name in `subjects`. Replace the pair together. A rejected pair can be repaired at the same paths without editing the gateway file. [File inputs](../crates/nozdormu-gateway-file/src/schema.rs) · [Reload](../crates/nozdormu-gateway-file/src/watcher.rs)
+
 Keep the TLS and HTTP/3 listeners reachable from the Edge process for each [activation check](../crates/nozdormu-gateway-l4/src/listener_manager.rs). Use the tenant, domain, name and state from the check with the Zilliax CLI. For example, inspect and renew a local site with a persistent request ID.
 
 ```sh

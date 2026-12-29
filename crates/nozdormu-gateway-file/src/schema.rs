@@ -360,6 +360,8 @@ impl GatewayFileConfig {
             }
         }
 
+        let mut bindings =
+            std::collections::HashMap::<String, zilliax::listener::CertificateSet>::new();
         let mut certificates = Vec::with_capacity(self.certificates.len());
         for cert in &self.certificates {
             let chain_pem = read_inline_or_path(
@@ -372,6 +374,36 @@ impl GatewayFileConfig {
                 cert.key_path.as_deref(),
                 &format!("certificate `{}` key", cert.id),
             )?;
+            let key_pem = SecretText::new(key_pem);
+            let invalid = |err: zilliax::Error| {
+                FileProviderError::Validation(format!("certificate `{}`: {err}", cert.id))
+            };
+            let (key, server) = nozdormu_gateway_ir::server_key(
+                &chain_pem,
+                key_pem.expose_secret(),
+                &cert.subjects,
+            )
+            .map_err(invalid)?;
+            let mut subjects = Vec::with_capacity(cert.subjects.len());
+            for subject in &cert.subjects {
+                let name = if subject == "*" {
+                    subject.clone()
+                } else {
+                    zilliax::normalize_name(subject).map_err(invalid)?
+                };
+                if bindings
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(key.clone())
+                    .map_err(invalid)?
+                    .is_some()
+                {
+                    return Err(FileProviderError::Validation(format!(
+                        "ambiguous certificate for {name}"
+                    )));
+                }
+                subjects.push(name);
+            }
             certificates.push(EdgeCertificateBundle {
                 delivery: None,
                 id: CertId::new(cert.id.clone()),
@@ -380,10 +412,10 @@ impl GatewayFileConfig {
                         .clone()
                         .unwrap_or_else(|| "standalone".to_owned()),
                 ),
-                subjects: cert.subjects.clone(),
+                subjects,
                 chain_pem,
-                key_pem: SecretText::new(key_pem),
-                not_after_unix: i64::MAX,
+                key_pem,
+                not_after_unix: server.info.not_after,
                 source: CertSource::Custom,
             });
         }
@@ -458,7 +490,7 @@ impl GatewayFileConfig {
                 listener(ListenerProtocol::Http).and_then(addr),
                 https.and_then(addr),
                 hosts,
-                self.certificates.iter().flat_map(|cert| &cert.subjects),
+                certificates.iter().flat_map(|cert| &cert.subjects),
             )
             .map_err(|err| FileProviderError::Validation(err.to_string()))?;
         }

@@ -31,8 +31,27 @@ pub struct FileWatchOptions {
 }
 
 impl FileWatchOptions {
-    fn compile(&self, generation: u64) -> Result<GatewaySnapshot, FileProviderError> {
-        let mut cfg = GatewayFileConfig::load_path(&self.path)?;
+    fn compile(
+        &self,
+        generation: u64,
+        revision: &mut FileRevision,
+    ) -> Result<GatewaySnapshot, FileProviderError> {
+        let config = config_digest(&self.path)?;
+        let parsed = GatewayFileConfig::load_path(&self.path);
+        revision.files = parsed
+            .iter()
+            .flat_map(|cfg| &cfg.certificates)
+            .flat_map(|cert| {
+                [
+                    cert.cert_path.as_ref().filter(|_| cert.chain_pem.is_none()),
+                    cert.key_path.as_ref().filter(|_| cert.key_pem.is_none()),
+                ]
+            })
+            .flatten()
+            .cloned()
+            .collect();
+        revision.digest = revision.fingerprint(config);
+        let mut cfg = parsed?;
         if !self.allow_automatic_https {
             cfg.features.auto_tls = nozdormu_gateway_ir::GlobalFeatureMode::Off;
         }
@@ -107,7 +126,7 @@ impl FileWatchHandle {
 #[derive(Debug)]
 pub struct FileWatchProvider {
     options: FileWatchOptions,
-    last_digest: Vec<u8>,
+    revision: FileRevision,
     generation: Arc<AtomicU64>,
 }
 
@@ -117,7 +136,7 @@ impl FileWatchProvider {
     pub fn new(options: FileWatchOptions) -> Self {
         Self {
             options,
-            last_digest: Vec::new(),
+            revision: FileRevision::default(),
             generation: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -128,10 +147,9 @@ impl FileWatchProvider {
     ///
     /// Returns [`FileProviderError`] if the initial config cannot be read, parsed, or validated.
     pub fn load_initial(&mut self) -> Result<GatewaySnapshot, FileProviderError> {
-        let digest = compute_path_digest(&self.options.path)?;
-        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        let snap = self.options.compile(generation)?;
-        self.last_digest = digest;
+        let generation = self.generation.load(Ordering::Acquire) + 1;
+        let snap = self.options.compile(generation, &mut self.revision)?;
+        self.generation.store(generation, Ordering::Release);
         Ok(snap)
     }
 
@@ -154,7 +172,7 @@ impl FileWatchProvider {
         let last_error = Arc::new(Mutex::new(None));
         let last_error_bg = Arc::clone(&last_error);
         let opts = self.options;
-        let mut last_digest = self.last_digest;
+        let mut revision = self.revision;
 
         let task = tokio::spawn(async move {
             let poll = opts.poll_interval.max(Duration::from_millis(50));
@@ -189,30 +207,44 @@ impl FileWatchProvider {
                     break;
                 }
 
-                let cur_digest = match compute_path_digest(&opts.path) {
-                    Ok(d) => d,
-                    Err(err) => {
-                        if forced {
-                            record_err(&error_count_bg, &last_error_bg, &err);
+                if !forced {
+                    let watched = revision.clone();
+                    let path = opts.path.clone();
+                    let scan = tokio::task::spawn_blocking(move || {
+                        config_digest(&path)
+                            .map(|config| watched.fingerprint(config) == watched.digest)
+                    })
+                    .await;
+                    match scan {
+                        Ok(Ok(true)) => continue,
+                        Ok(Ok(false)) => (),
+                        Ok(Err(err)) => {
+                            if last_error_bg.lock().as_ref() != Some(&err.to_string()) {
+                                record_err(&error_count_bg, &last_error_bg, &err);
+                            }
+                            revision.digest.clear();
+                            continue;
                         }
-                        continue;
+                        Err(err) => {
+                            tracing::warn!(%err, "gateway file scan failed");
+                            continue;
+                        }
                     }
-                };
-                if !forced && cur_digest == last_digest {
-                    continue;
                 }
-
                 if !opts.debounce.is_zero() {
                     tokio::time::sleep(opts.debounce).await;
                 }
-                let final_digest = compute_path_digest(&opts.path).unwrap_or(cur_digest);
                 let next_gen = generation_bg.load(Ordering::Acquire) + 1;
                 let options = opts.clone();
-                let load_res = tokio::task::spawn_blocking(move || options.compile(next_gen)).await;
-
-                match load_res {
-                    Ok(Ok(snap)) => {
-                        last_digest = final_digest;
+                let mut candidate = revision.clone();
+                let loaded = tokio::task::spawn_blocking(move || {
+                    let result = options.compile(next_gen, &mut candidate);
+                    (candidate, result)
+                })
+                .await;
+                match loaded {
+                    Ok((files, Ok(snap))) => {
+                        revision = files;
                         generation_bg.store(next_gen, Ordering::Release);
                         reload_count_bg.fetch_add(1, Ordering::Release);
                         *last_error_bg.lock() = None;
@@ -224,9 +256,8 @@ impl FileWatchProvider {
                             break;
                         }
                     }
-                    Ok(Err(err)) => {
-                        // Advance digest so we don't spam errors every poll tick for the same broken file.
-                        last_digest = final_digest;
+                    Ok((files, Err(err))) => {
+                        revision = files;
                         record_err(&error_count_bg, &last_error_bg, &err);
                         tracing::warn!(
                             path = %opts.path.display(),
@@ -275,35 +306,136 @@ async fn wait_sighup(_sig: &mut Option<()>) {
     std::future::pending::<()>().await;
 }
 
-fn compute_path_digest(path: &Path) -> Result<Vec<u8>, FileProviderError> {
+#[derive(Debug, Default, Clone)]
+struct FileRevision {
+    files: Arc<[PathBuf]>,
+    digest: Vec<u8>,
+}
+
+impl FileRevision {
+    fn fingerprint(&self, mut config: DigestContext) -> Vec<u8> {
+        for path in &*self.files {
+            match fs::read(path) {
+                Ok(bytes) => {
+                    config.update(&bytes.len().to_le_bytes());
+                    config.update(&bytes);
+                }
+                Err(error) => {
+                    config.update(&usize::MAX.to_le_bytes());
+                    config.update(&error.raw_os_error().unwrap_or_default().to_le_bytes());
+                }
+            }
+        }
+        config.finish().as_ref().to_vec()
+    }
+}
+
+fn config_digest(path: &Path) -> Result<DigestContext, FileProviderError> {
     let mut ctx = DigestContext::new(&SHA256);
-    if path.is_file() {
-        let bytes = fs::read(path).map_err(|source| FileProviderError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        ctx.update(path.to_string_lossy().as_bytes());
-        ctx.update(&[0]);
-        ctx.update(&bytes);
-        return Ok(ctx.finish().as_ref().to_vec());
-    }
-    if !path.is_dir() {
-        return Err(FileProviderError::Io {
-            path: path.to_path_buf(),
-            source: std::io::Error::new(std::io::ErrorKind::NotFound, "config path not found"),
-        });
-    }
-    let mut files = collect_config_files(path)?;
+    let mut files = if path.is_dir() {
+        collect_config_files(path)?
+    } else {
+        vec![path.to_path_buf()]
+    };
     files.sort();
     for file in files {
         let bytes = fs::read(&file).map_err(|source| FileProviderError::Io {
             path: file.clone(),
             source,
         })?;
-        ctx.update(file.to_string_lossy().as_bytes());
+        ctx.update(file.as_os_str().as_encoded_bytes());
         ctx.update(&[0]);
+        ctx.update(&bytes.len().to_le_bytes());
         ctx.update(&bytes);
-        ctx.update(&[0xFF]);
     }
-    Ok(ctx.finish().as_ref().to_vec())
+    Ok(ctx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn referenced_pem_reloads_as_a_pair_and_retries_a_repaired_new_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let main = dir.path().join("gateway.toml");
+        let chain = dir.path().join("leaf.pem");
+        let key = dir.path().join("key.pem");
+        let configure = |key: &Path| {
+            fs::write(
+                &main,
+                format!(
+                    r#"
+[[certificates]]
+id = "frontend"
+subjects = ["web.example.org"]
+cert_path = "{}"
+key_path = "{}"
+"#,
+                    chain.display(),
+                    key.display()
+                ),
+            )
+        };
+        configure(&key)?;
+        let (initial, _) = nozdormu_test_pki::server(["web.example.org"]);
+        let (next, _) = nozdormu_test_pki::server(["*.example.org"]);
+        let (wrong, _) = nozdormu_test_pki::server(["unrelated.example.org"]);
+        fs::write(&chain, initial.chain.pem())?;
+        fs::write(&key, initial.key_pem())?;
+        let mut opts = FileWatchOptions::new(dir.path());
+        opts.poll_interval = Duration::from_millis(50);
+        opts.debounce = Duration::ZERO;
+        let mut provider = FileWatchProvider::new(opts);
+        let snapshot = provider.load_initial()?;
+        assert_eq!(
+            snapshot.certificates[0].not_after_unix,
+            initial.chain.info()?.not_after
+        );
+        let (tx, mut rx) = mpsc::channel(8);
+        let (shutdown, stop) = watch::channel(false);
+        let handle = provider.spawn(tx, stop);
+        let wait_error = async |count| {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while handle.error_count() < count {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+        };
+        fs::write(&chain, next.chain.pem())?;
+        wait_error(1).await?;
+        assert_eq!(handle.generation(), 1);
+        assert!(rx.try_recv().is_err());
+        fs::write(&key, next.key_pem())?;
+        let Some(ProviderEvent::FullSnapshot(snapshot)) =
+            tokio::time::timeout(Duration::from_secs(3), rx.recv()).await?
+        else {
+            return Err("expected new certificate".into());
+        };
+        assert_eq!(snapshot.certificates[0].chain_pem, next.chain.pem());
+        assert_eq!(snapshot.generation, 2);
+        let replacement = dir.path().join("next.pem");
+        configure(&replacement)?;
+        wait_error(2).await?;
+        fs::write(&chain, wrong.chain.pem())?;
+        fs::write(&replacement, wrong.key_pem())?;
+        wait_error(3).await?;
+        assert_eq!(handle.generation(), 2);
+        assert!(rx.try_recv().is_err());
+        fs::write(&chain, initial.chain.pem())?;
+        fs::write(&replacement, initial.key_pem())?;
+        let Some(ProviderEvent::FullSnapshot(snapshot)) =
+            tokio::time::timeout(Duration::from_secs(3), rx.recv()).await?
+        else {
+            return Err("expected recovered certificate".into());
+        };
+        assert_eq!(snapshot.certificates[0].chain_pem, initial.chain.pem());
+        assert_eq!(snapshot.generation, 3);
+        assert!(handle.last_error().is_none());
+        shutdown.send(true)?;
+        handle.join().await;
+        Ok(())
+    }
 }

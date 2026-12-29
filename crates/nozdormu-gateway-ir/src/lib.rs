@@ -22,6 +22,31 @@ pub use types::{
     hostname_precedence_rank,
 };
 
+#[doc = "Bind gateway subjects to a usable TLS server key and the actual leaf metadata."]
+#[doc = "# Errors"]
+#[doc = "Rejects invalid material, uncovered names and mismatched private keys."]
+pub fn server_key(
+    chain_pem: &str,
+    key_pem: &str,
+    subjects: &[String],
+) -> zilliax::Result<(
+    std::sync::Arc<rustls::sign::CertifiedKey>,
+    zilliax::ServerIdentity,
+)> {
+    let chain = zilliax::Chain::from_pem(chain_pem)?;
+    let server = chain.server_identity(time::OffsetDateTime::now_utc())?;
+    if subjects
+        .iter()
+        .any(|name| name != "*" && !server.covers(name))
+    {
+        return Err(zilliax::Error::Invalid(
+            "requested name is outside the server certificate SANs",
+        ));
+    }
+    let key = chain.certified_key(key_pem, &nozdormu_proto::tls::pqc_priority_provider())?;
+    Ok((std::sync::Arc::new(key), server))
+}
+
 #[cfg(test)]
 mod tests {
     use nozdormu_proto::{

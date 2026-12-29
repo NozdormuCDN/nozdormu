@@ -17,7 +17,7 @@ use zilliax::gateway::AutomaticHttps;
 use zilliax::listener::CertificateSet;
 
 use crate::error::TlsError;
-use crate::pem::server_key;
+use nozdormu_gateway_ir::server_key;
 
 /// Immutable routing snapshot held inside [`SniCertRouter`].
 #[derive(Debug, Default, Clone)]
@@ -250,15 +250,16 @@ impl CertRoutingTable {
     ) -> Result<Self, TlsError> {
         let mut table = Self::new().with_fallback(fallback)?;
         for bundle in bundles {
-            let (cert, info) = match server_key(
+            let (cert, server) = match server_key(
                 &bundle.chain_pem,
                 bundle.key_pem.expose_secret(),
                 &bundle.subjects,
             ) {
                 Ok(key) => key,
-                Err(TlsError::Certificate(zilliax::Error::Expired)) => continue,
-                Err(error) => return Err(error),
+                Err(zilliax::Error::Expired) => continue,
+                Err(error) => return Err(error.into()),
             };
+            let info = server.info;
             if let Some(port) = verified.and_then(|ports| ports.get(&bundle.id)) {
                 table
                     .gateway_ports
