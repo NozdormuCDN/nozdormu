@@ -12,7 +12,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use nozdormu_gateway_k8s::WatchAuthority;
 use nozdormu_proto::{EnrollRequest, NodeCsr, NodeId, tls::cluster_mtls_provider};
-use rustls::{RootCertStore, ServerConfig, server::WebPkiClientVerifier, sign::SingleCertAndKey};
+use rustls::{ServerConfig, server::WebPkiClientVerifier, sign::SingleCertAndKey};
 use time::OffsetDateTime;
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, watch};
@@ -58,10 +58,7 @@ impl Serving {
         managed: bool,
     ) -> Result<Self, K8sCtrlError> {
         let provider = cluster_mtls_provider();
-        let mut trust = RootCertStore::empty();
-        for root in Chain::from_pem(roots)?.der()? {
-            trust.add(root).map_err(Error::from)?;
-        }
+        let trust = zilliax::Trust::rustls_roots(roots)?;
         let verifier =
             WebPkiClientVerifier::builder_with_provider(Arc::new(trust), Arc::clone(&provider))
                 .build()

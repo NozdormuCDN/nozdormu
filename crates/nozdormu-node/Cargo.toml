@@ -13,7 +13,7 @@ client = [
     "dep:bytes", "dep:http", "dep:http-body-util", "dep:hyper", "dep:hyper-util",
     "dep:rustls", "dep:serde_json", "dep:tempfile", "dep:thiserror", "dep:tokio",
     "dep:tokio-rustls", "dep:webpki-roots", "dep:zeroize", "nozdormu-proto/tls",
-    "zilliax/credentials",
+    "zilliax/credentials", "zilliax/listener",
 ]
 
 [dependencies]

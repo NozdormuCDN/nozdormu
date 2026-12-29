@@ -242,13 +242,7 @@ impl ClusterCa {
     ///
     /// Returns [`PkiError::InvalidCertificate`] if adding the CA certificate fails.
     pub fn root_cert_store(&self) -> Result<RootCertStore, PkiError> {
-        let mut roots = RootCertStore::empty();
-        for der in CertificateDer::pem_slice_iter(self.ca_cert_pem.as_bytes()) {
-            roots
-                .add(der.map_err(zilliax::Error::from)?)
-                .map_err(|err| PkiError::InvalidCertificate(err.to_string()))?;
-        }
-        Ok(roots)
+        Ok(zilliax::Trust::rustls_roots(&self.ca_cert_pem)?)
     }
 
     /// Builds a strict `rustls` [`ClientCertVerifier`] bound to

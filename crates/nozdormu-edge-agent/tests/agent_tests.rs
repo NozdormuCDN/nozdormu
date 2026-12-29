@@ -25,14 +25,11 @@ use nozdormu_proto::{
     PurgeKind, PurgeMode, PurgeRequest, Revision, SecretText, SiteId, SiteWafBinding, TenantId,
     UpstreamEndpoint, UpstreamPoolId,
 };
-use rcgen::{
-    CertificateParams, CertifiedKey as RcgenCertifiedKey, KeyPair, PKCS_ECDSA_P256_SHA256, SanType,
-    generate_simple_self_signed,
-};
+use rcgen::{CertifiedKey as RcgenCertifiedKey, generate_simple_self_signed};
 use rustls::ServerConfig;
 use rustls::crypto::aws_lc_rs as rustls_aws_lc_rs;
+use rustls::pki_types::PrivateKeyDer;
 use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -679,19 +676,18 @@ async fn cluster_pqc_enroll_watch_snapshot_v2_and_cert_rotation_e2e() {
 #[tokio::test]
 async fn cluster_enroll_client_rejects_classical_only_and_tls12_hub_server() {
     // Classical-only ECDSA P-256 + X25519/SECP256R1 server.
-    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let mut params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
-    params
-        .subject_alt_names
-        .push(SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)));
-    let cert = params.self_signed(&key).unwrap();
-    let ca_pem = cert.pem();
-    let cert_der = CertificateDer::pem_slice_iter(ca_pem.as_bytes())
-        .collect::<Result<Vec<_>, _>>()
+    let now = time::OffsetDateTime::now_utc();
+    let ca = zilliax::Authority::generate("hub", zilliax::Algorithm::P256, now).unwrap();
+    let server = ca
+        .issuer
+        .issue(
+            &zilliax::Identity::server(["localhost", "127.0.0.1"]).unwrap(),
+            now,
+        )
         .unwrap();
-    let key_der = PrivateKeyDer::from_pem_slice(key.serialize_pem().as_bytes()).unwrap();
-
-    // 1. Classical-only TLS 1.3 KX server (no ML-KEM groups).
+    let ca_pem = ca.root_pem().to_owned();
+    let cert_der = server.chain.der().unwrap();
+    let key_der = PrivateKeyDer::from_pem_slice(server.key_pem().as_bytes()).unwrap();
     let mut classical_provider = rustls_aws_lc_rs::default_provider();
     classical_provider.kx_groups = vec![
         rustls_aws_lc_rs::kx_group::X25519,
@@ -753,7 +749,7 @@ async fn cluster_enroll_client_rejects_classical_only_and_tls12_hub_server() {
         format!("https://{addr2}"),
     );
     cfg2.join_token = Some("tok".into());
-    cfg2.ctrl_ca_pem = Some(ca_pem.clone());
+    cfg2.ctrl_ca_pem = Some(ca_pem);
     let err2 = cfg2.node_client().ensure().await.unwrap_err();
     assert!(
         matches!(err2, nozdormu_node::Error::Tls(_)),

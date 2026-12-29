@@ -2225,6 +2225,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "time",
  "tokio",
  "tokio-rustls",
  "tracing",
@@ -4485,7 +4486,7 @@ dependencies = [
 [[package]]
 name = "zilliax"
 version = "0.1.0"
-source = "git+ssh://git@github.com/NozdormuCDN/zilliax.git?rev=601f82d64d8c02620d961b30f25735724061e8d9#601f82d64d8c02620d961b30f25735724061e8d9"
+source = "git+ssh://git@github.com/NozdormuCDN/zilliax.git?rev=5181f6aada5f121d606097a139b80d045288fff0#5181f6aada5f121d606097a139b80d045288fff0"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",

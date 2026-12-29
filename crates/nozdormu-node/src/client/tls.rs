@@ -1,14 +1,14 @@
 use crate::Error;
 use http::Uri;
 use nozdormu_proto::tls::cluster_mtls_provider;
-use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::pki_types::ServerName;
+use rustls::sign::SingleCertAndKey;
 use rustls::{ClientConfig, RootCertStore};
 use std::net::IpAddr;
 use std::sync::Arc;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
-use zilliax::Credentials;
+use zilliax::{Credentials, Trust};
 
 #[doc = "Connection target for a control-plane listener."]
 #[derive(Debug, Clone)]
@@ -122,13 +122,12 @@ impl ParsedEndpoint {
 pub fn build_server_auth_client_config(
     custom_ca_pem: Option<&str>,
 ) -> Result<Arc<ClientConfig>, Error> {
-    let mut roots = RootCertStore::empty();
-    if let Some(pem) = custom_ca_pem {
-        add_pem_roots(&mut roots, pem)?;
-    } else {
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    }
-
+    let roots = match custom_ca_pem {
+        Some(pem) => Trust::rustls_roots(pem)?,
+        None => RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        },
+    };
     let mut cfg = ClientConfig::builder_with_provider(cluster_mtls_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| Error::Tls(format!("TLS protocol version setup failed: {e}")))?
@@ -142,42 +141,29 @@ pub(super) fn mtls(
     credentials: &Credentials,
     extra: Option<&str>,
 ) -> Result<Arc<ClientConfig>, Error> {
-    let mut roots = RootCertStore::empty();
-    add_pem_roots(&mut roots, &credentials.roots)?;
+    let mut roots = Trust::rustls_roots(&credentials.roots)?;
     if let Some(extra) = extra {
-        add_pem_roots(&mut roots, extra)?;
+        roots.extend(Trust::rustls_roots(extra)?.roots);
     }
-    let certs = credentials.bundle.chain.der()?;
-    let key = PrivateKeyDer::from_pem_slice(credentials.bundle.key_pem().as_bytes())
-        .map_err(|e| Error::Tls(format!("invalid node key: {e}")))?;
-    let mut cfg = ClientConfig::builder_with_provider(cluster_mtls_provider())
+    let provider = cluster_mtls_provider();
+    let key = credentials
+        .bundle
+        .chain
+        .certified_key(credentials.bundle.key_pem(), &provider)?;
+    let mut cfg = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| Error::Tls(format!("TLS protocol version setup failed: {e}")))?
         .with_root_certificates(roots)
-        .with_client_auth_cert(certs, key)
-        .map_err(|e| Error::Tls(format!("mTLS client credential setup failed: {e}")))?;
+        .with_client_cert_resolver(Arc::new(SingleCertAndKey::from(key)));
     cfg.alpn_protocols = vec![b"h2".to_vec()];
     Ok(Arc::new(cfg))
 }
 
-fn add_pem_roots(roots: &mut RootCertStore, pem: &str) -> Result<(), Error> {
-    let certs = CertificateDer::pem_slice_iter(pem.as_bytes())
-        .collect::<Result<Vec<CertificateDer<'static>>, _>>()
-        .map_err(|e| Error::Tls(format!("invalid CA certificate PEM: {e}")))?;
-    if certs.is_empty() {
-        return Err(Error::Tls("CA certificate PEM is empty".to_owned()));
-    }
-    for cert in certs {
-        roots
-            .add(cert)
-            .map_err(|e| Error::Tls(format!("failed to add CA root certificate: {e}")))?;
-    }
-    Ok(())
-}
 #[cfg(test)]
 mod tests {
     use rustls::ServerConfig;
     use rustls::crypto::aws_lc_rs as rustls_aws_lc_rs;
+    use rustls::pki_types::{PrivateKeyDer, pem::PemObject as _};
     use rustls::server::WebPkiClientVerifier;
     use std::error::Error;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -196,6 +182,7 @@ mod tests {
         let mut server = Identity::server(["localhost", "127.0.0.1"])?;
         server.algorithm = Algorithm::MlDsa65;
         let hub = ca.issuer.issue(&server, now)?;
+        assert!(build_server_auth_client_config(Some(hub.chain.pem())).is_err());
         let hub_certs = hub.chain.der()?;
         let hub_key = PrivateKeyDer::from_pem_slice(hub.key_pem().as_bytes())?;
         let dir = tempfile::tempdir()?;
@@ -211,8 +198,7 @@ mod tests {
         let client_cfg_87 = client(Algorithm::MlDsa87)?;
         let _enroll_cfg = build_server_auth_client_config(Some(ca_pem))?;
 
-        let mut roots = RootCertStore::empty();
-        add_pem_roots(&mut roots, ca_pem)?;
+        let roots = Trust::rustls_roots(ca_pem)?;
         let verifier =
             WebPkiClientVerifier::builder_with_provider(Arc::new(roots), cluster_mtls_provider())
                 .build()?;
@@ -258,8 +244,7 @@ mod tests {
         ];
         let classical_provider = Arc::new(classical_provider);
 
-        let mut roots2 = RootCertStore::empty();
-        add_pem_roots(&mut roots2, ca_pem)?;
+        let roots2 = Trust::rustls_roots(ca_pem)?;
         let verifier2 = WebPkiClientVerifier::builder_with_provider(
             Arc::new(roots2),
             Arc::clone(&classical_provider),
