@@ -23,8 +23,8 @@ use nozdormu_proto::{
 };
 use tokio::sync::{Mutex, Notify, RwLock, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use tokio::time::Instant;
 use tracing::warn;
+use zilliax::listener::Challenges;
 
 use crate::config::{ChallengeQuorumPolicy, WatchHubConfig};
 use crate::error::HubError;
@@ -166,13 +166,6 @@ struct GslbProbeState {
     consecutive_successes: u32,
 }
 
-#[derive(Debug, Clone)]
-struct Http01ChallengeEntry {
-    challenge_id: String,
-    key_authorization: String,
-    expires_at: Instant,
-}
-
 #[derive(Debug, Default)]
 struct MetricsBuffer {
     latest: HashMap<(NodeId, SiteId), NodeSiteMetrics>,
@@ -212,7 +205,7 @@ pub struct WatchHub {
     ack_waiters: Arc<Mutex<HashMap<String, PendingAckWaiter>>>,
     dns_sessions: Arc<RwLock<HashMap<NodeId, DnsNodeSession>>>,
     dns_ack_waiters: Arc<Mutex<HashMap<String, PendingDnsAckWaiter>>>,
-    http01_challenges: Arc<RwLock<HashMap<(String, String), Http01ChallengeEntry>>>,
+    http01_challenges: Challenges,
     metrics: Arc<RwLock<MetricsBuffer>>,
     waf_audit_events: Arc<RwLock<VecDeque<StoredWafAuditEvent>>>,
     last_pushed_rev: Arc<Mutex<Option<Revision>>>,
@@ -258,7 +251,7 @@ impl WatchHub {
             ack_waiters: Arc::new(Mutex::new(HashMap::new())),
             dns_sessions: Arc::new(RwLock::new(HashMap::new())),
             dns_ack_waiters: Arc::new(Mutex::new(HashMap::new())),
-            http01_challenges: Arc::new(RwLock::new(HashMap::new())),
+            http01_challenges: Challenges::default(),
             metrics: Arc::new(RwLock::new(MetricsBuffer::default())),
             waf_audit_events: Arc::new(RwLock::new(VecDeque::new())),
             last_pushed_rev: Arc::new(Mutex::new(None)),
@@ -337,45 +330,10 @@ impl WatchHub {
     /// Looks up an active HTTP-01 challenge key authorization for `GET /.well-known/acme-challenge/<token>`.
     ///
     /// Returns `None` if the token is missing or has expired.
-    pub async fn lookup_http01_challenge(&self, host: &str, token: &str) -> Option<String> {
-        let key = (
-            zilliax::normalize_name(host.trim_matches(['[', ']'])).ok()?,
-            token.to_owned(),
-        );
-        let now = Instant::now();
-        {
-            let guard = self.http01_challenges.read().await;
-            let entry = guard.get(&key)?;
-            if entry.expires_at > now {
-                return Some(entry.key_authorization.clone());
-            }
-        }
-        let mut guard = self.http01_challenges.write().await;
-        guard.retain(|_, entry| entry.expires_at > now);
-        guard.get(&key).map(|entry| entry.key_authorization.clone())
-    }
-
-    /// Prunes any expired entries from the in-memory HTTP-01 fallback challenge map and returns
-    /// the number of entries removed.
-    pub async fn prune_expired_http01_challenges(&self) -> usize {
-        let now = Instant::now();
-        let has_expired = {
-            let guard = self.http01_challenges.read().await;
-            guard.values().any(|entry| entry.expires_at <= now)
-        };
-        if !has_expired {
-            return 0;
-        }
-        let mut guard = self.http01_challenges.write().await;
-        let before = guard.len();
-        guard.retain(|_, entry| entry.expires_at > now);
-        before.saturating_sub(guard.len())
-    }
-
-    /// Returns the number of entries currently stored in the HTTP-01 fallback challenge map.
-    pub async fn active_http01_challenge_count(&self) -> usize {
-        let guard = self.http01_challenges.read().await;
-        guard.len()
+    #[must_use]
+    pub fn lookup_http01_challenge(&self, host: &str, token: &str) -> Option<String> {
+        let host = zilliax::normalize_name(host.trim_matches(['[', ']'])).ok()?;
+        self.http01_challenges.http(&host, token)
     }
 
     /// Broadcasts an ACME challenge command to connected edge nodes (and registers HTTP-01 fallback
@@ -434,7 +392,31 @@ impl WatchHub {
         let required_acks =
             compute_required_acks(&challenge_id, &op, quorum_policy, targets.len())?;
 
-        self.apply_http01_fallback_op(&challenge_id, &op).await;
+        match &op {
+            ChallengeOp::UpsertHttp01 {
+                subject,
+                token,
+                key_authorization,
+                ttl_secs,
+            } => {
+                self.http01_challenges.reap();
+                self.http01_challenges.publish(
+                    &challenge_id,
+                    zilliax::Challenge::Http01,
+                    subject,
+                    token,
+                    key_authorization,
+                    Duration::from_secs(*ttl_secs),
+                )?;
+            }
+            ChallengeOp::Remove {
+                challenge_id: owner,
+            } => {
+                self.http01_challenges.remove(owner);
+                self.ack_waiters.lock().await.remove(owner);
+            }
+            ChallengeOp::UpsertTlsAlpn01 { .. } => {}
+        }
         if required_acks == 0 {
             let frame = CtrlToEdgeFrame::ChallengeCommand { challenge_id, op };
             for (_, tx) in targets {
@@ -469,40 +451,6 @@ impl WatchHub {
 
         self.await_ack_waiter(&challenge_id, required_acks, timeout, done_rx)
             .await
-    }
-
-    async fn apply_http01_fallback_op(&self, challenge_id: &str, op: &ChallengeOp) {
-        let now = Instant::now();
-        match op {
-            ChallengeOp::UpsertHttp01 {
-                subject,
-                token,
-                key_authorization,
-                ttl_secs,
-            } => {
-                let Ok(host) = zilliax::normalize_name(subject) else {
-                    return;
-                };
-                let ttl = Duration::from_secs((*ttl_secs).min(600));
-                let mut map = self.http01_challenges.write().await;
-                map.retain(|_, entry| entry.expires_at > now);
-                map.insert(
-                    (host, token.clone()),
-                    Http01ChallengeEntry {
-                        challenge_id: challenge_id.to_owned(),
-                        key_authorization: key_authorization.clone(),
-                        expires_at: now + ttl,
-                    },
-                );
-            }
-            ChallengeOp::Remove {
-                challenge_id: target_id,
-            } => {
-                let mut map = self.http01_challenges.write().await;
-                map.retain(|_, entry| entry.challenge_id != *target_id && entry.expires_at > now);
-            }
-            ChallengeOp::UpsertTlsAlpn01 { .. } => {}
-        }
     }
 
     async fn snapshot_session_senders(&self) -> Vec<(NodeId, mpsc::Sender<CtrlToEdgeFrame>)> {
@@ -569,30 +517,13 @@ impl WatchHub {
     /// Returns [`HubError`] only if an unexpected internal failure occurs; zero connected nodes is
     /// handled cleanly.
     pub async fn remove_challenge(&self, challenge_id: &str) -> Result<(), HubError> {
-        {
-            let mut map = self.http01_challenges.write().await;
-            map.retain(|_, entry| entry.challenge_id != challenge_id);
-        }
-        {
-            let mut waiters = self.ack_waiters.lock().await;
-            waiters.remove(challenge_id);
-        }
-        let targets: Vec<mpsc::Sender<CtrlToEdgeFrame>> = {
-            let guard = self.sessions.read().await;
-            guard.values().map(|s| s.tx.clone()).collect()
-        };
-        if !targets.is_empty() {
-            let frame = CtrlToEdgeFrame::ChallengeCommand {
+        self.broadcast_challenge(
+            challenge_id.to_owned(),
+            ChallengeOp::Remove {
                 challenge_id: challenge_id.to_owned(),
-                op: ChallengeOp::Remove {
-                    challenge_id: challenge_id.to_owned(),
-                },
-            };
-            for tx in targets {
-                let _ = tx.send(frame.clone()).await;
-            }
-        }
-        Ok(())
+            },
+        )
+        .await
     }
 
     #[doc = "Schedule an agent-owned CSR and wake the active role's stream."]
@@ -866,7 +797,7 @@ impl WatchHub {
                         }
                     }
                     _ = ticker.tick() => {
-                        let _ = hub.prune_expired_http01_challenges().await;
+                        hub.http01_challenges.reap();
                         if let Err(err) = hub.push_pending_revisions().await {
                             warn!(error = %err, "failed to poll revisions");
                         }
@@ -1173,7 +1104,6 @@ impl WatchHub {
             }
             self.store.upsert_node_status(status).await?;
         }
-        let _ = self.prune_expired_http01_challenges().await;
         if self.has_dns_consumers().await {
             let _ = self.broadcast_gslb_health_snapshot().await;
         }
@@ -1397,49 +1327,38 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn http01_challenges_prune_expired_entries_on_upsert_and_sweep() {
+    async fn http01_challenges_expire_by_ttl_and_reap_on_publication() {
         let (_dir, _store, hub) = test_hub().await;
-
-        hub.broadcast_challenge(
-            "ch-1".to_owned(),
-            ChallengeOp::UpsertHttp01 {
-                subject: "a.example.com".to_owned(),
-                token: "tok-expired-1".to_owned(),
-                key_authorization: "tok-expired-1.key".to_owned(),
-                ttl_secs: 2,
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(hub.active_http01_challenge_count().await, 1);
-
-        // Advance past tok-expired-1 TTL without calling lookup_http01_challenge.
-        tokio::time::advance(Duration::from_secs(3)).await;
-
-        // Inserting tok-fresh must proactively prune tok-expired-1.
-        hub.broadcast_challenge(
-            "ch-2".to_owned(),
-            ChallengeOp::UpsertHttp01 {
-                subject: "b.example.com".to_owned(),
-                token: "tok-fresh".to_owned(),
-                key_authorization: "tok-fresh.key".to_owned(),
-                ttl_secs: 10,
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(hub.active_http01_challenge_count().await, 1);
+        let authorization = format!("proof.{}", "A".repeat(43));
+        let proof = |ttl_secs| ChallengeOp::UpsertHttp01 {
+            subject: "a.example.com".to_owned(),
+            token: "proof".to_owned(),
+            key_authorization: authorization.clone(),
+            ttl_secs,
+        };
+        hub.broadcast_challenge("ch-1".to_owned(), proof(2))
+            .await
+            .unwrap();
         assert_eq!(
-            hub.lookup_http01_challenge("b.example.com", "tok-fresh")
-                .await
-                .as_deref(),
-            Some("tok-fresh.key")
+            hub.lookup_http01_challenge("A.example.com", "proof")
+                .as_ref(),
+            Some(&authorization)
         );
-
-        // Advance past tok-fresh TTL and run explicit sweep.
-        tokio::time::advance(Duration::from_secs(11)).await;
-        assert_eq!(hub.prune_expired_http01_challenges().await, 1);
-        assert_eq!(hub.active_http01_challenge_count().await, 0);
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert!(
+            hub.lookup_http01_challenge("a.example.com", "proof")
+                .is_none()
+        );
+        hub.broadcast_challenge("ch-2".to_owned(), proof(999))
+            .await
+            .unwrap();
+        assert_eq!(hub.http01_challenges.reap(), 0);
+        tokio::time::advance(Duration::from_secs(600)).await;
+        assert_eq!(hub.http01_challenges.reap(), 1);
+        assert!(
+            hub.lookup_http01_challenge("a.example.com", "proof")
+                .is_none()
+        );
     }
 
     #[tokio::test]

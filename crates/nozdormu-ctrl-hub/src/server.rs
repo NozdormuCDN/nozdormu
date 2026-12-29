@@ -318,7 +318,7 @@ where
             let response = if enroll {
                 handle_enroll_or_challenge(hub, request).await
             } else {
-                handle_http01_only(hub, request).await
+                handle_http01_only(&hub, &request)
             };
             Ok::<_, Infallible>(response)
         }
@@ -395,10 +395,10 @@ async fn handle_enroll_or_challenge(hub: WatchHub, req: Request<Incoming>) -> Re
             _ => text_response(StatusCode::METHOD_NOT_ALLOWED, "expected GET or POST"),
         };
     }
-    handle_http01_only(hub, req).await
+    handle_http01_only(&hub, &req)
 }
 
-async fn handle_http01_only(hub: WatchHub, req: Request<Incoming>) -> Response<BoxBody> {
+fn handle_http01_only(hub: &WatchHub, req: &Request<Incoming>) -> Response<BoxBody> {
     let host = req
         .uri()
         .authority()
@@ -421,7 +421,7 @@ async fn handle_http01_only(hub: WatchHub, req: Request<Incoming>) -> Response<B
             .strip_prefix("/.well-known/acme-challenge/")
         && !token.is_empty()
         && !token.contains('/')
-        && let Some(key_auth) = hub.lookup_http01_challenge(&host, token).await
+        && let Some(key_auth) = hub.lookup_http01_challenge(&host, token)
     {
         return text_response(StatusCode::OK, key_auth);
     }

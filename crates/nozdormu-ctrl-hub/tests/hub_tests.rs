@@ -511,7 +511,8 @@ async fn enroll_h2_stream_snapshot_delta_telemetry_renew_and_http01_fallback() {
                 ChallengeOp::UpsertHttp01 {
                     subject: "cdn.example.com".to_owned(),
                     token: "tok-abc".to_owned(),
-                    key_authorization: "tok-abc.thumb".to_owned(),
+                    key_authorization: "tok-abc.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                        .to_owned(),
                     ttl_secs: 60,
                 },
             )
@@ -565,7 +566,10 @@ async fn enroll_h2_stream_snapshot_delta_telemetry_renew_and_http01_fallback() {
     let resp = http_sender.send_request(get_req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = resp.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(body.as_ref(), b"tok-abc.thumb");
+    assert_eq!(
+        body.as_ref(),
+        b"tok-abc.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    );
 
     // Removing the challenge clears the HTTP-01 fallback map.
     hub.remove_challenge("ch-1").await.unwrap();
@@ -739,30 +743,48 @@ async fn zero_node_http01_fallback_vs_required_quorum_and_rejection() {
     let (_dir, _store, _cipher, _ca, hub, handle) = setup_hub().await;
 
     // 0 nodes connected: HTTP-01 fallback succeeds under AllConnectedOrHttp01Fallback.
+    let proof = |thumb: &str| ChallengeOp::UpsertHttp01 {
+        subject: "Fallback.Example.Com".to_owned(),
+        token: "tok-zero".to_owned(),
+        key_authorization: format!("tok-zero.{thumb}"),
+        ttl_secs: 60,
+    };
+    let thumb = "a".repeat(43);
+    hub.broadcast_challenge("ch-http-0".to_owned(), proof(&thumb))
+        .await
+        .unwrap();
+    assert!(
+        hub.broadcast_challenge("other".to_owned(), proof(&"b".repeat(43)))
+            .await
+            .is_err()
+    );
+    assert!(
+        hub.broadcast_challenge("ch-http-0".to_owned(), proof("invalid"))
+            .await
+            .is_err()
+    );
+    hub.remove_challenge("other").await.unwrap();
+    assert_eq!(
+        hub.lookup_http01_challenge("fallback.example.com", "tok-zero"),
+        Some(format!("tok-zero.{thumb}"))
+    );
+    assert!(
+        hub.lookup_http01_challenge("wrong.example.com", "tok-zero")
+            .is_none()
+    );
     hub.broadcast_challenge(
-        "ch-http-0".to_owned(),
-        ChallengeOp::UpsertHttp01 {
-            subject: "fallback.example.com".to_owned(),
-            token: "tok-zero".to_owned(),
-            key_authorization: "tok-zero.key".to_owned(),
-            ttl_secs: 60,
+        "release".to_owned(),
+        ChallengeOp::Remove {
+            challenge_id: "ch-http-0".to_owned(),
         },
     )
     .await
     .unwrap();
-    assert_eq!(
-        hub.lookup_http01_challenge("fallback.example.com", "tok-zero")
-            .await
-            .as_deref(),
-        Some("tok-zero.key")
-    );
-
-    // 0 nodes connected: TLS-ALPN-01 requires edge nodes -> NoConnectedNodes.
     assert!(
-        hub.lookup_http01_challenge("wrong.example.com", "tok-zero")
-            .await
+        hub.lookup_http01_challenge("fallback.example.com", "tok-zero")
             .is_none()
     );
+
     let alpn_err = hub
         .broadcast_challenge(
             "ch-alpn-0".to_owned(),

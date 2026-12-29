@@ -28,6 +28,10 @@ pub enum HubError {
     #[error("network I/O error: {0}")]
     Io(#[from] std::io::Error),
 
+    #[doc = "The local HTTP-01 responder rejected a proof."]
+    #[error(transparent)]
+    Proof(#[from] zilliax::Error),
+
     /// No edge nodes are currently connected to satisfy a challenge quorum.
     #[error("no connected edge nodes available for challenge `{challenge_id}`")]
     NoConnectedNodes {

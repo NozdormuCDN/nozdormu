@@ -358,14 +358,12 @@ async fn distributed_solver_lease_release_and_drop_cleanup() {
     let lease = http_solver.present(&ctx).await.unwrap();
     assert_eq!(
         hub.lookup_http01_challenge("lease.example.com", ctx.token().as_str())
-            .await
             .as_deref(),
         Some(ctx.key_authorization().as_str())
     );
     lease.release().await.unwrap();
     assert!(
         hub.lookup_http01_challenge("lease.example.com", ctx.token().as_str())
-            .await
             .is_none()
     );
 
@@ -379,14 +377,12 @@ async fn distributed_solver_lease_release_and_drop_cleanup() {
     let lease2 = http_solver.present(&ctx2).await.unwrap();
     assert!(
         hub.lookup_http01_challenge("drop.example.com", ctx2.token().as_str())
-            .await
             .is_some()
     );
     drop(lease2);
     reaper.flush().await;
     assert!(
         hub.lookup_http01_challenge("drop.example.com", ctx2.token().as_str())
-            .await
             .is_none()
     );
 
