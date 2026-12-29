@@ -695,6 +695,17 @@ async fn delegated_authority_overlap_and_tenant_separation() {
         .unwrap();
     let site = old.site_issuer(&"shop".into()).await.unwrap();
     assert_ne!(site.root_pem(), old.ca_cert_pem());
+    let origin = old.origin_issuer(&"shop".into()).await.unwrap();
+    assert_ne!(origin.root_pem(), site.root_pem());
+    assert_ne!(origin.root_pem(), old.ca_cert_pem());
+    assert_ne!(
+        origin.root_pem(),
+        old.origin_issuer(&"other".into()).await.unwrap().root_pem()
+    );
+    assert_eq!(
+        origin.root_pem(),
+        old.origin_issuer(&"shop".into()).await.unwrap().root_pem()
+    );
     assert_ne!(
         site.root_pem(),
         old.site_issuer(&"other".into()).await.unwrap().root_pem()

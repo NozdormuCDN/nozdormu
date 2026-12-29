@@ -1,5 +1,5 @@
 use futures_util::{StreamExt, stream};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use lers::core::{CheckOutcome, HttpTransport, RenewalReason};
@@ -165,27 +165,6 @@ impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
         Ok(policy)
     }
 
-    pub(super) async fn recipients(
-        &self,
-        policy: CertificatePolicy,
-    ) -> Result<BTreeSet<String>, AcmeError> {
-        let mut targets = policy.targets;
-        let mut defaults = BTreeSet::new();
-        for node in self.hub.store().list_nodes().await? {
-            let eligible = node.role == nozdormu_proto::NodeRole::Edge && !node.certificate_revoked;
-            match &mut targets {
-                Some(explicit) if !eligible => {
-                    explicit.remove(node.node_id.as_str());
-                }
-                None if eligible => {
-                    defaults.insert(node.node_id.into_inner());
-                }
-                _ => {}
-            }
-        }
-        Ok(targets.unwrap_or(defaults))
-    }
-
     async fn preflight(&self, tenant: &TenantId, intent: &Intent) -> Result<(), AcmeError> {
         if intent.challenge == Challenge::Dns01 && self.dns01_solver.is_none() {
             let solver = self.self_hosted_dns01_solver(tenant.clone());
@@ -230,7 +209,7 @@ impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
             slot: Slot::new(tenant.as_str(), domain, id.as_str())?,
             identity,
             source,
-            targets: self.recipients(policy).await?,
+            targets: self.hub.store().certificate_targets(policy.targets).await?,
         };
         let intent = Intent::new(
             plan,
@@ -457,7 +436,8 @@ impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
         {
             Ok(policy) => {
                 if !record.is_resolver() {
-                    intent.plan.targets = self.recipients(policy).await?;
+                    intent.plan.targets =
+                        self.hub.store().certificate_targets(policy.targets).await?;
                 }
                 Ok(Some(intent))
             }

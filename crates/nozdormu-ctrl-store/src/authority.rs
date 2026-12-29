@@ -12,6 +12,7 @@ impl AuthorityScope {
         match self {
             Self::Cluster => SecretAad::cluster_ca(),
             Self::Sites(tenant) => SecretAad::new(tenant.as_str(), "sites_ca", "root"),
+            Self::Origins(tenant) => SecretAad::new(tenant.as_str(), "origins_ca", "root"),
         }
     }
 

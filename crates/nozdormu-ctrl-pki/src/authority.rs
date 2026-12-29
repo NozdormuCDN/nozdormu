@@ -16,6 +16,7 @@ fn generate(
     let (label, algorithm) = match scope {
         AuthorityScope::Cluster => (cfg.ca_common_name.as_str(), cfg.ca_algorithm.into()),
         AuthorityScope::Sites(_) => ("Nozdormu private sites", Algorithm::P256),
+        AuthorityScope::Origins(_) => ("Nozdormu origin clients", Algorithm::P256),
     };
     let authority = Authority::generate_with_lifetime(
         label,
@@ -105,7 +106,7 @@ pub(super) async fn load(
             let root = cipher.open_text(scope.root_aad(), &ca.encrypted_ca_key)?;
             let algorithm = match scope {
                 AuthorityScope::Cluster => cfg.ca_algorithm.into(),
-                AuthorityScope::Sites(_) => Algorithm::P256,
+                AuthorityScope::Sites(_) | AuthorityScope::Origins(_) => Algorithm::P256,
             };
             let next = Issuer::delegate_pem(
                 "Nozdormu",
@@ -161,6 +162,20 @@ impl ClusterCa {
             .filter(|t| *t > now)
             .fold(renewal_deadline(&state.current)?, i64::min);
         Ok(ServiceVersion { state, deadline })
+    }
+
+    #[doc = "Obtain the issuer dedicated to outgoing client identities for one tenant."]
+    #[doc = "# Errors"]
+    #[doc = "Returns an error on storage, protection or issuer validation failure."]
+    pub async fn origin_issuer(&self, tenant: &TenantId) -> Result<Issuer, PkiError> {
+        Ok(load(
+            self.store.as_ref(),
+            &self.cipher,
+            &self.config,
+            &AuthorityScope::Origins(tenant.clone()),
+        )
+        .await?
+        .0)
     }
 
     #[doc = "Obtain the tenant's isolated private site issuer."]

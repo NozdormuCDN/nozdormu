@@ -138,7 +138,7 @@ impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
                 }) {
                 self.authorize(tenant, &bound.intent.plan.identity).await?;
                 let mut intent = bound.intent.clone();
-                intent.plan.targets = self.recipients(policy.clone()).await?;
+                intent.plan.targets = store.certificate_targets(policy.targets.clone()).await?;
                 intent
             } else {
                 let challenge = match source {

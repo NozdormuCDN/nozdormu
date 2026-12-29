@@ -243,6 +243,31 @@ pub trait CtrlStore: Send + Sync {
     /// Lists all enrolled edge nodes ordered by `node_id`.
     fn list_nodes(&self) -> StoreFuture<'_, Vec<NodeStatusDto>>;
 
+    #[doc = "Resolve the authorized deployment set, retaining explicit targets pending enrollment."]
+    fn certificate_targets(
+        &self,
+        targets: Option<std::collections::BTreeSet<String>>,
+    ) -> StoreFuture<'_, std::collections::BTreeSet<String>> {
+        Box::pin(async move {
+            let mut recipients = targets;
+            let mut defaults = std::collections::BTreeSet::new();
+            for node in self.list_nodes().await? {
+                let eligible =
+                    node.role == nozdormu_proto::NodeRole::Edge && !node.certificate_revoked;
+                match &mut recipients {
+                    Some(explicit) if !eligible => {
+                        explicit.remove(node.node_id.as_str());
+                    }
+                    None if eligible => {
+                        defaults.insert(node.node_id.into_inner());
+                    }
+                    _ => {}
+                }
+            }
+            Ok(recipients.unwrap_or(defaults))
+        })
+    }
+
     // ── ACME Accounts / Certs / Renewal State ────────────────────────────────
 
     /// Loads an encrypted ACME account record by account identifier.

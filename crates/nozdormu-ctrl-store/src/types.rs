@@ -109,6 +109,8 @@ pub enum AuthorityScope {
     Cluster,
     #[doc = "Private site certificates of one tenant."]
     Sites(nozdormu_proto::TenantId),
+    #[doc = "Private origin clients of one tenant."]
+    Origins(nozdormu_proto::TenantId),
 }
 
 impl AuthorityScope {
@@ -118,6 +120,7 @@ impl AuthorityScope {
         match self {
             Self::Cluster => "cluster_ca".into(),
             Self::Sites(tenant) => format!("sites/{tenant}"),
+            Self::Origins(tenant) => format!("origins/{tenant}"),
         }
     }
 }
