@@ -6,26 +6,26 @@ use std::sync::Arc;
 
 use crate::{ServingListeners, ServingProbe};
 use arc_swap::{ArcSwap, ArcSwapOption};
-use nozdormu_proto::tls::CertSlot;
 use nozdormu_proto::{
     CertId, CertificateDelivery, CertificateReceiptV1, EdgeCertificateBundle, Revision,
 };
 use rustls::SignatureScheme;
-use rustls::pki_types::UnixTime;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
+use time::OffsetDateTime;
 use zilliax::gateway::AutomaticHttps;
+use zilliax::listener::CertificateSet;
 
 use crate::error::TlsError;
-use crate::pem::certified_key_from_pem;
+use crate::pem::server_key;
 
 /// Immutable routing snapshot held inside [`SniCertRouter`].
 #[derive(Debug, Default, Clone)]
 pub struct CertRoutingTable {
-    exact: HashMap<String, CertSlot>,
-    wildcard: HashMap<String, CertSlot>,
-    ip_certs: HashMap<IpAddr, CertSlot>,
-    fallback: CertSlot,
+    exact: HashMap<String, CertificateSet>,
+    wildcard: HashMap<String, CertificateSet>,
+    ip_certs: HashMap<IpAddr, CertificateSet>,
+    fallback: CertificateSet,
     deployments: HashMap<CertId, Arc<Deployment>>,
     gateway_ports: HashMap<CertId, (u16, i64)>,
 }
@@ -77,15 +77,7 @@ impl CertRoutingTable {
     #[doc = "# Errors"]
     #[doc = "Rejects incorrect key material before publishing the revision."]
     pub fn from_gateway(snapshot: &nozdormu_gateway_ir::GatewaySnapshot) -> Result<Self, TlsError> {
-        let mut table = Self::from_bundles(&snapshot.certificates, None)?;
-        for bundle in &snapshot.certificates {
-            if let Some(port) = snapshot.https.verified.get(&bundle.id) {
-                table
-                    .gateway_ports
-                    .insert(bundle.id.clone(), (*port, bundle.not_after_unix));
-            }
-        }
-        Ok(table)
+        Self::build(&snapshot.certificates, None, Some(&snapshot.https.verified))
     }
 
     #[doc = "Authorized projections installed with this revision."]
@@ -96,7 +88,7 @@ impl CertRoutingTable {
     #[doc = "A live TCP port for an unexpired, verified automatic site binding."]
     #[must_use]
     pub fn verified_port(&self, id: &CertId) -> Option<u16> {
-        let now = i64::try_from(UnixTime::now().as_secs()).ok()?;
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         if let Some((port, expires)) = self.gateway_ports.get(id) {
             return (now < *expires).then_some(*port);
         }
@@ -115,32 +107,32 @@ impl CertRoutingTable {
     }
 
     /// Sets the optional fallback certificate returned when no SNI or IP entry matches.
-    #[must_use]
-    pub fn with_fallback(mut self, cert: Option<Arc<CertifiedKey>>) -> Self {
-        self.fallback = CertSlot::default();
-        if let Some(c) = cert {
-            self.fallback.insert(c);
-        }
-        self
+    #[doc = "# Errors"]
+    #[doc = "Rejects an invalid leaf."]
+    pub fn with_fallback(self, cert: Option<Arc<CertifiedKey>>) -> Result<Self, TlsError> {
+        self.with_fallback_certs(cert)
     }
 
-    /// Populates the fallback slot with multiple certificates (e.g., ML-DSA + ECDSA).
-    #[must_use]
+    #[doc = "Set the fallback certificates by signature family."]
+    #[doc = "# Errors"]
+    #[doc = "Rejects an invalid leaf."]
     pub fn with_fallback_certs(
         mut self,
         certs: impl IntoIterator<Item = Arc<CertifiedKey>>,
-    ) -> Self {
-        self.fallback = CertSlot::default();
+    ) -> Result<Self, TlsError> {
+        self.fallback = CertificateSet::default();
         for cert in certs {
-            self.fallback.insert(cert);
+            self.insert_fallback(cert)?;
         }
-        self
+        Ok(self)
     }
 
-    /// Inserts a certificate into the fallback slot, coexisting across signature families and
-    /// replacing any existing certificate in the same signature family.
-    pub fn insert_fallback(&mut self, cert: Arc<CertifiedKey>) {
-        self.fallback.insert(cert);
+    #[doc = "Replace a fallback certificate in its signature family."]
+    #[doc = "# Errors"]
+    #[doc = "Rejects an invalid leaf."]
+    pub fn insert_fallback(&mut self, cert: Arc<CertifiedKey>) -> Result<(), TlsError> {
+        self.fallback.insert(cert)?;
+        Ok(())
     }
 
     /// Merges entries from `other` into `self`, replacing matching signature families without
@@ -163,56 +155,80 @@ impl CertRoutingTable {
         self.fallback.merge_from(&other.fallback);
     }
 
-    /// Registers a certificate for a subject string (`*`, `*.example.com`, exact hostname, or IP).
-    pub fn insert_subject(&mut self, subject: &str, cert: Arc<CertifiedKey>) {
-        let trimmed = subject.trim();
-        if trimmed.is_empty() {
-            return;
+    #[doc = "Register an external PEM identity under its authorized bindings."]
+    #[doc = "# Errors"]
+    #[doc = "Rejects ineligible leaves, uncovered bindings and mismatched keys."]
+    pub fn insert_pem(
+        &mut self,
+        subjects: &[String],
+        chain: &str,
+        key: &str,
+    ) -> Result<(), TlsError> {
+        let (cert, _) = server_key(chain, key, subjects)?;
+        for subject in subjects {
+            self.insert_subject(subject, Arc::clone(&cert))?;
         }
-        if trimmed == "*" {
-            self.insert_fallback(cert);
-            return;
+        Ok(())
+    }
+
+    #[doc = "Register a certificate for a fallback, single-label wildcard, hostname or IP."]
+    #[doc = "# Errors"]
+    #[doc = "Rejects an invalid subject or leaf."]
+    pub fn insert_subject(
+        &mut self,
+        subject: &str,
+        cert: Arc<CertifiedKey>,
+    ) -> Result<(), TlsError> {
+        if subject == "*" {
+            return self.insert_fallback(cert);
         }
-        if let Ok(ip) = trimmed.parse::<IpAddr>() {
-            self.insert_ip(ip, cert);
-            return;
+        let normalized = zilliax::normalize_name(subject)?;
+        if let Ok(ip) = normalized.parse::<IpAddr>() {
+            return self.insert_ip(ip, cert);
         }
-        let normalized = normalize_host(trimmed);
         if let Some(base) = normalized.strip_prefix("*.") {
-            if !base.is_empty() && !base.contains('*') {
-                self.wildcard
-                    .entry(base.to_owned())
-                    .or_default()
-                    .insert(cert);
-            }
-        } else if !normalized.is_empty() {
-            self.exact.entry(normalized).or_default().insert(cert);
+            return self.insert_wildcard(base, cert);
         }
+        self.insert_exact(&normalized, cert)
     }
 
-    /// Registers an exact hostname certificate.
-    pub fn insert_exact(&mut self, hostname: &str, cert: Arc<CertifiedKey>) {
-        let normalized = normalize_host(hostname);
-        if !normalized.is_empty() {
-            self.exact.entry(normalized).or_default().insert(cert);
-        }
+    #[doc = "Register an exact hostname."]
+    #[doc = "# Errors"]
+    #[doc = "Rejects an invalid leaf."]
+    pub fn insert_exact(
+        &mut self,
+        hostname: &str,
+        cert: Arc<CertifiedKey>,
+    ) -> Result<(), TlsError> {
+        self.exact
+            .entry(normalize_host(hostname))
+            .or_default()
+            .insert(cert)?;
+        Ok(())
     }
 
-    /// Registers a single-label wildcard certificate for `*.<base_domain>`.
-    pub fn insert_wildcard(&mut self, base_domain: &str, cert: Arc<CertifiedKey>) {
-        let normalized = normalize_host(base_domain);
-        let base = normalized.strip_prefix("*.").unwrap_or(&normalized);
-        if !base.is_empty() {
-            self.wildcard
-                .entry(base.to_owned())
-                .or_default()
-                .insert(cert);
-        }
+    #[doc = "Register a single-label wildcard for the given domain."]
+    #[doc = "# Errors"]
+    #[doc = "Rejects an invalid leaf."]
+    pub fn insert_wildcard(
+        &mut self,
+        base_domain: &str,
+        cert: Arc<CertifiedKey>,
+    ) -> Result<(), TlsError> {
+        let base = base_domain.strip_prefix("*.").unwrap_or(base_domain);
+        self.wildcard
+            .entry(normalize_host(base))
+            .or_default()
+            .insert(cert)?;
+        Ok(())
     }
 
-    /// Registers a certificate for an IP address.
-    pub fn insert_ip(&mut self, ip: IpAddr, cert: Arc<CertifiedKey>) {
-        self.ip_certs.entry(ip).or_default().insert(cert);
+    #[doc = "Register an IP address."]
+    #[doc = "# Errors"]
+    #[doc = "Rejects an invalid leaf."]
+    pub fn insert_ip(&mut self, ip: IpAddr, cert: Arc<CertifiedKey>) -> Result<(), TlsError> {
+        self.ip_certs.entry(ip).or_default().insert(cert)?;
+        Ok(())
     }
 
     /// Builds a [`CertRoutingTable`] from edge certificate bundles and an optional fallback cert.
@@ -224,9 +240,30 @@ impl CertRoutingTable {
         bundles: &[EdgeCertificateBundle],
         fallback: Option<Arc<CertifiedKey>>,
     ) -> Result<Self, TlsError> {
-        let mut table = Self::new().with_fallback(fallback);
+        Self::build(bundles, fallback, None)
+    }
+
+    fn build(
+        bundles: &[EdgeCertificateBundle],
+        fallback: Option<Arc<CertifiedKey>>,
+        verified: Option<&std::collections::BTreeMap<CertId, u16>>,
+    ) -> Result<Self, TlsError> {
+        let mut table = Self::new().with_fallback(fallback)?;
         for bundle in bundles {
-            let cert = certified_key_from_pem(&bundle.chain_pem, &bundle.key_pem)?;
+            let (cert, info) = match server_key(
+                &bundle.chain_pem,
+                bundle.key_pem.expose_secret(),
+                &bundle.subjects,
+            ) {
+                Ok(key) => key,
+                Err(TlsError::Certificate(zilliax::Error::Expired)) => continue,
+                Err(error) => return Err(error),
+            };
+            if let Some(port) = verified.and_then(|ports| ports.get(&bundle.id)) {
+                table
+                    .gateway_ports
+                    .insert(bundle.id.clone(), (*port, info.not_after));
+            }
             if let Some(delivery) = &bundle.delivery {
                 let entry = Deployment {
                     id: bundle.id.clone(),
@@ -235,20 +272,20 @@ impl CertRoutingTable {
                     probe: ServingProbe::new(
                         nozdormu_proto::tls::pqc_priority_provider(),
                         &cert,
-                        zilliax::Chain::from_pem(&bundle.chain_pem)?.info()?,
+                        info,
                     )?,
                     observed: ArcSwapOption::empty(),
                 };
                 table.deployments.insert(bundle.id.clone(), Arc::new(entry));
             }
             for subject in &bundle.subjects {
-                table.insert_subject(subject, Arc::clone(&cert));
+                table.insert_subject(subject, Arc::clone(&cert))?;
             }
         }
         Ok(table)
     }
 
-    fn resolve_host_slot(&self, host: &str) -> Option<&CertSlot> {
+    fn resolve_host_slot(&self, host: &str) -> Option<&CertificateSet> {
         let normalized = normalize_host(host);
         if let Some(slot) = self.exact.get(&normalized) {
             return Some(slot);
@@ -283,7 +320,7 @@ impl CertRoutingTable {
         offered: &[SignatureScheme],
     ) -> Option<Arc<CertifiedKey>> {
         self.resolve_host_slot(host)
-            .and_then(|slot| slot.select(offered))
+            .and_then(|slot| slot.select(offered, OffsetDateTime::now_utc()))
     }
 
     /// Resolves a certificate strictly for an IP address without falling back.
@@ -300,7 +337,9 @@ impl CertRoutingTable {
         ip: IpAddr,
         offered: &[SignatureScheme],
     ) -> Option<Arc<CertifiedKey>> {
-        self.ip_certs.get(&ip).and_then(|slot| slot.select(offered))
+        self.ip_certs
+            .get(&ip)
+            .and_then(|slot| slot.select(offered, OffsetDateTime::now_utc()))
     }
 
     /// Resolves a certificate for an IP address, falling back to `fallback` if absent.
@@ -321,7 +360,7 @@ impl CertRoutingTable {
             .ip_certs
             .get(&ip)
             .or_else(|| (!self.fallback.is_empty()).then_some(&self.fallback))?;
-        slot.select(offered)
+        slot.select(offered, OffsetDateTime::now_utc())
     }
 
     /// Returns the fallback certificate if configured.
@@ -335,7 +374,7 @@ impl CertRoutingTable {
     pub fn fallback_for_schemes(&self, offered: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
         (!self.fallback.is_empty())
             .then_some(&self.fallback)
-            .and_then(|slot| slot.select(offered))
+            .and_then(|slot| slot.select(offered, OffsetDateTime::now_utc()))
     }
 }
 
@@ -475,7 +514,7 @@ impl SniCertRouter {
     ) -> Option<Arc<CertifiedKey>> {
         let table = self.table.load();
         if let Some(slot) = table.ip_certs.get(&ip) {
-            return slot.select(offered);
+            return slot.select(offered, OffsetDateTime::now_utc());
         }
         if let Some(key) = self.managed(&ip.to_string()) {
             return (offered.is_empty() || key.key.choose_scheme(offered).is_some()).then_some(key);
@@ -554,10 +593,18 @@ mod tests {
         let ip_cert = make_test_cert("127.0.0.1");
         let fallback_cert = make_test_cert("fallback.local");
 
-        let mut table = CertRoutingTable::new().with_fallback(Some(Arc::clone(&fallback_cert)));
-        table.insert_subject("api.example.com", Arc::clone(&exact_cert));
-        table.insert_subject("*.example.com", Arc::clone(&wildcard_cert));
-        table.insert_subject("127.0.0.1", Arc::clone(&ip_cert));
+        let mut table = CertRoutingTable::new()
+            .with_fallback(Some(Arc::clone(&fallback_cert)))
+            .expect("valid test identity");
+        table
+            .insert_subject("api.example.com", Arc::clone(&exact_cert))
+            .expect("valid test identity");
+        table
+            .insert_subject("*.example.com", Arc::clone(&wildcard_cert))
+            .expect("valid test identity");
+        table
+            .insert_subject("127.0.0.1", Arc::clone(&ip_cert))
+            .expect("valid test identity");
 
         let router = SniCertRouter::with_table(table);
 
@@ -638,17 +685,38 @@ mod tests {
         let pq_only_ip = make_mldsa_cert("127.0.0.2", &rcgen::PKCS_ML_DSA_65);
 
         let mut table = CertRoutingTable::new()
-            .with_fallback_certs([Arc::clone(&ecdsa_fb), Arc::clone(&mldsa65_fb)]);
-        table.insert_subject("api.example.com", Arc::clone(&ecdsa_exact));
-        table.insert_subject("api.example.com", Arc::clone(&mldsa44_exact));
-        table.insert_subject("api.example.com", Arc::clone(&mldsa65_exact));
-        table.insert_subject("api.example.com", Arc::clone(&mldsa87_exact));
-        table.insert_subject("*.example.com", Arc::clone(&ecdsa_wc));
-        table.insert_subject("*.example.com", Arc::clone(&mldsa65_wc));
-        table.insert_subject("127.0.0.1", Arc::clone(&ecdsa_ip));
-        table.insert_subject("127.0.0.1", Arc::clone(&mldsa65_ip));
-        table.insert_subject("pq-only.example.com", Arc::clone(&pq_only_exact));
-        table.insert_subject("127.0.0.2", Arc::clone(&pq_only_ip));
+            .with_fallback_certs([Arc::clone(&ecdsa_fb), Arc::clone(&mldsa65_fb)])
+            .expect("valid test identity");
+        table
+            .insert_subject("api.example.com", Arc::clone(&ecdsa_exact))
+            .expect("valid test identity");
+        table
+            .insert_subject("api.example.com", Arc::clone(&mldsa44_exact))
+            .expect("valid test identity");
+        table
+            .insert_subject("api.example.com", Arc::clone(&mldsa65_exact))
+            .expect("valid test identity");
+        table
+            .insert_subject("api.example.com", Arc::clone(&mldsa87_exact))
+            .expect("valid test identity");
+        table
+            .insert_subject("*.example.com", Arc::clone(&ecdsa_wc))
+            .expect("valid test identity");
+        table
+            .insert_subject("*.example.com", Arc::clone(&mldsa65_wc))
+            .expect("valid test identity");
+        table
+            .insert_subject("127.0.0.1", Arc::clone(&ecdsa_ip))
+            .expect("valid test identity");
+        table
+            .insert_subject("127.0.0.1", Arc::clone(&mldsa65_ip))
+            .expect("valid test identity");
+        table
+            .insert_subject("pq-only.example.com", Arc::clone(&pq_only_exact))
+            .expect("valid test identity");
+        table
+            .insert_subject("127.0.0.2", Arc::clone(&pq_only_ip))
+            .expect("valid test identity");
 
         let router = SniCertRouter::with_table(table);
 
@@ -788,9 +856,15 @@ mod tests {
         // 4. Same-family replacement keeps sibling PQ/Classical families intact
         let replacement_ecdsa = make_ecdsa_p256_cert("api.example.com");
         let mut table2 = CertRoutingTable::new();
-        table2.insert_subject("api.example.com", Arc::clone(&ecdsa_exact));
-        table2.insert_subject("api.example.com", Arc::clone(&mldsa65_exact));
-        table2.insert_subject("api.example.com", Arc::clone(&replacement_ecdsa));
+        table2
+            .insert_subject("api.example.com", Arc::clone(&ecdsa_exact))
+            .expect("valid test identity");
+        table2
+            .insert_subject("api.example.com", Arc::clone(&mldsa65_exact))
+            .expect("valid test identity");
+        table2
+            .insert_subject("api.example.com", Arc::clone(&replacement_ecdsa))
+            .expect("valid test identity");
         assert!(Arc::ptr_eq(
             &table2
                 .resolve_host_for_schemes(
@@ -886,7 +960,9 @@ mod tests {
         .unwrap();
 
         let mut table = CertRoutingTable::new();
-        table.insert_subject("*", Arc::clone(&ck));
+        table
+            .insert_subject("*", Arc::clone(&ck))
+            .expect("valid test identity");
 
         assert!(Arc::ptr_eq(
             &table

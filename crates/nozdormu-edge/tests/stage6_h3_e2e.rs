@@ -785,7 +785,9 @@ SecRule REQUEST_URI "@contains /admin/sql" "id:6001,phase:1,deny,status:403,log,
 
     // 2d. Hot-reload SniCertRouter -> new QUIC connection observes cert2
     let mut next_certs = nozdormu_edge_tls::CertRoutingTable::new();
-    next_certs.insert_subject("h3.example.com", cert2);
+    next_certs
+        .insert_subject("h3.example.com", cert2)
+        .expect("valid test identity");
     handle.tls_state().reload_table(next_certs);
 
     let conn2 = client_ep

@@ -16,8 +16,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use nozdormu_proto::{CertId, CertSource, EdgeCertificateBundle, SecretText, TenantId};
 use time::OffsetDateTime;
-use zeroize::Zeroizing;
-use zilliax::{Bundle, Chain, normalize_name};
+use zilliax::{Chain, normalize_name};
 
 use crate::Secret;
 
@@ -55,21 +54,29 @@ fn decode_tls_secret(
     }
     let decode =
         |key| String::from_utf8(BASE64_STANDARD.decode(secret.data.get(key)?.trim()).ok()?).ok();
-    let bundle = Bundle::from_pem(
-        Chain::from_pem(decode("tls.crt")?).ok()?,
-        Zeroizing::new(decode("tls.key")?),
-    )
-    .ok()?;
-    let names = bundle.chain.server_names(OffsetDateTime::now_utc()).ok()?;
+    let chain_pem = decode("tls.crt")?;
+    let key_pem = SecretText::new(decode("tls.key")?);
+    let chain = Chain::from_pem(&chain_pem).ok()?;
+    chain
+        .certified_key(
+            key_pem.expose_secret(),
+            &nozdormu_proto::tls::pqc_priority_provider(),
+        )
+        .ok()?;
+    let server = chain.server_identity(OffsetDateTime::now_utc()).ok()?;
     let subjects = if let Some(raw) = hostname {
         let name = normalize_name(raw).ok()?;
-        if names.iter().any(|san| covers(san, &name)) {
+        if server.covers(&name) {
             vec![name]
         } else {
-            names.into_iter().filter(|san| covers(&name, san)).collect()
+            server
+                .names
+                .into_iter()
+                .filter(|san| covers(&name, san))
+                .collect()
         }
     } else {
-        names.into_iter().collect()
+        server.names.into_iter().collect()
     };
     if subjects.is_empty() {
         return None;
@@ -86,9 +93,9 @@ fn decode_tls_secret(
                 .to_owned(),
         ),
         subjects,
-        chain_pem: bundle.chain.pem().to_owned(),
-        key_pem: SecretText::new(bundle.key_pem()),
-        not_after_unix: bundle.chain.info().ok()?.not_after,
+        chain_pem,
+        key_pem,
+        not_after_unix: server.info.not_after,
         source: CertSource::Custom,
     })
 }

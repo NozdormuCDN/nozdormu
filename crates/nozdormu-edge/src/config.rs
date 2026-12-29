@@ -1539,7 +1539,7 @@ fn build_cert_routing_table(tls: &TlsConfig) -> Result<CertRoutingTable, EdgeErr
             pair.key_path.as_deref(),
             "fallback_cert",
         )?;
-        table.insert_fallback(cert);
+        table.insert_fallback(cert)?;
     }
     for (idx, pair) in tls.fallback_certs.iter().enumerate() {
         let label = format!("fallback_certs[{idx}]");
@@ -1550,19 +1550,22 @@ fn build_cert_routing_table(tls: &TlsConfig) -> Result<CertRoutingTable, EdgeErr
             pair.key_path.as_deref(),
             &label,
         )?;
-        table.insert_fallback(cert);
+        table.insert_fallback(cert)?;
     }
     for cert_cfg in &tls.certificates {
-        let key = load_cert_key(
+        let chain = load_pem_field(
             cert_cfg.cert_pem.as_deref(),
             cert_cfg.cert_path.as_deref(),
+            &cert_cfg.id,
+            "cert",
+        )?;
+        let key = load_pem_field(
             cert_cfg.key_pem.as_deref(),
             cert_cfg.key_path.as_deref(),
             &cert_cfg.id,
+            "key",
         )?;
-        for subject in &cert_cfg.subjects {
-            table.insert_subject(subject, Arc::clone(&key));
-        }
+        table.insert_pem(&cert_cfg.subjects, &chain, &key)?;
     }
     Ok(table)
 }

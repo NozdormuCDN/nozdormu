@@ -146,7 +146,9 @@ async fn h3_handles_unknown_host_hop_by_hop_stripping_large_body_and_abrupt_rese
         rcgen::generate_simple_self_signed(vec!["h3-probe.example.com".to_owned()]).unwrap();
     let ck = certified_key_from_pem_strs(&cert.pem(), &signing_key.serialize_pem()).unwrap();
     let mut table = CertRoutingTable::new();
-    table.insert_subject("h3-probe.example.com", ck);
+    table
+        .insert_subject("h3-probe.example.com", ck)
+        .expect("valid test identity");
     let tls_state =
         Arc::new(TlsIngressState::new(Arc::new(SniCertRouter::with_table(table))).unwrap());
 
@@ -496,22 +498,30 @@ async fn h3_concurrent_dual_cert_pqc_vs_classical_and_strict_enforcement() {
     let (ip_pq_pem, ip_pq_key, ip_pq_der) = gen_cert_with_alg("127.0.0.1", &PKCS_ML_DSA_65);
 
     let mut table = CertRoutingTable::new();
-    table.insert_subject(
-        "h3-conc.example.com",
-        certified_key_from_pem_strs(&ec_pem, &ec_key).unwrap(),
-    );
-    table.insert_subject(
-        "h3-conc.example.com",
-        certified_key_from_pem_strs(&pq_pem, &pq_key).unwrap(),
-    );
-    table.insert_subject(
-        "127.0.0.1",
-        certified_key_from_pem_strs(&ip_ec_pem, &ip_ec_key).unwrap(),
-    );
-    table.insert_subject(
-        "127.0.0.1",
-        certified_key_from_pem_strs(&ip_pq_pem, &ip_pq_key).unwrap(),
-    );
+    table
+        .insert_subject(
+            "h3-conc.example.com",
+            certified_key_from_pem_strs(&ec_pem, &ec_key).unwrap(),
+        )
+        .expect("valid test identity");
+    table
+        .insert_subject(
+            "h3-conc.example.com",
+            certified_key_from_pem_strs(&pq_pem, &pq_key).unwrap(),
+        )
+        .expect("valid test identity");
+    table
+        .insert_subject(
+            "127.0.0.1",
+            certified_key_from_pem_strs(&ip_ec_pem, &ip_ec_key).unwrap(),
+        )
+        .expect("valid test identity");
+    table
+        .insert_subject(
+            "127.0.0.1",
+            certified_key_from_pem_strs(&ip_pq_pem, &ip_pq_key).unwrap(),
+        )
+        .expect("valid test identity");
     let tls_state =
         Arc::new(TlsIngressState::new(Arc::new(SniCertRouter::with_table(table))).unwrap());
 

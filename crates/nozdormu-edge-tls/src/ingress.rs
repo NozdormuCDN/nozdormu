@@ -2,13 +2,11 @@ use arc_swap::ArcSwapOption;
 use nozdormu_gateway_ir::{ClientMtlsSpec, ClientMtlsVerifyMode};
 use nozdormu_proto::tls::provider_for_pqc_strict;
 use nozdormu_proto::{ChallengeOp, EdgeCertificateBundle};
+use rustls::ServerConfig;
 use rustls::crypto::CryptoProvider;
-use rustls::pki_types::CertificateDer;
-use rustls::pki_types::pem::PemObject as _;
 use rustls::server::WebPkiClientVerifier;
 use rustls::server::danger::ClientCertVerifier;
 use rustls::sign::CertifiedKey;
-use rustls::{RootCertStore, ServerConfig};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -401,20 +399,8 @@ fn build_client_verifier(
             "client_mtls.ca_pem is required when verify_mode is optional or require".to_owned(),
         ));
     };
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(ca_pem.as_bytes())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| TlsError::ClientVerifier(format!("invalid client CA PEM: {err}")))?;
-    if certs.is_empty() {
-        return Err(TlsError::ClientVerifier(
-            "client_mtls.ca_pem contained no certificates".to_owned(),
-        ));
-    }
-    let mut roots = RootCertStore::empty();
-    for cert in certs {
-        roots
-            .add(cert)
-            .map_err(|err| TlsError::ClientVerifier(format!("failed to add client CA: {err}")))?;
-    }
+    let roots = zilliax::Trust::rustls_roots(ca_pem)
+        .map_err(|err| TlsError::ClientVerifier(format!("invalid client CA: {err}")))?;
     let mut builder =
         WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(provider));
     if spec.verify_mode == ClientMtlsVerifyMode::Optional {
@@ -605,9 +591,15 @@ mod tests {
         let ip_cert = make_cert("127.0.0.1");
 
         let mut table = CertRoutingTable::new();
-        table.insert_subject("app.example.com", Arc::clone(&exact_cert));
-        table.insert_subject("*.example.com", Arc::clone(&wildcard_cert));
-        table.insert_subject("127.0.0.1", Arc::clone(&ip_cert));
+        table
+            .insert_subject("app.example.com", Arc::clone(&exact_cert))
+            .expect("valid test identity");
+        table
+            .insert_subject("*.example.com", Arc::clone(&wildcard_cert))
+            .expect("valid test identity");
+        table
+            .insert_subject("127.0.0.1", Arc::clone(&ip_cert))
+            .expect("valid test identity");
 
         let router = Arc::new(SniCertRouter::with_table(table));
         let state = Arc::new(TlsIngressState::new(router).expect("tls ingress state"));
@@ -815,10 +807,18 @@ mod tests {
         let ip_pq = make_mldsa65_cert("127.0.0.1");
 
         let mut table = CertRoutingTable::new();
-        table.insert_subject("dual.example.com", Arc::clone(&sni_ec));
-        table.insert_subject("dual.example.com", Arc::clone(&sni_pq));
-        table.insert_subject("127.0.0.1", Arc::clone(&ip_ec));
-        table.insert_subject("127.0.0.1", Arc::clone(&ip_pq));
+        table
+            .insert_subject("dual.example.com", Arc::clone(&sni_ec))
+            .expect("valid test identity");
+        table
+            .insert_subject("dual.example.com", Arc::clone(&sni_pq))
+            .expect("valid test identity");
+        table
+            .insert_subject("127.0.0.1", Arc::clone(&ip_ec))
+            .expect("valid test identity");
+        table
+            .insert_subject("127.0.0.1", Arc::clone(&ip_pq))
+            .expect("valid test identity");
 
         let router = Arc::new(SniCertRouter::with_table(table));
 
@@ -993,9 +993,15 @@ mod tests {
         let pq_ip = make_mldsa65_cert("127.0.0.1");
         let ec_fallback = make_cert("fallback.local");
 
-        let mut table = CertRoutingTable::new().with_fallback(Some(ec_fallback));
-        table.insert_subject("pq-only.example.com", pq_sni);
-        table.insert_subject("127.0.0.1", pq_ip);
+        let mut table = CertRoutingTable::new()
+            .with_fallback(Some(ec_fallback))
+            .expect("valid test identity");
+        table
+            .insert_subject("pq-only.example.com", pq_sni)
+            .expect("valid test identity");
+        table
+            .insert_subject("127.0.0.1", pq_ip)
+            .expect("valid test identity");
 
         let router = Arc::new(SniCertRouter::with_table(table));
         let state = Arc::new(TlsIngressState::new(router).unwrap());

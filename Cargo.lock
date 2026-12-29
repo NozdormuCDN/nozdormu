@@ -2342,10 +2342,12 @@ dependencies = [
  "arc-swap",
  "nozdormu-gateway-ir",
  "nozdormu-proto",
+ "nozdormu-test-pki",
  "rcgen",
  "rustls",
  "rustls-pki-types",
  "thiserror",
+ "time",
  "tokio",
  "tokio-rustls",
  "tracing",
@@ -4497,7 +4499,7 @@ dependencies = [
 [[package]]
 name = "zilliax"
 version = "0.1.0"
-source = "git+ssh://git@github.com/NozdormuCDN/zilliax.git?rev=e76fdb54f69d80763af9aef28017d7ab8065821b#e76fdb54f69d80763af9aef28017d7ab8065821b"
+source = "git+ssh://git@github.com/NozdormuCDN/zilliax.git?rev=9b6605d35ae721b6b63993b6f97f008ee2eab258#9b6605d35ae721b6b63993b6f97f008ee2eab258"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",

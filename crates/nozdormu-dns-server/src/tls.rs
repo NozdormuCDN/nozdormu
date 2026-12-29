@@ -9,12 +9,13 @@ use std::sync::atomic::Ordering;
 
 use arc_swap::ArcSwap;
 use nozdormu_proto::SecretText;
-use nozdormu_proto::tls::{CertSlot, provider_for_pqc_strict};
+use nozdormu_proto::tls::provider_for_pqc_strict;
 use rustls::crypto::CryptoProvider;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::{ServerConfig, SignatureScheme};
 use time::OffsetDateTime;
+use zilliax::listener::CertificateSet;
 use zilliax::{
     CertificateInfo, Chain, normalize_name,
     probe::{ServingListeners, ServingProbe, VerifiedEndpoint},
@@ -134,10 +135,10 @@ struct CertRoutingTable {
     managed: Option<Arc<dyn ResolvesServerCert>>,
     files: Vec<(PathBuf, String)>,
     sources: Vec<TlsIdentityConfig>,
-    exact: HashMap<String, CertSlot>,
-    wildcard: HashMap<String, CertSlot>,
-    ip_certs: HashMap<IpAddr, CertSlot>,
-    fallback: CertSlot,
+    exact: HashMap<String, CertificateSet>,
+    wildcard: HashMap<String, CertificateSet>,
+    ip_certs: HashMap<IpAddr, CertificateSet>,
+    fallback: CertificateSet,
 }
 
 impl CertRoutingTable {
@@ -161,16 +162,12 @@ impl CertRoutingTable {
                     zilliax::fingerprint(chain.pem().as_bytes()),
                 ));
             }
-            let names = chain.server_names(OffsetDateTime::now_utc())?;
+            let server = chain.server_identity(OffsetDateTime::now_utc())?;
             let cert = Arc::new(chain.certified_key(key.expose_secret(), provider)?);
             first.get_or_insert_with(|| cert.clone());
             for subject in &identity.subjects {
                 let name = normalize_name(subject)?;
-                if !names.contains(&name)
-                    && !name
-                        .split_once('.')
-                        .is_some_and(|(_, suffix)| names.contains(&format!("*.{suffix}")))
-                {
+                if !server.covers(&name) {
                     return Err(ServerError::Tls(format!(
                         "certificate does not cover {name}"
                     )));
@@ -182,14 +179,14 @@ impl CertRoutingTable {
                 } else {
                     table.exact.entry(name).or_default()
                 };
-                if slot.insert(cert.clone()).is_some() {
+                if slot.insert(cert.clone())?.is_some() {
                     return Err(ServerError::Tls(format!(
                         "ambiguous certificate for {subject}"
                     )));
                 }
             }
             if (identity.is_fallback || identity.subjects.is_empty())
-                && table.fallback.insert(cert).is_some()
+                && table.fallback.insert(cert)?.is_some()
             {
                 return Err(ServerError::Tls("ambiguous fallback certificate".into()));
             }
@@ -197,7 +194,7 @@ impl CertRoutingTable {
         if table.fallback.is_empty()
             && let Some(first) = first
         {
-            table.fallback.insert(first);
+            table.fallback.insert(first)?;
         }
         if !table.files.is_empty() {
             table.sources = identities.to_vec();
@@ -213,21 +210,21 @@ impl CertRoutingTable {
         if let Some(host) = server_name {
             let normalized = normalize_host(host);
             if let Some(slot) = self.exact.get(&normalized) {
-                return slot.select(offered);
+                return slot.select(offered, OffsetDateTime::now_utc());
             }
             if let Some((label, parent)) = normalized.split_once('.')
                 && !label.is_empty()
                 && let Some(slot) = self.wildcard.get(parent)
             {
-                return slot.select(offered);
+                return slot.select(offered, OffsetDateTime::now_utc());
             }
             if let Ok(ip) = normalized.parse::<IpAddr>()
                 && let Some(slot) = self.ip_certs.get(&ip)
             {
-                return slot.select(offered);
+                return slot.select(offered, OffsetDateTime::now_utc());
             }
         }
-        self.fallback.select(offered)
+        self.fallback.select(offered, OffsetDateTime::now_utc())
     }
 }
 
@@ -268,7 +265,7 @@ impl HotReloadableCertResolver {
         let certified = Arc::new(chain.certified_key(key, &self.provider)?);
         let probe = ServingProbe::new(self.provider.clone(), &certified, expected)?;
         let mut table = CertRoutingTable::default();
-        table.fallback.insert(certified);
+        table.fallback.insert(certified)?;
         let candidate = Arc::new(table);
         let prior = self.table.swap(candidate.clone());
         match probe.verify(listeners, &names).await {

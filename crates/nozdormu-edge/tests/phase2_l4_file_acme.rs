@@ -241,7 +241,9 @@ async fn shared_tls_port_demuxes_https_termination_and_tls_passthrough() {
         certified_key_from_pem_strs(&app_rc.cert.pem(), &app_rc.signing_key.serialize_pem())
             .unwrap();
     let mut table = CertRoutingTable::new();
-    table.insert_subject("app.local", app_ck);
+    table
+        .insert_subject("app.local", app_ck)
+        .expect("valid test identity");
     let tls_state =
         Arc::new(TlsIngressState::new(Arc::new(SniCertRouter::with_table(table))).unwrap());
     let upstreams = Arc::new(UpstreamPoolManager::new());
@@ -760,7 +762,9 @@ async fn downstream_client_mtls_require_and_optional() {
         certified_key_from_pem_strs(&srv_rc.cert.pem(), &srv_rc.signing_key.serialize_pem())
             .unwrap();
     let mut table = CertRoutingTable::new();
-    table.insert_subject("mtls.local", srv_ck);
+    table
+        .insert_subject("mtls.local", srv_ck)
+        .expect("valid test identity");
     let tls_state =
         Arc::new(TlsIngressState::new(Arc::new(SniCertRouter::with_table(table))).unwrap());
     let upstreams = Arc::new(UpstreamPoolManager::new());

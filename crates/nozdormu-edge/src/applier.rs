@@ -164,7 +164,7 @@ impl GatewayApplier {
 
         let mut cert_table = nozdormu_edge_tls::CertRoutingTable::from_gateway(&snapshot)?;
         for fb in &self.fallback_certs {
-            cert_table.insert_fallback(Arc::clone(fb));
+            cert_table.insert_fallback(Arc::clone(fb))?;
         }
         self.tls_state
             .challenges()

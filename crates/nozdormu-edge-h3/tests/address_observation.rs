@@ -55,7 +55,9 @@ fn identity() -> (TlsIngressState, CertificateDer<'static>) {
     let key = certified_key_from_pem_strs(&cert.pem(), &signing_key.serialize_pem()).unwrap();
     let der = cert.der().clone();
     let mut table = CertRoutingTable::new();
-    table.insert_subject(HOST, key);
+    table
+        .insert_subject(HOST, key)
+        .expect("valid test identity");
     let router = Arc::new(SniCertRouter::with_table(table));
     (TlsIngressState::new(router).unwrap(), der)
 }

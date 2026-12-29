@@ -47,7 +47,9 @@ fn identity() -> (TlsIngressState, CertificateDer<'static>) {
         rcgen::generate_simple_self_signed(vec![HOST.to_owned()]).unwrap();
     let key = certified_key_from_pem_strs(&cert.pem(), &signing_key.serialize_pem()).unwrap();
     let mut table = CertRoutingTable::new();
-    table.insert_subject(HOST, key);
+    table
+        .insert_subject(HOST, key)
+        .expect("valid test identity");
     let router = Arc::new(SniCertRouter::with_table(table));
     (TlsIngressState::new(router).unwrap(), cert.der().clone())
 }

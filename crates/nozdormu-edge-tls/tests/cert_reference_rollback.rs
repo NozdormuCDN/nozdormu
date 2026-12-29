@@ -3,44 +3,28 @@ use std::sync::Arc;
 
 use nozdormu_edge_tls::{CertRoutingTable, SniCertRouter};
 use nozdormu_proto::tls::pqc_priority_provider;
-use rcgen::{
-    BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair, KeyUsagePurpose,
-};
-use rustls::{ClientConfig, HandshakeKind, RootCertStore, ServerConfig, sign::CertifiedKey};
+use rustls::{ClientConfig, HandshakeKind, ServerConfig, sign::CertifiedKey};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use tokio_rustls::{TlsAcceptor, TlsConnector, client, server};
 
 const HOST: &str = "rotation.example.test";
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-fn issue(root: &CertifiedIssuer<'_, KeyPair>) -> Result<Arc<CertifiedKey>> {
-    let key = KeyPair::generate()?;
-    let cert = CertificateParams::new(vec![HOST.into()])?.signed_by(&key, root)?;
-    let identity = CertifiedKey::from_der(
-        vec![cert.der().clone()],
-        key.into(),
-        &pqc_priority_provider(),
-    )?;
-    identity.keys_match()?;
-    Ok(Arc::new(identity))
-}
-
-fn table(identity: &Arc<CertifiedKey>) -> CertRoutingTable {
+fn table(identity: &Arc<CertifiedKey>) -> Result<CertRoutingTable> {
     let mut routes = CertRoutingTable::new();
-    routes.insert_exact(HOST, Arc::clone(identity));
-    routes
+    routes.insert_exact(HOST, Arc::clone(identity))?;
+    Ok(routes)
 }
 
-// The router exposes an unconditional swap. Idempotence belongs to the restoring caller.
-fn restore(router: &SniCertRouter, original: &Arc<CertifiedKey>) -> bool {
+fn restore(router: &SniCertRouter, original: &Arc<CertifiedKey>) -> Result<bool> {
     if router
         .resolve_host(HOST)
         .is_some_and(|key| Arc::ptr_eq(&key, original))
     {
-        return false;
+        return Ok(false);
     }
-    router.reload(table(original));
-    true
+    router.reload(table(original)?);
+    Ok(true)
 }
 
 async fn connect(
@@ -71,23 +55,27 @@ async fn connect(
 #[expect(clippy::print_stdout, reason = "Emit only aggregate stage counters")]
 #[tokio::test]
 async fn in_flight_response_survives_cert_rotation_and_rollback() -> Result<()> {
-    let mut ca = CertificateParams::default();
-    ca.distinguished_name
-        .push(DnType::CommonName, "Temporary test root");
-    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-    let root = CertifiedIssuer::self_signed(ca, KeyPair::generate()?)?;
-    let (a, b) = (issue(&root)?, issue(&root)?);
+    let issuer = nozdormu_test_pki::issuer();
+    let issue = || -> Result<Arc<CertifiedKey>> {
+        let leaf = issuer.issue(
+            &zilliax::Identity::server([HOST])?,
+            time::OffsetDateTime::now_utc(),
+        )?;
+        Ok(Arc::new(
+            leaf.chain
+                .certified_key(leaf.key_pem(), &pqc_priority_provider())?,
+        ))
+    };
+    let (a, b) = (issue()?, issue()?);
     assert_ne!(a.cert, b.cert);
-    let mut roots = RootCertStore::empty();
-    roots.add(root.der().clone())?;
+    let roots = zilliax::Trust::rustls_roots(issuer.root_pem())?;
     let mut client = ClientConfig::builder_with_provider(pqc_priority_provider())
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
     client.resumption = rustls::client::Resumption::disabled();
     let connector = TlsConnector::from(Arc::new(client));
-    let router = Arc::new(SniCertRouter::with_table(table(&a)));
+    let router = Arc::new(SniCertRouter::with_table(table(&a)?));
     let server = ServerConfig::builder_with_provider(pqc_priority_provider())
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
@@ -105,9 +93,9 @@ async fn in_flight_response_survives_cert_rotation_and_rollback() -> Result<()> 
         assert_eq!(received, prefix);
 
         if Arc::ptr_eq(after, &a) {
-            assert!(restore(&router, &a));
+            assert!(restore(&router, &a)?);
         } else {
-            router.reload(table(&b));
+            router.reload(table(&b)?);
         }
         let (mut fresh, mut new_sender) = connect(&router, &acceptor, &connector, after).await?;
         new_sender.write_all(b"ready").await?;
@@ -132,7 +120,7 @@ async fn in_flight_response_survives_cert_rotation_and_rollback() -> Result<()> 
             reply.len()
         );
     }
-    assert!(!restore(&router, &a));
+    assert!(!restore(&router, &a)?);
     let _recheck = connect(&router, &acceptor, &connector, &a).await?;
     println!("repeat_restore full=1 swaps=0");
     Ok(())

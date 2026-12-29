@@ -176,7 +176,9 @@ async fn h3_post_body_cert_hot_reload_and_graceful_drain() {
     let cert2 = certified_key_from_pem_strs(&pem2, &key2).unwrap();
 
     let mut table1 = CertRoutingTable::new();
-    table1.insert_subject("h3.example.com", cert1);
+    table1
+        .insert_subject("h3.example.com", cert1)
+        .expect("valid test identity");
     let sni_router = Arc::new(SniCertRouter::with_table(table1));
     let tls_state = Arc::new(TlsIngressState::new(Arc::clone(&sni_router)).unwrap());
 
@@ -280,7 +282,9 @@ async fn h3_post_body_cert_hot_reload_and_graceful_drain() {
 
     // 2. Hot-reload SniCertRouter -> new QUIC handshake observes cert2
     let mut table2 = CertRoutingTable::new();
-    table2.insert_subject("h3.example.com", cert2);
+    table2
+        .insert_subject("h3.example.com", cert2)
+        .expect("valid test identity");
     tls_state.reload_table(table2);
 
     let conn2 = client_ep
@@ -457,8 +461,12 @@ async fn h3_pqc_kx_dual_cert_mldsa_and_pqc_strict() {
     let pq_ck = certified_key_from_pem_strs(&pq_pem, &pq_key).unwrap();
 
     let mut table = CertRoutingTable::new();
-    table.insert_subject("h3-dual.example.com", ec_ck);
-    table.insert_subject("h3-dual.example.com", pq_ck);
+    table
+        .insert_subject("h3-dual.example.com", ec_ck)
+        .expect("valid test identity");
+    table
+        .insert_subject("h3-dual.example.com", pq_ck)
+        .expect("valid test identity");
     let sni_router = Arc::new(SniCertRouter::with_table(table));
     let tls_state = Arc::new(TlsIngressState::new(sni_router).unwrap());
 

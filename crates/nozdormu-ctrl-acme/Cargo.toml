@@ -32,9 +32,8 @@ time.workspace = true
 tokio = { workspace = true, features = ["time"] }
 tracing.workspace = true
 url.workspace = true
-x509-parser.workspace = true
 zeroize.workspace = true
-zilliax = { workspace = true, features = ["hosted-acme"] }
+zilliax = { workspace = true, features = ["hosted-acme", "listener"] }
 
 [dev-dependencies]
 bytes.workspace = true
@@ -47,6 +46,7 @@ rcgen.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util"] }
 tokio-rustls.workspace = true
+x509-parser.workspace = true
 
 [lints]
 workspace = true

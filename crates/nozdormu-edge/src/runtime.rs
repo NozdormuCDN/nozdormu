@@ -936,9 +936,9 @@ impl EdgeRuntime {
 
         let upstreams = Arc::new(UpstreamPoolManager::new());
         upstreams.set_transport_tuning(config.ingress_transport_tuning());
-        let mut cert_table = CertRoutingTable::new().with_fallback(fallback_cert);
+        let mut cert_table = CertRoutingTable::new().with_fallback(fallback_cert)?;
         for extra_fb in config.load_fallback_certs()? {
-            cert_table.insert_fallback(extra_fb);
+            cert_table.insert_fallback(extra_fb)?;
         }
         let sni_router = Arc::new(SniCertRouter::with_table(cert_table));
         let tls_state = Arc::new(TlsIngressState::new_with_pqc(

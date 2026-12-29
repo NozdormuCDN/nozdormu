@@ -134,10 +134,18 @@ async fn exact_and_wildcard_pq_only_slots_never_leak_to_ecdsa_wildcard_or_fallba
     let (_, _, wc_pq_only) = make_cert_with_alg("*.pq.example.com", &PKCS_ML_DSA_65);
     let (_, _, fallback_ec) = make_cert_with_alg("fallback.local", &PKCS_ECDSA_P256_SHA256);
 
-    let mut table = CertRoutingTable::new().with_fallback(Some(Arc::clone(&fallback_ec)));
-    table.insert_subject("api.example.com", Arc::clone(&exact_pq));
-    table.insert_subject("*.example.com", Arc::clone(&wildcard_ec));
-    table.insert_subject("*.pq.example.com", Arc::clone(&wc_pq_only));
+    let mut table = CertRoutingTable::new()
+        .with_fallback(Some(Arc::clone(&fallback_ec)))
+        .expect("valid test identity");
+    table
+        .insert_subject("api.example.com", Arc::clone(&exact_pq))
+        .expect("valid test identity");
+    table
+        .insert_subject("*.example.com", Arc::clone(&wildcard_ec))
+        .expect("valid test identity");
+    table
+        .insert_subject("*.pq.example.com", Arc::clone(&wc_pq_only))
+        .expect("valid test identity");
 
     let router = Arc::new(SniCertRouter::with_table(table));
 
@@ -246,10 +254,18 @@ async fn no_sni_local_ip_dual_cert_selection_and_pqc_strict_matrix() {
     let (_, _, fb_ec) = make_cert_with_alg("fallback.local", &PKCS_ECDSA_P256_SHA256);
     let (_, _, ip2_pq_only) = make_cert_with_alg("127.0.0.2", &PKCS_ML_DSA_65);
 
-    let mut table = CertRoutingTable::new().with_fallback(Some(fb_ec));
-    table.insert_subject("127.0.0.1", Arc::clone(&ip_ec));
-    table.insert_subject("127.0.0.1", Arc::clone(&ip_pq));
-    table.insert_subject("127.0.0.2", ip2_pq_only);
+    let mut table = CertRoutingTable::new()
+        .with_fallback(Some(fb_ec))
+        .expect("valid test identity");
+    table
+        .insert_subject("127.0.0.1", Arc::clone(&ip_ec))
+        .expect("valid test identity");
+    table
+        .insert_subject("127.0.0.1", Arc::clone(&ip_pq))
+        .expect("valid test identity");
+    table
+        .insert_subject("127.0.0.2", ip2_pq_only)
+        .expect("valid test identity");
     let router = Arc::new(SniCertRouter::with_table(table));
 
     // PQ-only IP slot must reject ECDSA-only schemes without leaking to fallback ECDSA
@@ -420,11 +436,19 @@ fn wildcard_and_bundle_reload_same_family_replacement_keeps_sibling_families() {
     let (pq2_pem, pq2_key, mldsa65_wc_v2) = make_cert_with_alg("*.example.com", &PKCS_ML_DSA_65);
 
     let mut table = CertRoutingTable::new();
-    table.insert_subject("*.example.com", Arc::clone(&ec_wc));
-    table.insert_subject("*.example.com", Arc::clone(&mldsa87_wc));
-    table.insert_subject("*.example.com", Arc::clone(&mldsa65_wc_v1));
+    table
+        .insert_subject("*.example.com", Arc::clone(&ec_wc))
+        .expect("valid test identity");
+    table
+        .insert_subject("*.example.com", Arc::clone(&mldsa87_wc))
+        .expect("valid test identity");
+    table
+        .insert_subject("*.example.com", Arc::clone(&mldsa65_wc_v1))
+        .expect("valid test identity");
     // Replace ML-DSA-65 only: ML-DSA-87 and ECDSA must stay untouched
-    table.insert_subject("*.example.com", Arc::clone(&mldsa65_wc_v2));
+    table
+        .insert_subject("*.example.com", Arc::clone(&mldsa65_wc_v2))
+        .expect("valid test identity");
 
     assert!(Arc::ptr_eq(
         &table
@@ -478,4 +502,47 @@ fn wildcard_and_bundle_reload_same_family_replacement_keeps_sibling_families() {
     assert_eq!(selected_pq.cert[0], mldsa65_wc_v2.cert[0]);
     assert_ne!(selected_pq.cert[0], mldsa65_wc_v1.cert[0]);
     assert_eq!(selected_ec.cert[0], ec_wc.cert[0]);
+}
+
+#[test]
+fn external_bundle_rejects_uncovered_names_and_non_server_keys_before_publication() {
+    let (chain_pem, key, expected) = make_cert_with_alg("*.example.org", &PKCS_ECDSA_P256_SHA256);
+    let router = SniCertRouter::new();
+    let mut bundle = EdgeCertificateBundle {
+        delivery: None,
+        id: CertId::new("vhost"),
+        tenant_id: TenantId::new("tenant"),
+        subjects: vec!["WWW.example.org".into()],
+        chain_pem,
+        key_pem: SecretText::new(key),
+        not_after_unix: i64::MAX,
+        source: CertSource::Custom,
+    };
+    let publish = |bundle| router.reload_from_bundles(&[bundle], None);
+    publish(bundle.clone()).unwrap();
+    for other in [
+        "a.b.example.org",
+        "example.org",
+        "unrelated.org",
+        "192.0.2.1",
+    ] {
+        bundle.subjects = vec![other.into()];
+        assert!(publish(bundle.clone()).is_err());
+        assert!(router.resolve_host(other).is_none());
+        assert_eq!(
+            router.resolve_host("www.example.org").unwrap().cert,
+            expected.cert
+        );
+    }
+    let key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::new(vec!["www.example.org".into()]).unwrap();
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let client = params.self_signed(&key).unwrap();
+    assert!(certified_key_from_pem_strs(&client.pem(), &key.serialize_pem()).is_err());
+    bundle.subjects = vec!["*".into()];
+    publish(bundle).unwrap();
+    assert_eq!(
+        router.resolve_host("example.org").unwrap().cert,
+        expected.cert
+    );
 }

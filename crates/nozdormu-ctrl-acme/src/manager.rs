@@ -24,10 +24,7 @@ use nozdormu_ctrl_hub::WatchHub;
 pub use nozdormu_ctrl_store::detect_cert_key_algorithm_from_pem;
 use nozdormu_ctrl_store::{SecretAad, bytes_to_hex, random_bytes};
 use nozdormu_proto::{CertId, CertSource, CertificateBundleDto, Revision, SecretText, TenantId};
-use rustls::crypto::aws_lc_rs;
-use rustls::sign::CertifiedKey;
-use rustls_pki_types::pem::PemObject as _;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use rustls_pki_types::CertificateDer;
 use time::OffsetDateTime;
 use tokio::sync::{RwLock, watch};
 use tokio::task::JoinHandle;
@@ -368,16 +365,9 @@ impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
         })
     }
 
-    /// Validates a custom PEM certificate chain and private key (supporting `ML-DSA-44/65/87`,
-    /// `ECDSA`, `Ed25519`, and `RSA`) via `aws_lc_rs::sign::any_supported_type` and SPKI matching,
-    /// extracts `notAfter` expiry and SANs with `x509-parser`, seals the private key with
-    /// `EnvelopeCipher`, and persists the bundle to `CtrlStore` (bumping `Revision` for `WatchHub`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AcmeError::Crypto`] if the PEM chain or private key is invalid or mismatched,
-    /// [`AcmeError::InvalidCertificate`] if X.509 metadata/expiry parsing fails or no subjects
-    /// can be determined, or [`AcmeError::Store`] if persistence fails.
+    #[doc = "Validate and seal a customer-managed TLS identity for its authorized subjects."]
+    #[doc = "# Errors"]
+    #[doc = "Rejects invalid material, mismatched keys, unauthorized subjects and failed store writes."]
     pub async fn upload_custom_certificate(
         &self,
         tenant_id: TenantId,
@@ -386,43 +376,26 @@ impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
         chain_pem: String,
         key_pem: SecretText,
     ) -> Result<IssuedCertRecord, AcmeError> {
-        let chain = CertificateDer::pem_slice_iter(chain_pem.as_bytes())
-            .collect::<Result<Vec<CertificateDer<'static>>, _>>()
-            .map_err(|_| CryptoError::InvalidPem {
-                reason: "certificate chain is not valid PEM",
+        let supplied =
+            zilliax::Chain::from_pem(&chain_pem).map_err(|_| CryptoError::InvalidPem {
+                reason: "invalid certificate chain PEM",
             })?;
-        let leaf = chain.first().ok_or(CryptoError::InvalidPem {
-            reason: "empty certificate chain",
-        })?;
-        let (_, x509) = x509_parser::parse_x509_certificate(leaf.as_ref())
-            .map_err(|e| AcmeError::InvalidCertificate(e.to_string()))?;
-        let leaf_spki_raw = x509.public_key().raw.to_vec();
-        let supplied = zilliax::Chain::from_pem(chain_pem.clone())
-            .map_err(|e| AcmeError::InvalidCertificate(e.to_string()))?;
-        let not_after_unix = supplied.info()?.not_after;
-        let key_der = zeroize::Zeroizing::new(
-            PrivateKeyDer::from_pem_slice(key_pem.expose_secret().as_bytes()).map_err(|_| {
-                CryptoError::InvalidPem {
-                    reason: "private key is not valid PEM",
-                }
-            })?,
-        );
-        let signing_key =
-            aws_lc_rs::sign::any_supported_type(&key_der).map_err(CryptoError::Tls)?;
-        let spki_matches = signing_key
-            .public_key()
-            .is_some_and(|spki| spki.as_ref() == leaf_spki_raw.as_slice());
-        let certified_key = CertifiedKey::new(chain, signing_key);
-        certified_key.keys_match().map_err(CryptoError::Tls)?;
-        if !spki_matches {
-            return Err(AcmeError::Crypto(CryptoError::Tls(
-                rustls::Error::InconsistentKeys(rustls::InconsistentKeys::KeyMismatch),
-            )));
-        }
-
-        let names = supplied
-            .server_names(OffsetDateTime::now_utc())
-            .map_err(|e| AcmeError::InvalidCertificate(e.to_string()))?;
+        supplied
+            .certified_key(
+                key_pem.expose_secret(),
+                &nozdormu_proto::tls::pqc_priority_provider(),
+            )
+            .map_err(|error| match error {
+                zilliax::Error::Tls(error) => CryptoError::Tls(error),
+                _ => CryptoError::InvalidPem {
+                    reason: "invalid private key PEM",
+                },
+            })?;
+        let server = supplied
+            .server_identity(OffsetDateTime::now_utc())
+            .map_err(|error| AcmeError::InvalidCertificate(error.to_string()))?;
+        let not_after_unix = server.info.not_after;
+        let names = server.names;
         let resolved_subjects: Vec<_> = if subjects.is_empty() {
             names.into_iter().collect()
         } else {
