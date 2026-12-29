@@ -1,10 +1,11 @@
 #![doc = "Isolated certificate authorities for transport tests and benchmarks."]
 #![allow(clippy::expect_used)]
 
+use nozdormu_proto::{EnrollRequest, NodeCsr, NodeId, NodeRole, SecretText};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
 use time::OffsetDateTime;
 pub use zilliax::Algorithm;
-use zilliax::{Authority, Bundle, Identity, Issuer};
+use zilliax::{Authority, Bundle, Identity, Issuer, Profile, SigningRequest};
 
 #[doc = "Create an independent signing domain for a test."]
 #[doc = "# Panics"]
@@ -72,4 +73,34 @@ impl ServerDer {
             root: CertificateDer::from_pem_slice(ca.as_bytes()).expect("test CA"),
         }
     }
+}
+
+#[doc = "Generate a node-owned key and a signed request for a role-bound join token."]
+#[doc = "# Panics"]
+#[doc = "Panics on an invalid node identity or failed request generation."]
+#[must_use]
+pub fn enrollment(
+    algorithm: Algorithm,
+    id: &NodeId,
+    role: NodeRole,
+    token: &str,
+) -> (EnrollRequest, SecretText) {
+    let mut identity = Identity::new(Profile::Client)
+        .with_uri(id.identity_uri())
+        .expect("node URI");
+    identity.algorithm = algorithm;
+    let signing = SigningRequest::new(&identity).expect("node CSR");
+    let key = SecretText::new(signing.key_pem());
+    (
+        EnrollRequest {
+            request: NodeCsr {
+                node_id: id.clone(),
+                role,
+                operation: zilliax::fingerprint(signing.csr.as_bytes()),
+                csr_pem: signing.csr,
+            },
+            join_token: SecretText::new(token),
+        },
+        key,
+    )
 }

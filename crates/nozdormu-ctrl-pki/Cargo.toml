@@ -23,6 +23,7 @@ x509-parser.workspace = true
 zilliax = { workspace = true, features = ["listener"] }
 
 [dev-dependencies]
+nozdormu-test-pki.workspace = true
 rcgen.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util"] }

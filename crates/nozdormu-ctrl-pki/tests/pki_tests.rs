@@ -2,7 +2,6 @@
 //! Integration tests for `ClusterCa`, single-use join token enrollment, certificate renewal,
 //! `verify_edge_peer_san`, and end-to-end `rustls` (`aws_lc_rs`) mTLS verification.
 
-mod support;
 use std::str::FromStr as _;
 use std::sync::Arc;
 
@@ -72,7 +71,13 @@ async fn enrollment_single_use_expiry_mismatch_and_renewal() {
     let raw_tok = issued.raw_token.expose_secret();
     let id = NodeId::new("edge-hk-01");
     let prepare = |id: &NodeId, token: &str| {
-        support::prepare(&ca, id, nozdormu_proto::NodeRole::Edge, token).0
+        nozdormu_test_pki::enrollment(
+            ca.node_algorithm(),
+            id,
+            nozdormu_proto::NodeRole::Edge,
+            token,
+        )
+        .0
     };
     let req = prepare(&id, raw_tok);
     let mut wrong = req.clone();
@@ -176,8 +181,8 @@ async fn rustls_mtls_handshake_verifies_enrolled_node_and_rejects_rogue_cert() {
         )
         .await
         .unwrap();
-    let (request, identity_key) = support::prepare(
-        &ca,
+    let (request, identity_key) = nozdormu_test_pki::enrollment(
+        ca.node_algorithm(),
         &NodeId::new("edge-fra-01"),
         nozdormu_proto::NodeRole::Edge,
         issued.raw_token.expose_secret(),
@@ -360,8 +365,8 @@ async fn default_ca_is_ml_dsa_87_and_hub_node_certs_are_ml_dsa_65() {
         )
         .await
         .unwrap();
-    let (request, enrolled_key) = support::prepare(
-        &ca,
+    let (request, enrolled_key) = nozdormu_test_pki::enrollment(
+        ca.node_algorithm(),
         &NodeId::new("edge-pqc-01"),
         nozdormu_proto::NodeRole::Edge,
         jt.raw_token.expose_secret(),
@@ -478,8 +483,8 @@ async fn configurable_ml_dsa_87_leaf_and_hub_certs_with_online_renewal() {
         )
         .await
         .unwrap();
-    let (request, _enrolled_key) = support::prepare(
-        &ca,
+    let (request, _enrolled_key) = nozdormu_test_pki::enrollment(
+        ca.node_algorithm(),
         &NodeId::new("edge-87"),
         nozdormu_proto::NodeRole::Edge,
         jt.raw_token.expose_secret(),
@@ -497,7 +502,12 @@ async fn configurable_ml_dsa_87_leaf_and_hub_certs_with_online_renewal() {
         ..ClusterCaConfig::default()
     });
     let id = NodeId::new("edge-87");
-    let (request, _) = support::prepare(&ca_65, &id, nozdormu_proto::NodeRole::Edge, "");
+    let (request, _) = nozdormu_test_pki::enrollment(
+        ca_65.node_algorithm(),
+        &id,
+        nozdormu_proto::NodeRole::Edge,
+        "",
+    );
     let renewed = ca_65
         .rotate_node(&id, &zilliax::fingerprint(&node_der), request.request)
         .await
@@ -549,8 +559,8 @@ async fn legacy_ecdsa_p256_cluster_ca_reloads_compatibly_under_default_config() 
         )
         .await
         .unwrap();
-    let (request, enrolled_key) = support::prepare(
-        &reloaded,
+    let (request, enrolled_key) = nozdormu_test_pki::enrollment(
+        reloaded.node_algorithm(),
         &NodeId::new("edge-legacy-ca"),
         nozdormu_proto::NodeRole::Edge,
         jt.raw_token.expose_secret(),
@@ -843,7 +853,12 @@ async fn service_keys_are_isolated_durable_and_bound_to_the_current_signer() {
         .issue_join_token(Some(id.clone()), role, 60)
         .await
         .unwrap();
-    let (enrollment, _) = support::prepare(&first, &id, role, token.raw_token.expose_secret());
+    let (enrollment, _) = nozdormu_test_pki::enrollment(
+        first.node_algorithm(),
+        &id,
+        role,
+        token.raw_token.expose_secret(),
+    );
     assert!(matches!(
         first.enroll_node(enrollment.clone()).await,
         Err(PkiError::Store(StoreError::Conflict))

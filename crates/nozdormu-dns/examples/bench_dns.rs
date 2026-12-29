@@ -11,9 +11,6 @@
 //! 6. `gslb_failover_convergence`: real `WatchHub` `mTLS` health eviction -> `DnsRuntime` `UDP`
 //!    switch to backup `VIP` convergence latency (`ms`).
 
-#[path = "../../nozdormu-ctrl-pki/tests/support/mod.rs"]
-mod support;
-
 use std::convert::Infallible;
 use std::fs;
 use std::io::{self, Write as _};
@@ -58,7 +55,7 @@ use nozdormu_proto::{
     GslbEndpoint, GslbPoolConfig, GslbPoolId, HealthCheckConfig, NodeId, Revision, SiteId,
     SiteMetricsSummary, TenantConfig, TenantId, encode_frame,
 };
-use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
+
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
@@ -169,7 +166,7 @@ fn run_bench(cli: &BenchCli) -> BenchResult<()> {
 
     rt.block_on(async move {
         let dir = TempDir::new()?;
-        let (handle, cert_pem) = start_standalone_bench_dns(&dir, requests, warmup).await?;
+        let (handle, ca) = start_standalone_bench_dns(&dir, requests, warmup).await?;
         let udp_addr = *handle.udp_addrs().first().ok_or("missing UDP listener")?;
         let doh_addr = *handle.doh_addrs().first().ok_or("missing DoH listener")?;
 
@@ -284,7 +281,7 @@ fn run_bench(cli: &BenchCli) -> BenchResult<()> {
             bench_doh_scenario(
                 "doh_pqc_h2_dns_query",
                 doh_addr,
-                &cert_pem,
+                &ca,
                 doh_wire,
                 requests,
                 concurrency,
@@ -361,11 +358,7 @@ async fn start_standalone_bench_dns(
     fs::write(&ksk_path, &*ksk.to_pkcs8_der()?)?;
     fs::write(&zsk_path, &*zsk.to_pkcs8_der()?)?;
 
-    let tls_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
-    let tls_cert = CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])?
-        .self_signed(&tls_key)?;
-    let cert_pem = tls_cert.pem();
-    let key_pem = tls_key.serialize_pem();
+    let (cert, ca) = nozdormu_test_pki::server(["localhost", "127.0.0.1"]);
 
     let mut records = vec![
         StandaloneRecordConfig {
@@ -444,8 +437,8 @@ async fn start_standalone_bench_dns(
             automatic: None,
             pqc_strict: true,
             identities: vec![DnsTlsIdentityEntry {
-                cert_pem: Some(cert_pem.clone()),
-                key_pem: Some(key_pem),
+                cert_pem: Some(cert.chain.pem().to_owned()),
+                key_pem: Some(cert.key_pem().to_owned()),
                 subjects: vec!["localhost".to_owned(), "127.0.0.1".to_owned()],
                 is_fallback: true,
                 ..Default::default()
@@ -549,7 +542,7 @@ async fn start_standalone_bench_dns(
     };
 
     let handle = DnsRuntime::start(&cfg).await?;
-    Ok((handle, cert_pem))
+    Ok((handle, ca))
 }
 
 async fn bench_udp_scenario(
@@ -731,14 +724,14 @@ async fn bench_udp_pipelined_scenario(
 async fn bench_doh_scenario(
     scenario: &'static str,
     addr: SocketAddr,
-    cert_pem: &str,
+    ca_pem: &str,
     query_wire: Bytes,
     total_requests: usize,
     concurrency: usize,
     warmup: usize,
 ) -> BenchResult<ScenarioReport> {
     let mut roots = RootCertStore::empty();
-    for cert in CertificateDer::pem_slice_iter(cert_pem.as_bytes()) {
+    for cert in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
         roots.add(cert?)?;
     }
     let mut tls_cfg = ClientConfig::builder_with_provider(pqc_strict_provider())
@@ -894,8 +887,8 @@ async fn measure_gslb_failover_convergence() -> BenchResult<ConvergenceReport> {
             300,
         )
         .await?;
-    let (request, edge_enrolled_key) = support::prepare(
-        &ca,
+    let (request, edge_enrolled_key) = nozdormu_test_pki::enrollment(
+        ca.node_algorithm(),
         &edge_node_id,
         nozdormu_proto::NodeRole::Edge,
         edge_jt.raw_token.expose_secret(),

@@ -1,9 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 //! Unit and end-to-end integration tests for `nozdormu-ctrl-acme`.
 
-#[path = "../../nozdormu-ctrl-pki/tests/support/mod.rs"]
-mod support;
-
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -1054,8 +1051,8 @@ async fn e2e_acme_issuance_http01_and_tls_alpn01_with_watchhub_edge() {
         .issue_join_token(Some(node_id.clone()), nozdormu_proto::NodeRole::Edge, 300)
         .await
         .unwrap();
-    let (request, enrolled_key) = support::prepare(
-        &ca,
+    let (request, enrolled_key) = nozdormu_test_pki::enrollment(
+        ca.node_algorithm(),
         &node_id,
         nozdormu_proto::NodeRole::Edge,
         jt.raw_token.expose_secret(),

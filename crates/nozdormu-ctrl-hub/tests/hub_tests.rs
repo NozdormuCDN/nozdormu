@@ -1,9 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 //! End-to-end integration tests for `nozdormu-ctrl-hub` (`WatchHub` & `HubServer`).
 
-#[path = "../../nozdormu-ctrl-pki/tests/support/mod.rs"]
-mod support;
-
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -336,8 +333,8 @@ async fn enroll_h2_stream_snapshot_delta_telemetry_renew_and_http01_fallback() {
         .issue_join_token(Some(node_id.clone()), nozdormu_proto::NodeRole::Edge, 300)
         .await
         .unwrap();
-    let (enroll_req, enrolled_key) = support::prepare(
-        &ca,
+    let (enroll_req, enrolled_key) = nozdormu_test_pki::enrollment(
+        ca.node_algorithm(),
         &node_id,
         nozdormu_proto::NodeRole::Edge,
         join_token.raw_token.expose_secret(),
@@ -624,8 +621,8 @@ async fn reconnect_delta_catchup_compacted_snapshot_fallback_and_san_enforcement
         .issue_join_token(Some(node_id.clone()), nozdormu_proto::NodeRole::Edge, 300)
         .await
         .unwrap();
-    let (request, enrolled_key) = support::prepare(
-        &ca,
+    let (request, enrolled_key) = nozdormu_test_pki::enrollment(
+        ca.node_algorithm(),
         &node_id,
         nozdormu_proto::NodeRole::Edge,
         jt.raw_token.expose_secret(),
@@ -834,8 +831,8 @@ async fn concurrent_hello_and_revision_push_orders_snapshot_before_deltas() {
             .issue_join_token(Some(node_id.clone()), nozdormu_proto::NodeRole::Edge, 300)
             .await
             .unwrap();
-        let (request, enrolled_key) = support::prepare(
-            &ca,
+        let (request, enrolled_key) = nozdormu_test_pki::enrollment(
+            ca.node_algorithm(),
             &node_id,
             nozdormu_proto::NodeRole::Edge,
             jt.raw_token.expose_secret(),
@@ -948,8 +945,8 @@ async fn hub_mtls_enforces_pqc_ml_dsa_ml_kem_aes256_and_rejects_classical_kx_and
         .issue_join_token(Some(node_id.clone()), nozdormu_proto::NodeRole::Edge, 300)
         .await
         .unwrap();
-    let (request, enrolled_key) = support::prepare(
-        &ca,
+    let (request, enrolled_key) = nozdormu_test_pki::enrollment(
+        ca.node_algorithm(),
         &node_id,
         nozdormu_proto::NodeRole::Edge,
         jt.raw_token.expose_secret(),
@@ -1174,8 +1171,8 @@ async fn dns_stream_deltas_gslb_health_fusion_probing_and_dns01_quorum() {
         .issue_join_token(Some(edge_id.clone()), nozdormu_proto::NodeRole::Edge, 60)
         .await
         .unwrap();
-    let (request, edge_enroll_key) = support::prepare(
-        &ca,
+    let (request, edge_enroll_key) = nozdormu_test_pki::enrollment(
+        ca.node_algorithm(),
         &edge_id,
         nozdormu_proto::NodeRole::Edge,
         edge_jt.raw_token.expose_secret(),
@@ -1189,8 +1186,8 @@ async fn dns_stream_deltas_gslb_health_fusion_probing_and_dns01_quorum() {
         .issue_join_token(Some(dns_id.clone()), nozdormu_proto::NodeRole::Dns, 60)
         .await
         .unwrap();
-    let (request, dns_enroll_key) = support::prepare(
-        &ca,
+    let (request, dns_enroll_key) = nozdormu_test_pki::enrollment(
+        ca.node_algorithm(),
         &dns_id,
         nozdormu_proto::NodeRole::Dns,
         dns_jt.raw_token.expose_secret(),

@@ -6,9 +6,6 @@
 //! - `CleanupReaper` orphan `TXT` lease cleanup verification on quorum `ACK` timeout, explicit node
 //!   rejection, and zero-node failures
 
-#[path = "../../nozdormu-ctrl-pki/tests/support/mod.rs"]
-mod support;
-
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -614,8 +611,8 @@ async fn self_hosted_dns01_quorum_timeout_rejection_and_no_nodes_trigger_cleanup
             .issue_join_token(Some(silent_id.clone()), nozdormu_proto::NodeRole::Dns, 300)
             .await
             .unwrap();
-        let (request, enrolled_key) = support::prepare(
-            &ca,
+        let (request, enrolled_key) = nozdormu_test_pki::enrollment(
+            ca.node_algorithm(),
             &silent_id,
             nozdormu_proto::NodeRole::Dns,
             jt.raw_token.expose_secret(),
@@ -715,8 +712,8 @@ async fn self_hosted_dns01_quorum_timeout_rejection_and_no_nodes_trigger_cleanup
             .issue_join_token(Some(reject_id.clone()), nozdormu_proto::NodeRole::Dns, 300)
             .await
             .unwrap();
-        let (request, enrolled_key) = support::prepare(
-            &ca,
+        let (request, enrolled_key) = nozdormu_test_pki::enrollment(
+            ca.node_algorithm(),
             &reject_id,
             nozdormu_proto::NodeRole::Dns,
             jt.raw_token.expose_secret(),

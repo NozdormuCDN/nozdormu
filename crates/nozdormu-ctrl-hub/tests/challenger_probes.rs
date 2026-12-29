@@ -5,9 +5,6 @@
 //! - Malformed JSON, oversized body, expired token, and 16-way concurrent `JoinToken` race on `POST /hub/v1/enroll`
 //! - Untrusted / mismatched-SAN client certificates on mTLS `WatchHub`
 
-#[path = "../../nozdormu-ctrl-pki/tests/support/mod.rs"]
-mod support;
-
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -211,8 +208,8 @@ async fn enroll_rejects_malformed_oversized_expired_and_concurrent_join_token_ra
         })
         .await
         .unwrap();
-    let expired = support::prepare(
-        &ca,
+    let expired = nozdormu_test_pki::enrollment(
+        ca.node_algorithm(),
         &NodeId::new("edge-expired"),
         nozdormu_proto::NodeRole::Edge,
         expired_secret,
@@ -235,8 +232,8 @@ async fn enroll_rejects_malformed_oversized_expired_and_concurrent_join_token_ra
     let token = issued.raw_token.expose_secret().to_owned();
     let mut futs = Vec::with_capacity(16);
     for i in 0..16usize {
-        let req = support::prepare(
-            &ca,
+        let req = nozdormu_test_pki::enrollment(
+            ca.node_algorithm(),
             &NodeId::new(format!("edge-race-{i:02}")),
             nozdormu_proto::NodeRole::Edge,
             &token,
@@ -280,8 +277,8 @@ async fn watchhub_h2_stream_rejects_oversized_truncated_corrupt_and_spoofed_fram
         )
         .await
         .unwrap();
-    let (req, enrolled_key) = support::prepare(
-        &ca,
+    let (req, enrolled_key) = nozdormu_test_pki::enrollment(
+        ca.node_algorithm(),
         &NodeId::new("edge-probe-1"),
         nozdormu_proto::NodeRole::Edge,
         jt.raw_token.expose_secret(),
@@ -618,8 +615,8 @@ async fn hub_mtls_rejects_downgraded_cipher_suites_even_with_pqc_kx_and_secp384r
         .issue_join_token(Some(node_id.clone()), nozdormu_proto::NodeRole::Edge, 300)
         .await
         .unwrap();
-    let (request, enrolled_key) = support::prepare(
-        &ca,
+    let (request, enrolled_key) = nozdormu_test_pki::enrollment(
+        ca.node_algorithm(),
         &node_id,
         nozdormu_proto::NodeRole::Edge,
         jt.raw_token.expose_secret(),

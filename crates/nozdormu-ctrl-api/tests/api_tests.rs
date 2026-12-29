@@ -2,9 +2,6 @@
 //! Integration tests for `nozdormu-ctrl-api`: RBAC isolation, full CRUD, WatchHub revision
 //! bumps, purge/prefetch, node management, metrics/WAF audit queries, and TLS serving.
 
-#[path = "../../nozdormu-ctrl-pki/tests/support/mod.rs"]
-mod support;
-
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -720,8 +717,8 @@ async fn full_crud_purge_prefetch_nodes_telemetry_and_tls() {
         .unwrap();
     assert_eq!(jt.info.node_id, Some(NodeId::new("edge-nyc-1")));
 
-    let (request, _) = support::prepare(
-        &h.hub.cluster_ca(),
+    let (request, _) = nozdormu_test_pki::enrollment(
+        h.hub.cluster_ca().node_algorithm(),
         &NodeId::new("edge-nyc-1"),
         nozdormu_proto::NodeRole::Edge,
         jt.join_token.expose_secret(),
@@ -988,8 +985,8 @@ async fn api_mutations_push_watchhub_deltas_and_scope_telemetry_by_tenant() {
         .json()
         .await
         .unwrap();
-    let (request, enrolled_key) = support::prepare(
-        &h.hub.cluster_ca(),
+    let (request, enrolled_key) = nozdormu_test_pki::enrollment(
+        h.hub.cluster_ca().node_algorithm(),
         &NodeId::new("edge-stream-1"),
         nozdormu_proto::NodeRole::Edge,
         jt.join_token.expose_secret(),

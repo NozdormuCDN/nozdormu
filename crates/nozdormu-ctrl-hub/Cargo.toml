@@ -43,6 +43,7 @@ tracing.workspace = true
 zilliax = { workspace = true, features = ["hosted", "listener"] }
 
 [dev-dependencies]
+nozdormu-test-pki.workspace = true
 rcgen.workspace = true
 time.workspace = true
 tempfile.workspace = true

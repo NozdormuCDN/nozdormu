@@ -36,6 +36,7 @@ zeroize.workspace = true
 zilliax = { workspace = true, features = ["hosted-acme", "listener"] }
 
 [dev-dependencies]
+nozdormu-test-pki.workspace = true
 bytes.workspace = true
 http.workspace = true
 http-body-util.workspace = true

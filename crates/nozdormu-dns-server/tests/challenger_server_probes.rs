@@ -41,7 +41,7 @@ use nozdormu_proto::{
     DnsClusterSnapshot, DnsRecordConfig, DnsRecordData, DnsRecordId, DnsZoneConfig, DnsZoneId,
     Revision, TenantId,
 };
-use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
+
 use rustls::crypto::aws_lc_rs::{self, kx_group};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -90,22 +90,14 @@ fn build_engine() -> Arc<AuthoritativeEngine> {
     )
 }
 
-fn generate_ecdsa_cert() -> (String, String) {
-    let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("keypair");
-    let params = CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
-        .expect("params");
-    let cert = params.self_signed(&key_pair).expect("self-signed");
-    (cert.pem(), key_pair.serialize_pem())
-}
-
 fn make_tls_client(
-    cert_pem: &str,
+    ca_pem: &str,
     provider: Arc<rustls::crypto::CryptoProvider>,
     alpn: Vec<Vec<u8>>,
     versions: &[&'static rustls::SupportedProtocolVersion],
 ) -> Arc<ClientConfig> {
     let mut roots = RootCertStore::empty();
-    for item in CertificateDer::pem_slice_iter(cert_pem.as_bytes()) {
+    for item in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
         roots.add(item.expect("cert der")).expect("add root");
     }
     let mut cfg = ClientConfig::builder_with_provider(provider)
@@ -309,13 +301,16 @@ async fn probe_concurrent_udp_rrl_flood_slip_drop_and_metrics_consistency() {
 #[tokio::test]
 async fn probe_protocol_security_pqc_strict_doh_limits_and_malformed_udp() {
     let engine = build_engine();
-    let (cert_pem, key_pem) = generate_ecdsa_cert();
+    let (cert, ca) = nozdormu_test_pki::server(["localhost", "127.0.0.1"]);
 
     let cfg = DnsServerConfig {
         udp_addrs: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
         dot_addrs: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
         doh_addrs: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
-        tls_identities: vec![TlsIdentityConfig::from_pem(&cert_pem, &key_pem)],
+        tls_identities: vec![TlsIdentityConfig::from_pem(
+            cert.chain.pem(),
+            cert.key_pem(),
+        )],
         pqc_strict: true,
         rrl: RrlConfig {
             enabled: false,
@@ -336,7 +331,7 @@ async fn probe_protocol_security_pqc_strict_doh_limits_and_malformed_udp() {
     // 1. pqc_strict=true rejects classical X25519 AND TLS 1.2 on both DoT and DoH
     for (addr, alpn) in [(dot_addr, b"dot".to_vec()), (doh_addr, b"h2".to_vec())] {
         let cls_x25519 = make_tls_client(
-            &cert_pem,
+            &ca,
             classical_x25519_provider(),
             vec![alpn.clone()],
             &[&rustls::version::TLS13],
@@ -351,7 +346,7 @@ async fn probe_protocol_security_pqc_strict_doh_limits_and_malformed_udp() {
         );
 
         let tls12_only = make_tls_client(
-            &cert_pem,
+            &ca,
             aws_lc_rs::default_provider().into(),
             vec![alpn],
             &[&rustls::version::TLS12],
@@ -368,7 +363,7 @@ async fn probe_protocol_security_pqc_strict_doh_limits_and_malformed_udp() {
 
     // 2. DoH HTTP/2 security boundaries
     let pqc_cfg = make_tls_client(
-        &cert_pem,
+        &ca,
         pqc_strict_provider(),
         vec![b"h2".to_vec()],
         &[&rustls::version::TLS13],
@@ -447,7 +442,7 @@ async fn probe_protocol_security_pqc_strict_doh_limits_and_malformed_udp() {
 
     let tcp_doh2 = TcpStream::connect(doh_addr).await.expect("connect doh2");
     let pqc_cfg2 = make_tls_client(
-        &cert_pem,
+        &ca,
         pqc_strict_provider(),
         vec![b"h2".to_vec()],
         &[&rustls::version::TLS13],

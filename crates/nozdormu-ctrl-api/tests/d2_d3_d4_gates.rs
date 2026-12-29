@@ -2,9 +2,6 @@
 //! Isolated Type 2 tests for `D2` (64 MiB 3-length limits + `compact-epoch`), `D3` (`O <-> A'`
 //! migration compatibility gate), and `D4` (`observation_session_id` high-water observers).
 
-#[path = "../../nozdormu-ctrl-pki/tests/support/mod.rs"]
-mod support;
-
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
@@ -128,12 +125,9 @@ async fn setup_ctrl() -> Harness {
         ca.clone(),
         WatchHubConfig::default(),
     );
-    let dummy_ca = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
     let mut acme_cfg = AcmeManagerConfig::default();
     acme_cfg.transport_options.trust_anchors =
-        lers::core::TrustAnchors::Only(vec![rustls_pki_types::CertificateDer::from(
-            dummy_ca.cert.der().to_vec(),
-        )]);
+        lers::core::TrustAnchors::Only(vec![ca.ca_cert_der().clone()]);
     let acme = Arc::new(AcmeManager::with_reqwest_transport(hub.clone(), acme_cfg).unwrap());
     let cfg = CtrlApiConfig::plaintext(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
     let handle = CtrlApiServer::new(hub.clone(), acme, cfg)
@@ -551,8 +545,8 @@ async fn d4_ctrl_observation_session_id_tracks_high_water_without_zeroing() {
     tokio::spawn(async move {
         let _ = enroll_driver.await;
     });
-    let (request, key) = support::prepare(
-        &h.ca,
+    let (request, key) = nozdormu_test_pki::enrollment(
+        h.ca.node_algorithm(),
         &NodeId::new("edge-obs-1"),
         nozdormu_proto::NodeRole::Edge,
         join.raw_token.expose_secret(),

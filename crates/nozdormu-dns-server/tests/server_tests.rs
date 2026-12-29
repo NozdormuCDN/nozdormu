@@ -41,7 +41,7 @@ use nozdormu_proto::{
     DnsClusterSnapshot, DnsRecordConfig, DnsRecordData, DnsRecordId, DnsZoneConfig, DnsZoneId,
     Revision, TenantId,
 };
-use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256, PKCS_ML_DSA_65};
+
 use rustls::crypto::aws_lc_rs::{self, kx_group};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -127,31 +127,13 @@ fn build_test_engine() -> Arc<AuthoritativeEngine> {
     Arc::new(AuthoritativeEngine::from_snapshot(geo, snapshot).expect("valid test snapshot"))
 }
 
-struct GeneratedCert {
-    cert_pem: String,
-    key_pem: String,
-    cert_der: Vec<u8>,
-}
-
-fn generate_self_signed(alg: &'static rcgen::SignatureAlgorithm, sans: &[&str]) -> GeneratedCert {
-    let key_pair = KeyPair::generate_for(alg).expect("generate keypair");
-    let params = CertificateParams::new(sans.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
-        .expect("cert params");
-    let cert = params.self_signed(&key_pair).expect("self-sign cert");
-    GeneratedCert {
-        cert_pem: cert.pem(),
-        key_pem: key_pair.serialize_pem(),
-        cert_der: cert.der().to_vec(),
-    }
-}
-
 fn build_client_tls_config(
-    cert_pem: &str,
+    ca_pem: &str,
     provider: Arc<rustls::crypto::CryptoProvider>,
     alpn: Vec<Vec<u8>>,
 ) -> Arc<ClientConfig> {
     let mut roots = RootCertStore::empty();
-    for cert in CertificateDer::pem_slice_iter(cert_pem.as_bytes()) {
+    for cert in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
         let der = cert.expect("parse cert pem");
         roots.add(der).expect("add root cert");
     }
@@ -433,13 +415,16 @@ async fn pqc_dot_strict_enforcement_and_live_cert_hot_reload() {
     let engine = build_test_engine();
     let dir = TempDir::new().expect("tempdir");
 
-    let cert_a = generate_self_signed(&PKCS_ML_DSA_65, &["localhost", "127.0.0.1"]);
-    let cert_b = generate_self_signed(&PKCS_ECDSA_P256_SHA256, &["localhost", "127.0.0.1"]);
+    let (cert_a, ca_a) =
+        nozdormu_test_pki::server_with(["localhost", "127.0.0.1"], zilliax::Algorithm::MlDsa65);
+    let (cert_b, ca_b) = nozdormu_test_pki::server(["localhost", "127.0.0.1"]);
+    let leaf_a = cert_a.chain.der().unwrap().remove(0);
+    let leaf_b = cert_b.chain.der().unwrap().remove(0);
 
     let cert_a_path = dir.path().join("dot_a.pem");
     let key_a_path = dir.path().join("dot_a.key");
-    std::fs::write(&cert_a_path, &cert_a.cert_pem).expect("write cert a");
-    std::fs::write(&key_a_path, &cert_a.key_pem).expect("write key a");
+    std::fs::write(&cert_a_path, cert_a.chain.pem()).expect("write cert a");
+    std::fs::write(&key_a_path, cert_a.key_pem()).expect("write key a");
 
     let cfg = DnsServerConfig {
         dot_addrs: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
@@ -455,11 +440,7 @@ async fn pqc_dot_strict_enforcement_and_live_cert_hot_reload() {
     let dot_addr = handle.dot_addrs()[0];
 
     // 1. PQC client (`X25519MLKEM768` + `ML-DSA-65` root) succeeds.
-    let pqc_cfg = build_client_tls_config(
-        &cert_a.cert_pem,
-        pqc_strict_provider(),
-        vec![b"dot".to_vec()],
-    );
+    let pqc_cfg = build_client_tls_config(&ca_a, pqc_strict_provider(), vec![b"dot".to_vec()]);
     let connector = TlsConnector::from(pqc_cfg);
     let tcp = TcpStream::connect(dot_addr).await.expect("tcp connect dot");
     let sni = ServerName::try_from("localhost").expect("sni");
@@ -477,7 +458,7 @@ async fn pqc_dot_strict_enforcement_and_live_cert_hot_reload() {
             .name();
         assert_eq!(format!("{kx_name:?}"), "X25519MLKEM768");
         let peer_certs = session.peer_certificates().expect("peer certs");
-        assert_eq!(peer_certs[0].as_ref(), cert_a.cert_der.as_slice());
+        assert_eq!(peer_certs[0].as_ref(), leaf_a.as_ref());
     }
 
     let query = make_query(0x4001, "www.example.com.", RecordType::A, None);
@@ -493,11 +474,8 @@ async fn pqc_dot_strict_enforcement_and_live_cert_hot_reload() {
     assert_eq!(resp.answers.len(), 1);
 
     // 2. Pure classical X25519 client is rejected under `pqc_strict = true`.
-    let classical_cfg = build_client_tls_config(
-        &cert_a.cert_pem,
-        classical_x25519_provider(),
-        vec![b"dot".to_vec()],
-    );
+    let classical_cfg =
+        build_client_tls_config(&ca_a, classical_x25519_provider(), vec![b"dot".to_vec()]);
     let classical_conn = TlsConnector::from(classical_cfg);
     let tcp_cls = TcpStream::connect(dot_addr).await.expect("tcp connect");
     let cls_err = classical_conn.connect(sni.clone(), tcp_cls).await;
@@ -507,7 +485,7 @@ async fn pqc_dot_strict_enforcement_and_live_cert_hot_reload() {
     );
 
     let resolver = handle.tls_resolver().unwrap();
-    let chain = zilliax::Chain::from_pem(cert_b.cert_pem.clone()).unwrap();
+    let chain = &cert_b.chain;
     let wrong_protocol = zilliax::probe::ServingListeners {
         https: vec![dot_addr],
         ..Default::default()
@@ -515,25 +493,25 @@ async fn pqc_dot_strict_enforcement_and_live_cert_hot_reload() {
     assert!(
         resolver
             .deploy(
-                &chain,
-                &cert_b.key_pem,
+                chain,
+                cert_b.key_pem(),
                 chain.info().unwrap(),
                 &wrong_protocol
             )
             .await
             .is_err()
     );
-    std::fs::write(&cert_a_path, &cert_b.cert_pem).unwrap();
+    std::fs::write(&cert_a_path, cert_b.chain.pem()).unwrap();
     tokio::time::sleep(Duration::from_millis(2300)).await;
     assert_eq!(handle.metrics().snapshot().tls_cert_reloads_total, 0);
     let tcp = TcpStream::connect(dot_addr).await.unwrap();
     let old = connector.connect(sni.clone(), tcp).await.unwrap();
     assert_eq!(
         old.get_ref().1.peer_certificates().unwrap()[0].as_ref(),
-        cert_a.cert_der.as_slice()
+        leaf_a.as_ref()
     );
     drop(old);
-    std::fs::write(&key_a_path, &cert_b.key_pem).unwrap();
+    std::fs::write(&key_a_path, cert_b.key_pem()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while handle.metrics().snapshot().tls_cert_reloads_total == 0 {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -543,11 +521,7 @@ async fn pqc_dot_strict_enforcement_and_live_cert_hot_reload() {
     .unwrap();
     assert_eq!(handle.metrics().snapshot().tls_cert_reloads_total, 1);
 
-    let pqc_cfg_b = build_client_tls_config(
-        &cert_b.cert_pem,
-        pqc_strict_provider(),
-        vec![b"dot".to_vec()],
-    );
+    let pqc_cfg_b = build_client_tls_config(&ca_b, pqc_strict_provider(), vec![b"dot".to_vec()]);
     let connector_b = TlsConnector::from(pqc_cfg_b);
     let tcp_b = TcpStream::connect(dot_addr).await.expect("tcp connect b");
     let tls_b = connector_b
@@ -555,7 +529,7 @@ async fn pqc_dot_strict_enforcement_and_live_cert_hot_reload() {
         .await
         .expect("handshake after reload");
     let peer_b = tls_b.get_ref().1.peer_certificates().expect("peer certs b");
-    assert_eq!(peer_b[0].as_ref(), cert_b.cert_der.as_slice());
+    assert_eq!(peer_b[0].as_ref(), leaf_b.as_ref());
 
     let report = handle.shutdown_and_drain(Duration::from_secs(2)).await;
     assert!(report.clean);
@@ -564,7 +538,7 @@ async fn pqc_dot_strict_enforcement_and_live_cert_hot_reload() {
 #[tokio::test]
 async fn pqc_doh_rfc8484_post_get_h2_pqc_strict_and_admin_endpoints() {
     let engine = build_test_engine();
-    let cert = generate_self_signed(&PKCS_ECDSA_P256_SHA256, &["localhost", "127.0.0.1"]);
+    let (cert, ca) = nozdormu_test_pki::server(["localhost", "127.0.0.1"]);
 
     let cfg = DnsServerConfig {
         udp_addrs: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
@@ -572,7 +546,10 @@ async fn pqc_doh_rfc8484_post_get_h2_pqc_strict_and_admin_endpoints() {
         dot_addrs: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
         doh_addrs: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
         admin_addr: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
-        tls_identities: vec![TlsIdentityConfig::from_pem(&cert.cert_pem, &cert.key_pem)],
+        tls_identities: vec![TlsIdentityConfig::from_pem(
+            cert.chain.pem(),
+            cert.key_pem(),
+        )],
         pqc_strict: true,
         ..DnsServerConfig::default()
     };
@@ -585,8 +562,7 @@ async fn pqc_doh_rfc8484_post_get_h2_pqc_strict_and_admin_endpoints() {
     let admin_addr = handle.admin_addr().expect("admin addr");
 
     // Connect DoH client over PQC TLS 1.3 + HTTP/2 ALPN.
-    let doh_client_cfg =
-        build_client_tls_config(&cert.cert_pem, pqc_strict_provider(), vec![b"h2".to_vec()]);
+    let doh_client_cfg = build_client_tls_config(&ca, pqc_strict_provider(), vec![b"h2".to_vec()]);
     let connector = TlsConnector::from(doh_client_cfg);
     let tcp = TcpStream::connect(doh_addr).await.expect("connect doh");
     let sni = ServerName::try_from("localhost").expect("sni");
@@ -722,11 +698,7 @@ async fn pqc_doh_rfc8484_post_get_h2_pqc_strict_and_admin_endpoints() {
     );
 
     // 4. Classical X25519 client rejected by `pqc_strict = true` DoH listener.
-    let cls_cfg = build_client_tls_config(
-        &cert.cert_pem,
-        classical_x25519_provider(),
-        vec![b"h2".to_vec()],
-    );
+    let cls_cfg = build_client_tls_config(&ca, classical_x25519_provider(), vec![b"h2".to_vec()]);
     let cls_conn = TlsConnector::from(cls_cfg);
     let tcp_cls = TcpStream::connect(doh_addr).await.expect("tcp connect");
     assert!(cls_conn.connect(sni, tcp_cls).await.is_err());
@@ -1023,8 +995,8 @@ async fn udp_pipelined_batch_0x20_case_water_torture_rrl_and_rfc9018_cookies() {
 fn dns_tls_admits_only_covered_names_and_unambiguous_keys() {
     use nozdormu_dns_server::HotReloadableCertResolver;
     let material = || {
-        let pair = generate_self_signed(&PKCS_ECDSA_P256_SHA256, &["*.example.net", "127.0.0.1"]);
-        TlsIdentityConfig::from_pem(pair.cert_pem, pair.key_pem)
+        let (pair, _) = nozdormu_test_pki::server(["*.example.net", "127.0.0.1"]);
+        TlsIdentityConfig::from_pem(pair.chain.pem(), pair.key_pem())
     };
     let valid = material().with_subjects(vec!["a.example.net".into(), "127.0.0.1".into()]);
     let resolver = HotReloadableCertResolver::new(std::slice::from_ref(&valid), false).unwrap();

@@ -5,7 +5,6 @@
 //! - `ClusterCertAlgorithm` boundary parsing / `detect_cert_algorithm` / `parse_cert_not_after_unix`
 //! - `verify_edge_peer_san` negative boundary probes on `ML-DSA-65` / `ML-DSA-87` certificates
 
-mod support;
 use std::str::FromStr as _;
 use std::sync::Arc;
 
@@ -57,8 +56,8 @@ async fn legacy_ecdsa_ca_validates_existing_ecdsa_node_cert_and_enrolls_new_ml_d
         )
         .await
         .unwrap();
-    let (request, enrolled_legacy_key) = support::prepare(
-        &legacy_ca,
+    let (request, enrolled_legacy_key) = nozdormu_test_pki::enrollment(
+        legacy_ca.node_algorithm(),
         &NodeId::new("edge-legacy-ecdsa"),
         nozdormu_proto::NodeRole::Edge,
         jt_legacy.raw_token.expose_secret(),
@@ -93,8 +92,8 @@ async fn legacy_ecdsa_ca_validates_existing_ecdsa_node_cert_and_enrolls_new_ml_d
         )
         .await
         .unwrap();
-    let (request, enrolled_pqc_key) = support::prepare(
-        &reloaded,
+    let (request, enrolled_pqc_key) = nozdormu_test_pki::enrollment(
+        reloaded.node_algorithm(),
         &NodeId::new("edge-new-mldsa"),
         nozdormu_proto::NodeRole::Edge,
         jt_pqc.raw_token.expose_secret(),
@@ -353,8 +352,8 @@ async fn cluster_cert_algorithm_and_x509_boundary_probes() {
         ));
         assert!(matches!(
             ca.enroll_node({
-                let (mut req, _) = support::prepare(
-                    &ca,
+                let (mut req, _) = nozdormu_test_pki::enrollment(
+                    ca.node_algorithm(),
                     &NodeId::new("valid"),
                     nozdormu_proto::NodeRole::Edge,
                     "tok",

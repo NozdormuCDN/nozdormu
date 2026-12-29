@@ -35,6 +35,7 @@ zeroize.workspace = true
 zilliax.workspace = true
 
 [dev-dependencies]
+nozdormu-test-pki.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true

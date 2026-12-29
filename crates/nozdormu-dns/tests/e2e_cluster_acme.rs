@@ -21,9 +21,6 @@
 //!    (`AcmeManager` + `SelfHostedDns01Solver` + `ZoneLocator`), `WatchHub`, and `nozdormu-dns`,
 //!    including automatic `TXT` lease cleanup after issuance.
 
-#[path = "../../nozdormu-ctrl-pki/tests/support/mod.rs"]
-mod support;
-
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::fs;
@@ -413,8 +410,8 @@ async fn connect_mock_edge_stream(
         .issue_join_token(Some(node_id.clone()), nozdormu_proto::NodeRole::Edge, 300)
         .await
         .unwrap();
-    let (request, enrolled_key) = support::prepare(
-        &ca,
+    let (request, enrolled_key) = nozdormu_test_pki::enrollment(
+        ca.node_algorithm(),
         node_id,
         nozdormu_proto::NodeRole::Edge,
         jt.raw_token.expose_secret(),
@@ -680,13 +677,7 @@ async fn cluster_cli_apply_pqc_mtls_delta_health_cert_rotation_and_nozdnss1_offl
         .await
         .unwrap();
 
-    let doh_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let doh_cert = CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
-        .unwrap()
-        .self_signed(&doh_key)
-        .unwrap();
-    let doh_cert_pem = doh_cert.pem();
-    let doh_key_pem = doh_key.serialize_pem();
+    let (doh, doh_ca) = nozdormu_test_pki::server(["localhost", "127.0.0.1"]);
 
     let dns_dir = TempDir::new().unwrap();
     let state_dir = dns_dir.path().join("state");
@@ -697,8 +688,8 @@ async fn cluster_cli_apply_pqc_mtls_delta_health_cert_rotation_and_nozdnss1_offl
         ctrl.hub_handle.mtls_addr(),
         Some(jt.join_token.expose_secret().to_owned()),
         Some(ctrl.ca.ca_cert_pem().to_owned()),
-        Some(doh_cert_pem.clone()),
-        Some(doh_key_pem.clone()),
+        Some(doh.chain.pem().to_owned()),
+        Some(doh.key_pem().to_owned()),
     );
     let dns = DnsRuntime::start(&cfg).await.unwrap();
     let udp_addr = dns.udp_addrs()[0];
@@ -741,7 +732,7 @@ async fn cluster_cli_apply_pqc_mtls_delta_health_cert_rotation_and_nozdnss1_offl
     let zone_name = name("cluster.noz.test.");
     let dk_resp = pqc_doh_post(
         doh_addr,
-        &doh_cert_pem,
+        &doh_ca,
         &make_query(0x5001, "cluster.noz.test.", RecordType::DNSKEY, true),
     )
     .await;
@@ -1765,10 +1756,11 @@ async fn cname_delegated_acme_dns01_wildcard_issuance_and_lease_cleanup() {
     // Start local RFC 8555 Mock ACME CA that directly queries `dns_udp_addr` for TXT
     let mock_acme = MockDns01AcmeServer::start(customer_dns_addr, dns_udp_addr).await;
 
-    let mut acme_cfg = AcmeManagerConfig::default();
-    acme_cfg.leaf_roots = vec![mock_acme.ca_cert_der.clone()];
-    acme_cfg.transport_options.trust_anchors =
-        TrustAnchors::Only(vec![mock_acme.ca_cert_der.clone()]);
+    let mut acme_cfg = AcmeManagerConfig {
+        leaf_roots: vec![mock_acme.ca_cert_der.clone()],
+        ..AcmeManagerConfig::default()
+    };
+    acme_cfg.transport_options.trust_anchors = TrustAnchors::Only(acme_cfg.leaf_roots.clone());
     acme_cfg.issue_options.poll_interval = Duration::from_millis(10);
     acme_cfg.issue_options.max_poll_interval = Duration::from_millis(50);
 
@@ -1850,7 +1842,7 @@ async fn cname_delegated_acme_dns01_wildcard_issuance_and_lease_cleanup() {
         .await
         .unwrap()
         .into_iter()
-        .find(|r| r.is_resolver())
+        .find(nozdormu_ctrl_store::CertificateLifecycle::is_resolver)
         .unwrap();
     assert!(
         resolver.state.serving().is_some(),

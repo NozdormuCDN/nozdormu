@@ -41,6 +41,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 parking_lot.workspace = true
+nozdormu-test-pki.workspace = true
 rcgen.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

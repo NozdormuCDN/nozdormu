@@ -2,8 +2,6 @@
 //! Integration tests for `nozdormu-ctrl`: config validation, `--check`, `bootstrap-token`,
 //! `0o600` KEK generation, Cluster CA auto-signed Hub TLS, and daemon startup/shutdown smoke test.
 
-#[path = "../../nozdormu-ctrl-pki/tests/support/mod.rs"]
-mod support;
 use std::fs;
 use std::process::Command;
 use std::sync::Arc;
@@ -510,7 +508,12 @@ tls_sans = ["resolver.internal"]
         .issue_join_token(Some(node.clone()), role, 60)
         .await
         .unwrap();
-    let (request, key) = support::prepare(&old, &node, role, token.raw_token.expose_secret());
+    let (request, key) = nozdormu_test_pki::enrollment(
+        old.node_algorithm(),
+        &node,
+        role,
+        token.raw_token.expose_secret(),
+    );
     let receipt: EnrollResponse = client
         .post(&enrollment)
         .json(&request)

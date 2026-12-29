@@ -40,7 +40,7 @@ zilliax = { workspace = true, features = ["probe"] }
 
 [dev-dependencies]
 nozdormu-dns-geo.workspace = true
-rcgen.workspace = true
+nozdormu-test-pki.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 
