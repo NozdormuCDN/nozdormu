@@ -4505,8 +4505,9 @@ dependencies = [
 
 [[package]]
 name = "zilliax"
-version = "0.1.0"
-source = "git+ssh://git@github.com/NozdormuCDN/zilliax.git?rev=9b6605d35ae721b6b63993b6f97f008ee2eab258#9b6605d35ae721b6b63993b6f97f008ee2eab258"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "148bf790af79960ba53e199a30c31bcb74f588d872153fefc4122bf32e4cc1c7"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
