@@ -848,3 +848,219 @@ enabled = false
     endpoint.close(0u32.into(), b"done");
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn httparena_dual_stack_h3_static_and_sharded_workers() {
+    let tmp = TempDir::new().unwrap();
+    let static_dir = tmp.path().join("static");
+    let certs = tmp.path().join("certs");
+    fs::create_dir_all(&static_dir).unwrap();
+    fs::create_dir_all(&certs).unwrap();
+    fs::write(static_dir.join("hello.txt"), b"hello-h3-dual-stack").unwrap();
+
+    let (bundle, _) = server_with(["localhost", "127.0.0.1", "::1"], Algorithm::P256);
+    fs::write(certs.join("server.crt"), bundle.chain.pem()).unwrap();
+    fs::write(certs.join("server.key"), bundle.key_pem()).unwrap();
+
+    let h1_port = free_tcp_port();
+    let h1_tls_port = free_tcp_port();
+    let h3_port = free_udp_port();
+
+    let gw_toml = format!(
+        r#"
+[features]
+waf = "off"
+cache_l1 = "off"
+cache_l2_nvme = "off"
+origin_shield = "off"
+auto_tls = "off"
+
+[[certificates]]
+id = "main"
+subjects = ["*"]
+cert_path = "{crt}"
+key_path = "{key}"
+
+[[listeners]]
+id = "http"
+bind_addr = "127.0.0.1"
+port = {h1_port}
+protocol = "http"
+
+[[listeners]]
+id = "https"
+bind_addr = "127.0.0.1"
+port = {h1_tls_port}
+protocol = "https"
+cert_ids = ["main"]
+alpn_protocols = ["http/1.1"]
+
+[[listeners]]
+id = "h3"
+bind_addr = "::"
+port = {h3_port}
+protocol = "h3"
+cert_ids = ["main"]
+alpn_protocols = ["h3"]
+
+[[http_routes]]
+id = "static"
+site_id = "arena"
+[http_routes.static_dir]
+root = "{static_root}"
+strip_prefix = "/static"
+precompressed = true
+revalidate_interval_ms = 50
+[[http_routes.matches]]
+path = {{ type = "PathPrefix", value = "/static" }}
+"#,
+        crt = certs.join("server.crt").display(),
+        key = certs.join("server.key").display(),
+        static_root = static_dir.display(),
+    );
+    let gw_path = tmp.path().join("gateway.toml");
+    fs::write(&gw_path, gw_toml).unwrap();
+
+    let edge_toml = format!(
+        r#"
+mode = "file-watch"
+reuse_port = true
+listeners_per_addr = 2
+gateway_file = "{}"
+[features]
+waf = "off"
+cache_l1 = "off"
+cache_l2_nvme = "off"
+origin_shield = "off"
+auto_tls = "off"
+[cache]
+enabled = false
+"#,
+        gw_path.display()
+    );
+    let cfg = EdgeConfig::from_toml_str(&edge_toml).unwrap();
+    let handle = EdgeRuntime::start_async(&cfg).await.unwrap();
+
+    // Verify sharded direct H1 and direct H1+TLS static serving.
+    let r = send_raw_h1(
+        h1_port,
+        b"GET /static/hello.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+    assert!(r.ends_with("\r\n\r\nhello-h3-dual-stack"), "{r}");
+
+    let tls_conn = TlsConnector::from(Arc::new(build_tls_client_config(
+        Arc::new(CaptureVerifier::new()),
+        vec![b"http/1.1".to_vec()],
+        true,
+    )));
+    let mut tls_s = tls_conn
+        .connect(
+            ServerName::try_from("localhost").unwrap(),
+            TcpStream::connect(("127.0.0.1", h1_tls_port))
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    tls_s
+        .write_all(
+            b"GET /static/hello.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut tls_out = Vec::new();
+    tls_s.read_to_end(&mut tls_out).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&tls_out).ends_with("\r\n\r\nhello-h3-dual-stack"),
+        "{}",
+        String::from_utf8_lossy(&tls_out)
+    );
+
+    // Verify dual-stack H3 (`bind_addr = "::"`) serves IPv4 127.0.0.1 and IPv6 [::1] cleanly
+    // without STOP_SENDING errors across repeated static GET streams.
+    let h3_tls =
+        build_tls_client_config(Arc::new(CaptureVerifier::new()), vec![b"h3".to_vec()], true);
+    let quic_cfg = quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(h3_tls).unwrap(),
+    ));
+    let mut ep4 = quinn::Endpoint::client(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).unwrap();
+    ep4.set_default_client_config(quic_cfg.clone());
+    let conn4 = ep4
+        .connect(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), h3_port),
+            "localhost",
+        )
+        .unwrap()
+        .await
+        .unwrap();
+    let (mut drv4, mut sr4) = h3::client::new(h3_quinn::Connection::new(conn4))
+        .await
+        .unwrap();
+    let drv4_task = tokio::spawn(async move {
+        let _ = drv4.wait_idle().await;
+    });
+    for _ in 0..8 {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("https://localhost/static/hello.txt")
+            .body(())
+            .unwrap();
+        let mut st = sr4.send_request(req).await.unwrap();
+        st.finish().await.unwrap();
+        let resp = st.recv_response().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut body = Vec::new();
+        while let Some(mut chunk) = st.recv_data().await.unwrap() {
+            let n = bytes::Buf::remaining(&chunk);
+            let mut tmp_b = vec![0u8; n];
+            bytes::Buf::copy_to_slice(&mut chunk, &mut tmp_b);
+            body.extend_from_slice(&tmp_b);
+        }
+        assert_eq!(body, b"hello-h3-dual-stack");
+    }
+    drv4_task.abort();
+    ep4.close(0u32.into(), b"done");
+
+    if let Ok(mut ep6) =
+        quinn::Endpoint::client(SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)))
+    {
+        ep6.set_default_client_config(quic_cfg);
+        let conn6 = ep6
+            .connect(
+                SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), h3_port),
+                "localhost",
+            )
+            .unwrap()
+            .await
+            .unwrap();
+        let (mut drv6, mut sr6) = h3::client::new(h3_quinn::Connection::new(conn6))
+            .await
+            .unwrap();
+        let drv6_task = tokio::spawn(async move {
+            let _ = drv6.wait_idle().await;
+        });
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("https://localhost/static/hello.txt")
+            .body(())
+            .unwrap();
+        let mut st = sr6.send_request(req).await.unwrap();
+        st.finish().await.unwrap();
+        let resp = st.recv_response().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut body = Vec::new();
+        while let Some(mut chunk) = st.recv_data().await.unwrap() {
+            let n = bytes::Buf::remaining(&chunk);
+            let mut tmp_b = vec![0u8; n];
+            bytes::Buf::copy_to_slice(&mut chunk, &mut tmp_b);
+            body.extend_from_slice(&tmp_b);
+        }
+        assert_eq!(body, b"hello-h3-dual-stack");
+        drv6_task.abort();
+        ep6.close(0u32.into(), b"done");
+    }
+
+    handle.shutdown().await;
+}

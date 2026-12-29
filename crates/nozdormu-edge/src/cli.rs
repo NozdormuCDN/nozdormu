@@ -183,8 +183,12 @@ fn run_cli(cli: &Cli, extensions: EdgeExtensions) -> Result<(), EdgeError> {
     });
     let dedicated_io = cfg.role == EdgeRole::Native
         && cfg.reuse_port
-        && cfg.listeners_per_addr > 1
-        && (!cfg.listeners.http.is_empty() || !cfg.listeners.https.is_empty());
+        && cfg.effective_listeners_per_addr() > 1
+        && (matches!(
+            cfg.mode,
+            crate::config::EdgeMode::FileWatch | crate::config::EdgeMode::Kubernetes
+        ) || !cfg.listeners.http.is_empty()
+            || !cfg.listeners.https.is_empty());
     let (ctrl_threads, thread_name) = if dedicated_io {
         (workers.clamp(1, 2), "nozdormu-edge-ctrl")
     } else {

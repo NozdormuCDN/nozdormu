@@ -4,19 +4,19 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf as _, Bytes};
 use h3::error::Code;
 use h3::server::RequestResolver;
 use http::Request;
-use http::header::{CONNECTION, HeaderMap, HeaderName, TRANSFER_ENCODING, UPGRADE};
+use http::header::{CONNECTION, CONTENT_LENGTH, HeaderMap, HeaderName, TRANSFER_ENCODING, UPGRADE};
 use http_body_util::BodyExt as _;
 use hyper::body::{Body, Frame};
 use nozdormu_edge_proxy::{ConnContext, IngressProtocol, ProxyPipeline, ServerDrainConfig};
 use nozdormu_edge_tls::TlsIngressState;
-use nozdormu_edge_upstream::{BoxBody, UpstreamError};
+use nozdormu_edge_upstream::{BoxBody, UpstreamError, empty_body};
 use parking_lot::Mutex;
 use tokio::sync::{Notify, watch};
 
@@ -386,7 +386,37 @@ async fn handle_h3_request(
         send_stream.stop_stream(code);
         return;
     }
-    let body: BoxBody = BoxBody::boxed(H3RecvBody::new(recv_stream));
+
+    // For requests with no declared non-zero Content-Length (virtually all GET/HEAD requests),
+    // poll the QUIC receive stream once non-blockingly. When FIN arrived with HEADERS, passing
+    // `empty_body()` avoids both boxing `H3RecvBody` and triggering `STOP_SENDING(0)` when an
+    // early/static handler drops the request body without polling it to EOF.
+    let has_nonzero_cl = parts
+        .headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.trim() != "0");
+
+    let mut unconsumed_stash: Option<RecvStreamStash> = None;
+
+    let body: BoxBody = if has_nonzero_cl {
+        BoxBody::boxed(H3RecvBody::new(recv_stream, None, None))
+    } else {
+        let mut cx = Context::from_waker(Waker::noop());
+        match recv_stream.poll_recv_data(&mut cx) {
+            Poll::Ready(Ok(Some(mut buf))) => {
+                let n = buf.remaining();
+                let first = (n > 0).then(|| buf.copy_to_bytes(n));
+                BoxBody::boxed(H3RecvBody::new(recv_stream, first, None))
+            }
+            Poll::Ready(Ok(None) | Err(_)) => empty_body(),
+            Poll::Pending => {
+                let stash = Arc::new(Mutex::new(None));
+                unconsumed_stash = Some(Arc::clone(&stash));
+                BoxBody::boxed(H3RecvBody::new(recv_stream, None, Some(stash)))
+            }
+        }
+    };
     let req = Request::from_parts(parts, body);
 
     let resp = pipeline.handle(req, &conn_ctx).await;
@@ -423,6 +453,16 @@ async fn handle_h3_request(
 
     if let Err(err) = send_stream.finish().await {
         tracing::debug!(error = %err, "failed to finish HTTP/3 response stream");
+    }
+
+    // If a bodyless request's FIN arrived slightly after HEADERS and the handler dropped the body
+    // without polling it, briefly check for FIN so Quinn does not send `STOP_SENDING(0)` on drop.
+    let leftover = unconsumed_stash.and_then(|stash| stash.lock().take());
+    if let Some(mut stream) = leftover {
+        let _ = tokio::time::timeout(Duration::from_millis(20), async {
+            let _ = stream.recv_data().await;
+        })
+        .await;
     }
 }
 
@@ -478,16 +518,37 @@ fn strip_h3_forbidden_headers(headers: &mut HeaderMap) {
     headers.remove(UPGRADE);
 }
 
+type RecvStreamStash = Arc<Mutex<Option<h3::server::RequestStream<h3_quinn::RecvStream, Bytes>>>>;
+
 struct H3RecvBody {
-    stream: Mutex<h3::server::RequestStream<h3_quinn::RecvStream, Bytes>>,
+    stream: Mutex<Option<h3::server::RequestStream<h3_quinn::RecvStream, Bytes>>>,
+    first_chunk: Option<Bytes>,
+    stash: Option<RecvStreamStash>,
     ended: bool,
 }
 
 impl H3RecvBody {
-    fn new(stream: h3::server::RequestStream<h3_quinn::RecvStream, Bytes>) -> Self {
+    fn new(
+        stream: h3::server::RequestStream<h3_quinn::RecvStream, Bytes>,
+        first_chunk: Option<Bytes>,
+        stash: Option<RecvStreamStash>,
+    ) -> Self {
         Self {
-            stream: Mutex::new(stream),
+            stream: Mutex::new(Some(stream)),
+            first_chunk,
+            stash,
             ended: false,
+        }
+    }
+}
+
+impl Drop for H3RecvBody {
+    fn drop(&mut self) {
+        if !self.ended
+            && let Some(ref stash) = self.stash
+            && let Some(stream) = self.stream.get_mut().take()
+        {
+            *stash.lock() = Some(stream);
         }
     }
 }
@@ -501,11 +562,17 @@ impl Body for H3RecvBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
+        if let Some(chunk) = this.first_chunk.take() {
+            return Poll::Ready(Some(Ok(Frame::data(chunk))));
+        }
         if this.ended {
             return Poll::Ready(None);
         }
 
-        let stream = this.stream.get_mut();
+        let Some(stream) = this.stream.get_mut().as_mut() else {
+            this.ended = true;
+            return Poll::Ready(None);
+        };
         loop {
             match stream.poll_recv_data(cx) {
                 Poll::Pending => return Poll::Pending,

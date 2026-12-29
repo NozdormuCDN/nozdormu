@@ -104,6 +104,9 @@ pub struct FastRouteMatch<'a> {
     pub route: &'a Arc<CompiledRoute>,
     /// Length of the matched path prefix (`path.len()` for exact matches).
     pub matched_prefix_len: usize,
+    /// `true` when this route came from a non-root `PathPrefix` node with no more-specific
+    /// child prefixes or exact paths underneath it (safe to cache by prefix on keep-alive).
+    pub is_leaf_prefix: bool,
 }
 
 /// Result returned by [`GatewayRouter::resolve_full`] across both Tier 1 and Tier 2 matchers.
@@ -226,12 +229,12 @@ impl PrefixRadixTree {
     fn longest_match(
         &self,
         path: &str,
-    ) -> Option<(&Arc<CompiledRoute>, &RoutePrecedenceKey, usize)> {
+    ) -> Option<(&Arc<CompiledRoute>, &RoutePrecedenceKey, usize, bool)> {
         if !path.starts_with('/') {
             return None;
         }
-        let mut best: Option<(&Arc<CompiledRoute>, &RoutePrecedenceKey, usize)> =
-            self.root_catchall.as_ref().map(|(r, p)| (r, p, 1));
+        let mut best: Option<(&Arc<CompiledRoute>, &RoutePrecedenceKey, usize, bool)> =
+            self.root_catchall.as_ref().map(|(r, p)| (r, p, 1, false));
         let rest = &path[1..];
         if rest.is_empty() {
             return best;
@@ -244,9 +247,9 @@ impl PrefixRadixTree {
             return best;
         };
         if let Some((r, p, len)) = node.route.as_ref()
-            && best.is_none_or(|(_, cur, _)| p.beats(cur))
+            && best.is_none_or(|(_, cur, _, _)| p.beats(cur))
         {
-            best = Some((r, p, *len));
+            best = Some((r, p, *len, node.children.is_empty()));
         }
         for seg in iter {
             if seg.is_empty() {
@@ -257,9 +260,9 @@ impl PrefixRadixTree {
             };
             node = next;
             if let Some((r, p, len)) = node.route.as_ref()
-                && best.is_none_or(|(_, cur, _)| p.beats(cur))
+                && best.is_none_or(|(_, cur, _, _)| p.beats(cur))
             {
-                best = Some((r, p, *len));
+                best = Some((r, p, *len, node.children.is_empty()));
             }
         }
         best
@@ -803,27 +806,33 @@ impl GatewayRouter {
             return Some(FastRouteMatch {
                 route,
                 matched_prefix_len: path.len(),
+                is_leaf_prefix: false,
             });
         }
-        let (route, _, matched_prefix_len) = tbl.prefix_radix.longest_match(path)?;
+        let (route, _, matched_prefix_len, node_is_leaf) = tbl.prefix_radix.longest_match(path)?;
+        let is_leaf_prefix = node_is_leaf
+            && matched_prefix_len > 1
+            && !tbl
+                .exact_paths
+                .keys()
+                .any(|k| segment_prefix_matches(k, &path[..matched_prefix_len]));
         Some(FastRouteMatch {
             route,
             matched_prefix_len,
+            is_leaf_prefix,
         })
     }
 
-    /// Full two-tier lookup evaluating Tier 1 (`Exact` + segment `PathPrefix`) and Tier 2
-    /// (`dredge` SIMD regex paths + method/header/query predicates) with deterministic Gateway
-    /// API precedence.
+    /// Borrowed zero-`Arc`-clone variant of [`GatewayRouter::resolve_full`].
     #[must_use]
-    pub fn resolve_full(
+    pub fn resolve_full_ref(
         &self,
         listener_port: Option<u16>,
         normalized_host: &str,
         method: &Method,
         uri: &Uri,
         headers: &HeaderMap,
-    ) -> Option<FullRouteMatch> {
+    ) -> Option<FastRouteMatch<'_>> {
         let tbl = self.select_host_table(listener_port, normalized_host)?;
         let path = uri.path();
         let query = uri.query().unwrap_or("");
@@ -833,7 +842,7 @@ impl GatewayRouter {
         if let Some((route, prec)) = tbl.exact_paths.get(path) {
             best = Some((route, prec, path.len()));
         }
-        if let Some((route, prec, len)) = tbl.prefix_radix.longest_match(path)
+        if let Some((route, prec, len, _)) = tbl.prefix_radix.longest_match(path)
             && best.is_none_or(|(_, cur, _)| prec.beats(cur))
         {
             best = Some((route, prec, len));
@@ -866,10 +875,30 @@ impl GatewayRouter {
             }
         }
 
-        best.map(|(route, _, matched_prefix_len)| FullRouteMatch {
-            route: Arc::clone(route),
+        best.map(|(route, _, matched_prefix_len)| FastRouteMatch {
+            route,
             matched_prefix_len,
+            is_leaf_prefix: false,
         })
+    }
+
+    /// Full two-tier lookup evaluating Tier 1 (`Exact` + segment `PathPrefix`) and Tier 2
+    /// (`dredge` SIMD regex paths + method/header/query predicates) with deterministic Gateway
+    /// API precedence.
+    #[must_use]
+    pub fn resolve_full(
+        &self,
+        listener_port: Option<u16>,
+        normalized_host: &str,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+    ) -> Option<FullRouteMatch> {
+        self.resolve_full_ref(listener_port, normalized_host, method, uri, headers)
+            .map(|m| FullRouteMatch {
+                route: Arc::clone(m.route),
+                matched_prefix_len: m.matched_prefix_len,
+            })
     }
 }
 

@@ -648,6 +648,10 @@ pub struct StaticDirSpec {
     /// Optional bounded cache budget in bytes (`None` uses the server default of `64 MiB`).
     #[serde(default)]
     pub max_cache_bytes: Option<usize>,
+    /// Optional metadata revalidation interval in milliseconds (`None` or `0` revalidates on every
+    /// request; e.g. `1000` caches verified disk metadata for 1 second before re-statting).
+    #[serde(default)]
+    pub revalidate_interval_ms: Option<u64>,
 }
 
 /// Compiled L7 HTTP/gRPC route specification.

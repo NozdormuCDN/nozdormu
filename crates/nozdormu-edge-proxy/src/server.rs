@@ -21,7 +21,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
-use crate::direct_ingress_h1::serve_direct_h1_connection;
+use crate::direct_ingress_h1::{serve_direct_h1_connection, serve_direct_h1_tls_connection};
 use crate::headers::format_ip_header_value;
 use crate::pipeline::{ConnContext, IngressProtocol, ProxyPipeline};
 
@@ -93,14 +93,14 @@ fn configure_auto_builder(b: &mut auto::Builder<TokioExecutor>, tuning: &Ingress
 /// Tracks whether `AsyncWrite::poll_shutdown` completed and reclaims the inner TLS stream on
 /// drop if `hyper` finished serving without shutting down, so clean closes always emit
 /// `close_notify`.
-struct ReclaimableTlsIo<S> {
+pub(crate) struct ReclaimableTlsIo<S> {
     inner: Option<S>,
     shutdown_done: bool,
     reclaim: Arc<parking_lot::Mutex<Option<S>>>,
 }
 
 impl<S> ReclaimableTlsIo<S> {
-    fn new(inner: S) -> (Self, Arc<parking_lot::Mutex<Option<S>>>) {
+    pub(crate) fn new(inner: S) -> (Self, Arc<parking_lot::Mutex<Option<S>>>) {
         let reclaim = Arc::new(parking_lot::Mutex::new(None));
         (
             Self {
@@ -192,7 +192,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ReclaimableTlsIo<S> {
     }
 }
 
-async fn finish_reclaimed_tls_shutdown<S: AsyncWrite + Unpin>(
+pub(crate) async fn finish_reclaimed_tls_shutdown<S: AsyncWrite + Unpin>(
     reclaim: Arc<parking_lot::Mutex<Option<S>>>,
 ) {
     let pending = reclaim.lock().take();
@@ -508,10 +508,24 @@ pub async fn serve_accepted_tls_stream_with_tuning<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let _guard = ConnGuard::new(Arc::clone(&pipeline));
+    let conn_guard = ConnGuard::new(Arc::clone(&pipeline));
     let (_, session) = tls_stream.get_ref();
     let tls_sni = session.server_name().map(str::to_owned);
     let is_h2 = session.alpn_protocol() == Some(b"h2");
+    if !is_h2 && pipeline.is_direct_h1_eligible() && !pipeline.has_automatic_https() {
+        Box::pin(serve_direct_h1_tls_connection(
+            tls_stream,
+            client_addr,
+            local_addr,
+            tls_sni,
+            pipeline,
+            shutdown,
+            conn_guard,
+        ))
+        .await;
+        return;
+    }
+    let _guard = conn_guard;
     let client_xff = format_ip_header_value(client_addr.ip());
     let svc = service_fn(move |req: Request<Incoming>| {
         let pipeline = Arc::clone(&pipeline);
@@ -646,7 +660,7 @@ pub async fn serve_https_listener_with_tuning(
                         let mut conn_drain_rx = drain_tx.subscribe();
 
                         tokio::spawn(async move {
-                            let _guard = ConnGuard::new(Arc::clone(&pipeline));
+                            let conn_guard = ConnGuard::new(Arc::clone(&pipeline));
                             let tls_stream = match tokio::time::timeout(
                                 TLS_HANDSHAKE_TIMEOUT,
                                 tls_state.accept_tls(tcp_stream),
@@ -666,6 +680,23 @@ pub async fn serve_https_listener_with_tuning(
                             let (_, session) = tls_stream.get_ref();
                             let tls_sni = session.server_name().map(str::to_owned);
                             let is_h2 = session.alpn_protocol() == Some(b"h2");
+                            if !is_h2
+                                && pipeline.is_direct_h1_eligible()
+                                && !pipeline.has_automatic_https()
+                            {
+                                Box::pin(serve_direct_h1_tls_connection(
+                                    tls_stream,
+                                    client_addr,
+                                    conn_local,
+                                    tls_sni,
+                                    pipeline,
+                                    conn_drain_rx,
+                                    conn_guard,
+                                ))
+                                .await;
+                                return;
+                            }
+                            let _guard = conn_guard;
                             let client_xff = format_ip_header_value(client_addr.ip());
 
                             let svc = service_fn(move |req: Request<Incoming>| {

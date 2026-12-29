@@ -336,6 +336,56 @@ impl ProxyPipeline {
         self.static_servers.load().get(route_id).cloned()
     }
 
+    /// Borrows the compiled [`StaticFileServer`] for `route_id` from a thread-local epoch cache
+    /// without cloning `Arc` on steady-state H2/H3 requests.
+    pub fn with_static_server<R>(
+        &self,
+        route_id: &RouteId,
+        f: impl FnOnce(&StaticFileServer) -> R,
+    ) -> Option<R> {
+        type StaticMapCache = (u64, u64, Arc<FxHashMap<RouteId, Arc<StaticFileServer>>>);
+        thread_local! {
+            static TL_STATIC_SERVERS: RefCell<Option<StaticMapCache>> = const { RefCell::new(None) };
+        }
+        let epoch = self.sites_epoch.load(Ordering::Acquire);
+        let mut f_opt = Some(f);
+        let hit: Option<Option<R>> = TL_STATIC_SERVERS.with(|cell| {
+            let borrow = cell.borrow();
+            let (pid, cached_epoch, map) = borrow.as_ref()?;
+            if *pid == self.pipeline_id && *cached_epoch == epoch {
+                let func = f_opt.take()?;
+                Some(map.get(route_id).map(|srv| func(srv.as_ref())))
+            } else {
+                None
+            }
+        });
+        if let Some(res) = hit {
+            return res;
+        }
+        let fresh = self.static_servers.load_full();
+        let fresh_epoch = self.sites_epoch.load(Ordering::Acquire);
+        let res = fresh.get(route_id).map(|srv| {
+            if let Some(func) = f_opt.take() {
+                func(srv.as_ref())
+            } else {
+                unreachable!("TL_STATIC_SERVERS miss left closure consumed")
+            }
+        });
+        TL_STATIC_SERVERS.with(|cell| {
+            *cell.borrow_mut() = Some((self.pipeline_id, fresh_epoch, fresh));
+        });
+        res
+    }
+
+    /// Returns `true` when an attached TLS router has automatic HTTPS enabled.
+    #[must_use]
+    pub fn has_automatic_https(&self) -> bool {
+        self.tls_router
+            .as_ref()
+            .and_then(|router| router.automatic_https())
+            .is_some()
+    }
+
     /// Returns the dynamic client connection soft limit derived from `RLIMIT_NOFILE`.
     #[must_use]
     pub const fn max_client_conns(&self) -> u64 {
@@ -643,6 +693,7 @@ impl ProxyPipeline {
                         .max_cache_bytes
                         .unwrap_or(nozdormu_edge_static::DEFAULT_MAX_CACHE_BYTES),
                     max_entry_bytes: nozdormu_edge_static::DEFAULT_MAX_ENTRY_BYTES,
+                    revalidate_interval_ms: sd.revalidate_interval_ms.unwrap_or(0),
                 };
                 let server = prev_statics
                     .get(&route.id)
@@ -872,19 +923,22 @@ impl ProxyPipeline {
         }
 
         // 2. Site & Gateway API route resolution (Tier 1 Radix + Tier 2 dredge SIMD regex)
-        let site_table = self.sites_snapshot();
-        let router_arc = self.router_snapshot();
         let host_borrow = extract_request_host_fast(&req);
         let sni_borrow = if host_borrow.is_none() {
             conn_ctx.tls_sni.as_deref()
         } else {
             None
         };
-        let norm_host_lookup = host_borrow
-            .as_ref()
-            .map(|h| h.as_str().to_owned())
-            .or_else(|| sni_borrow.map(str::to_ascii_lowercase))
-            .unwrap_or_default();
+        let norm_host_lookup: std::borrow::Cow<'_, str> = match host_borrow.as_ref() {
+            Some(h) => std::borrow::Cow::Borrowed(h.as_str()),
+            None => match sni_borrow {
+                Some(sni) if sni.bytes().any(|b| b.is_ascii_uppercase()) => {
+                    std::borrow::Cow::Owned(sni.to_ascii_lowercase())
+                }
+                Some(sni) => std::borrow::Cow::Borrowed(sni),
+                None => std::borrow::Cow::Borrowed(""),
+            },
+        };
 
         if conn_ctx.is_tls
             && let Some(router) = &self.tls_router
@@ -903,29 +957,147 @@ impl ProxyPipeline {
                 return plain_error(StatusCode::MISDIRECTED_REQUEST, "misdirected request");
             }
         }
-        if conn_ctx.is_tls
-            && conn_ctx.tls_sni.is_some()
-            && router_arc.is_misdirected_https(
+
+        // Fast zero-`Arc`-clone path for local `Static` and synchronous `Module` routes
+        // (avoids cloning `SiteTable`, `GatewayRouter`, `CompiledRoute`, and `StaticFileServer`
+        // on H2 and H3 steady-state requests).
+        let fast_local = self.with_router_snapshot(|router| {
+            if conn_ctx.is_tls
+                && conn_ctx.tls_sni.is_some()
+                && router.is_misdirected_https(
+                    Some(conn_ctx.local_addr.port()),
+                    conn_ctx.tls_sni.as_deref(),
+                    &norm_host_lookup,
+                )
+            {
+                return FastLocalOutcome::Misdirected;
+            }
+            if router.is_single_catchall_host_only() {
+                return FastLocalOutcome::ContinueProxy;
+            }
+            let Some(m) = router.resolve_full_ref(
                 Some(conn_ctx.local_addr.port()),
-                conn_ctx.tls_sni.as_deref(),
                 &norm_host_lookup,
-            )
-        {
-            let resp = plain_error(StatusCode::MISDIRECTED_REQUEST, "misdirected request");
-            self.emit_simple_telemetry(
-                "_unknown",
-                conn_ctx,
                 req.method(),
-                norm_host_lookup,
-                orig_path,
-                &resp,
-                RequestOutcomeKind::UnknownSite,
-                bytes_in,
-                start,
-            );
-            return resp;
+                req.uri(),
+                req.headers(),
+            ) else {
+                return FastLocalOutcome::NoMatch;
+            };
+            let site = &m.route.site_projection;
+            if m.route.spec.static_dir.is_some() {
+                let Some(mut resp) = self.with_static_server(&m.route.spec.id, |server| {
+                    server
+                        .serve(req.method(), req.uri().path(), req.headers())
+                        .map(full_body)
+                }) else {
+                    return FastLocalOutcome::Done(plain_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "static file server not initialized",
+                    ));
+                };
+                self.maybe_inject_alt_svc(site, conn_ctx, &mut resp);
+                self.emit_borrowed_or_full_telemetry(
+                    &site.id,
+                    conn_ctx,
+                    req.method(),
+                    &norm_host_lookup,
+                    orig_path.clone(),
+                    &resp,
+                    RequestOutcomeKind::Normal,
+                    bytes_in,
+                    start,
+                );
+                return FastLocalOutcome::Done(resp);
+            }
+            if let Some(ref mod_name) = m.route.spec.module {
+                let Some(module) = self.modules.get(mod_name) else {
+                    return FastLocalOutcome::Done(plain_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "route module not registered",
+                    ));
+                };
+                let caps = module.capabilities();
+                if !caps.accepts_body || req.body().is_end_stream() {
+                    let mut resp = execute_module_request_sync(module.as_ref(), &req, conn_ctx);
+                    self.maybe_inject_alt_svc(site, conn_ctx, &mut resp);
+                    self.emit_borrowed_or_full_telemetry(
+                        &site.id,
+                        conn_ctx,
+                        req.method(),
+                        &norm_host_lookup,
+                        orig_path.clone(),
+                        &resp,
+                        RequestOutcomeKind::Normal,
+                        bytes_in,
+                        start,
+                    );
+                    return FastLocalOutcome::Done(resp);
+                }
+                return FastLocalOutcome::AsyncModule {
+                    module: Arc::clone(module),
+                    site: Arc::clone(site),
+                };
+            }
+            FastLocalOutcome::ContinueProxy
+        });
+
+        match fast_local {
+            FastLocalOutcome::Done(resp) => return resp,
+            FastLocalOutcome::AsyncModule { module, site } => {
+                let req_method = req.method().clone();
+                let host_owned = norm_host_lookup.into_owned();
+                let mut resp = execute_module_request(module.as_ref(), req, conn_ctx).await;
+                self.maybe_inject_alt_svc(&site, conn_ctx, &mut resp);
+                self.emit_borrowed_or_full_telemetry(
+                    &site.id,
+                    conn_ctx,
+                    &req_method,
+                    &host_owned,
+                    orig_path,
+                    &resp,
+                    RequestOutcomeKind::Normal,
+                    bytes_in,
+                    start,
+                );
+                return resp;
+            }
+            FastLocalOutcome::Misdirected => {
+                let resp = plain_error(StatusCode::MISDIRECTED_REQUEST, "misdirected request");
+                self.emit_simple_telemetry(
+                    "_unknown",
+                    conn_ctx,
+                    req.method(),
+                    norm_host_lookup.into_owned(),
+                    orig_path,
+                    &resp,
+                    RequestOutcomeKind::UnknownSite,
+                    bytes_in,
+                    start,
+                );
+                return resp;
+            }
+            FastLocalOutcome::NoMatch => {
+                let resp = plain_error(StatusCode::NOT_FOUND, "no matching route");
+                self.emit_simple_telemetry(
+                    "_unknown",
+                    conn_ctx,
+                    req.method(),
+                    norm_host_lookup.into_owned(),
+                    orig_path,
+                    &resp,
+                    RequestOutcomeKind::UnknownSite,
+                    bytes_in,
+                    start,
+                );
+                return resp;
+            }
+            FastLocalOutcome::ContinueProxy => {}
         }
 
+        let site_table = self.sites_snapshot();
+        let router_arc = self.router_snapshot();
+        let norm_host_lookup = norm_host_lookup.into_owned();
         let matched_route = if router_arc.is_single_catchall_host_only() {
             None
         } else {
@@ -2389,6 +2561,87 @@ fn detect_max_client_conns() -> u64 {
     soft.saturating_sub(RESERVE_FDS).max(MIN_CLIENT_CONNS)
 }
 
+enum FastLocalOutcome {
+    Done(Response<BoxBody>),
+    AsyncModule {
+        module: Arc<dyn crate::module::EdgeModule>,
+        site: Arc<EdgeSiteConfig>,
+    },
+    Misdirected,
+    NoMatch,
+    ContinueProxy,
+}
+
+fn invoke_module_with_slab(
+    module: &dyn crate::module::EdgeModule,
+    mreq: &ModuleRequest<'_>,
+    is_head: bool,
+) -> Response<BoxBody> {
+    thread_local! {
+        static TL_MOD_RESP: RefCell<ModuleResponse> = RefCell::new(ModuleResponse {
+            status: StatusCode::OK,
+            content_type: None,
+            headers: smallvec::SmallVec::new(),
+            body: bytes::BytesMut::with_capacity(64 * 1024),
+        });
+    }
+    TL_MOD_RESP.with(|cell| {
+        if let Ok(mut mresp) = cell.try_borrow_mut() {
+            mresp.clear();
+            if mresp.body.capacity() < 4096 {
+                mresp.body.reserve(64 * 1024);
+            }
+            module.handle(mreq, &mut mresp);
+            mresp.take_http_response(is_head)
+        } else {
+            let mut mresp = ModuleResponse::new();
+            module.handle(mreq, &mut mresp);
+            mresp.into_http_response(is_head)
+        }
+    })
+}
+
+fn execute_module_request_sync(
+    module: &dyn crate::module::EdgeModule,
+    req: &Request<BoxBody>,
+    conn_ctx: &ConnContext,
+) -> Response<BoxBody> {
+    let caps = module.capabilities();
+    let is_head = *req.method() == Method::HEAD;
+
+    if let Some(cl_val) = req.headers().get(CONTENT_LENGTH) {
+        let Ok(cl_str) = cl_val.to_str() else {
+            return plain_error(StatusCode::BAD_REQUEST, "invalid content-length");
+        };
+        let Ok(cl) = cl_str.trim().parse::<u64>() else {
+            return plain_error(StatusCode::BAD_REQUEST, "invalid content-length");
+        };
+        if cl > caps.max_body_bytes as u64 {
+            return plain_error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+        }
+    }
+
+    let header_pairs: smallvec::SmallVec<[(&[u8], &[u8]); 16]> = if caps.needs_headers {
+        req.headers()
+            .iter()
+            .map(|(k, v)| (k.as_str().as_bytes(), v.as_bytes()))
+            .collect()
+    } else {
+        smallvec::SmallVec::new()
+    };
+
+    let mreq = ModuleRequest {
+        method: req.method().as_str().as_bytes(),
+        path: req.uri().path().as_bytes(),
+        query: req.uri().query().map_or(b"", str::as_bytes),
+        headers: &header_pairs,
+        body: b"",
+        protocol: conn_ctx.protocol,
+        is_tls: conn_ctx.is_tls,
+    };
+    invoke_module_with_slab(module, &mreq, is_head)
+}
+
 async fn execute_module_request(
     module: &dyn crate::module::EdgeModule,
     req: Request<BoxBody>,
@@ -2412,7 +2665,7 @@ async fn execute_module_request(
     }
 
     let mut body_bytes = Vec::new();
-    if caps.accepts_body {
+    if caps.accepts_body && !body.is_end_stream() {
         let max_bytes = caps.max_body_bytes;
         let read_res = tokio::time::timeout(std::time::Duration::from_secs(15), async {
             while let Some(frame_res) = body.frame().await {
@@ -2437,14 +2690,14 @@ async fn execute_module_request(
         }
     }
 
-    let header_pairs: Vec<(&[u8], &[u8])> = if caps.needs_headers {
+    let header_pairs: smallvec::SmallVec<[(&[u8], &[u8]); 16]> = if caps.needs_headers {
         parts
             .headers
             .iter()
             .map(|(k, v)| (k.as_str().as_bytes(), v.as_bytes()))
             .collect()
     } else {
-        Vec::new()
+        smallvec::SmallVec::new()
     };
 
     let mreq = ModuleRequest {
@@ -2456,9 +2709,7 @@ async fn execute_module_request(
         protocol: conn_ctx.protocol,
         is_tls: conn_ctx.is_tls,
     };
-    let mut mresp = ModuleResponse::new();
-    module.handle(&mreq, &mut mresp);
-    mresp.into_http_response(is_head)
+    invoke_module_with_slab(module, &mreq, is_head)
 }
 
 fn plain_error(status: StatusCode, msg: &str) -> Response<BoxBody> {

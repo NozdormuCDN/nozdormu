@@ -83,7 +83,8 @@ pub struct EdgeConfig {
     /// Enable `SO_REUSEPORT` on TCP listeners.
     #[serde(default = "default_true")]
     pub reuse_port: bool,
-    /// Number of `SO_REUSEPORT` accept sockets per configured listener address.
+    /// Number of `SO_REUSEPORT` accept sockets per configured listener address (`0` auto-sizes
+    /// to `workers` or host `available_parallelism()`).
     #[serde(default = "default_listeners_per_addr")]
     pub listeners_per_addr: usize,
     /// Tracing log filter level (`info`, `debug`, `warn`, `error`).
@@ -1028,6 +1029,23 @@ pub struct StandaloneSiteConfig {
 }
 
 impl EdgeConfig {
+    /// Returns the effective `SO_REUSEPORT` accept shard count per listener address.
+    ///
+    /// When `listeners_per_addr` is `0`, this automatically matches `workers` (if set) or the
+    /// host's `std::thread::available_parallelism()`.
+    #[must_use]
+    pub fn effective_listeners_per_addr(&self) -> usize {
+        if self.listeners_per_addr == 0 {
+            self.workers
+                .unwrap_or_else(|| {
+                    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+                })
+                .max(1)
+        } else {
+            self.listeners_per_addr
+        }
+    }
+
     /// Loads and parses an [`EdgeConfig`] from a TOML file on disk.
     ///
     /// # Errors

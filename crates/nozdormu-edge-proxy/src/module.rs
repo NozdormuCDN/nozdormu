@@ -153,6 +153,31 @@ impl ModuleResponse {
         }
         resp
     }
+
+    /// Converts this response into a boxed `http::Response<BoxBody>` by splitting off the written
+    /// payload bytes while preserving any remaining slab capacity inside `self.body` for reuse.
+    #[must_use]
+    pub fn take_http_response(&mut self, is_head: bool) -> Response<BoxBody> {
+        let len = self.body.len();
+        let payload = if is_head {
+            self.body.clear();
+            bytes::Bytes::new()
+        } else {
+            self.body.split().freeze()
+        };
+        let mut resp = Response::new(full_body(payload));
+        *resp.status_mut() = self.status;
+        let headers = resp.headers_mut();
+        if let Some(ct) = self.content_type.take() {
+            headers.insert(CONTENT_TYPE, ct);
+        }
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
+        for (name, value) in self.headers.drain(..) {
+            headers.append(name, value);
+        }
+        self.status = StatusCode::OK;
+        resp
+    }
 }
 
 /// Trait implemented by in-process modules registered in [`ModuleRegistry`].

@@ -2284,6 +2284,7 @@ dependencies = [
 name = "nozdormu-edge-static"
 version = "0.9.1"
 dependencies = [
+ "arc-swap",
  "bytes",
  "http",
  "nozdormu-edge-rules",

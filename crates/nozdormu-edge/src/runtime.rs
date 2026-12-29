@@ -730,7 +730,7 @@ impl EdgeRuntime {
                 Arc::clone(&tls_state),
                 Arc::clone(&upstreams),
                 config.reuse_port,
-                config.listeners_per_addr.max(1),
+                config.effective_listeners_per_addr(),
                 Duration::from_secs(config.drain_timeout_secs.max(1)),
             )
             .with_h3_options(config.h3_transport_options())
@@ -933,7 +933,7 @@ impl EdgeRuntime {
                 Arc::clone(&tls_state),
                 Arc::clone(&upstreams),
                 config.reuse_port,
-                config.listeners_per_addr.max(1),
+                config.effective_listeners_per_addr(),
                 Duration::from_secs(config.drain_timeout_secs.max(1)),
             )
             .with_h3_options(config.h3_transport_options())
@@ -1251,7 +1251,7 @@ fn spawn_listeners_and_workers(
         drain_timeout: Duration::from_secs(config.drain_timeout_secs.max(1)),
     };
 
-    let shards = config.listeners_per_addr.max(1);
+    let shards = config.effective_listeners_per_addr();
     let mut plain_addrs = Vec::new();
     let mut tls_addrs = Vec::new();
     let mut h3_addrs = Vec::new();

@@ -216,4 +216,70 @@ mod tests {
         assert_eq!(r_bomb.status(), StatusCode::OK);
         assert_eq!(r_bomb.body().as_ref(), b"0123456789");
     }
+
+    #[test]
+    fn fast_cache_revalidates_after_interval_and_respects_q_values() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("asset.js");
+        fs::write(&file, b"v1-plain").unwrap();
+        fs::write(tmp.path().join("asset.js.br"), b"v1-br").unwrap();
+        fs::write(tmp.path().join("asset.js.gz"), b"v1-gz").unwrap();
+
+        let mut cfg = StaticServerConfig::new(tmp.path());
+        cfg.strip_prefix = Some("/static".to_owned());
+        cfg.revalidate_interval_ms = 50;
+        let srv = StaticFileServer::new_checked(cfg).unwrap();
+
+        // Populate fast cache for identity, br-preferred, and gzip-preferred.
+        let mut h_br = HeaderMap::new();
+        h_br.insert(
+            ACCEPT_ENCODING,
+            HeaderValue::from_static("br;q=1, gzip;q=0.5"),
+        );
+        let mut h_gz = HeaderMap::new();
+        h_gz.insert(
+            ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip;q=1, br;q=0.5"),
+        );
+
+        assert_eq!(
+            srv.serve(&Method::GET, "/static/asset.js", &HeaderMap::new())
+                .body()
+                .as_ref(),
+            b"v1-plain"
+        );
+        assert_eq!(
+            srv.serve(&Method::GET, "/static/asset.js", &h_br)
+                .body()
+                .as_ref(),
+            b"v1-br"
+        );
+        assert_eq!(
+            srv.serve(&Method::GET, "/static/asset.js", &h_gz)
+                .body()
+                .as_ref(),
+            b"v1-gz"
+        );
+
+        // Replace files on disk while within TTL.
+        let tmp_new = tmp.path().join("asset.js.new");
+        fs::write(&tmp_new, b"v2-plain").unwrap();
+        fs::rename(&tmp_new, &file).unwrap();
+
+        // Traversal must always bypass fast cache.
+        assert_ne!(
+            srv.serve(&Method::GET, "/static/../asset.js", &HeaderMap::new())
+                .status(),
+            StatusCode::OK
+        );
+
+        // After TTL expires, disk replacement is picked up cleanly.
+        thread::sleep(Duration::from_millis(70));
+        assert_eq!(
+            srv.serve(&Method::GET, "/static/asset.js", &HeaderMap::new())
+                .body()
+                .as_ref(),
+            b"v2-plain"
+        );
+    }
 }

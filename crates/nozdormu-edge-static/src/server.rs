@@ -1,8 +1,12 @@
 //! Safe native static file server with pre-compressed sidecar negotiation and range safety.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
 use bytes::Bytes;
 use http::header::{
     ACCEPT_ENCODING, ACCEPT_RANGES, ALLOW, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
@@ -10,7 +14,8 @@ use http::header::{
 };
 use http::{Method, Response, StatusCode};
 use nozdormu_edge_rules::{AcceptedEncodings, parse_accept_encoding, parse_accept_encoding_str};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::cache::{CacheKey, RevalidatingCache, StaticEncoding};
@@ -39,6 +44,9 @@ pub struct StaticServerConfig {
     /// Maximum single asset size eligible for in-memory caching in bytes.
     #[serde(default = "default_max_entry_bytes")]
     pub max_entry_bytes: usize,
+    /// Optional metadata revalidation interval in milliseconds (`0` revalidates on every request).
+    #[serde(default)]
+    pub revalidate_interval_ms: u64,
 }
 
 const fn default_true() -> bool {
@@ -63,6 +71,7 @@ impl StaticServerConfig {
             precompressed: true,
             max_cache_bytes: DEFAULT_MAX_CACHE_BYTES,
             max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
+            revalidate_interval_ms: 0,
         }
     }
 }
@@ -131,11 +140,67 @@ impl StaticResponse {
     }
 }
 
+const MAX_FAST_INDEX_PATHS: usize = 4096;
+static STATIC_SERVER_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone)]
+struct FastStaticEntry {
+    bytes: Bytes,
+    content_type: &'static str,
+    content_encoding: Option<&'static str>,
+    cached_at: Instant,
+}
+
+type FastStaticMap = FxHashMap<String, [Option<FastStaticEntry>; 5]>;
+
+#[inline]
+const fn accepted_bits(accepted: AcceptedEncodings) -> usize {
+    match (accepted.br, accepted.gzip) {
+        (false, false) => 0,
+        (false, true) => 1,
+        (true, false) => 2,
+        (true, true) => {
+            if accepted.gzip_q > accepted.br_q {
+                4
+            } else {
+                3
+            }
+        }
+    }
+}
+
+#[inline]
+fn is_fast_cache_clean_path(raw_path: &str) -> bool {
+    let b = raw_path.as_bytes();
+    if b.is_empty() || b[0] != b'/' {
+        return false;
+    }
+    let mut prev_dot = false;
+    for &c in b {
+        if c == 0 || c == b'\\' || c == b'%' {
+            return false;
+        }
+        if c == b'.' {
+            if prev_dot {
+                return false;
+            }
+            prev_dot = true;
+        } else {
+            prev_dot = false;
+        }
+    }
+    true
+}
+
 /// Safe native static file server backed by an on-demand bounded revalidating cache.
 pub struct StaticFileServer {
+    server_id: u64,
     config: StaticServerConfig,
     canonical_root: RwLock<Option<PathBuf>>,
     cache: Arc<RevalidatingCache>,
+    fast_index: ArcSwap<FastStaticMap>,
+    fast_index_epoch: AtomicU64,
+    fast_index_bytes: Mutex<usize>,
 }
 
 impl std::fmt::Debug for StaticFileServer {
@@ -162,9 +227,13 @@ impl StaticFileServer {
             config.max_entry_bytes,
         ));
         Self {
+            server_id: STATIC_SERVER_ID_SEQ.fetch_add(1, Ordering::Relaxed),
             config,
             canonical_root: RwLock::new(canonical),
             cache,
+            fast_index: ArcSwap::from_pointee(FxHashMap::default()),
+            fast_index_epoch: AtomicU64::new(0),
+            fast_index_bytes: Mutex::new(0),
         }
     }
 
@@ -188,9 +257,13 @@ impl StaticFileServer {
             config.max_entry_bytes,
         ));
         Ok(Self {
+            server_id: STATIC_SERVER_ID_SEQ.fetch_add(1, Ordering::Relaxed),
             config,
             canonical_root: RwLock::new(Some(canonical)),
             cache,
+            fast_index: ArcSwap::from_pointee(FxHashMap::default()),
+            fast_index_epoch: AtomicU64::new(0),
+            fast_index_bytes: Mutex::new(0),
         })
     }
 
@@ -246,6 +319,114 @@ impl StaticFileServer {
         self.serve_with_encodings(method, raw_path, accepted, range_header)
     }
 
+    fn try_serve_fast(
+        &self,
+        raw_path: &str,
+        enc_bits: usize,
+        is_head: bool,
+        ttl: Duration,
+    ) -> Option<StaticResponse> {
+        type TlFastCache = (u64, u64, Arc<FastStaticMap>);
+        thread_local! {
+            static TL_STATIC_FAST: RefCell<Option<TlFastCache>> = const { RefCell::new(None) };
+        }
+        let epoch = self.fast_index_epoch.load(Ordering::Acquire);
+        let now = Instant::now();
+        let vary = self.config.precompressed;
+        let hit = TL_STATIC_FAST.with(|cell| {
+            let borrow = cell.borrow();
+            let (sid, cached_epoch, map) = borrow.as_ref()?;
+            if *sid != self.server_id || *cached_epoch != epoch {
+                return None;
+            }
+            let entry = map.get(raw_path)?[enc_bits].as_ref()?;
+            if now.saturating_duration_since(entry.cached_at) >= ttl {
+                return None;
+            }
+            Some(StaticResponse {
+                status: StatusCode::OK,
+                content_type: entry.content_type,
+                content_encoding: entry.content_encoding,
+                vary_accept_encoding: vary,
+                content_range: None,
+                allow: None,
+                content_length: entry.bytes.len(),
+                body: if is_head {
+                    Bytes::new()
+                } else {
+                    entry.bytes.clone()
+                },
+            })
+        });
+        if hit.is_some() {
+            return hit;
+        }
+        let fresh = self.fast_index.load_full();
+        let fresh_epoch = self.fast_index_epoch.load(Ordering::Acquire);
+        let res = fresh
+            .get(raw_path)
+            .and_then(|slots| slots[enc_bits].as_ref())
+            .filter(|entry| now.saturating_duration_since(entry.cached_at) < ttl)
+            .map(|entry| StaticResponse {
+                status: StatusCode::OK,
+                content_type: entry.content_type,
+                content_encoding: entry.content_encoding,
+                vary_accept_encoding: vary,
+                content_range: None,
+                allow: None,
+                content_length: entry.bytes.len(),
+                body: if is_head {
+                    Bytes::new()
+                } else {
+                    entry.bytes.clone()
+                },
+            });
+        TL_STATIC_FAST.with(|cell| {
+            *cell.borrow_mut() = Some((self.server_id, fresh_epoch, fresh));
+        });
+        res
+    }
+
+    fn record_fast_entry(
+        &self,
+        raw_path: &str,
+        enc_bits: usize,
+        bytes: &Bytes,
+        content_type: &'static str,
+        content_encoding: Option<&'static str>,
+    ) {
+        if bytes.len() > self.config.max_entry_bytes || self.config.max_cache_bytes == 0 {
+            return;
+        }
+        let mut total_bytes = self.fast_index_bytes.lock();
+        let current = self.fast_index.load_full();
+        let entry_len = bytes.len();
+        let mut next = if (!current.contains_key(raw_path) && current.len() >= MAX_FAST_INDEX_PATHS)
+            || total_bytes.saturating_add(entry_len) > self.config.max_cache_bytes
+        {
+            *total_bytes = 0;
+            FxHashMap::default()
+        } else {
+            (*current).clone()
+        };
+        let slots = next
+            .entry(raw_path.to_owned())
+            .or_insert_with(|| [None, None, None, None, None]);
+        if let Some(prev) = slots[enc_bits].as_ref() {
+            *total_bytes = total_bytes.saturating_sub(prev.bytes.len());
+        }
+        *total_bytes = total_bytes.saturating_add(entry_len);
+        slots[enc_bits] = Some(FastStaticEntry {
+            bytes: bytes.clone(),
+            content_type,
+            content_encoding,
+            cached_at: Instant::now(),
+        });
+        self.fast_index.store(Arc::new(next));
+        self.fast_index_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn serve_with_encodings(
         &self,
         method: &[u8],
@@ -264,6 +445,22 @@ impl StaticFileServer {
                 );
             }
         };
+
+        let fast_ttl = Duration::from_millis(self.config.revalidate_interval_ms);
+        let enc_bits = if self.config.precompressed {
+            accepted_bits(accepted)
+        } else {
+            0
+        };
+        let fast_eligible = !fast_ttl.is_zero()
+            && range_header.is_none()
+            && self.config.max_cache_bytes > 0
+            && is_fast_cache_clean_path(raw_path);
+        if fast_eligible
+            && let Some(resp) = self.try_serve_fast(raw_path, enc_bits, is_head, fast_ttl)
+        {
+            return resp;
+        }
 
         let Some(canonical_root) = self.root() else {
             return StaticResponse::text(StatusCode::NOT_FOUND, b"not found", None);
@@ -336,10 +533,15 @@ impl StaticFileServer {
             };
         }
 
+        let content_encoding = encoding.content_encoding_header();
+        if fast_eligible {
+            self.record_fast_entry(raw_path, enc_bits, &bytes, content_type, content_encoding);
+        }
+
         StaticResponse {
             status: StatusCode::OK,
             content_type,
-            content_encoding: encoding.content_encoding_header(),
+            content_encoding,
             vary_accept_encoding: self.config.precompressed,
             content_range: None,
             allow: None,

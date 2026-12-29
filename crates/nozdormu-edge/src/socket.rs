@@ -19,6 +19,9 @@ pub fn bind_std_tcp_listener(
 ) -> Result<std::net::TcpListener, EdgeError> {
     let domain = Domain::for_address(addr);
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    if addr.is_ipv6() && addr.ip().is_unspecified() {
+        let _ = socket.set_only_v6(false);
+    }
     socket.set_reuse_address(true)?;
     #[cfg(unix)]
     if reuse_port {
@@ -72,6 +75,9 @@ pub fn bind_udp_socket_with_buf(
 ) -> Result<std::net::UdpSocket, EdgeError> {
     let domain = Domain::for_address(addr);
     let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    if addr.is_ipv6() && addr.ip().is_unspecified() {
+        let _ = socket.set_only_v6(false);
+    }
     socket.set_reuse_address(true)?;
     #[cfg(unix)]
     if reuse_port {

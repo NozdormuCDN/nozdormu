@@ -24,7 +24,7 @@ use std::io::{self, Cursor, IoSlice, Write as _};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::waf::{InboundWafFastHandle, WafInterruption, WafInterruptionAction};
@@ -46,6 +46,59 @@ use crate::headers::format_ip_header_value;
 use crate::hooks::RequestOutcomeKind;
 use crate::module::{EdgeModule, ModuleCapabilities, ModuleRequest, ModuleResponse};
 use crate::pipeline::{ConnContext, IngressProtocol, ProxyPipeline, should_sample_latency};
+use crate::server::{ReclaimableTlsIo, finish_reclaimed_tls_shutdown};
+
+const COALESCE_RESPONSE_MAX_BYTES: usize = 8 * 1024;
+
+/// Transport abstraction allowing `direct_ingress_h1` to serve both plain TCP and TLS HTTP/1.1
+/// connections with zero-timer optimistic non-blocking I/O.
+pub(crate) trait DirectH1Io: AsyncRead + AsyncWrite + Unpin + Send + 'static {
+    fn try_read_into(&mut self, buf: &mut BytesMut) -> io::Result<usize>;
+    fn try_write_slice(&mut self, data: &[u8]) -> io::Result<usize>;
+}
+
+impl DirectH1Io for TcpStream {
+    #[inline]
+    fn try_read_into(&mut self, buf: &mut BytesMut) -> io::Result<usize> {
+        self.try_read_buf(buf)
+    }
+
+    #[inline]
+    fn try_write_slice(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.try_write(data)
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> DirectH1Io
+    for nozdormu_edge_tls::TlsStream<S>
+{
+    #[inline]
+    fn try_read_into(&mut self, buf: &mut BytesMut) -> io::Result<usize> {
+        let mut tmp = [0u8; 4096];
+        let mut rb = ReadBuf::new(&mut tmp);
+        let mut cx = Context::from_waker(Waker::noop());
+        match Pin::new(self).poll_read(&mut cx, &mut rb) {
+            Poll::Ready(Ok(())) => {
+                let filled = rb.filled();
+                if !filled.is_empty() {
+                    buf.extend_from_slice(filled);
+                }
+                Ok(filled.len())
+            }
+            Poll::Ready(Err(err)) => Err(err),
+            Poll::Pending => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+        }
+    }
+
+    #[inline]
+    fn try_write_slice(&mut self, data: &[u8]) -> io::Result<usize> {
+        let mut cx = Context::from_waker(Waker::noop());
+        match Pin::new(self).poll_write(&mut cx, data) {
+            Poll::Ready(res) => res,
+            Poll::Pending => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+        }
+    }
+}
 
 const INITIAL_READ_BUF_CAP: usize = 16 * 1024;
 const MEDIUM_READ_BUF_CAP: usize = 72 * 1024;
@@ -102,6 +155,26 @@ enum DirectRouteTarget {
     },
 }
 
+enum CachedPathMatcher {
+    Any,
+    Exact(String),
+    LeafPrefix(String),
+}
+
+impl CachedPathMatcher {
+    #[inline]
+    fn matches(&self, path: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Exact(p) => p == path,
+            Self::LeafPrefix(prefix) => {
+                path.starts_with(prefix.as_str())
+                    && (path.len() == prefix.len() || path.as_bytes()[prefix.len()] == b'/')
+            }
+        }
+    }
+}
+
 /// Connection-local cached route eliminating per-request `SiteId`/`UpstreamPoolId` String clones,
 /// `SiteTable` lookups, `Arc<UpstreamPool>` atomic refcount bumps, and WAF profile lookups on
 /// steady-state keep-alive.
@@ -111,8 +184,9 @@ struct CachedRoute {
     waf_epoch: u64,
     is_wildcard_only: bool,
     host: String,
-    matched_path: Option<String>,
+    path_matcher: CachedPathMatcher,
     site_id: SiteId,
+    h3_alt_svc: bool,
     target: DirectRouteTarget,
     inbound_waf: Option<Arc<dyn InboundWafFastHandle>>,
 }
@@ -140,16 +214,103 @@ fn span_of(base: usize, slice: &[u8]) -> Span {
 
 /// Serves a plain-TCP HTTP/1.1 connection using the direct zero-`HeaderMap` reverse-proxy path,
 /// falling back losslessly to Hyper via [`PrefixedIo`] when non-passthrough features are needed.
-#[allow(clippy::too_many_lines)]
 pub(crate) async fn serve_direct_h1_connection<G>(
-    mut client_stream: TcpStream,
+    client_stream: TcpStream,
     client_addr: SocketAddr,
     local_addr: SocketAddr,
+    pipeline: Arc<ProxyPipeline>,
+    drain_rx: watch::Receiver<bool>,
+    conn_guard: G,
+) {
+    serve_direct_h1_stream(
+        client_stream,
+        client_addr,
+        local_addr,
+        false,
+        None,
+        pipeline,
+        drain_rx,
+        conn_guard,
+    )
+    .await;
+}
+
+/// Serves an already-accepted TLS HTTP/1.1 connection using the direct zero-`HeaderMap` path,
+/// guaranteeing TLS `close_notify` on exit and lossless Hyper fallback when required.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn serve_direct_h1_tls_connection<S, G>(
+    client_stream: nozdormu_edge_tls::TlsStream<S>,
+    client_addr: SocketAddr,
+    local_addr: SocketAddr,
+    tls_sni: Option<String>,
+    pipeline: Arc<ProxyPipeline>,
+    drain_rx: watch::Receiver<bool>,
+    conn_guard: G,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    serve_direct_h1_stream(
+        client_stream,
+        client_addr,
+        local_addr,
+        true,
+        tls_sni,
+        pipeline,
+        drain_rx,
+        conn_guard,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_direct_h1_stream<S: DirectH1Io, G>(
+    mut client_stream: S,
+    client_addr: SocketAddr,
+    local_addr: SocketAddr,
+    is_tls: bool,
+    tls_sni: Option<String>,
     pipeline: Arc<ProxyPipeline>,
     mut drain_rx: watch::Receiver<bool>,
     conn_guard: G,
 ) {
     let _guard = conn_guard;
+    if let Some(prefix) = run_direct_h1_loop(
+        &mut client_stream,
+        client_addr,
+        local_addr,
+        is_tls,
+        tls_sni.as_deref(),
+        &pipeline,
+        &mut drain_rx,
+    )
+    .await
+    {
+        handoff_to_hyper(
+            client_stream,
+            prefix,
+            client_addr,
+            local_addr,
+            is_tls,
+            tls_sni,
+            pipeline,
+            drain_rx,
+        )
+        .await;
+    } else if is_tls {
+        let _ = tokio::time::timeout(Duration::from_secs(2), client_stream.shutdown()).await;
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_direct_h1_loop<S: DirectH1Io>(
+    client_stream: &mut S,
+    client_addr: SocketAddr,
+    local_addr: SocketAddr,
+    is_tls: bool,
+    tls_sni: Option<&str>,
+    pipeline: &ProxyPipeline,
+    drain_rx: &mut watch::Receiver<bool>,
+) -> Option<BytesMut> {
     let mut read_buf = BytesMut::with_capacity(INITIAL_READ_BUF_CAP);
     let mut write_buf = BytesMut::with_capacity(CLIENT_WRITE_BUF_CAP);
     let mut target_read_cap = INITIAL_READ_BUF_CAP;
@@ -178,7 +339,7 @@ pub(crate) async fn serve_direct_h1_connection<G>(
 
     loop {
         if *drain_rx.borrow() {
-            return;
+            return None;
         }
         // Only shrink buffers if they exceeded MAX_RETAINED_BUF_CAP while completely empty
         // and the connection is not actively streaming `> 128 KiB` WAF-inspected bodies.
@@ -188,27 +349,27 @@ pub(crate) async fn serve_direct_h1_connection<G>(
 
         // Wait for at least one complete HTTP/1.x request head in `read_buf`.
         let head_res = read_next_request_head(
-            &mut client_stream,
+            client_stream,
             &mut read_buf,
             target_read_cap,
-            &mut drain_rx,
-            &pipeline,
+            drain_rx,
+            pipeline,
         )
         .await;
         let hdr_len = match head_res {
             ReadReqHeadOutcome::Ready(len) => len,
-            ReadReqHeadOutcome::Eof | ReadReqHeadOutcome::Drained => return,
+            ReadReqHeadOutcome::Eof | ReadReqHeadOutcome::Drained => return None,
             ReadReqHeadOutcome::BadRequest => {
-                let _ = write_with_timeout(&mut client_stream, BAD_REQUEST_RESP).await;
-                return;
+                let _ = write_with_timeout(client_stream, BAD_REQUEST_RESP).await;
+                return None;
             }
             ReadReqHeadOutcome::HeadersTooLarge => {
-                let _ = write_with_timeout(&mut client_stream, HEADERS_TOO_LARGE_RESP).await;
-                return;
+                let _ = write_with_timeout(client_stream, HEADERS_TOO_LARGE_RESP).await;
+                return None;
             }
             ReadReqHeadOutcome::Timeout => {
-                let _ = write_with_timeout(&mut client_stream, REQUEST_TIMEOUT_RESP).await;
-                return;
+                let _ = write_with_timeout(client_stream, REQUEST_TIMEOUT_RESP).await;
+                return None;
             }
         };
 
@@ -216,59 +377,40 @@ pub(crate) async fn serve_direct_h1_connection<G>(
         let parsed = match parse_and_classify_request(&read_buf[..hdr_len]) {
             Ok(p) => p,
             Err(ClassifyError::BadRequest) => {
-                let _ = write_with_timeout(&mut client_stream, BAD_REQUEST_RESP).await;
-                return;
+                let _ = write_with_timeout(client_stream, BAD_REQUEST_RESP).await;
+                return None;
             }
             Err(ClassifyError::HeadersTooLarge) => {
-                let _ = write_with_timeout(&mut client_stream, HEADERS_TOO_LARGE_RESP).await;
-                return;
+                let _ = write_with_timeout(client_stream, HEADERS_TOO_LARGE_RESP).await;
+                return None;
             }
             Err(ClassifyError::VersionNotSupported) => {
-                let _ = write_with_timeout(&mut client_stream, VERSION_NOT_SUPPORTED_RESP).await;
-                return;
+                let _ = write_with_timeout(client_stream, VERSION_NOT_SUPPORTED_RESP).await;
+                return None;
             }
             Err(ClassifyError::NotImplemented) => {
-                let _ = write_with_timeout(&mut client_stream, NOT_IMPLEMENTED_RESP).await;
-                return;
+                let _ = write_with_timeout(client_stream, NOT_IMPLEMENTED_RESP).await;
+                return None;
             }
             Err(ClassifyError::ExpectationFailed) => {
-                let _ = write_with_timeout(&mut client_stream, EXPECTATION_FAILED_RESP).await;
-                return;
+                let _ = write_with_timeout(client_stream, EXPECTATION_FAILED_RESP).await;
+                return None;
             }
-            Err(ClassifyError::FallbackToHyper) => {
-                handoff_to_hyper(
-                    client_stream,
-                    read_buf,
-                    client_addr,
-                    local_addr,
-                    pipeline,
-                    drain_rx,
-                )
-                .await;
-                return;
-            }
+            Err(ClassifyError::FallbackToHyper) => return Some(read_buf),
         };
 
         // Fall back losslessly if runtime state changed, mesh routing is active, or rare feature is hit.
         if !pipeline.is_direct_h1_eligible()
+            || (is_tls && pipeline.has_automatic_https())
             || pipeline.upstreams().has_mesh_relay()
             || parsed.needs_hyper_fallback
         {
-            handoff_to_hyper(
-                client_stream,
-                read_buf,
-                client_addr,
-                local_addr,
-                pipeline,
-                drain_rx,
-            )
-            .await;
-            return;
+            return Some(read_buf);
         }
 
         if !pipeline.is_data_plane_ready() {
             let _ = client_stream.write_all(NOT_READY_CLOSE_RESP).await;
-            return;
+            return None;
         }
 
         // Promote non-shrinking read buffer target on medium/large request bodies.
@@ -295,6 +437,12 @@ pub(crate) async fn serve_direct_h1_connection<G>(
         let host_bytes: &[u8] = if let Some(hs) = parsed.host_span {
             let raw_host = &read_buf[hs.start..hs.end];
             match normalize_host_bytes(raw_host, &mut host_stack) {
+                HostNorm::Inline(len) => &host_stack[..len],
+                HostNorm::Owned(s) => host_overflow.insert(s).as_bytes(),
+                HostNorm::Empty => b"",
+            }
+        } else if is_tls && let Some(sni) = tls_sni {
+            match normalize_host_bytes(sni.as_bytes(), &mut host_stack) {
                 HostNorm::Inline(len) => &host_stack[..len],
                 HostNorm::Owned(s) => host_overflow.insert(s).as_bytes(),
                 HostNorm::Empty => b"",
@@ -339,9 +487,7 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                 && r.pools_epoch == cur_pools_epoch
                 && r.waf_epoch == cur_waf_epoch
                 && (r.is_wildcard_only || r.host == host_str)
-                && r.matched_path
-                    .as_deref()
-                    .is_none_or(|p| p == req_path_slice)
+                && r.path_matcher.matches(req_path_slice)
         });
 
         if !cache_hit {
@@ -353,6 +499,12 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                 ModuleMissing(SiteId, String),
             }
             let refresh = pipeline.with_router_snapshot(|router| {
+                if is_tls
+                    && tls_sni.is_some()
+                    && router.is_misdirected_https(Some(local_addr.port()), tls_sni, host_str)
+                {
+                    return RouteRefresh::FallbackToHyper;
+                }
                 if !router.is_single_catchall_host_only() {
                     let Some(m) =
                         router.resolve_fast(Some(local_addr.port()), host_str, req_path_slice)
@@ -370,6 +522,14 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                     if !pipeline.is_site_direct_h1_eligible(site) {
                         return RouteRefresh::FallbackToHyper;
                     }
+                    let path_matcher =
+                        if m.is_leaf_prefix && m.matched_prefix_len <= req_path_slice.len() {
+                            CachedPathMatcher::LeafPrefix(
+                                req_path_slice[..m.matched_prefix_len].to_owned(),
+                            )
+                        } else {
+                            CachedPathMatcher::Exact(req_path_slice.to_owned())
+                        };
                     if m.route.spec.static_dir.is_some() {
                         let Some(server) = pipeline.static_server_for_route(&m.route.spec.id)
                         else {
@@ -384,8 +544,9 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                             waf_epoch: cur_waf_epoch,
                             is_wildcard_only: false,
                             host: host_str.to_owned(),
-                            matched_path: Some(req_path_slice.to_owned()),
+                            path_matcher,
                             site_id: site.id.clone(),
+                            h3_alt_svc: site.h3_alt_svc,
                             target: DirectRouteTarget::Static(server),
                             inbound_waf: None,
                         });
@@ -401,11 +562,15 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                             waf_epoch: cur_waf_epoch,
                             is_wildcard_only: false,
                             host: host_str.to_owned(),
-                            matched_path: Some(req_path_slice.to_owned()),
+                            path_matcher,
                             site_id: site.id.clone(),
+                            h3_alt_svc: site.h3_alt_svc,
                             target: DirectRouteTarget::Module { module, caps },
                             inbound_waf: None,
                         });
+                    }
+                    if is_tls && site.h3_alt_svc && pipeline.h3_alt_svc_port().is_some() {
+                        return RouteRefresh::FallbackToHyper;
                     }
                     let inbound_waf = if pipeline.global_features().waf.allows_activation()
                         && m.route
@@ -441,8 +606,9 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                         waf_epoch: cur_waf_epoch,
                         is_wildcard_only: false,
                         host: host_str.to_owned(),
-                        matched_path: Some(req_path_slice.to_owned()),
+                        path_matcher,
                         site_id: site.id.clone(),
+                        h3_alt_svc: site.h3_alt_svc,
                         target: DirectRouteTarget::Upstream(pool),
                         inbound_waf,
                     });
@@ -459,6 +625,9 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                         return RouteRefresh::Unknown;
                     };
                     if !pipeline.is_site_direct_h1_eligible(site) {
+                        return RouteRefresh::FallbackToHyper;
+                    }
+                    if is_tls && site.h3_alt_svc && pipeline.h3_alt_svc_port().is_some() {
                         return RouteRefresh::FallbackToHyper;
                     }
                     let inbound_waf = if pipeline.global_features().waf.allows_activation()
@@ -496,8 +665,9 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                         } else {
                             host_str.to_owned()
                         },
-                        matched_path: None,
+                        path_matcher: CachedPathMatcher::Any,
                         site_id: site.id.clone(),
+                        h3_alt_svc: site.h3_alt_svc,
                         target: DirectRouteTarget::Upstream(pool),
                         inbound_waf,
                     })
@@ -514,9 +684,9 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                     } else {
                         UNKNOWN_SITE_CLOSE_RESP
                     };
-                    let _ = write_with_timeout(&mut client_stream, bytes).await;
+                    let _ = write_with_timeout(client_stream, bytes).await;
                     emit_direct_telemetry(
-                        &pipeline,
+                        pipeline,
                         &SiteId::new("_unknown"),
                         client_addr,
                         method_bytes,
@@ -527,10 +697,10 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                         start,
                     );
                     if !client_keep_alive {
-                        return;
+                        return None;
                     }
                     if !discard_request_body_after_early_reply(
-                        &mut client_stream,
+                        client_stream,
                         &mut read_buf,
                         hdr_len,
                         req_cl,
@@ -538,26 +708,15 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                     )
                     .await
                     {
-                        return;
+                        return None;
                     }
                     continue;
                 }
-                RouteRefresh::FallbackToHyper => {
-                    handoff_to_hyper(
-                        client_stream,
-                        read_buf,
-                        client_addr,
-                        local_addr,
-                        pipeline,
-                        drain_rx,
-                    )
-                    .await;
-                    return;
-                }
+                RouteRefresh::FallbackToHyper => return Some(read_buf),
                 RouteRefresh::ModuleMissing(site_id, mod_name) => {
                     let msg = format!("route target not available: {mod_name}");
                     let _ = write_plain_error(
-                        &mut client_stream,
+                        client_stream,
                         &mut write_buf,
                         StatusCode::INTERNAL_SERVER_ERROR,
                         &msg,
@@ -565,7 +724,7 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                     )
                     .await;
                     emit_direct_telemetry(
-                        &pipeline,
+                        pipeline,
                         &site_id,
                         client_addr,
                         method_bytes,
@@ -575,7 +734,7 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                         msg.len() as u64,
                         start,
                     );
-                    return;
+                    return None;
                 }
                 RouteRefresh::PoolMissing(site_id, pool_id) => {
                     let close_client =
@@ -590,7 +749,7 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                     };
                     let msg = format!("upstream pool not found: {}", pool_id.as_str());
                     let _ = write_plain_error(
-                        &mut client_stream,
+                        client_stream,
                         &mut write_buf,
                         status,
                         &msg,
@@ -598,7 +757,7 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                     )
                     .await;
                     emit_direct_telemetry(
-                        &pipeline,
+                        pipeline,
                         &site_id,
                         client_addr,
                         method_bytes,
@@ -608,28 +767,22 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                         msg.len() as u64,
                         start,
                     );
-                    return;
+                    return None;
                 }
             }
         }
 
-        let Some(route_ref) = cached_route.as_ref() else {
-            return;
-        };
+        let route_ref = cached_route.as_ref()?;
         let site_id = &route_ref.site_id;
+        let alt_svc_port = if is_tls && route_ref.h3_alt_svc {
+            pipeline.h3_alt_svc_port()
+        } else {
+            None
+        };
         let pool_arc = match &route_ref.target {
             DirectRouteTarget::Upstream(pool) => {
                 if has_expect_continue {
-                    handoff_to_hyper(
-                        client_stream,
-                        read_buf,
-                        client_addr,
-                        local_addr,
-                        pipeline,
-                        drain_rx,
-                    )
-                    .await;
-                    return;
+                    return Some(read_buf);
                 }
                 pool
             }
@@ -653,10 +806,10 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                 let status = sresp.status;
                 let body_len = sresp.content_length as u64;
                 if has_expect_continue && (req_cl.is_some_and(|n| n > 0) || req_chunked) {
-                    let _ = write_with_timeout(&mut client_stream, CONTINUE_100_RESP).await;
+                    let _ = write_with_timeout(client_stream, CONTINUE_100_RESP).await;
                 }
                 let drained = discard_request_body_after_early_reply(
-                    &mut client_stream,
+                    client_stream,
                     &mut read_buf,
                     hdr_len,
                     req_cl,
@@ -665,19 +818,20 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                 .await;
                 let close = !client_keep_alive || !drained;
                 if write_static_response(
-                    &mut client_stream,
+                    client_stream,
                     &mut write_buf,
                     &sresp,
                     client_ver_11,
                     close,
+                    alt_svc_port,
                 )
                 .await
                 .is_err()
                 {
-                    return;
+                    return None;
                 }
                 emit_direct_telemetry(
-                    &pipeline,
+                    pipeline,
                     site_id,
                     client_addr,
                     method_bytes,
@@ -688,7 +842,7 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                     start,
                 );
                 if close {
-                    return;
+                    return None;
                 }
                 continue;
             }
@@ -696,17 +850,17 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                 if let Some(cl) = req_cl
                     && cl > caps.max_body_bytes as u64
                 {
-                    let _ = write_with_timeout(&mut client_stream, PAYLOAD_TOO_LARGE_RESP).await;
-                    return;
+                    let _ = write_with_timeout(client_stream, PAYLOAD_TOO_LARGE_RESP).await;
+                    return None;
                 }
                 if has_expect_continue
                     && client_ver_11
                     && (req_cl.is_some_and(|n| n > 0) || req_chunked)
-                    && write_with_timeout(&mut client_stream, CONTINUE_100_RESP)
+                    && write_with_timeout(client_stream, CONTINUE_100_RESP)
                         .await
                         .is_err()
                 {
-                    return;
+                    return None;
                 }
                 // Copy path/query into small stack/local slices before advancing read_buf.
                 let mut pq_stack = [0u8; 512];
@@ -759,7 +913,7 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                 local_body_buf.clear();
                 if caps.accepts_body {
                     match read_local_request_body(
-                        &mut client_stream,
+                        client_stream,
                         &mut read_buf,
                         req_cl,
                         req_chunked,
@@ -770,28 +924,25 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                     {
                         LocalBodyOutcome::Complete => {}
                         LocalBodyOutcome::TooLarge => {
-                            let _ = write_with_timeout(&mut client_stream, PAYLOAD_TOO_LARGE_RESP)
-                                .await;
-                            return;
+                            let _ = write_with_timeout(client_stream, PAYLOAD_TOO_LARGE_RESP).await;
+                            return None;
                         }
                         LocalBodyOutcome::BadRequest => {
-                            let _ = write_with_timeout(&mut client_stream, BAD_REQUEST_RESP).await;
-                            return;
+                            let _ = write_with_timeout(client_stream, BAD_REQUEST_RESP).await;
+                            return None;
                         }
                         LocalBodyOutcome::HeadersTooLarge => {
-                            let _ = write_with_timeout(&mut client_stream, HEADERS_TOO_LARGE_RESP)
-                                .await;
-                            return;
+                            let _ = write_with_timeout(client_stream, HEADERS_TOO_LARGE_RESP).await;
+                            return None;
                         }
                         LocalBodyOutcome::Timeout => {
-                            let _ =
-                                write_with_timeout(&mut client_stream, REQUEST_TIMEOUT_RESP).await;
-                            return;
+                            let _ = write_with_timeout(client_stream, REQUEST_TIMEOUT_RESP).await;
+                            return None;
                         }
-                        LocalBodyOutcome::Eof => return,
+                        LocalBodyOutcome::Eof => return None,
                     }
                 } else if !discard_request_body_after_early_reply(
-                    &mut client_stream,
+                    client_stream,
                     &mut read_buf,
                     0,
                     req_cl,
@@ -799,7 +950,7 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                 )
                 .await
                 {
-                    return;
+                    return None;
                 }
 
                 let mreq = ModuleRequest {
@@ -809,7 +960,7 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                     headers: &hdr_pairs,
                     body: &local_body_buf,
                     protocol: IngressProtocol::Http1,
-                    is_tls: false,
+                    is_tls,
                 };
                 mod_resp.clear();
                 module.handle(&mreq, &mut mod_resp);
@@ -817,23 +968,24 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                 let resp_status = mod_resp.status;
                 let resp_len = mod_resp.body.len() as u64;
                 if write_module_response(
-                    &mut client_stream,
+                    client_stream,
                     &mut write_buf,
                     &mod_resp,
                     req_is_head,
                     client_ver_11,
                     close,
+                    alt_svc_port,
                 )
                 .await
                 .is_err()
                 {
-                    return;
+                    return None;
                 }
                 if local_body_buf.capacity() > MAX_RETAINED_BUF_CAP {
                     local_body_buf = Vec::new();
                 }
                 emit_direct_telemetry(
-                    &pipeline,
+                    pipeline,
                     site_id,
                     client_addr,
                     method_bytes,
@@ -844,7 +996,7 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                     start,
                 );
                 if close {
-                    return;
+                    return None;
                 }
                 continue;
             }
@@ -875,23 +1027,14 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                 b"HTTP/1.1"
             };
             if req_chunked || spans_overflow || req_cl.is_some_and(|n| n > in_mem_limit as u64) {
-                handoff_to_hyper(
-                    client_stream,
-                    read_buf,
-                    client_addr,
-                    local_addr,
-                    pipeline,
-                    drain_rx,
-                )
-                .await;
-                return;
+                return Some(read_buf);
             }
             if req_cl.unwrap_or(0) <= MAX_COALESCE_BODY_BYTES as u64 {
                 retain_large_buf = false;
             }
             let waf_outcome = run_direct_inbound_waf(
                 waf_handle.as_ref(),
-                &mut client_stream,
+                client_stream,
                 &mut read_buf,
                 &mut write_buf,
                 hdr_len,
@@ -905,7 +1048,7 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                 &header_spans[..span_count],
                 req_cl,
                 client_keep_alive,
-                &pipeline,
+                pipeline,
                 site_id,
                 start,
                 &mut retain_large_buf,
@@ -919,19 +1062,8 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                     }
                 }
                 DirectWafOutcome::BlockedKeepAlive => continue,
-                DirectWafOutcome::Close => return,
-                DirectWafOutcome::FallbackToHyper => {
-                    handoff_to_hyper(
-                        client_stream,
-                        read_buf,
-                        client_addr,
-                        local_addr,
-                        pipeline,
-                        drain_rx,
-                    )
-                    .await;
-                    return;
-                }
+                DirectWafOutcome::Close => return None,
+                DirectWafOutcome::FallbackToHyper => return Some(read_buf),
             }
         } else if req_cl.unwrap_or(0) <= MAX_COALESCE_BODY_BYTES as u64 {
             retain_large_buf = false;
@@ -955,11 +1087,11 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                 let extra = needed - read_buf.len();
                 read_buf.reserve(extra);
                 while read_buf.len() < needed {
-                    match client_stream.try_read_buf(&mut read_buf) {
-                        Ok(0) => return,
+                    match client_stream.try_read_into(&mut read_buf) {
+                        Ok(0) => return None,
                         Ok(_) => {}
                         Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(_) => return,
+                        Err(_) => return None,
                     }
                 }
                 while read_buf.len() < needed {
@@ -973,7 +1105,7 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                     )
                     .await
                     {
-                        Ok(Ok(0) | Err(_)) | Err(_) => return,
+                        Ok(Ok(0) | Err(_)) | Err(_) => return None,
                         Ok(Ok(_)) => {}
                     }
                 }
@@ -987,25 +1119,13 @@ pub(crate) async fn serve_direct_h1_connection<G>(
             .await
         {
             Ok(Some(l)) => Some(l),
-            Ok(None) => {
-                handoff_to_hyper(
-                    client_stream,
-                    read_buf,
-                    client_addr,
-                    local_addr,
-                    pipeline,
-                    drain_rx,
-                )
-                .await;
-                return;
-            }
+            Ok(None) => return Some(read_buf),
             Err(err) => {
                 let status = map_upstream_error(&err);
                 let msg = err.to_string();
-                let _ =
-                    write_plain_error(&mut client_stream, &mut write_buf, status, &msg, true).await;
+                let _ = write_plain_error(client_stream, &mut write_buf, status, &msg, true).await;
                 emit_direct_telemetry(
-                    &pipeline,
+                    pipeline,
                     site_id,
                     client_addr,
                     method_bytes,
@@ -1015,7 +1135,7 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                     msg.len() as u64,
                     start,
                 );
-                return;
+                return None;
             }
         };
 
@@ -1049,6 +1169,7 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                         &read_buf[..hdr_len],
                         host_bytes,
                         client_ip_bytes,
+                        is_tls,
                         req_cl,
                         req_chunked,
                     );
@@ -1063,6 +1184,7 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                         has_dynamic_connection_hops,
                         host_bytes,
                         client_ip_bytes,
+                        is_tls,
                         req_cl,
                         req_chunked,
                     );
@@ -1080,7 +1202,7 @@ pub(crate) async fn serve_direct_h1_connection<G>(
             } else if req_chunked {
                 req_body_consumed = true;
                 forward_chunked_request_body(
-                    &mut client_stream,
+                    client_stream,
                     &mut read_buf,
                     hdr_len,
                     up_stream,
@@ -1093,7 +1215,7 @@ pub(crate) async fn serve_direct_h1_connection<G>(
             } else if let Some(cl) = req_cl.filter(|&n| n > 0) {
                 req_body_consumed = true;
                 forward_large_fixed_request_body(
-                    &mut client_stream,
+                    client_stream,
                     &mut read_buf,
                     hdr_len,
                     cl,
@@ -1133,7 +1255,7 @@ pub(crate) async fn serve_direct_h1_connection<G>(
 
             // Read and relay upstream response head (and body).
             let relay_res = read_and_relay_response(
-                &mut client_stream,
+                client_stream,
                 &mut write_buf,
                 up_stream,
                 up_read_buf,
@@ -1204,7 +1326,7 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                     }
                 }
                 emit_direct_telemetry(
-                    &pipeline,
+                    pipeline,
                     site_id,
                     client_addr,
                     method_bytes,
@@ -1219,7 +1341,7 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                     start,
                 );
                 if outcome.close_client {
-                    return;
+                    return None;
                 }
             }
             Err(ForwardError::UpstreamBeforeResponse(err)) => {
@@ -1229,16 +1351,11 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                 let status = map_upstream_error(&err);
                 let msg = err.to_string();
                 let close_client = !client_keep_alive || req_body_consumed;
-                let _ = write_plain_error(
-                    &mut client_stream,
-                    &mut write_buf,
-                    status,
-                    &msg,
-                    close_client,
-                )
-                .await;
+                let _ =
+                    write_plain_error(client_stream, &mut write_buf, status, &msg, close_client)
+                        .await;
                 emit_direct_telemetry(
-                    &pipeline,
+                    pipeline,
                     site_id,
                     client_addr,
                     method_bytes,
@@ -1249,20 +1366,20 @@ pub(crate) async fn serve_direct_h1_connection<G>(
                     start,
                 );
                 if close_client {
-                    return;
+                    return None;
                 }
             }
             Err(ForwardError::UpstreamMidStream) => {
                 if let Some(lease) = lease_opt.take() {
                     lease.discard_on_error();
                 }
-                return;
+                return None;
             }
             Err(ForwardError::ClientAbort) => {
                 if let Some(lease) = lease_opt.take() {
                     lease.discard_client_abort();
                 }
-                return;
+                return None;
             }
         }
     }
@@ -1277,8 +1394,8 @@ enum ReadReqHeadOutcome {
     Timeout,
 }
 
-async fn read_next_request_head(
-    stream: &mut TcpStream,
+async fn read_next_request_head<S: DirectH1Io>(
+    stream: &mut S,
     buf: &mut BytesMut,
     target_cap: usize,
     drain_rx: &mut watch::Receiver<bool>,
@@ -1309,6 +1426,19 @@ async fn read_next_request_head(
         let spare = buf.capacity() - buf.len();
         if spare < 2048 {
             buf.reserve(target_cap.max(INITIAL_READ_BUF_CAP));
+        }
+
+        // Optimistic non-blocking read before registering Tokio timer/notify/watch entries.
+        match stream.try_read_into(buf) {
+            Ok(0) => return ReadReqHeadOutcome::Eof,
+            Ok(_) => {
+                if head_deadline.is_none() {
+                    head_deadline = Some(tokio::time::Instant::now() + HEADER_READ_DEADLINE);
+                }
+                continue;
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(_) => return ReadReqHeadOutcome::Eof,
         }
 
         if buf.is_empty() {
@@ -1355,40 +1485,36 @@ enum HeaderScanOutcome {
     BadLine,
 }
 
-/// Strict RFC 9112 CRLF header-end scanner rejecting bare `LF` and bare `CR` bytes.
+/// Strict RFC 9112 CRLF header-end scanner rejecting bare `LF` and bare `CR` bytes (SIMD).
 fn find_crlf_header_end(buf: &[u8]) -> HeaderScanOutcome {
     let mut i = 0usize;
-    while i < buf.len() {
-        let b = buf[i];
-        if b == b'\n' {
+    while let Some(rel) = memchr::memchr2(b'\r', b'\n', &buf[i..]) {
+        i += rel;
+        if buf[i] == b'\n' {
             return HeaderScanOutcome::BadLine;
         }
-        if b == b'\r' {
-            if i + 1 >= buf.len() {
-                return HeaderScanOutcome::Incomplete;
-            }
-            if buf[i + 1] != b'\n' {
-                return HeaderScanOutcome::BadLine;
-            }
-            if i + 2 >= buf.len() {
-                return HeaderScanOutcome::Incomplete;
-            }
-            if buf[i + 2] == b'\r' {
-                if i + 3 >= buf.len() {
-                    return HeaderScanOutcome::Incomplete;
-                }
-                if buf[i + 3] == b'\n' {
-                    return HeaderScanOutcome::Ready(i + 4);
-                }
-                return HeaderScanOutcome::BadLine;
-            }
-            if buf[i + 2] == b'\n' {
-                return HeaderScanOutcome::BadLine;
-            }
-            i += 2;
-            continue;
+        if i + 1 >= buf.len() {
+            return HeaderScanOutcome::Incomplete;
         }
-        i += 1;
+        if buf[i + 1] != b'\n' {
+            return HeaderScanOutcome::BadLine;
+        }
+        if i + 2 >= buf.len() {
+            return HeaderScanOutcome::Incomplete;
+        }
+        if buf[i + 2] == b'\r' {
+            if i + 3 >= buf.len() {
+                return HeaderScanOutcome::Incomplete;
+            }
+            if buf[i + 3] == b'\n' {
+                return HeaderScanOutcome::Ready(i + 4);
+            }
+            return HeaderScanOutcome::BadLine;
+        }
+        if buf[i + 2] == b'\n' {
+            return HeaderScanOutcome::BadLine;
+        }
+        i += 2;
     }
     HeaderScanOutcome::Incomplete
 }
@@ -1782,6 +1908,7 @@ fn serialize_outbound_from_spans(
     has_dynamic_connection_hops: bool,
     normalized_host: &[u8],
     client_ip: &[u8],
+    is_tls: bool,
     req_cl: Option<u64>,
     req_chunked: bool,
 ) {
@@ -1895,7 +2022,11 @@ fn serialize_outbound_from_spans(
         out.extend_from_slice(client_ip);
         out.extend_from_slice(b"\r\n");
     }
-    out.extend_from_slice(b"x-forwarded-proto: http\r\n");
+    out.extend_from_slice(if is_tls {
+        b"x-forwarded-proto: https\r\n"
+    } else {
+        b"x-forwarded-proto: http\r\n"
+    });
     if !has_fwd_host && !normalized_host.is_empty() {
         out.extend_from_slice(b"x-forwarded-host: ");
         out.extend_from_slice(normalized_host);
@@ -1910,6 +2041,7 @@ fn serialize_outbound_request_head(
     raw_head: &[u8],
     normalized_host: &[u8],
     client_ip: &[u8],
+    is_tls: bool,
     req_cl: Option<u64>,
     req_chunked: bool,
 ) {
@@ -2030,7 +2162,11 @@ fn serialize_outbound_request_head(
         out.extend_from_slice(client_ip);
         out.extend_from_slice(b"\r\n");
     }
-    out.extend_from_slice(b"x-forwarded-proto: http\r\n");
+    out.extend_from_slice(if is_tls {
+        b"x-forwarded-proto: https\r\n"
+    } else {
+        b"x-forwarded-proto: http\r\n"
+    });
     if !has_fwd_host && !normalized_host.is_empty() {
         out.extend_from_slice(b"x-forwarded-host: ");
         out.extend_from_slice(normalized_host);
@@ -2045,8 +2181,8 @@ enum ForwardError {
     ClientAbort,
 }
 
-async fn forward_large_fixed_request_body(
-    client_stream: &mut TcpStream,
+async fn forward_large_fixed_request_body<S: DirectH1Io>(
+    client_stream: &mut S,
     client_read_buf: &mut BytesMut,
     hdr_len: usize,
     content_length: u64,
@@ -2084,7 +2220,7 @@ async fn forward_large_fixed_request_body(
             }
             // Opportunistically drain already-queued loopback segments up to `STREAM_READ_BUF_CAP`.
             while client_read_buf.len() < want {
-                match client_stream.try_read_buf(client_read_buf) {
+                match client_stream.try_read_into(client_read_buf) {
                     Ok(0) => return Err(ForwardError::ClientAbort),
                     Ok(_) => {}
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -2104,8 +2240,8 @@ async fn forward_large_fixed_request_body(
     Ok(())
 }
 
-async fn forward_chunked_request_body(
-    client_stream: &mut TcpStream,
+async fn forward_chunked_request_body<S: DirectH1Io>(
+    client_stream: &mut S,
     client_read_buf: &mut BytesMut,
     hdr_len: usize,
     up_stream: &mut TcpStream,
@@ -2162,8 +2298,8 @@ enum RelayError {
 }
 
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-async fn read_and_relay_response(
-    client_stream: &mut TcpStream,
+async fn read_and_relay_response<S: DirectH1Io>(
+    client_stream: &mut S,
     client_write_buf: &mut BytesMut,
     up_stream: &mut TcpStream,
     up_read_buf: &mut BytesMut,
@@ -2421,10 +2557,10 @@ async fn read_and_relay_response(
     }
 }
 
-async fn stream_fixed_body(
+async fn stream_fixed_body<S: DirectH1Io>(
     up_stream: &mut TcpStream,
     up_read_buf: &mut BytesMut,
-    client_stream: &mut TcpStream,
+    client_stream: &mut S,
     remaining: &mut u64,
     target_read_cap: usize,
 ) -> Result<(), RelayError> {
@@ -2689,8 +2825,8 @@ fn write_filtered_resp_from_parsed(
     out.extend_from_slice(b"\r\n");
 }
 
-async fn discard_request_body_after_early_reply(
-    client_stream: &mut TcpStream,
+async fn discard_request_body_after_early_reply<S: DirectH1Io>(
+    client_stream: &mut S,
     read_buf: &mut BytesMut,
     hdr_len: usize,
     content_length: Option<u64>,
@@ -2719,8 +2855,8 @@ async fn discard_request_body_after_early_reply(
     true
 }
 
-async fn write_waf_interruption(
-    stream: &mut TcpStream,
+async fn write_waf_interruption<S: DirectH1Io>(
+    stream: &mut S,
     buf: &mut BytesMut,
     intr: &WafInterruption,
     close: bool,
@@ -2798,9 +2934,9 @@ enum DirectWafOutcome {
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-async fn run_direct_inbound_waf(
+async fn run_direct_inbound_waf<S: DirectH1Io>(
     waf_handle: &dyn InboundWafFastHandle,
-    client_stream: &mut TcpStream,
+    client_stream: &mut S,
     read_buf: &mut BytesMut,
     write_buf: &mut BytesMut,
     hdr_len: usize,
@@ -3141,7 +3277,7 @@ async fn run_direct_inbound_waf(
         }
         let mut got_bytes = false;
         while read_buf.len() < target_batch {
-            match client_stream.try_read_buf(read_buf) {
+            match client_stream.try_read_into(read_buf) {
                 Ok(0) => {
                     let msg = "request body stream error";
                     let _ = write_plain_error(
@@ -3283,9 +3419,9 @@ async fn run_direct_inbound_waf(
     }
 }
 
-async fn read_until_len(stream: &mut TcpStream, buf: &mut BytesMut, needed: usize) -> bool {
+async fn read_until_len<S: DirectH1Io>(stream: &mut S, buf: &mut BytesMut, needed: usize) -> bool {
     while buf.len() < needed {
-        match stream.try_read_buf(buf) {
+        match stream.try_read_into(buf) {
             Ok(0) => return false,
             Ok(_) => {}
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -3305,8 +3441,25 @@ async fn read_until_len(stream: &mut TcpStream, buf: &mut BytesMut, needed: usiz
     true
 }
 
-async fn write_with_timeout(stream: &mut TcpStream, data: &[u8]) -> io::Result<()> {
-    match tokio::time::timeout(CLIENT_WRITE_TIMEOUT, stream.write_all(data)).await {
+async fn write_with_timeout<S: DirectH1Io>(stream: &mut S, data: &[u8]) -> io::Result<()> {
+    let mut off = 0usize;
+    while off < data.len() {
+        match stream.try_write_slice(&data[off..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            Ok(n) => off += n,
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) => return Err(e),
+        }
+    }
+    if off >= data.len() {
+        return Ok(());
+    }
+    match tokio::time::timeout(CLIENT_WRITE_TIMEOUT, stream.write_all(&data[off..])).await {
         Ok(res) => res,
         Err(_) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -3328,8 +3481,8 @@ enum LocalBodyOutcome {
 /// Never preallocates from `Content-Length`, strictly validates chunked framing, bounds
 /// chunk-extensions, trailers, and micro-chunk floods, and enforces total/stall timeouts.
 #[allow(clippy::too_many_lines)]
-async fn read_local_request_body(
-    stream: &mut TcpStream,
+async fn read_local_request_body<S: DirectH1Io>(
+    stream: &mut S,
     buf: &mut BytesMut,
     content_length: Option<u64>,
     is_chunked: bool,
@@ -3532,8 +3685,8 @@ enum ReadStep {
     Timeout,
 }
 
-async fn read_buf_with_deadlines(
-    stream: &mut TcpStream,
+async fn read_buf_with_deadlines<S: DirectH1Io>(
+    stream: &mut S,
     buf: &mut BytesMut,
     deadline: tokio::time::Instant,
 ) -> ReadStep {
@@ -3577,12 +3730,13 @@ fn trim_trailing_ows(mut s: &[u8]) -> &[u8] {
     s
 }
 
-async fn write_static_response(
-    stream: &mut TcpStream,
+async fn write_static_response<S: DirectH1Io>(
+    stream: &mut S,
     hdr_buf: &mut BytesMut,
     sresp: &nozdormu_edge_static::StaticResponse,
     ver_11: bool,
     close: bool,
+    alt_svc_port: Option<u16>,
 ) -> io::Result<()> {
     hdr_buf.clear();
     hdr_buf.extend_from_slice(if ver_11 { b"HTTP/1.1 " } else { b"HTTP/1.0 " });
@@ -3616,6 +3770,11 @@ async fn write_static_response(
         hdr_buf.extend_from_slice(allow.as_bytes());
         hdr_buf.extend_from_slice(b"\r\n");
     }
+    if let Some(port) = alt_svc_port {
+        hdr_buf.extend_from_slice(b"alt-svc: h3=\":");
+        push_decimal_u64(hdr_buf, u64::from(port));
+        hdr_buf.extend_from_slice(b"\"; ma=86400\r\n");
+    }
     if close {
         hdr_buf.extend_from_slice(b"connection: close\r\n\r\n");
     } else if !ver_11 {
@@ -3624,27 +3783,24 @@ async fn write_static_response(
         hdr_buf.extend_from_slice(b"\r\n");
     }
 
-    match tokio::time::timeout(
-        CLIENT_WRITE_TIMEOUT,
-        write_vectored_pair(stream, hdr_buf, &sresp.body),
-    )
-    .await
-    {
-        Ok(res) => res,
-        Err(_) => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "client write timed out",
-        )),
+    if sresp.body.is_empty() {
+        return write_with_timeout(stream, hdr_buf).await;
     }
+    if sresp.body.len() <= COALESCE_RESPONSE_MAX_BYTES {
+        hdr_buf.extend_from_slice(&sresp.body);
+        return write_with_timeout(stream, hdr_buf).await;
+    }
+    write_pair_fast_with_timeout(stream, hdr_buf, &sresp.body).await
 }
 
-async fn write_module_response(
-    stream: &mut TcpStream,
+async fn write_module_response<S: DirectH1Io>(
+    stream: &mut S,
     hdr_buf: &mut BytesMut,
     mresp: &ModuleResponse,
     is_head: bool,
     ver_11: bool,
     close: bool,
+    alt_svc_port: Option<u16>,
 ) -> io::Result<()> {
     hdr_buf.clear();
     hdr_buf.extend_from_slice(if ver_11 { b"HTTP/1.1 " } else { b"HTTP/1.0 " });
@@ -3661,11 +3817,20 @@ async fn write_module_response(
     push_decimal_u64(hdr_buf, mresp.body.len() as u64);
     hdr_buf.extend_from_slice(b"\r\n");
     write_cached_http_date_header(hdr_buf);
+    let mut has_alt_svc = false;
     for (name, val) in &mresp.headers {
+        if name == http::header::ALT_SVC {
+            has_alt_svc = true;
+        }
         hdr_buf.extend_from_slice(name.as_str().as_bytes());
         hdr_buf.extend_from_slice(b": ");
         hdr_buf.extend_from_slice(val.as_bytes());
         hdr_buf.extend_from_slice(b"\r\n");
+    }
+    if !has_alt_svc && let Some(port) = alt_svc_port {
+        hdr_buf.extend_from_slice(b"alt-svc: h3=\":");
+        push_decimal_u64(hdr_buf, u64::from(port));
+        hdr_buf.extend_from_slice(b"\"; ma=86400\r\n");
     }
     if close {
         hdr_buf.extend_from_slice(b"connection: close\r\n\r\n");
@@ -3675,9 +3840,57 @@ async fn write_module_response(
         hdr_buf.extend_from_slice(b"\r\n");
     }
     let body: &[u8] = if is_head { b"" } else { &mresp.body };
+    if body.is_empty() {
+        return write_with_timeout(stream, hdr_buf).await;
+    }
+    if body.len() <= COALESCE_RESPONSE_MAX_BYTES {
+        hdr_buf.extend_from_slice(body);
+        return write_with_timeout(stream, hdr_buf).await;
+    }
+    write_pair_fast_with_timeout(stream, hdr_buf, body).await
+}
+
+async fn write_pair_fast_with_timeout<S: DirectH1Io>(
+    stream: &mut S,
+    a: &[u8],
+    b: &[u8],
+) -> io::Result<()> {
+    let mut off_a = 0usize;
+    while off_a < a.len() {
+        match stream.try_write_slice(&a[off_a..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            Ok(n) => off_a += n,
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) => return Err(e),
+        }
+    }
+    let mut off_b = 0usize;
+    if off_a >= a.len() {
+        while off_b < b.len() {
+            match stream.try_write_slice(&b[off_b..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write whole buffer",
+                    ));
+                }
+                Ok(n) => off_b += n,
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e),
+            }
+        }
+        if off_b >= b.len() {
+            return Ok(());
+        }
+    }
     match tokio::time::timeout(
         CLIENT_WRITE_TIMEOUT,
-        write_vectored_pair(stream, hdr_buf, body),
+        write_vectored_pair(stream, &a[off_a..], &b[off_b..]),
     )
     .await
     {
@@ -3689,8 +3902,8 @@ async fn write_module_response(
     }
 }
 
-async fn write_plain_error(
-    stream: &mut TcpStream,
+async fn write_plain_error<S: DirectH1Io>(
+    stream: &mut S,
     buf: &mut BytesMut,
     status: StatusCode,
     msg: &str,
@@ -3709,10 +3922,14 @@ async fn write_plain_error(
         buf.extend_from_slice(b"\r\n\r\n");
     }
     buf.extend_from_slice(msg.as_bytes());
-    stream.write_all(buf).await
+    write_with_timeout(stream, buf).await
 }
 
-async fn write_vectored_pair(stream: &mut TcpStream, a: &[u8], b: &[u8]) -> Result<(), io::Error> {
+async fn write_vectored_pair<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    a: &[u8],
+    b: &[u8],
+) -> Result<(), io::Error> {
     let mut off_a = 0usize;
     let mut off_b = 0usize;
     while off_a < a.len() || off_b < b.len() {
@@ -3790,11 +4007,14 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for PrefixedIo<T> {
     }
 }
 
-async fn handoff_to_hyper(
-    stream: TcpStream,
+#[allow(clippy::too_many_arguments)]
+async fn handoff_to_hyper<S: DirectH1Io>(
+    stream: S,
     prefix: BytesMut,
     client_addr: SocketAddr,
     local_addr: SocketAddr,
+    is_tls: bool,
+    tls_sni: Option<String>,
     pipeline: Arc<ProxyPipeline>,
     mut drain_rx: watch::Receiver<bool>,
 ) {
@@ -3802,6 +4022,7 @@ async fn handoff_to_hyper(
     let svc = service_fn(move |req: http::Request<Incoming>| {
         let pipeline = Arc::clone(&pipeline);
         let client_xff = client_xff.clone();
+        let tls_sni = tls_sni.clone();
         async move {
             let protocol = if req.version() == http::Version::HTTP_2 {
                 IngressProtocol::Http2
@@ -3811,8 +4032,8 @@ async fn handoff_to_hyper(
             let conn_ctx = ConnContext {
                 client_addr,
                 local_addr,
-                is_tls: false,
-                tls_sni: None,
+                is_tls,
+                tls_sni,
                 protocol,
             };
             let (parts, body) = req.into_parts();
@@ -3827,17 +4048,40 @@ async fn handoff_to_hyper(
         inner: stream,
     };
     let builder = auto::Builder::new(TokioExecutor::new());
-    let mut conn = std::pin::pin!(builder.serve_connection_with_upgrades(TokioIo::new(io), svc));
-    tokio::select! {
-        res = &mut conn => {
-            if let Err(err) = res {
-                tracing::debug!(error = %err, %client_addr, "fallback HTTP connection ended");
+    if is_tls {
+        let (tracked, reclaim) = ReclaimableTlsIo::new(io);
+        {
+            let mut conn =
+                std::pin::pin!(builder.serve_connection_with_upgrades(TokioIo::new(tracked), svc));
+            tokio::select! {
+                res = &mut conn => {
+                    if let Err(err) = res {
+                        tracing::debug!(error = %err, %client_addr, "fallback HTTPS connection ended");
+                    }
+                }
+                changed = drain_rx.changed() => {
+                    if changed.is_ok() && *drain_rx.borrow() {
+                        conn.as_mut().graceful_shutdown();
+                        let _ = conn.await;
+                    }
+                }
             }
         }
-        changed = drain_rx.changed() => {
-            if changed.is_ok() && *drain_rx.borrow() {
-                conn.as_mut().graceful_shutdown();
-                let _ = conn.await;
+        finish_reclaimed_tls_shutdown(reclaim).await;
+    } else {
+        let mut conn =
+            std::pin::pin!(builder.serve_connection_with_upgrades(TokioIo::new(io), svc));
+        tokio::select! {
+            res = &mut conn => {
+                if let Err(err) = res {
+                    tracing::debug!(error = %err, %client_addr, "fallback HTTP connection ended");
+                }
+            }
+            changed = drain_rx.changed() => {
+                if changed.is_ok() && *drain_rx.borrow() {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = conn.await;
+                }
             }
         }
     }
