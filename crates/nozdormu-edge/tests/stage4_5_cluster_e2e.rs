@@ -910,6 +910,16 @@ struct MockAcmeServer {
 }
 
 impl MockAcmeServer {
+    fn config(&self) -> AcmeManagerConfig {
+        let mut config = AcmeManagerConfig {
+            leaf_roots: vec![self.ca_cert_der.clone()],
+            ..AcmeManagerConfig::default()
+        };
+        config.transport_options.trust_anchors = TrustAnchors::Only(config.leaf_roots.clone());
+        config.issue_options.poll_interval = Duration::from_millis(10);
+        config.issue_options.max_poll_interval = Duration::from_millis(50);
+        config
+    }
     async fn start(http01_target: SocketAddr, tls_alpn01_target: SocketAddr) -> Self {
         let ca_key = Zeroizing::new(KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap());
         let mut ca_params = CertificateParams::default();
@@ -1545,13 +1555,7 @@ async fn distributed_acme_http01_ctrl_fallback_tls_alpn01_and_live_https_cert_pu
     // 2. Start local Mock RFC 8555 ACME CA pointing HTTP-01 at edge HTTP port and TLS-ALPN-01 at
     //    edge HTTPS port!
     let mock_acme = MockAcmeServer::start(edge_http_addr, edge_https_addr).await;
-    let mut acme_cfg = AcmeManagerConfig::default();
-    acme_cfg.leaf_roots = vec![mock_acme.ca_cert_der.clone()];
-    acme_cfg.transport_options.trust_anchors =
-        TrustAnchors::Only(vec![mock_acme.ca_cert_der.clone()]);
-    acme_cfg.issue_options.poll_interval = Duration::from_millis(10);
-    acme_cfg.issue_options.max_poll_interval = Duration::from_millis(50);
-    let acme = AcmeManager::with_reqwest_transport(ctrl.hub.clone(), acme_cfg).unwrap();
+    let acme = AcmeManager::with_reqwest_transport(ctrl.hub.clone(), mock_acme.config()).unwrap();
 
     // 2a. Issue certificate via distributed HTTP-01 through edge!
     let (origin_addr, origin_hits) = spawn_origin().await;
@@ -1590,7 +1594,7 @@ async fn distributed_acme_http01_ctrl_fallback_tls_alpn01_and_live_https_cert_pu
         compression: CompressionConfig::default(),
         waf: SiteWafBinding::default(),
         h3_alt_svc: true,
-        automatic_https: Default::default(),
+        automatic_https: BTreeMap::new(),
     };
     let plans = acme
         .plan_site(
@@ -2078,13 +2082,7 @@ async fn pqc_cluster_mtls_nozkemk1_acme_mldsa_and_dual_cert_h2_negotiation() {
 
     // 5. Issue ML-DSA-65 cert via MockAcmeServer (AKP account) AND upload classical ECDSA cert on same domain
     let mock_acme = MockAcmeServer::start(edge_http_addr, edge_https_addr).await;
-    let mut acme_cfg = AcmeManagerConfig::default();
-    acme_cfg.leaf_roots = vec![mock_acme.ca_cert_der.clone()];
-    acme_cfg.transport_options.trust_anchors =
-        TrustAnchors::Only(vec![mock_acme.ca_cert_der.clone()]);
-    acme_cfg.issue_options.poll_interval = Duration::from_millis(10);
-    acme_cfg.issue_options.max_poll_interval = Duration::from_millis(50);
-    let acme = AcmeManager::with_reqwest_transport(ctrl.hub.clone(), acme_cfg).unwrap();
+    let acme = AcmeManager::with_reqwest_transport(ctrl.hub.clone(), mock_acme.config()).unwrap();
 
     let issued_pqc = acme
         .issue_acme_certificate_with_options(
@@ -2105,20 +2103,15 @@ async fn pqc_cluster_mtls_nozkemk1_acme_mldsa_and_dual_cert_h2_negotiation() {
     let pqc_leaf_der =
         CertificateDer::from_pem_slice(issued_pqc.certificate.chain_pem.as_bytes()).unwrap();
 
-    let ecdsa_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let ecdsa_cert = CertificateParams::new(vec!["dual.example.com".to_owned()])
-        .unwrap()
-        .self_signed(&ecdsa_key)
-        .unwrap();
-    let ecdsa_pem = ecdsa_cert.pem();
-    let ecdsa_leaf_der = CertificateDer::from_pem_slice(ecdsa_pem.as_bytes()).unwrap();
+    let (ecdsa_pem, ecdsa_key, ecdsa_leaf_der) =
+        nozdormu_test_pki::server_leaf("dual.example.com", zilliax::Algorithm::P256);
     let uploaded_ecdsa = acme
         .upload_custom_certificate(
             TenantId::new("t-pqc"),
             Some(nozdormu_proto::CertId::new("dual-ecdsa")),
             vec!["dual.example.com".to_owned()],
             ecdsa_pem,
-            SecretText::new(ecdsa_key.serialize_pem()),
+            SecretText::new(ecdsa_key),
         )
         .await
         .unwrap();
@@ -2208,19 +2201,16 @@ async fn pqc_cluster_mtls_nozkemk1_acme_mldsa_and_dual_cert_h2_negotiation() {
     }
 
     // Replace the same ECDSA slot. Keep the original H2 sender; it cannot reconnect.
-    let replacement_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let replacement = CertificateParams::new(vec![host.to_owned()])
-        .unwrap()
-        .self_signed(&replacement_key)
-        .unwrap();
-    assert_ne!(replacement.der(), &ecdsa_leaf_der);
+    let (replacement, replacement_key, leaf) =
+        nozdormu_test_pki::server_leaf(host, zilliax::Algorithm::P256);
+    assert_ne!(leaf, ecdsa_leaf_der);
     let rotated = acme
         .upload_custom_certificate(
             TenantId::new("t-pqc"),
             Some(uploaded_ecdsa.certificate.id),
             vec![host.to_owned()],
-            replacement.pem(),
-            SecretText::new(replacement_key.serialize_pem()),
+            replacement,
+            SecretText::new(replacement_key),
         )
         .await
         .unwrap();
@@ -2230,7 +2220,7 @@ async fn pqc_cluster_mtls_nozkemk1_acme_mldsa_and_dual_cert_h2_negotiation() {
     })
     .await;
     let (mut fresh, new_certs, _) = open_https_h2(edge_https_addr, host, classical, true).await;
-    assert_eq!(new_certs.first(), Some(replacement.der()));
+    assert_eq!(new_certs.first(), Some(&leaf));
     let (status, body) = get_h2(&mut old, host, "/after-rotation").await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.starts_with(b"origin:/after-rotation:"));

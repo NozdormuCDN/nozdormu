@@ -39,7 +39,6 @@ use nozdormu_k8s_client::{
     ReflectorStore, StatusDeduplicator,
 };
 use parking_lot::Mutex;
-use rcgen::generate_simple_self_signed;
 use rustls::ClientConfig;
 use rustls::pki_types::{CertificateDer, ServerName};
 use serde_json::{Value, json};
@@ -649,15 +648,15 @@ async fn kube_embedded_provider_gateway_api_reference_grant_draining_and_readyz(
     });
 
     // TLS cert Secret simulating cert-manager output.
-    let rc = generate_simple_self_signed(vec!["gw.k8s.local".to_owned()]).unwrap();
+    let (server, _) = nozdormu_test_pki::server(["gw.k8s.local"]);
     api.seed(
         "/api/v1/namespaces/app/secrets/gw-tls",
         json!({
             "metadata": { "name": "gw-tls", "namespace": "app" },
             "type": "kubernetes.io/tls",
             "data": {
-                "tls.crt": BASE64_STANDARD.encode(rc.cert.pem().as_bytes()),
-                "tls.key": BASE64_STANDARD.encode(rc.signing_key.serialize_pem().as_bytes())
+                "tls.crt": BASE64_STANDARD.encode(server.chain.pem().as_bytes()),
+                "tls.key": BASE64_STANDARD.encode(server.key_pem().as_bytes())
             }
         }),
     );

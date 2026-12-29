@@ -25,7 +25,7 @@ use nozdormu_proto::{
     PurgeKind, PurgeMode, PurgeRequest, Revision, SecretText, SiteId, SiteWafBinding, TenantId,
     UpstreamEndpoint, UpstreamPoolId,
 };
-use rcgen::{CertifiedKey as RcgenCertifiedKey, generate_simple_self_signed};
+
 use rustls::ServerConfig;
 use rustls::crypto::aws_lc_rs as rustls_aws_lc_rs;
 use rustls::pki_types::PrivateKeyDer;
@@ -316,8 +316,7 @@ async fn metrics_prometheus_endpoint_and_applier_roundtrip() {
         enc_path.clone(),
     );
 
-    let RcgenCertifiedKey { cert, signing_key } =
-        generate_simple_self_signed(vec!["app.example.com".to_owned()]).unwrap();
+    let (cert, _) = nozdormu_test_pki::server(["app.example.com"]);
 
     let snap = EdgeClusterSnapshot {
         revision: Revision::new(1),
@@ -356,9 +355,9 @@ async fn metrics_prometheus_endpoint_and_applier_roundtrip() {
             id: CertId::new("cert-a"),
             tenant_id: TenantId::new("t1"),
             subjects: vec!["app.example.com".to_owned()],
-            chain_pem: cert.pem(),
-            key_pem: SecretText::new(signing_key.serialize_pem()),
-            not_after_unix: 2_000_000_000,
+            chain_pem: cert.chain.pem().to_owned(),
+            key_pem: SecretText::new(cert.key_pem()),
+            not_after_unix: cert.chain.info().unwrap().not_after,
             source: CertSource::Custom,
         }],
         purge_watermarks: Vec::new(),

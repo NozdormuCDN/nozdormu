@@ -191,16 +191,16 @@ async fn mixed_delta_publishes_only_after_save_and_can_retry() {
     let (applier, tls, pipeline) = make_applier(Arc::clone(&cipher), path.clone());
     let mut snapshot = sample_snapshot(5);
     let host = "offline.example.com";
-    let cert = rcgen::generate_simple_self_signed(vec![host.to_owned()]).unwrap();
+    let (cert, _) = nozdormu_test_pki::server([host]);
     let cert_id = CertId::new("test-cert");
     snapshot.certificates.push(EdgeCertificateBundle {
         delivery: None,
         id: cert_id.clone(),
         tenant_id: TenantId::new("t1"),
         subjects: vec![host.to_owned()],
-        chain_pem: cert.cert.pem(),
-        key_pem: SecretText::new(cert.signing_key.serialize_pem()),
-        not_after_unix: 2_000_000_000,
+        chain_pem: cert.chain.pem().to_owned(),
+        key_pem: SecretText::new(cert.key_pem()),
+        not_after_unix: cert.chain.info().unwrap().not_after,
         source: CertSource::Custom,
     });
     let profile = WafProfileId::new("test");

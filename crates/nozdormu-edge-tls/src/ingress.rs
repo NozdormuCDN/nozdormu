@@ -478,16 +478,16 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Arc;
 
-    use rcgen::{CertifiedKey as RcgenCertifiedKey, generate_simple_self_signed};
     use rustls::ClientConfig;
     use rustls::crypto::aws_lc_rs;
     use rustls::pki_types::ServerName;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio_rustls::TlsConnector;
+    use zilliax::Algorithm;
 
     use super::*;
-    use crate::pem::certified_key_from_pem_strs;
+    use crate::pem::test_cert;
 
     #[derive(Debug)]
     struct AcceptAnyCert;
@@ -527,13 +527,6 @@ mod tests {
                 .signature_verification_algorithms
                 .supported_schemes()
         }
-    }
-
-    fn make_cert(san: &str) -> Arc<CertifiedKey> {
-        let RcgenCertifiedKey { cert, signing_key } =
-            generate_simple_self_signed(vec![san.to_owned()]).expect("self-signed cert");
-        certified_key_from_pem_strs(&cert.pem(), &signing_key.serialize_pem())
-            .expect("certified key")
     }
 
     fn client_config(alpn: Vec<Vec<u8>>) -> Arc<ClientConfig> {
@@ -586,9 +579,9 @@ mod tests {
 
     #[tokio::test]
     async fn sni_ip_and_tls_alpn01_handshakes() {
-        let exact_cert = make_cert("app.example.com");
-        let wildcard_cert = make_cert("*.example.com");
-        let ip_cert = make_cert("127.0.0.1");
+        let exact_cert = test_cert("app.example.com", Algorithm::P256);
+        let wildcard_cert = test_cert("*.example.com", Algorithm::P256);
+        let ip_cert = test_cert("127.0.0.1", Algorithm::P256);
 
         let mut table = CertRoutingTable::new();
         table
@@ -633,7 +626,7 @@ mod tests {
 
         let state_srv = Arc::clone(&state);
         let server_task = tokio::spawn(async move {
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let (tcp, _) = listener.accept().await.expect("accept");
                 let mut tls = state_srv.accept_tls(tcp).await.expect("accept tls");
                 let mut buf = [0u8; 4];
@@ -643,53 +636,27 @@ mod tests {
             }
         });
 
-        // Handshake A: wildcard SNI -> h2 ALPN
         let connector = TlsConnector::from(client_config(vec![b"h2".to_vec()]));
-        let stream = TcpStream::connect(addr).await.expect("connect");
-        let mut tls = connector
-            .connect(
-                ServerName::try_from("sub.example.com").expect("sni"),
-                stream,
-            )
-            .await
-            .expect("wildcard handshake");
-        let peer_cert = tls
-            .get_ref()
-            .1
-            .peer_certificates()
-            .expect("certs")
-            .first()
-            .expect("leaf")
-            .clone();
-        assert_eq!(peer_cert, wildcard_cert.cert[0]);
-        tls.write_all(b"ping").await.expect("write");
         let mut resp = [0u8; 4];
-        tls.read_exact(&mut resp).await.expect("read");
-        assert_eq!(&resp, b"ping");
-
-        // Handshake B: IP without SNI -> ip_cert
-        let stream = TcpStream::connect(addr).await.expect("connect");
-        let mut tls = connector
-            .connect(
-                ServerName::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST).into()),
-                stream,
-            )
-            .await
-            .expect("ip handshake");
-        let peer_cert = tls
-            .get_ref()
-            .1
-            .peer_certificates()
-            .expect("certs")
-            .first()
-            .expect("leaf")
-            .clone();
-        assert_eq!(peer_cert, ip_cert.cert[0]);
-        tls.write_all(b"pong").await.expect("write");
-        tls.read_exact(&mut resp).await.expect("read");
-        assert_eq!(&resp, b"pong");
-
-        // Handshake C: acme-tls/1 ALPN -> challenge cert (different from wildcard/exact)
+        for (host, expected) in [
+            ("app.example.com", exact_cert),
+            ("sub.example.com", wildcard_cert),
+            ("127.0.0.1", ip_cert),
+        ] {
+            let stream = TcpStream::connect(addr).await.expect("connect");
+            let mut tls = connector
+                .connect(ServerName::try_from(host).expect("host"), stream)
+                .await
+                .expect("handshake");
+            assert_eq!(
+                tls.get_ref().1.peer_certificates().expect("certs")[0],
+                expected.cert[0]
+            );
+            assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+            tls.write_all(b"ping").await.expect("write");
+            tls.read_exact(&mut resp).await.expect("read");
+            assert_eq!(&resp, b"ping");
+        }
         let acme_connector =
             TlsConnector::from(client_config(vec![ACME_TLS_ALPN_PROTOCOL.to_vec()]));
         let stream = TcpStream::connect(addr).await.expect("connect");
@@ -764,15 +731,6 @@ mod tests {
         }
     }
 
-    fn make_mldsa65_cert(san: &str) -> Arc<CertifiedKey> {
-        let mut params = rcgen::CertificateParams::new(vec![san.to_owned()]).unwrap();
-        params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
-        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
-        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
-        let cert = params.self_signed(&key).unwrap();
-        certified_key_from_pem_strs(&cert.pem(), &key.serialize_pem()).unwrap()
-    }
-
     fn pqc_client_config() -> Arc<ClientConfig> {
         let mut cfg =
             ClientConfig::builder_with_provider(nozdormu_proto::tls::pqc_priority_provider())
@@ -801,10 +759,10 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn tcp_pqc_kx_dual_cert_and_pqc_strict_policy() {
-        let sni_ec = make_cert("dual.example.com");
-        let sni_pq = make_mldsa65_cert("dual.example.com");
-        let ip_ec = make_cert("127.0.0.1");
-        let ip_pq = make_mldsa65_cert("127.0.0.1");
+        let sni_ec = test_cert("dual.example.com", Algorithm::P256);
+        let sni_pq = test_cert("dual.example.com", Algorithm::MlDsa65);
+        let ip_ec = test_cert("127.0.0.1", Algorithm::P256);
+        let ip_pq = test_cert("127.0.0.1", Algorithm::MlDsa65);
 
         let mut table = CertRoutingTable::new();
         table
@@ -989,9 +947,9 @@ mod tests {
 
     #[tokio::test]
     async fn tcp_tls12_or_classical_rejected_on_pq_only_slot_without_fallback_leak() {
-        let pq_sni = make_mldsa65_cert("pq-only.example.com");
-        let pq_ip = make_mldsa65_cert("127.0.0.1");
-        let ec_fallback = make_cert("fallback.local");
+        let pq_sni = test_cert("pq-only.example.com", Algorithm::MlDsa65);
+        let pq_ip = test_cert("127.0.0.1", Algorithm::MlDsa65);
+        let ec_fallback = test_cert("fallback.local", Algorithm::P256);
 
         let mut table = CertRoutingTable::new()
             .with_fallback(Some(ec_fallback))

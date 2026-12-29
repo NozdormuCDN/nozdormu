@@ -31,3 +31,9 @@ pub fn certified_key_from_pem_strs(
 ) -> Result<Arc<CertifiedKey>, TlsError> {
     Ok(nozdormu_gateway_ir::server_key(chain_pem, key_pem, &[])?.0)
 }
+
+#[cfg(test)]
+pub(crate) fn test_cert(san: &str, algorithm: zilliax::Algorithm) -> Arc<CertifiedKey> {
+    let (server, _) = nozdormu_test_pki::server_with([san], algorithm);
+    certified_key_from_pem_strs(server.chain.pem(), server.key_pem()).expect("test server identity")
+}

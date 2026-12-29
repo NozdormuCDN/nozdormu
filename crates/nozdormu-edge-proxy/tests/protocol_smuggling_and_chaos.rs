@@ -110,7 +110,10 @@ async fn spawn_gateway(origin: SocketAddr) -> (SocketAddr, watch::Sender<bool>) 
         url_auth: None,
         h3_alt_svc: false,
     };
-    let pipeline = Arc::new(ProxyPipeline::new(upstreams, Default::default()));
+    let pipeline = Arc::new(ProxyPipeline::new(
+        upstreams,
+        zilliax::listener::Challenges::default(),
+    ));
     pipeline.reload_sites(SiteTable::from_sites(&[site]));
     assert!(
         pipeline.is_direct_h1_eligible(),

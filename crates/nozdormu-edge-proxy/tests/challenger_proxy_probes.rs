@@ -286,7 +286,9 @@ fn build_pipeline(origin_addr: SocketAddr) -> Arc<ProxyPipeline> {
         })
         .unwrap(),
     );
-    let pipeline = Arc::new(ProxyPipeline::new(upstreams, Default::default()).with_cache(cache));
+    let pipeline = Arc::new(
+        ProxyPipeline::new(upstreams, zilliax::listener::Challenges::default()).with_cache(cache),
+    );
     pipeline.reload_sites(SiteTable::from_sites(&[EdgeSiteConfig {
         automatic_https: std::collections::BTreeMap::new(),
         id: SiteId::new("site-1"),

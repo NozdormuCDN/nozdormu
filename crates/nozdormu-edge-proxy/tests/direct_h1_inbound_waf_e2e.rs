@@ -127,7 +127,7 @@ async fn setup_edge(
     let upstreams = Arc::new(UpstreamPoolManager::from_configs(&pools).unwrap());
     let waf_pool = Arc::new(WafProfilePool::new());
     let pipeline = Arc::new(
-        ProxyPipeline::new(upstreams, Default::default())
+        ProxyPipeline::new(upstreams, zilliax::listener::Challenges::default())
             .with_waf_pool(Arc::clone(&waf_pool))
             .with_waf_spool_config(WafSpoolConfig {
                 in_memory_limit_bytes: 1024 * 1024,
@@ -414,7 +414,7 @@ async fn setup_pure_edge(
     let upstreams = Arc::new(UpstreamPoolManager::from_configs(&pools).unwrap());
     let pipeline = Arc::new(ProxyPipeline::new(
         Arc::clone(&upstreams),
-        Default::default(),
+        zilliax::listener::Challenges::default(),
     ));
     pipeline.reload_sites(SiteTable::from_sites(&[make_pure_site()]));
     assert!(pipeline.is_direct_h1_eligible());

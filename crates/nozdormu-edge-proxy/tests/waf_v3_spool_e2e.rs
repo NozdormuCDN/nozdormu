@@ -169,7 +169,7 @@ fn build_waf_pipeline(origin: SocketAddr, spool_cfg: WafSpoolConfig) -> Arc<Prox
     let upstreams = Arc::new(UpstreamPoolManager::from_configs(&pools).unwrap());
     let waf_pool = Arc::new(WafProfilePool::new());
     let pipeline = Arc::new(
-        ProxyPipeline::new(upstreams, Default::default())
+        ProxyPipeline::new(upstreams, zilliax::listener::Challenges::default())
             .with_waf_pool(waf_pool)
             .with_waf_spool_config(spool_cfg),
     );

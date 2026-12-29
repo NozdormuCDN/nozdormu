@@ -611,24 +611,17 @@ fn normalize_host(host: &str) -> String {
 mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
-    use rcgen::{CertifiedKey as RcgenCertifiedKey, generate_simple_self_signed};
+    use zilliax::Algorithm;
 
     use super::*;
-    use crate::pem::certified_key_from_pem_strs;
-
-    fn make_test_cert(san: &str) -> Arc<CertifiedKey> {
-        let RcgenCertifiedKey { cert, signing_key } =
-            generate_simple_self_signed(vec![san.to_owned()]).expect("self-signed cert");
-        certified_key_from_pem_strs(&cert.pem(), &signing_key.serialize_pem())
-            .expect("valid certified key")
-    }
+    use crate::pem::test_cert;
 
     #[test]
     fn local_fallback_survives_remote_revisions_and_keeps_exact_precedence() {
         let router = SniCertRouter::new();
-        let initial = make_test_cert("default.example.org");
-        let rotated = make_test_cert("default.example.org");
-        let exact = make_mldsa_cert("only.example.org", &rcgen::PKCS_ML_DSA_65);
+        let initial = test_cert("default.example.org", Algorithm::P256);
+        let rotated = test_cert("default.example.org", Algorithm::P256);
+        let exact = test_cert("only.example.org", Algorithm::MlDsa65);
         router.set_fallback_certs([initial.clone()]).unwrap();
         let mut table = CertRoutingTable::new();
         table
@@ -665,10 +658,10 @@ mod tests {
 
     #[test]
     fn exact_wildcard_single_label_ip_and_fallback_match() {
-        let exact_cert = make_test_cert("api.example.com");
-        let wildcard_cert = make_test_cert("*.example.com");
-        let ip_cert = make_test_cert("127.0.0.1");
-        let fallback_cert = make_test_cert("fallback.local");
+        let exact_cert = test_cert("api.example.com", Algorithm::P256);
+        let wildcard_cert = test_cert("*.example.com", Algorithm::P256);
+        let ip_cert = test_cert("127.0.0.1", Algorithm::P256);
+        let fallback_cert = test_cert("fallback.local", Algorithm::P256);
 
         let mut table = CertRoutingTable::new()
             .with_fallback(Some(Arc::clone(&fallback_cert)))
@@ -723,43 +716,25 @@ mod tests {
         ));
     }
 
-    fn make_mldsa_cert(san: &str, alg: &'static rcgen::SignatureAlgorithm) -> Arc<CertifiedKey> {
-        let mut params = rcgen::CertificateParams::new(vec![san.to_owned()]).expect("params");
-        params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
-        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
-        let key = rcgen::KeyPair::generate_for(alg).expect("mldsa keypair");
-        let cert = params.self_signed(&key).expect("mldsa self-signed");
-        certified_key_from_pem_strs(&cert.pem(), &key.serialize_pem()).expect("certified key")
-    }
-
-    fn make_ecdsa_p256_cert(san: &str) -> Arc<CertifiedKey> {
-        let mut params = rcgen::CertificateParams::new(vec![san.to_owned()]).expect("params");
-        params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
-        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
-        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("p256 key");
-        let cert = params.self_signed(&key).expect("p256 self-signed");
-        certified_key_from_pem_strs(&cert.pem(), &key.serialize_pem()).expect("certified key")
-    }
-
     #[test]
     #[allow(clippy::too_many_lines)]
     fn dual_cert_slot_selection_and_strict_precedence() {
-        let ecdsa_exact = make_ecdsa_p256_cert("api.example.com");
-        let mldsa65_exact = make_mldsa_cert("api.example.com", &rcgen::PKCS_ML_DSA_65);
-        let mldsa87_exact = make_mldsa_cert("api.example.com", &rcgen::PKCS_ML_DSA_87);
-        let mldsa44_exact = make_mldsa_cert("api.example.com", &rcgen::PKCS_ML_DSA_44);
+        let ecdsa_exact = test_cert("api.example.com", Algorithm::P256);
+        let mldsa65_exact = test_cert("api.example.com", Algorithm::MlDsa65);
+        let mldsa87_exact = test_cert("api.example.com", Algorithm::MlDsa87);
+        let mldsa44_exact = test_cert("api.example.com", Algorithm::MlDsa44);
 
-        let ecdsa_wc = make_ecdsa_p256_cert("*.example.com");
-        let mldsa65_wc = make_mldsa_cert("*.example.com", &rcgen::PKCS_ML_DSA_65);
+        let ecdsa_wc = test_cert("*.example.com", Algorithm::P256);
+        let mldsa65_wc = test_cert("*.example.com", Algorithm::MlDsa65);
 
-        let ecdsa_ip = make_ecdsa_p256_cert("127.0.0.1");
-        let mldsa65_ip = make_mldsa_cert("127.0.0.1", &rcgen::PKCS_ML_DSA_65);
+        let ecdsa_ip = test_cert("127.0.0.1", Algorithm::P256);
+        let mldsa65_ip = test_cert("127.0.0.1", Algorithm::MlDsa65);
 
-        let ecdsa_fb = make_ecdsa_p256_cert("fallback.local");
-        let mldsa65_fb = make_mldsa_cert("fallback.local", &rcgen::PKCS_ML_DSA_65);
+        let ecdsa_fb = test_cert("fallback.local", Algorithm::P256);
+        let mldsa65_fb = test_cert("fallback.local", Algorithm::MlDsa65);
 
-        let pq_only_exact = make_mldsa_cert("pq-only.example.com", &rcgen::PKCS_ML_DSA_65);
-        let pq_only_ip = make_mldsa_cert("127.0.0.2", &rcgen::PKCS_ML_DSA_65);
+        let pq_only_exact = test_cert("pq-only.example.com", Algorithm::MlDsa65);
+        let pq_only_ip = test_cert("127.0.0.2", Algorithm::MlDsa65);
 
         let mut table = CertRoutingTable::new()
             .with_fallback_certs([Arc::clone(&ecdsa_fb), Arc::clone(&mldsa65_fb)])
@@ -931,7 +906,7 @@ mod tests {
         );
 
         // 4. Same-family replacement keeps sibling PQ/Classical families intact
-        let replacement_ecdsa = make_ecdsa_p256_cert("api.example.com");
+        let replacement_ecdsa = test_cert("api.example.com", Algorithm::P256);
         let mut table2 = CertRoutingTable::new();
         table2
             .insert_subject("api.example.com", Arc::clone(&ecdsa_exact))
@@ -961,43 +936,20 @@ mod tests {
 
     #[test]
     fn from_bundles_coexists_mldsa_and_classical_for_same_subject() {
-        let mut params =
-            rcgen::CertificateParams::new(vec!["dual.example.com".to_owned()]).unwrap();
-        params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
-        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
-        let pq_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
-        let pq_cert = params.self_signed(&pq_key).unwrap();
-
-        let mut ec_params =
-            rcgen::CertificateParams::new(vec!["dual.example.com".to_owned()]).unwrap();
-        ec_params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
-        ec_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
-        let ec_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-        let ec_cert = ec_params.self_signed(&ec_key).unwrap();
-
-        let bundles = vec![
-            EdgeCertificateBundle {
-                delivery: None,
-                id: nozdormu_proto::CertId::new("c-pq"),
-                tenant_id: nozdormu_proto::TenantId::new("t1"),
-                subjects: vec!["dual.example.com".to_owned()],
-                chain_pem: pq_cert.pem(),
-                key_pem: nozdormu_proto::SecretText::new(pq_key.serialize_pem()),
-                not_after_unix: 2_000_000_000,
-                source: nozdormu_proto::CertSource::Custom,
-            },
-            EdgeCertificateBundle {
-                delivery: None,
-                id: nozdormu_proto::CertId::new("c-ec"),
-                tenant_id: nozdormu_proto::TenantId::new("t1"),
-                subjects: vec!["dual.example.com".to_owned()],
-                chain_pem: ec_cert.pem(),
-                key_pem: nozdormu_proto::SecretText::new(ec_key.serialize_pem()),
-                not_after_unix: 2_000_000_000,
-                source: nozdormu_proto::CertSource::Custom,
-            },
-        ];
-
+        let bundles =
+            [("c-pq", Algorithm::MlDsa65), ("c-ec", Algorithm::P256)].map(|(id, algorithm)| {
+                let (server, _) = nozdormu_test_pki::server_with(["dual.example.com"], algorithm);
+                EdgeCertificateBundle {
+                    delivery: None,
+                    id: nozdormu_proto::CertId::new(id),
+                    tenant_id: nozdormu_proto::TenantId::new("t1"),
+                    subjects: vec!["dual.example.com".to_owned()],
+                    chain_pem: server.chain.pem().to_owned(),
+                    key_pem: nozdormu_proto::SecretText::new(server.key_pem()),
+                    not_after_unix: server.chain.info().unwrap().not_after,
+                    source: nozdormu_proto::CertSource::Custom,
+                }
+            });
         let table = CertRoutingTable::from_bundles(&bundles, None).expect("from_bundles");
         let pq_selected = table
             .resolve_host_for_schemes("dual.example.com", &[SignatureScheme::ML_DSA_65])
@@ -1025,16 +977,7 @@ mod tests {
 
     #[test]
     fn wildcard_star_subject_registers_as_fallback_for_any_sni_and_ip() {
-        let mut params = rcgen::CertificateParams::new(vec!["nozdormu.local".to_owned()]).unwrap();
-        params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
-        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
-        let ec_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-        let ec_cert = params.self_signed(&ec_key).unwrap();
-        let ck = crate::pem::certified_key_from_pem(
-            &ec_cert.pem(),
-            &nozdormu_proto::SecretText::new(ec_key.serialize_pem()),
-        )
-        .unwrap();
+        let ck = test_cert("nozdormu.local", Algorithm::P256);
 
         let mut table = CertRoutingTable::new();
         table

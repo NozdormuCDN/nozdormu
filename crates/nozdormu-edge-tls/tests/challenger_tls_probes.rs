@@ -14,10 +14,7 @@ use nozdormu_edge_tls::{
 };
 use nozdormu_proto::tls::{CLASSICAL_KX_GROUPS, pqc_priority_provider};
 use nozdormu_proto::{CertId, CertSource, EdgeCertificateBundle, SecretText, TenantId};
-use rcgen::{
-    CertificateParams, ExtendedKeyUsagePurpose, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
-    PKCS_ML_DSA_65, PKCS_ML_DSA_87,
-};
+use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair};
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::ServerName;
 use rustls::sign::CertifiedKey;
@@ -25,18 +22,12 @@ use rustls::{ClientConfig, NamedGroup, SignatureScheme};
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsConnector;
+use zilliax::Algorithm;
 
-fn make_cert_with_alg(
-    san: &str,
-    alg: &'static rcgen::SignatureAlgorithm,
-) -> (String, String, Arc<CertifiedKey>) {
-    let mut params = CertificateParams::new(vec![san.to_owned()]).unwrap();
-    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let key = KeyPair::generate_for(alg).unwrap();
-    let cert = params.self_signed(&key).unwrap();
-    let cert_pem = cert.pem();
-    let key_pem = key.serialize_pem();
+fn make_cert_with_alg(san: &str, alg: Algorithm) -> (String, String, Arc<CertifiedKey>) {
+    let (server, _) = nozdormu_test_pki::server_with([san], alg);
+    let cert_pem = server.chain.pem().to_owned();
+    let key_pem = server.key_pem().to_owned();
     let ck = certified_key_from_pem_strs(&cert_pem, &key_pem).unwrap();
     (cert_pem, key_pem, ck)
 }
@@ -129,10 +120,10 @@ fn pqc_and_classical_schemes() -> Vec<SignatureScheme> {
 
 #[tokio::test]
 async fn exact_and_wildcard_pq_only_slots_never_leak_to_ecdsa_wildcard_or_fallback() {
-    let (_, _, exact_pq) = make_cert_with_alg("api.example.com", &PKCS_ML_DSA_65);
-    let (_, _, wildcard_ec) = make_cert_with_alg("*.example.com", &PKCS_ECDSA_P256_SHA256);
-    let (_, _, wc_pq_only) = make_cert_with_alg("*.pq.example.com", &PKCS_ML_DSA_65);
-    let (_, _, fallback_ec) = make_cert_with_alg("fallback.local", &PKCS_ECDSA_P256_SHA256);
+    let (_, _, exact_pq) = make_cert_with_alg("api.example.com", Algorithm::MlDsa65);
+    let (_, _, wildcard_ec) = make_cert_with_alg("*.example.com", Algorithm::P256);
+    let (_, _, wc_pq_only) = make_cert_with_alg("*.pq.example.com", Algorithm::MlDsa65);
+    let (_, _, fallback_ec) = make_cert_with_alg("fallback.local", Algorithm::P256);
 
     let mut table = CertRoutingTable::new()
         .with_fallback(Some(Arc::clone(&fallback_ec)))
@@ -249,10 +240,10 @@ async fn exact_and_wildcard_pq_only_slots_never_leak_to_ecdsa_wildcard_or_fallba
 
 #[tokio::test]
 async fn no_sni_local_ip_dual_cert_selection_and_pqc_strict_matrix() {
-    let (_, _, ip_pq) = make_cert_with_alg("127.0.0.1", &PKCS_ML_DSA_65);
-    let (_, _, ip_ec) = make_cert_with_alg("127.0.0.1", &PKCS_ECDSA_P256_SHA256);
-    let (_, _, fb_ec) = make_cert_with_alg("fallback.local", &PKCS_ECDSA_P256_SHA256);
-    let (_, _, ip2_pq_only) = make_cert_with_alg("127.0.0.2", &PKCS_ML_DSA_65);
+    let (_, _, ip_pq) = make_cert_with_alg("127.0.0.1", Algorithm::MlDsa65);
+    let (_, _, ip_ec) = make_cert_with_alg("127.0.0.1", Algorithm::P256);
+    let (_, _, fb_ec) = make_cert_with_alg("fallback.local", Algorithm::P256);
+    let (_, _, ip2_pq_only) = make_cert_with_alg("127.0.0.2", Algorithm::MlDsa65);
 
     let mut table = CertRoutingTable::new()
         .with_fallback(Some(fb_ec))
@@ -430,10 +421,10 @@ async fn no_sni_local_ip_dual_cert_selection_and_pqc_strict_matrix() {
 
 #[test]
 fn wildcard_and_bundle_reload_same_family_replacement_keeps_sibling_families() {
-    let (ec_pem, ec_key, ec_wc) = make_cert_with_alg("*.example.com", &PKCS_ECDSA_P256_SHA256);
-    let (_, _, mldsa87_wc) = make_cert_with_alg("*.example.com", &PKCS_ML_DSA_87);
-    let (pq1_pem, pq1_key, mldsa65_wc_v1) = make_cert_with_alg("*.example.com", &PKCS_ML_DSA_65);
-    let (pq2_pem, pq2_key, mldsa65_wc_v2) = make_cert_with_alg("*.example.com", &PKCS_ML_DSA_65);
+    let (ec_pem, ec_key, ec_wc) = make_cert_with_alg("*.example.com", Algorithm::P256);
+    let (_, _, mldsa87_wc) = make_cert_with_alg("*.example.com", Algorithm::MlDsa87);
+    let (pq1_pem, pq1_key, mldsa65_wc_v1) = make_cert_with_alg("*.example.com", Algorithm::MlDsa65);
+    let (pq2_pem, pq2_key, mldsa65_wc_v2) = make_cert_with_alg("*.example.com", Algorithm::MlDsa65);
 
     let mut table = CertRoutingTable::new();
     table
@@ -506,7 +497,7 @@ fn wildcard_and_bundle_reload_same_family_replacement_keeps_sibling_families() {
 
 #[test]
 fn external_bundle_rejects_uncovered_names_and_non_server_keys_before_publication() {
-    let (chain_pem, key, expected) = make_cert_with_alg("*.example.org", &PKCS_ECDSA_P256_SHA256);
+    let (chain_pem, key, expected) = make_cert_with_alg("*.example.org", Algorithm::P256);
     let router = SniCertRouter::new();
     let mut bundle = EdgeCertificateBundle {
         delivery: None,
@@ -549,8 +540,8 @@ fn external_bundle_rejects_uncovered_names_and_non_server_keys_before_publicatio
 
 #[test]
 fn standalone_identities_reject_duplicate_families_without_losing_dual_cert_support() {
-    let (ec, key, _) = make_cert_with_alg("*.example.org", &PKCS_ECDSA_P256_SHA256);
-    let (pq, pq_key, _) = make_cert_with_alg("web.example.org", &PKCS_ML_DSA_65);
+    let (ec, key, _) = make_cert_with_alg("*.example.org", Algorithm::P256);
+    let (pq, pq_key, _) = make_cert_with_alg("web.example.org", Algorithm::MlDsa65);
     let names = ["web.example.org".to_owned()];
     let table = CertRoutingTable::new()
         .with_pem(&names, &ec, &key)
