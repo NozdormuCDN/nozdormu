@@ -85,12 +85,24 @@ pub struct MeshPeerEndpointDto {
     pub probe_addr: String,
     /// Reachable UDP address (`ip:port` or `host:port`) for mTLS QUIC inter-PoP relay traffic.
     pub relay_addr: String,
+    #[doc = "SHA-256 of the authorized relay leaf. Static peers may use the verified URI alone."]
+    #[serde(default)]
+    pub relay_fingerprint: Option<String>,
     /// Optional geographic region tag (e.g. `"ap-northeast"`, `"us-west"`, `"eu-central"`).
     #[serde(default)]
     pub region: Option<String>,
     /// Whether this node accepts transit relay traffic for other `PoPs`.
     #[serde(default = "default_true")]
     pub can_relay: bool,
+}
+
+#[doc = "Check the canonical lower-case SHA-256 representation used in mesh rosters."]
+#[must_use]
+pub fn valid_relay_fingerprint(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
 const fn default_true() -> bool {
@@ -144,6 +156,9 @@ pub struct MeshNodeTelemetryDto {
     /// Advertised UDP QUIC relay address (`ip:port`), if bound.
     #[serde(default)]
     pub relay_addr: Option<String>,
+    #[doc = "SHA-256 of the leaf loaded for both QUIC roles."]
+    #[serde(default)]
+    pub relay_fingerprint: Option<String>,
     /// Optional geographic region tag.
     #[serde(default)]
     pub region: Option<String>,

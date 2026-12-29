@@ -131,6 +131,7 @@ fn full_roster() -> Vec<MeshPeerEndpointDto> {
             probe_addr: format!("{TYO_IP}:{PROBE_PORT}"),
             relay_addr: format!("{TYO_IP}:{RELAY_PORT}"),
             region: Some("ap-northeast".to_owned()),
+            relay_fingerprint: None,
             can_relay: true,
         },
         MeshPeerEndpointDto {
@@ -138,6 +139,7 @@ fn full_roster() -> Vec<MeshPeerEndpointDto> {
             probe_addr: format!("{SJC_IP}:{PROBE_PORT}"),
             relay_addr: format!("{SJC_IP}:{RELAY_PORT}"),
             region: Some("us-west".to_owned()),
+            relay_fingerprint: None,
             can_relay: true,
         },
         MeshPeerEndpointDto {
@@ -145,6 +147,7 @@ fn full_roster() -> Vec<MeshPeerEndpointDto> {
             probe_addr: format!("{FRA_IP}:{PROBE_PORT}"),
             relay_addr: format!("{FRA_IP}:{RELAY_PORT}"),
             region: Some("eu-central".to_owned()),
+            relay_fingerprint: None,
             can_relay: true,
         },
     ]

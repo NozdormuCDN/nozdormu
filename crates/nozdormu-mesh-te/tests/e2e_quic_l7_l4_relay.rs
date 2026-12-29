@@ -40,6 +40,7 @@ use rcgen::{
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, UdpSocket};
 use zeroize::Zeroizing;
+use zilliax::listener::Challenges;
 
 fn make_cluster_certs() -> (String, MeshRelayTlsConfig) {
     let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("ca params");
@@ -189,6 +190,7 @@ fn peer_dto(id: &str, relay_addr: SocketAddr) -> MeshPeerEndpointDto {
         probe_addr: relay_addr.to_string(),
         relay_addr: relay_addr.to_string(),
         region: Some("test".to_owned()),
+        relay_fingerprint: None,
         can_relay: true,
     }
 }
@@ -321,14 +323,14 @@ fn setup_three_pops(
         .expect("cache_c"),
     );
     let pipe_c =
-        Arc::new(ProxyPipeline::new(Arc::clone(&up_c), Default::default()).with_cache(cache_c));
+        Arc::new(ProxyPipeline::new(Arc::clone(&up_c), Challenges::default()).with_cache(cache_c));
     pipe_c.reload_sites(SiteTable::from_sites(&[make_cached_site(pool_id)]));
     let terminal_c: Arc<dyn MeshTerminalL7Handler> = pipe_c;
     relay_c.set_terminal_l7_handler(Some(terminal_c));
 
     up_a.set_mesh_relay(Some(Arc::new(relay_a.clone())));
 
-    let pipe_a = Arc::new(ProxyPipeline::new(Arc::clone(&up_a), Default::default()));
+    let pipe_a = Arc::new(ProxyPipeline::new(Arc::clone(&up_a), Challenges::default()));
     pipe_a.reload_sites(SiteTable::from_sites(&[make_cached_site(pool_id)]));
 
     (eng_a, eng_b, eng_c, up_a, relay_a, relay_b, relay_c, pipe_a)

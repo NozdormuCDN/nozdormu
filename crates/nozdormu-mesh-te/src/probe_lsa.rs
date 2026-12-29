@@ -317,6 +317,7 @@ pub struct PeerProbeState {
     pub probe_addr: SocketAddr,
     /// Peer address for QUIC relay traffic.
     pub relay_addr: SocketAddr,
+    relay_fingerprint: Option<String>,
     /// Whether this peer permits transit relay forwarding.
     pub can_relay: bool,
     /// Pre-derived symmetric probe HMAC key.
@@ -368,6 +369,7 @@ impl PeerProbeState {
         Self {
             probe_addr,
             relay_addr,
+            relay_fingerprint: None,
             can_relay,
             probe_key,
             probe_replay: ReplayWindow::default(),
@@ -531,42 +533,59 @@ impl MeshEngineState {
         mode: MeshExecutionMode,
         max_relay_hops: u8,
     ) -> Result<(), MeshError> {
-        if let Some(secret) = cluster_secret {
-            *self.cluster_secret.write() = secret;
+        let mut current_secret = self.cluster_secret.write();
+        let secret = cluster_secret.unwrap_or(*current_secret);
+        let mut next = HashMap::with_capacity(peers.len());
+        for peer in peers {
+            if !peer.node_id.is_valid()
+                || peer
+                    .relay_fingerprint
+                    .as_deref()
+                    .is_some_and(|value| !nozdormu_proto::mesh::valid_relay_fingerprint(value))
+            {
+                return Err(MeshError::Config(format!(
+                    "invalid mesh peer identity for {}",
+                    peer.node_id
+                )));
+            }
+            let probe_addr: SocketAddr = peer.probe_addr.parse().map_err(|e| {
+                MeshError::Config(format!("invalid probe_addr `{}`: {e}", peer.probe_addr))
+            })?;
+            let relay_addr: SocketAddr = peer.relay_addr.parse().map_err(|e| {
+                MeshError::Config(format!("invalid relay_addr `{}`: {e}", peer.relay_addr))
+            })?;
+            let key =
+                derive_pair_probe_key(&secret, self.self_node.as_str(), peer.node_id.as_str())?;
+            if next
+                .insert(&peer.node_id, (peer, probe_addr, relay_addr, key))
+                .is_some()
+            {
+                return Err(MeshError::Config(format!(
+                    "duplicate mesh peer {}",
+                    peer.node_id
+                )));
+            }
         }
+        next.remove(&self.self_node);
+        let now_ns = self.now_mono_ns();
+        let mut current = self.peers.write();
+        current.retain(|id, _| next.contains_key(id));
+        self.lsas.write().retain(|id, _| next.contains_key(id));
+        for (id, (peer, probe, relay, key)) in next {
+            let state = current
+                .entry(id.clone())
+                .or_insert_with(|| PeerProbeState::new(probe, relay, peer.can_relay, key, now_ns));
+            state.probe_addr = probe;
+            state.relay_addr = relay;
+            state.relay_fingerprint.clone_from(&peer.relay_fingerprint);
+            state.can_relay = peer.can_relay;
+            state.probe_key = key;
+        }
+        *current_secret = secret;
         *self.mode.write() = mode;
         self.solver.lock().set_max_relay_hops(max_relay_hops);
-
-        let secret = *self.cluster_secret.read();
-        let now_ns = self.now_mono_ns();
-        let mut peer_guard = self.peers.write();
-        let mut keep = std::collections::HashSet::new();
-        for p in peers {
-            if p.node_id == self.self_node {
-                continue;
-            }
-            let probe_addr: SocketAddr = p.probe_addr.parse().map_err(|e| {
-                MeshError::Config(format!("invalid probe_addr `{}`: {e}", p.probe_addr))
-            })?;
-            let relay_addr: SocketAddr = p.relay_addr.parse().map_err(|e| {
-                MeshError::Config(format!("invalid relay_addr `{}`: {e}", p.relay_addr))
-            })?;
-            let key = derive_pair_probe_key(&secret, self.self_node.as_str(), p.node_id.as_str())?;
-            keep.insert(p.node_id.clone());
-            peer_guard
-                .entry(p.node_id.clone())
-                .and_modify(|st| {
-                    st.probe_addr = probe_addr;
-                    st.relay_addr = relay_addr;
-                    st.can_relay = p.can_relay;
-                    st.probe_key = key;
-                })
-                .or_insert_with(|| {
-                    PeerProbeState::new(probe_addr, relay_addr, p.can_relay, key, now_ns)
-                });
-        }
-        peer_guard.retain(|id, _| keep.contains(id));
-        drop(peer_guard);
+        drop(current);
+        drop(current_secret);
         let _ = self.recompute_routes();
         Ok(())
     }
@@ -580,7 +599,11 @@ impl MeshEngineState {
     /// Returns the QUIC relay socket address for `peer`, if registered in the roster.
     #[must_use]
     pub fn peer_relay_addr(&self, peer: &NodeId) -> Option<SocketAddr> {
-        self.peers.read().get(peer).map(|p| p.relay_addr)
+        self.peers
+            .read()
+            .get(peer)
+            .filter(|p| p.can_relay)
+            .map(|p| p.relay_addr)
     }
 
     /// Returns the total times `DataLiveness` suppressed a false `LinkDown` verdict.
@@ -876,6 +899,7 @@ impl MeshEngineState {
             timestamp_ms,
             probe_addr: self.advertise_probe_addr.read().clone(),
             relay_addr: self.advertise_relay_addr.read().clone(),
+            relay_fingerprint: None,
             region: self.region.read().clone(),
             active_peer_links,
             max_egress_cong_q16,
@@ -927,7 +951,7 @@ impl MeshEngineState {
     fn key_for_incoming(&self, kind: u8, sender: &NodeId) -> Option<[u8; 32]> {
         match kind {
             FRAME_KIND_PROBE => self.peers.read().get(sender).map(|st| st.probe_key),
-            FRAME_KIND_LSA => {
+            FRAME_KIND_LSA if self.peers.read().contains_key(sender) => {
                 let secret = *self.cluster_secret.read();
                 derive_lsa_origin_key(&secret, sender.as_str()).ok()
             }

@@ -202,6 +202,7 @@ type CachedV3Snapshot = (u64, u64, Vec<u8>);
 
 #[derive(Debug, Clone)]
 struct MeshNodeState {
+    relay_fingerprint: Option<String>,
     probe_addr: Option<String>,
     relay_addr: Option<String>,
     region: Option<String>,
@@ -243,6 +244,7 @@ impl MeshClusterState {
                     probe_addr,
                     relay_addr,
                     region: st.region.clone(),
+                    relay_fingerprint: st.relay_fingerprint.clone(),
                     can_relay: st.can_relay,
                 })
             })
@@ -432,6 +434,7 @@ impl WatchHub {
                     probe_addr: Some(peer.probe_addr),
                     relay_addr: Some(peer.relay_addr),
                     region: peer.region,
+                    relay_fingerprint: peer.relay_fingerprint,
                     can_relay: peer.can_relay,
                     latest_telemetry: None,
                 },
@@ -471,7 +474,16 @@ impl WatchHub {
         authenticated_node: &NodeId,
         report: MeshNodeTelemetryDto,
     ) -> Result<(), HubError> {
-        if &report.node_id != authenticated_node {
+        if &report.node_id != authenticated_node
+            || report
+                .relay_fingerprint
+                .as_deref()
+                .is_some_and(|value| !nozdormu_proto::mesh::valid_relay_fingerprint(value))
+            || [&report.relay_addr, &report.probe_addr]
+                .into_iter()
+                .flatten()
+                .any(|addr| addr.parse::<std::net::SocketAddr>().is_err())
+        {
             return Err(HubError::InvalidNode(report.node_id));
         }
         let (roster_to_push, gslb_snap) = {
@@ -485,6 +497,7 @@ impl WatchHub {
                     MeshNodeState {
                         probe_addr: None,
                         relay_addr: None,
+                        relay_fingerprint: None,
                         region: None,
                         can_relay: true,
                         latest_telemetry: None,
@@ -494,8 +507,13 @@ impl WatchHub {
                 entry.probe_addr.clone_from(&report.probe_addr);
                 roster_changed = true;
             }
-            if report.relay_addr.is_some() && entry.relay_addr != report.relay_addr {
+            if entry.relay_addr != report.relay_addr
+                || entry.relay_fingerprint != report.relay_fingerprint
+            {
                 entry.relay_addr.clone_from(&report.relay_addr);
+                entry
+                    .relay_fingerprint
+                    .clone_from(&report.relay_fingerprint);
                 roster_changed = true;
             }
             if report.region.is_some() && entry.region != report.region {

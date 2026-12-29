@@ -34,6 +34,7 @@ hyper-util.workspace = true
 nozdormu-edge-cache.workspace = true
 nozdormu-edge-proxy.workspace = true
 rcgen.workspace = true
+zilliax = { workspace = true, features = ["listener"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 

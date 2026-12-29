@@ -537,6 +537,7 @@ async fn sim_11_three_pop_live_probing_zero_phantom_loss_and_quiet_downshift() {
             probe_addr: addr.clone(),
             relay_addr: addr,
             region: None,
+            relay_fingerprint: None,
             can_relay: true,
         });
         engines.push(engine);
@@ -589,4 +590,32 @@ async fn sim_11_three_pop_live_probing_zero_phantom_loss_and_quiet_downshift() {
     for handle in handles {
         handle.shutdown().await;
     }
+}
+
+#[test]
+fn roster_replacement_validates_all_peers_before_switching_authorization() {
+    let engine = MeshEngineState::new(nid("a"), 1, [5; 32], MeshExecutionMode::Enforce, 2);
+    let peer = MeshPeerEndpointDto {
+        node_id: nid("b"),
+        probe_addr: "127.0.0.1:9011".into(),
+        relay_addr: "127.0.0.1:9012".into(),
+        region: None,
+        relay_fingerprint: Some("ab".repeat(32)),
+        can_relay: true,
+    };
+    let apply = |members: &[MeshPeerEndpointDto], mode| engine.apply_roster(None, members, mode, 2);
+    apply(std::slice::from_ref(&peer), MeshExecutionMode::Enforce).unwrap();
+    let addr = peer.relay_addr.parse().unwrap();
+    let mut changed = peer.clone();
+    changed.relay_addr = "127.0.0.1:9090".into();
+    let mut wrong = peer.clone();
+    wrong.node_id = nid("c");
+    wrong.relay_fingerprint = Some("invalid".into());
+    assert!(apply(&[changed.clone(), wrong], MeshExecutionMode::Off).is_err());
+    assert!(apply(&[changed.clone(), peer.clone()], MeshExecutionMode::Off).is_err());
+    assert_eq!(engine.mode(), MeshExecutionMode::Enforce);
+    assert_eq!(engine.peer_relay_addr(&peer.node_id), Some(addr));
+    changed.can_relay = false;
+    apply(&[changed], MeshExecutionMode::Enforce).unwrap();
+    assert_eq!(engine.peer_relay_addr(&peer.node_id), None);
 }
