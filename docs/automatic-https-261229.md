@@ -118,6 +118,8 @@ Use `kubectl get secrets -n "$namespace"` to locate the serving `kubernetes.io/t
 
 Supply an existing `kubernetes.io/tls` Secret through `certificateRefs` to retain external ownership. For a cross-namespace reference, add the target to `extraSecretNamespaces` and create a ReferenceGrant there. A listener without a hostname uses the certificate's server SANs. [Reference authorization](../crates/nozdormu-gateway-k8s/src/reference_grant.rs) · [Secret validation](../crates/nozdormu-gateway-k8s/src/https.rs)
 
+The [K3s gateway benchmark](../scripts/bench/k3s_gateway_bench.py) uses the Zilliax CLI on the control VM to create one disposable TLS Secret shared by the measured gateways.
+
 For a TLS backend, set the Service port name in `BackendTLSPolicy.spec.targetRefs[].sectionName`. During CA rotation, reference both local `ca.crt` bundles until all Pods serve the new chain. Use `wellKnownCACertificates: System` for public WebPKI roots. Inspect `ResolvedRefs` on the Route when a reference fails. [Backend validation](../crates/nozdormu-gateway-k8s/src/translator/backend.rs)
 
 For a separate Kubernetes WatchHub, give Edge `mode = "kubernetes"` and a `[cluster]` connection. For direct API access use `[kubernetes]`. Both receive Gateway revisions through the [same applier](../crates/nozdormu-edge/src/applier.rs). The [WatchHub stream](../crates/nozdormu-k8s-ctrl/src/stream.rs) requires the Edge node URI and the Gateway V3 capability.
