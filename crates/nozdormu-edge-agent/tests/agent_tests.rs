@@ -643,6 +643,29 @@ async fn cluster_pqc_enroll_watch_snapshot_v2_and_cert_rotation_e2e() {
     let next_peer = cfg.node_client().renew_mesh().await.unwrap();
     assert_ne!(next_peer.bundle.key_pem(), mesh.bundle.key_pem());
     handle.shutdown().await;
+    let dir = cfg.state_dir.join("mesh");
+    let renewal = Enrollment::prepare(&dir, &mesh.identity).unwrap();
+    let agent = Credentials::current(&identity_dir).unwrap().unwrap();
+    let signed = ca
+        .issue_mesh_peer(
+            &node_id,
+            &agent.bundle.chain.info().unwrap().fingerprint,
+            NodeCsr {
+                node_id: node_id.clone(),
+                role: NodeRole::Edge,
+                operation: renewal.operation().to_owned(),
+                csr_pem: renewal.csr().to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    renewal
+        .stage(
+            zilliax::Chain::from_pem(signed.node_cert_pem.clone()).unwrap(),
+            &signed.cluster_ca_pem,
+        )
+        .unwrap();
+    drop(renewal);
     server.shutdown().await;
     assert_eq!(
         cfg.node_client()
@@ -652,7 +675,18 @@ async fn cluster_pqc_enroll_watch_snapshot_v2_and_cert_rotation_e2e() {
             .bundle
             .chain
             .pem(),
-        next_peer.bundle.chain.pem()
+        signed.node_cert_pem
+    );
+    assert!(Enrollment::resume(&dir).unwrap().is_none());
+    assert_eq!(
+        cfg.node_client()
+            .mesh_identity()
+            .await
+            .unwrap()
+            .bundle
+            .chain
+            .pem(),
+        signed.node_cert_pem
     );
     tls_state.shutdown();
     let key_raw = std::fs::read(cfg.resolved_snapshot_key_path()).unwrap();

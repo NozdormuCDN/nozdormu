@@ -43,9 +43,9 @@ toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 zeroize.workspace = true
+zilliax = { workspace = true, features = ["credentials"] }
 
 [dev-dependencies]
-zilliax = { workspace = true, features = ["credentials"] }
 base64.workspace = true
 brotli.workspace = true
 bytes.workspace = true

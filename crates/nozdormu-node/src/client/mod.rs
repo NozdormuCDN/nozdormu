@@ -189,7 +189,22 @@ impl Client<'_> {
                 "mesh identity requires an Edge registration",
             ));
         }
-        if let Some(current) = self.current(CredentialKind::MeshPeer)? {
+        let unfinished = match self.resume(CredentialKind::MeshPeer)? {
+            Some((request, Some(staged))) => {
+                request.activate()?;
+                return Ok(staged);
+            }
+            Some((_, None)) => true,
+            None => false,
+        };
+        if let Some(mut current) = self.current(CredentialKind::MeshPeer)? {
+            if unfinished
+                || self
+                    .current(CredentialKind::Agent)?
+                    .is_some_and(|agent| agent.roots != current.roots)
+            {
+                current.renew_at = 0;
+            }
             return Ok(current);
         }
         self.ensure().await?;

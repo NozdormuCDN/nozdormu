@@ -226,6 +226,68 @@ pub struct MeshConfig {
     pub peers: Vec<nozdormu_proto::MeshPeerEndpointDto>,
 }
 
+impl MeshConfig {
+    pub(crate) fn identity(
+        &self,
+        cluster_node: Option<&str>,
+    ) -> Result<(NodeId, Option<nozdormu_mesh_te::MeshRelayTlsConfig>), EdgeError> {
+        let node = NodeId::new(
+            self.node_id
+                .as_deref()
+                .or(cluster_node)
+                .unwrap_or("edge-local"),
+        );
+        if !node.is_valid() || cluster_node.is_some_and(|expected| node.as_str() != expected) {
+            return Err(EdgeError::Config(
+                "mesh.node_id must identify the local Edge node".into(),
+            ));
+        }
+        if self.ca_pem.is_none()
+            && self.ca_path.is_none()
+            && self.cert_pem.is_none()
+            && self.cert_path.is_none()
+            && self.key_pem.is_none()
+            && self.key_path.is_none()
+        {
+            if cluster_node.is_some()
+                && self
+                    .server_name
+                    .as_deref()
+                    .is_some_and(|name| name != nozdormu_node::MESH_SERVER_NAME)
+            {
+                return Err(EdgeError::Config(format!(
+                    "managed mesh uses {}",
+                    nozdormu_node::MESH_SERVER_NAME
+                )));
+            }
+            return Ok((node, None));
+        }
+        let tls = nozdormu_mesh_te::MeshRelayTlsConfig {
+            ca_pem: load_pem_field(
+                self.ca_pem.as_deref(),
+                self.ca_path.as_deref(),
+                "mesh",
+                "ca",
+            )?,
+            cert_pem: load_pem_field(
+                self.cert_pem.as_deref(),
+                self.cert_path.as_deref(),
+                "mesh",
+                "cert",
+            )?,
+            key_pem: zeroize::Zeroizing::new(load_pem_field(
+                self.key_pem.as_ref().map(SecretText::expose_secret),
+                self.key_path.as_deref(),
+                "mesh",
+                "key",
+            )?),
+            server_name: self.server_name.clone(),
+            pqc_strict: self.pqc_strict,
+        };
+        Ok((node, Some(tls)))
+    }
+}
+
 impl Default for MeshConfig {
     fn default() -> Self {
         Self {
@@ -1093,6 +1155,18 @@ impl EdgeConfig {
                 "`h3_max_window_bytes` must be within [65536, {}] bytes",
                 nozdormu_edge_h3::MAX_H3_MAX_WINDOW_BYTES
             )));
+        }
+        if self.mesh.enabled && matches!(self.mode, EdgeMode::Cluster | EdgeMode::Standalone) {
+            let cluster = self
+                .cluster
+                .as_ref()
+                .filter(|_| self.mode == EdgeMode::Cluster);
+            let (node, tls) = self
+                .mesh
+                .identity(cluster.map(|cluster| cluster.node_id.trim()))?;
+            if let Some(tls) = tls {
+                tls.validate(&node)?;
+            }
         }
         match self.mode {
             EdgeMode::Standalone => Ok(self.validate_and_compile()?.auto_tls),

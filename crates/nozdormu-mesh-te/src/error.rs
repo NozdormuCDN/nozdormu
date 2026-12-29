@@ -5,6 +5,12 @@ use thiserror::Error;
 /// Errors emitted by `nozdormu-mesh-te` crypto, framing, probing, CSPF, or relay subsystems.
 #[derive(Debug, Error)]
 pub enum MeshError {
+    #[doc = "Invalid relay certificate, key, trust anchor or node principal."]
+    #[error(transparent)]
+    Credential(#[from] zilliax::Error),
+    #[doc = "TLS provider or path validation error."]
+    #[error(transparent)]
+    Tls(#[from] rustls::Error),
     /// Cryptographic key derivation or HMAC failure.
     #[error("mesh crypto error: {0}")]
     Crypto(String),

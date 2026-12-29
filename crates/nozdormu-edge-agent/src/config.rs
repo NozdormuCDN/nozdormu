@@ -13,6 +13,8 @@ use rustls::sign::CertifiedKey;
 pub trait EdgeMeshAgentBridge: Send + Sync {
     /// Applies a control-plane [`MeshRosterPayloadV1`] received over `WatchHub`.
     fn apply_roster(&self, roster: MeshRosterPayloadV1);
+    #[doc = "Refresh the peer identity after the replacement WatchHub session is confirmed."]
+    fn identity_changed(&self);
 
     /// Builds a periodic [`MeshNodeTelemetryDto`] report to push over `WatchHub`.
     fn build_telemetry(&self) -> Option<MeshNodeTelemetryDto>;

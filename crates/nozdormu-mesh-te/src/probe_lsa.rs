@@ -404,6 +404,7 @@ pub struct MeshEngineState {
     mode: RwLock<MeshExecutionMode>,
     cluster_secret: RwLock<[u8; 32]>,
     peers: RwLock<HashMap<NodeId, PeerProbeState>>,
+    roster_tx: watch::Sender<()>,
     lsas: RwLock<HashMap<NodeId, (ReplayWindow, PopLsaV1)>>,
     local_origins: RwLock<Vec<OriginLegEdgeV1>>,
     liveness: Mutex<DataLivenessTracker<NodeId>>,
@@ -446,6 +447,7 @@ impl MeshEngineState {
             mode: RwLock::new(mode),
             cluster_secret: RwLock::new(cluster_secret),
             peers: RwLock::new(HashMap::new()),
+            roster_tx: watch::Sender::new(()),
             lsas: RwLock::new(HashMap::new()),
             local_origins: RwLock::new(Vec::new()),
             liveness: Mutex::new(DataLivenessTracker::new()),
@@ -586,6 +588,7 @@ impl MeshEngineState {
         self.solver.lock().set_max_relay_hops(max_relay_hops);
         drop(current);
         drop(current_secret);
+        self.roster_tx.send_replace(());
         let _ = self.recompute_routes();
         Ok(())
     }
@@ -604,6 +607,34 @@ impl MeshEngineState {
             .get(peer)
             .filter(|p| p.can_relay)
             .map(|p| p.relay_addr)
+    }
+
+    pub(crate) fn roster_changes(&self) -> watch::Receiver<()> {
+        self.roster_tx.subscribe()
+    }
+
+    pub(crate) fn authorizes_peer(
+        &self,
+        node: &NodeId,
+        fingerprint: &str,
+        target: Option<SocketAddr>,
+    ) -> bool {
+        self.peers.read().get(node).is_some_and(|peer| {
+            target.is_none_or(|addr| peer.can_relay && peer.relay_addr == addr)
+                && peer
+                    .relay_fingerprint
+                    .as_deref()
+                    .is_none_or(|expected| expected == fingerprint)
+        })
+    }
+
+    pub(crate) fn relay_at(&self, addr: SocketAddr) -> Option<NodeId> {
+        let peers = self.peers.read();
+        let mut matches = peers
+            .iter()
+            .filter(|(_, peer)| peer.can_relay && peer.relay_addr == addr);
+        let (node, _) = matches.next()?;
+        matches.next().is_none().then(|| node.clone())
     }
 
     /// Returns the total times `DataLiveness` suppressed a false `LinkDown` verdict.

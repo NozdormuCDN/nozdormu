@@ -39,10 +39,6 @@ use nozdormu_proto::{
     EdgeUpstreamPoolConfig, HealthCheckConfig, LbPolicy, MeshExecutionMode, MeshPeerEndpointDto,
     MeshRouteColor, NodeId, UpstreamEndpoint, UpstreamPoolId,
 };
-use rcgen::{
-    BasicConstraints, CertificateParams, CertifiedIssuer, DistinguishedName,
-    ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
-};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, UdpSocket};
 use zeroize::Zeroizing;
@@ -69,38 +65,12 @@ fn make_deterministic_payload(len: usize) -> Bytes {
 }
 
 fn load_tls_from_env() -> MeshRelayTlsConfig {
-    if let (Ok(ca), Ok(cert), Ok(key)) = (
-        std::env::var("NOZDORMU_WAN_CA_PEM"),
-        std::env::var("NOZDORMU_WAN_CERT_PEM"),
-        std::env::var("NOZDORMU_WAN_KEY_PEM"),
-    ) {
-        return MeshRelayTlsConfig {
-            ca_pem: std::fs::read_to_string(ca).expect("read ca"),
-            cert_pem: std::fs::read_to_string(cert).expect("read cert"),
-            key_pem: Zeroizing::new(std::fs::read_to_string(key).expect("read key")),
-            server_name: Some("nozdormu-mesh.internal".to_owned()),
-            pqc_strict: false,
-        };
-    }
-    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    ca_params.distinguished_name = DistinguishedName::new();
-    let ca_key = KeyPair::generate().unwrap();
-    let ca_issuer = CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
-    let mut leaf = CertificateParams::new(vec!["nozdormu-mesh.internal".to_owned()]).unwrap();
-    leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    leaf.extended_key_usages = vec![
-        ExtendedKeyUsagePurpose::ServerAuth,
-        ExtendedKeyUsagePurpose::ClientAuth,
-    ];
-    let leaf_key = KeyPair::generate().unwrap();
-    let leaf_cert = leaf.signed_by(&leaf_key, &ca_issuer).unwrap();
+    let read = |name| std::fs::read_to_string(std::env::var(name).expect(name)).expect(name);
     MeshRelayTlsConfig {
-        ca_pem: ca_issuer.pem(),
-        cert_pem: leaf_cert.pem(),
-        key_pem: Zeroizing::new(leaf_key.serialize_pem()),
-        server_name: Some("nozdormu-mesh.internal".to_owned()),
+        ca_pem: read("NOZDORMU_WAN_CA_PEM"),
+        cert_pem: read("NOZDORMU_WAN_CERT_PEM"),
+        key_pem: Zeroizing::new(read("NOZDORMU_WAN_KEY_PEM")),
+        server_name: None,
         pqc_strict: false,
     }
 }

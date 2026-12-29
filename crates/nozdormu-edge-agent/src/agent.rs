@@ -273,6 +273,9 @@ async fn run_single_session(
                     Ok(()) => {
                         sent.clear();
                         receipts.mark_changed();
+                        if let Some(bridge) = &config.mesh_bridge {
+                            bridge.identity_changed();
+                        }
                         info!(node_id = %config.node_id, "rotated WatchHub client certificate");
                     }
                     Err(error) => warn!(%error, "node certificate rotation deferred"),

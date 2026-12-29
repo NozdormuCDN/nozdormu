@@ -25,19 +25,14 @@ use hyper::body::{Body, Frame};
 use nozdormu_edge_upstream::{
     BoxBody, BoxMeshFuture, MeshL4Io, MeshL7DispatchOutcome, MeshRelayClient,
     MeshTerminalL7Handler, MeshUdpFlow, SendOptions, UpstreamError, UpstreamPoolManager,
-    UpstreamResponse, empty_body, with_mesh_direct_only,
+    UpstreamResponse, with_mesh_direct_only,
 };
 use nozdormu_proto::{MeshRouteColor, NodeId, UpstreamPoolId};
 use parking_lot::Mutex;
-use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{
-    ClientConfig, Connection, Endpoint, EndpointConfig, RecvStream, SendStream, ServerConfig,
-    TokioRuntime, TransportConfig, VarInt,
+    Connection, Endpoint, EndpointConfig, RecvStream, SendStream, TokioRuntime, TransportConfig,
+    VarInt,
 };
-use rustls::RootCertStore;
-use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::server::WebPkiClientVerifier;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UdpSocket;
@@ -52,6 +47,9 @@ use zeroize::Zeroizing;
 use crate::cspf::HARD_MAX_RELAY_HOPS;
 use crate::error::MeshError;
 use crate::probe_lsa::MeshEngineState;
+
+mod tls;
+use tls::{Peer, RelayTls};
 
 /// Mutual-TLS ALPN protocol negotiated between mesh relay `PoPs`.
 pub const MESH_ALPN: &[u8] = b"nozdormu-mesh/1";
@@ -69,12 +67,11 @@ const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 512 * 1024;
 const DEFAULT_DATAGRAM_BUF_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_RELAY_TIMEOUT: Duration = Duration::from_secs(5);
-const DEFAULT_SERVER_NAME: &str = "nozdormu-mesh.internal";
 const MAX_UDP_FLOW_QUEUE: usize = 256;
 const UDP_CONTROL_CLOSE: u32 = 0;
 
 /// PEM-encoded mutual-TLS material used by both server and client sides of [`MeshQuicRelay`].
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MeshRelayTlsConfig {
     /// PEM certificate bundle of the trusted mesh cluster CA.
     pub ca_pem: String,
@@ -166,9 +163,16 @@ struct L4UdpRelayAckV1 {
 type DatagramDemuxMap = Arc<Mutex<HashMap<u32, mpsc::Sender<Bytes>>>>;
 
 struct PooledPeerConn {
+    peer: Arc<Peer>,
     conn: Connection,
     demux: DatagramDemuxMap,
     telemetry: Arc<ProbTelemetryCollector>,
+}
+
+impl PooledPeerConn {
+    fn reusable(&self, state: &InnerRelayState) -> bool {
+        self.conn.close_reason().is_none() && self.peer.authorized(state)
+    }
 }
 
 struct ActiveRelayGuard {
@@ -196,9 +200,8 @@ struct InnerRelayState {
     upstreams: Arc<UpstreamPoolManager>,
     terminal_l7: ArcSwap<Option<Arc<dyn MeshTerminalL7Handler>>>,
     endpoint: Endpoint,
-    client_config: ClientConfig,
-    server_name: String,
-    outbound_conns: AsyncMutex<HashMap<SocketAddr, Arc<PooledPeerConn>>>,
+    tls: watch::Sender<Arc<RelayTls>>,
+    outbound_conns: Mutex<HashMap<NodeId, Arc<PooledPeerConn>>>,
     next_flow_id: AtomicU32,
     active_relays: Arc<AtomicU64>,
     active_udp_flows: Arc<AtomicU64>,
@@ -242,8 +245,12 @@ impl MeshQuicRelay {
         upstreams: Arc<UpstreamPoolManager>,
         tls: &MeshRelayTlsConfig,
     ) -> Result<Self, MeshError> {
-        let server_cfg = build_quic_server_config(tls)?;
-        let client_cfg = build_quic_client_config(tls)?;
+        if &local_node_id != engine.self_node() {
+            return Err(MeshError::Config(
+                "relay and mesh node IDs must match".into(),
+            ));
+        }
+        let tls = RelayTls::new(&local_node_id, tls)?;
         let std_udp = std::net::UdpSocket::bind(bind_addr)
             .map_err(|e| MeshError::Config(format!("failed to bind QUIC relay socket: {e}")))?;
         std_udp
@@ -255,7 +262,7 @@ impl MeshQuicRelay {
 
         let endpoint = Endpoint::new(
             EndpointConfig::default(),
-            Some(server_cfg),
+            Some((*tls.server).clone()),
             std_udp,
             Arc::new(TokioRuntime),
         )
@@ -267,12 +274,8 @@ impl MeshQuicRelay {
             upstreams,
             terminal_l7: ArcSwap::from_pointee(None),
             endpoint: endpoint.clone(),
-            client_config: client_cfg,
-            server_name: tls
-                .server_name
-                .clone()
-                .unwrap_or_else(|| DEFAULT_SERVER_NAME.to_owned()),
-            outbound_conns: AsyncMutex::new(HashMap::new()),
+            tls: watch::Sender::new(tls),
+            outbound_conns: Mutex::new(HashMap::new()),
             next_flow_id: AtomicU32::new(1),
             active_relays: Arc::new(AtomicU64::new(0)),
             active_udp_flows: Arc::new(AtomicU64::new(0)),
@@ -299,11 +302,8 @@ impl MeshQuicRelay {
                         };
                         let conn_inner = Arc::clone(&accept_inner);
                         tokio::spawn(async move {
-                            match inc.await {
-                                Ok(conn) => serve_inbound_connection(conn_inner, conn).await,
-                                Err(err) => {
-                                    tracing::debug!(error = %err, "mesh relay inbound QUIC accept failed");
-                                }
+                            if let Err(err) = serve_inbound_connection(conn_inner, inc).await {
+                                tracing::debug!(error = %err, "mesh relay inbound QUIC accept failed");
                             }
                         });
                     }
@@ -378,9 +378,12 @@ impl MeshQuicRelay {
         peer_addr: SocketAddr,
         header: &L7RelayRequestHeaderV1,
     ) -> Result<L7RelayResponseHeaderV1, MeshError> {
+        let target = self.inner.engine.relay_at(peer_addr).ok_or_else(|| {
+            MeshError::Config("expected a single relay at the requested address".into())
+        })?;
         let pooled = self
             .inner
-            .get_or_connect_peer(None, peer_addr)
+            .get_or_connect_peer(&target, peer_addr)
             .await
             .map_err(|e| MeshError::Config(e.to_string()))?;
         let (mut send, mut recv) = pooled
@@ -403,10 +406,17 @@ impl MeshQuicRelay {
             .map_err(|e| MeshError::Config(e.to_string()))
     }
 
-    /// Closes the QUIC endpoint and aborts the accept loop.
-    pub async fn shutdown(&self) {
+    #[doc = "Detach forwarding callbacks and close the endpoint for all relay handles."]
+    pub fn close(&self) {
         let _ = self.shutdown_tx.send(true);
+        self.set_terminal_l7_handler(None);
+        self.inner.upstreams.set_mesh_relay(None);
         self.inner.endpoint.close(VarInt::from_u32(0), b"shutdown");
+    }
+
+    #[doc = "Close the QUIC endpoint and join the accept loop."]
+    pub async fn shutdown(&self) {
+        self.close();
         let task = self.accept_task.lock().take();
         if let Some(handle) = task {
             handle.abort();
@@ -417,46 +427,62 @@ impl MeshQuicRelay {
 
 impl InnerRelayState {
     async fn get_or_connect_peer(
-        &self,
-        peer_id: Option<&NodeId>,
+        self: &Arc<Self>,
+        peer_id: &NodeId,
         addr: SocketAddr,
     ) -> Result<Arc<PooledPeerConn>, UpstreamError> {
-        {
-            let guard = self.outbound_conns.lock().await;
-            if let Some(existing) = guard.get(&addr)
-                && existing.conn.close_reason().is_none()
-            {
-                if let Some(id) = peer_id {
-                    let q = existing.telemetry.snapshot().last_cong_q_ema;
-                    self.engine.update_peer_windlord(id, q, 0);
-                }
-                return Ok(Arc::clone(existing));
-            }
+        if self.engine.peer_relay_addr(peer_id) != Some(addr) {
+            return Err(UpstreamError::Protocol(
+                "unauthorized mesh destination".into(),
+            ));
         }
-
+        if let Some(existing) = self.outbound_conns.lock().get(peer_id).cloned()
+            && existing.reusable(self)
+        {
+            let q = existing.telemetry.snapshot().last_cong_q_ema;
+            self.engine.update_peer_windlord(peer_id, q, 0);
+            return Ok(existing);
+        }
+        let tls = self.tls.borrow().clone();
         let telemetry = Arc::new(ProbTelemetryCollector::new());
-        let mut client_cfg = self.client_config.clone();
+        let mut client_cfg = tls.client.clone();
         client_cfg.transport_config(build_relay_transport_config(Some(Arc::clone(&telemetry))));
 
         let connecting = self
             .endpoint
-            .connect_with(client_cfg, addr, &self.server_name)
+            .connect_with(client_cfg, addr, &tls.name)
             .map_err(|e| UpstreamError::Protocol(format!("mesh QUIC connect error: {e}")))?;
         let conn = tokio::time::timeout(self.connect_timeout, connecting)
             .await
             .map_err(|_| UpstreamError::Timeout)?
             .map_err(|e| UpstreamError::Protocol(format!("mesh QUIC handshake failed: {e}")))?;
 
-        let demux: DatagramDemuxMap = Arc::new(Mutex::new(HashMap::new()));
-        spawn_datagram_demux_task(conn.clone(), Arc::clone(&demux));
-
+        let peer =
+            Peer::authenticate(self, tls, &conn, Some((peer_id, addr))).map_err(|error| {
+                conn.close(VarInt::from_u32(1), b"unauthorized relay");
+                UpstreamError::Protocol(error.to_string())
+            })?;
+        let mut guard = self.outbound_conns.lock();
+        if let Some(existing) = guard.get(peer_id)
+            && existing.reusable(self)
+        {
+            conn.close(VarInt::from_u32(0), b"duplicate relay");
+            return Ok(Arc::clone(existing));
+        }
+        if !peer.authorized(self) {
+            conn.close(VarInt::from_u32(1), b"stale relay");
+            return Err(UpstreamError::Protocol(
+                "mesh membership changed during handshake".into(),
+            ));
+        }
+        let demux = spawn_datagram_demux_task(Arc::clone(self), conn.clone(), peer.clone());
         let pooled = Arc::new(PooledPeerConn {
+            peer,
             conn,
             demux,
             telemetry,
         });
-        let mut guard = self.outbound_conns.lock().await;
-        guard.insert(addr, Arc::clone(&pooled));
+        guard.insert(peer_id.clone(), Arc::clone(&pooled));
         Ok(pooled)
     }
 
@@ -523,11 +549,7 @@ impl MeshRelayClient for MeshQuicRelay {
                 hdr.hop_budget = HARD_MAX_RELAY_HOPS + 1;
                 hdr.visited = vec![self.inner.local_node_id.as_str().to_owned()];
 
-                match self
-                    .inner
-                    .get_or_connect_peer(Some(&first_id), first_addr)
-                    .await
-                {
+                match self.inner.get_or_connect_peer(&first_id, first_addr).await {
                     Ok(pooled) => match pooled.conn.open_bi().await {
                         Ok((mut send, recv)) => {
                             let write_res = async {
@@ -633,7 +655,7 @@ impl MeshRelayClient for MeshQuicRelay {
             let res = async {
                 let pooled = self
                     .inner
-                    .get_or_connect_peer(Some(&first_id), first_addr)
+                    .get_or_connect_peer(&first_id, first_addr)
                     .await?;
                 let (mut send, mut recv) =
                     pooled.conn.open_bi().await.map_err(|e| {
@@ -696,7 +718,7 @@ impl MeshRelayClient for MeshQuicRelay {
             let res = async {
                 let pooled = self
                     .inner
-                    .get_or_connect_peer(Some(&first_id), first_addr)
+                    .get_or_connect_peer(&first_id, first_addr)
                     .await?;
                 let (mut send, mut recv) =
                     pooled.conn.open_bi().await.map_err(|e| {
@@ -769,12 +791,25 @@ impl MeshRelayClient for MeshQuicRelay {
     }
 }
 
-async fn serve_inbound_connection(state: Arc<InnerRelayState>, conn: Connection) {
-    let demux: DatagramDemuxMap = Arc::new(Mutex::new(HashMap::new()));
-    spawn_datagram_demux_task(conn.clone(), Arc::clone(&demux));
-
+async fn serve_inbound_connection(
+    state: Arc<InnerRelayState>,
+    incoming: quinn::Incoming,
+) -> Result<(), MeshError> {
+    let tls = state.tls.borrow().clone();
+    let connecting = incoming
+        .accept_with(tls.server.clone())
+        .map_err(|e| MeshError::Quic(e.to_string()))?;
+    let conn = tokio::time::timeout(state.connect_timeout, connecting)
+        .await
+        .map_err(|_| MeshError::Quic("mesh handshake timed out".into()))?
+        .map_err(|e| MeshError::Quic(e.to_string()))?;
+    let peer = Peer::authenticate(&state, tls, &conn, None).inspect_err(|_| {
+        conn.close(VarInt::from_u32(1), b"unauthorized relay");
+    })?;
+    let demux = spawn_datagram_demux_task(state.clone(), conn.clone(), peer.clone());
     while let Ok((send, mut recv)) = conn.accept_bi().await {
         let st = Arc::clone(&state);
+        let peer = peer.clone();
         let c = conn.clone();
         let d = Arc::clone(&demux);
         tokio::spawn(async move {
@@ -783,18 +818,20 @@ async fn serve_inbound_connection(state: Arc<InnerRelayState>, conn: Connection)
                 return;
             }
             match kind[0] {
-                STREAM_KIND_L7 => Box::pin(handle_inbound_l7(st, send, recv)).await,
-                STREAM_KIND_L4_TCP => handle_inbound_l4_tcp(st, send, recv).await,
-                STREAM_KIND_L4_UDP => handle_inbound_l4_udp(st, c, d, send, recv).await,
+                STREAM_KIND_L7 => Box::pin(handle_inbound_l7(st, &peer, send, recv)).await,
+                STREAM_KIND_L4_TCP => handle_inbound_l4_tcp(st, &peer, send, recv).await,
+                STREAM_KIND_L4_UDP => handle_inbound_l4_udp(st, &peer, c, d, send, recv).await,
                 _ => {}
             }
         });
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_lines)]
 async fn handle_inbound_l7(
     state: Arc<InnerRelayState>,
+    peer: &Peer,
     mut send: SendStream,
     mut recv: RecvStream,
 ) {
@@ -803,14 +840,12 @@ async fn handle_inbound_l7(
     else {
         return;
     };
+    if !peer.permits_hop(&state, &hdr.visited) {
+        let _ = send_l7_error(&mut send, StatusCode::FORBIDDEN).await;
+        return;
+    }
     if !state.check_and_record_hop(hdr.hop_budget, &mut hdr.visited) {
-        let loop_resp = L7RelayResponseHeaderV1 {
-            status: StatusCode::LOOP_DETECTED.as_u16(),
-            headers: vec![("content-type".to_owned(), b"text/plain".to_vec())],
-        };
-        let _ = write_postcard_frame(&mut send, &loop_resp).await;
-        let _ = send.write_all(&BODY_EOF_SENTINEL.to_be_bytes()).await;
-        let _ = send.finish();
+        let _ = send_l7_error(&mut send, StatusCode::LOOP_DETECTED).await;
         return;
     }
     hdr.hop_budget = hdr.hop_budget.saturating_sub(1);
@@ -824,7 +859,7 @@ async fn handle_inbound_l7(
             let _ = send_l7_error(&mut send, StatusCode::BAD_GATEWAY).await;
             return;
         };
-        let Ok(pooled) = state.get_or_connect_peer(Some(&next_node), next_addr).await else {
+        let Ok(pooled) = state.get_or_connect_peer(&next_node, next_addr).await else {
             let _ = send_l7_error(&mut send, StatusCode::BAD_GATEWAY).await;
             return;
         };
@@ -917,6 +952,7 @@ async fn handle_inbound_l7(
 
 async fn handle_inbound_l4_tcp(
     state: Arc<InnerRelayState>,
+    peer: &Peer,
     mut send: SendStream,
     mut recv: RecvStream,
 ) {
@@ -924,6 +960,9 @@ async fn handle_inbound_l4_tcp(
     else {
         return;
     };
+    if !peer.permits_hop(&state, &hdr.visited) {
+        return;
+    }
     if !state.check_and_record_hop(hdr.hop_budget, &mut hdr.visited) {
         let _ = write_postcard_frame(
             &mut send,
@@ -948,7 +987,7 @@ async fn handle_inbound_l4_tcp(
             let _ = write_l4_tcp_err(&mut send, "missing next hop addr").await;
             return;
         };
-        let Ok(pooled) = state.get_or_connect_peer(Some(&next_node), next_addr).await else {
+        let Ok(pooled) = state.get_or_connect_peer(&next_node, next_addr).await else {
             let _ = write_l4_tcp_err(&mut send, "next hop connect failed").await;
             return;
         };
@@ -1016,6 +1055,7 @@ async fn handle_inbound_l4_tcp(
 #[allow(clippy::too_many_lines)]
 async fn handle_inbound_l4_udp(
     state: Arc<InnerRelayState>,
+    peer: &Peer,
     client_conn: Connection,
     client_demux: DatagramDemuxMap,
     mut client_send: SendStream,
@@ -1026,6 +1066,9 @@ async fn handle_inbound_l4_udp(
     else {
         return;
     };
+    if !peer.permits_hop(&state, &hdr.visited) {
+        return;
+    }
     if !state.check_and_record_hop(hdr.hop_budget, &mut hdr.visited) {
         let _ = write_postcard_frame(
             &mut client_send,
@@ -1058,7 +1101,7 @@ async fn handle_inbound_l4_udp(
                 .peer_relay_addr(&next_node)
                 .ok_or_else(|| "missing next hop addr".to_owned())?;
             let pooled = state
-                .get_or_connect_peer(Some(&next_node), next_addr)
+                .get_or_connect_peer(&next_node, next_addr)
                 .await
                 .map_err(|e| e.to_string())?;
             let (mut n_send, mut n_recv) =
@@ -1249,20 +1292,40 @@ async fn run_terminal_udp_loop(
     }
 }
 
-fn spawn_datagram_demux_task(conn: Connection, demux: DatagramDemuxMap) {
+fn spawn_datagram_demux_task(
+    state: Arc<InnerRelayState>,
+    conn: Connection,
+    peer: Arc<Peer>,
+) -> DatagramDemuxMap {
+    let flows: DatagramDemuxMap = Arc::default();
+    let demux = flows.clone();
     tokio::spawn(async move {
-        while let Ok(dgram) = conn.read_datagram().await {
-            if dgram.len() < 4 {
-                continue;
+        let packets = async {
+            while let Ok(dgram) = conn.read_datagram().await {
+                if dgram.len() < 4 {
+                    continue;
+                }
+                let flow_id = u32::from_be_bytes([dgram[0], dgram[1], dgram[2], dgram[3]]);
+                let payload = dgram.slice(4..);
+                if let Some(tx) = demux.lock().get(&flow_id).cloned() {
+                    let _ = tx.try_send(payload);
+                }
             }
-            let flow_id = u32::from_be_bytes([dgram[0], dgram[1], dgram[2], dgram[3]]);
-            let payload = dgram.slice(4..);
-            if let Some(tx) = demux.lock().get(&flow_id).cloned() {
-                let _ = tx.try_send(payload);
-            }
+        };
+        tokio::select! {
+            () = peer.watch(&state, &conn) => {},
+            () = packets => {},
         }
         demux.lock().clear();
+        let mut pool = state.outbound_conns.lock();
+        if pool
+            .get(&peer.node)
+            .is_some_and(|entry| entry.conn.stable_id() == conn.stable_id())
+        {
+            pool.remove(&peer.node);
+        }
     });
+    flows
 }
 
 async fn send_udp_payload(
@@ -1777,87 +1840,4 @@ fn build_relay_transport_config(
     transport.keep_alive_interval(Some(Duration::from_secs(5)));
     transport.max_idle_timeout(Some(VarInt::from_u32(30_000).into()));
     Arc::new(transport)
-}
-
-fn parse_certs_and_key(
-    tls: &MeshRelayTlsConfig,
-) -> Result<
-    (
-        RootCertStore,
-        Vec<CertificateDer<'static>>,
-        PrivateKeyDer<'static>,
-    ),
-    MeshError,
-> {
-    let mut roots = RootCertStore::empty();
-    let ca_certs: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_slice_iter(tls.ca_pem.as_bytes())
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| MeshError::Config(format!("invalid mesh CA PEM: {e}")))?;
-    if ca_certs.is_empty() {
-        return Err(MeshError::Config(
-            "mesh CA PEM contained no certs".to_owned(),
-        ));
-    }
-    for cert in ca_certs {
-        roots
-            .add(cert)
-            .map_err(|e| MeshError::Config(format!("failed to add mesh CA cert: {e}")))?;
-    }
-    let chain: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_slice_iter(tls.cert_pem.as_bytes())
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| MeshError::Config(format!("invalid mesh node cert PEM: {e}")))?;
-    if chain.is_empty() {
-        return Err(MeshError::Config(
-            "mesh node cert PEM contained no certs".to_owned(),
-        ));
-    }
-    let key = PrivateKeyDer::from_pem_slice(tls.key_pem.as_bytes())
-        .map_err(|e| MeshError::Config(format!("invalid mesh node key PEM: {e}")))?;
-    Ok((roots, chain, key))
-}
-
-fn build_quic_server_config(tls: &MeshRelayTlsConfig) -> Result<ServerConfig, MeshError> {
-    let (roots, chain, key) = parse_certs_and_key(tls)?;
-    let provider = nozdormu_proto::tls::provider_for_pqc_strict(tls.pqc_strict);
-    let verifier =
-        WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
-            .build()
-            .map_err(|e| MeshError::Config(format!("mesh client verifier failed: {e}")))?;
-    let mut server_tls = rustls::ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|e| MeshError::Config(e.to_string()))?
-        .with_client_cert_verifier(verifier)
-        .with_single_cert(chain, key)
-        .map_err(|e| MeshError::Config(format!("mesh server cert/key error: {e}")))?;
-    server_tls.alpn_protocols = vec![MESH_ALPN.to_vec()];
-    let quic_crypto = QuicServerConfig::try_from(server_tls)
-        .map_err(|e| MeshError::Config(format!("mesh QuicServerConfig error: {e}")))?;
-    let mut cfg = ServerConfig::with_crypto(Arc::new(quic_crypto));
-    cfg.transport_config(build_relay_transport_config(None));
-    Ok(cfg)
-}
-
-fn build_quic_client_config(tls: &MeshRelayTlsConfig) -> Result<ClientConfig, MeshError> {
-    let (roots, chain, key) = parse_certs_and_key(tls)?;
-    let provider = nozdormu_proto::tls::provider_for_pqc_strict(tls.pqc_strict);
-    let mut client_tls = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|e| MeshError::Config(e.to_string()))?
-        .with_root_certificates(roots)
-        .with_client_auth_cert(chain, key)
-        .map_err(|e| MeshError::Config(format!("mesh client cert/key error: {e}")))?;
-    client_tls.alpn_protocols = vec![MESH_ALPN.to_vec()];
-    let quic_crypto = QuicClientConfig::try_from(client_tls)
-        .map_err(|e| MeshError::Config(format!("mesh QuicClientConfig error: {e}")))?;
-    let mut cfg = ClientConfig::new(Arc::new(quic_crypto));
-    cfg.transport_config(build_relay_transport_config(None));
-    Ok(cfg)
-}
-
-/// Ensures `empty_body` stays linked cleanly without unused warnings in minimal builds.
-#[allow(dead_code)]
-fn _unused_empty_body() -> BoxBody {
-    empty_body()
 }
