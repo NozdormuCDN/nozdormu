@@ -142,6 +142,32 @@ async fn automatic_https_uses_grants_and_durable_operations() {
     }
     let renewed = record().await.unwrap().json::<Value>().await.unwrap();
     assert_eq!(renewed["generation"], 2);
+    assert_eq!(renewed["activity"]["orders"], 0);
+    assert_eq!(renewed["activity"]["claims"], 2);
+    assert_eq!(renewed["activity"]["retries"], 0);
+    let obs = h
+        .client
+        .post(format!("{}/obs/automation", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<nozdormu_proto::ObservationSessionSnapshot>()
+        .await
+        .unwrap();
+    let metrics: std::collections::BTreeMap<_, _> = obs
+        .metrics
+        .iter()
+        .map(|m| (m.name.as_str(), m.current_val))
+        .collect();
+    assert_eq!(metrics["certificate_claims_total"], 2);
+    assert_eq!(
+        metrics["certificate_queue_delay_ms_total"],
+        renewed["activity"]["queue_delay_ms"].as_u64().unwrap()
+    );
+    assert_eq!(metrics["certificate_deliveries_total"], 0);
+    assert_eq!(metrics["certificate_delivery_lag_ms_total"], 0);
     assert_ne!(
         renewed["staged"]["info"]["fingerprint"],
         staged["staged"]["info"]["fingerprint"]

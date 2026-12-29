@@ -243,7 +243,7 @@ impl Change {
 
     pub(crate) fn origin_write(&self) -> Option<UpstreamPoolId> {
         match self {
-            Self::Save(record) => record.origin_pool(),
+            Self::Save(record, _) => record.origin_pool(),
             _ => None,
         }
     }

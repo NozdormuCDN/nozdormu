@@ -167,9 +167,23 @@ async fn exercise(
         second.commit_certificate_lifecycle(competing).await,
         Err(StoreError::Conflict)
     ));
+    assert_eq!(acquired.activity.claims, 1);
+    assert!(acquired.activity.queue_delay_ms < 60_000);
+    assert_eq!(acquired.activity.retries, 0);
     let stale = acquired.clone();
     let current = acquired.state.claim("second", now, 30)?;
     let mut record = second.commit_certificate_lifecycle(acquired).await?;
+    assert_eq!(record.activity.claims, 2);
+    assert_eq!(record.activity.retries, 1);
+    assert_eq!(record.activity.orders, 0);
+    record.state.sending(current, now)?;
+    let mut record = second.commit_certificate_lifecycle(record).await?;
+    record
+        .state
+        .receipt(current, "https://ca.example.org/order/1", now)?;
+    let record = second.commit_certificate_lifecycle(record).await?;
+    let mut record = second.commit_certificate_lifecycle(record).await?;
+    assert_eq!(record.activity.orders, 1);
     assert_eq!(store.current_revision().await?, site_rev);
     assert!(store.get_certificate(&id).await?.is_none());
     record.state.stage(
@@ -194,6 +208,10 @@ async fn exercise(
         second.commit_certificate_lifecycle(stale).await,
         Err(StoreError::Conflict)
     ));
+    let metrics = std::collections::BTreeMap::from(second.certificate_metrics());
+    assert_eq!(metrics["certificate_orders_total"], 1);
+    assert_eq!(metrics["certificate_retries_total"], 1);
+    assert_eq!(metrics["certificate_stale_writes_total"], 2);
     let published = site_rev.next();
     assert_eq!(record.revision, published);
     let snap = second.build_edge_snapshot(&cipher).await?;
@@ -227,6 +245,21 @@ async fn exercise(
     record.state.observe(ack.clone(), now)?;
     let mut record = store.commit_certificate_lifecycle(record).await?;
     assert_eq!(store.current_revision().await?, published);
+    assert_eq!(record.activity.deliveries, 0);
+    let mut reduced = record.clone();
+    let mut scope = intent.clone();
+    scope.plan.targets.remove("pop-b");
+    reduced.state.reconcile(scope)?;
+    assert!(reduced.state.active.is_some());
+    let mut final_ack = ack.clone();
+    final_ack.target = "pop-b".into();
+    record.state.observe(final_ack.clone(), now)?;
+    let mut record = second.commit_certificate_lifecycle(record).await?;
+    assert_eq!(record.activity.deliveries, 1);
+    record.state.observe(final_ack, now)?;
+    let mut record = store.commit_certificate_lifecycle(record).await?;
+    assert_eq!(record.activity.deliveries, 1);
+    assert_eq!(record.activity.orders, 1);
     let mut changed = intent;
     changed.plan.targets.remove("pop-b");
     record.state.reconcile(changed)?;

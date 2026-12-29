@@ -104,6 +104,9 @@ pub trait CtrlStore: Send + Sync {
         tenant: Option<&TenantId>,
     ) -> StoreFuture<'_, Vec<crate::CertificateLifecycle>>;
 
+    #[doc = "Committed certificate counters and rejected stale writers for this controller."]
+    fn certificate_metrics(&self) -> crate::CertificateSamples;
+
     #[doc = "Conditionally persist a lifecycle and publish serving changes atomically."]
     fn commit_certificate_lifecycle(
         &self,

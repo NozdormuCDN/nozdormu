@@ -54,6 +54,8 @@ Deploy matching [WatchHub stream schemas](../crates/nozdormu-proto/src/framing.r
 
 An automatic binding returns 503 with `Retry-After` until the worker verifies the distributed leaf on the enabled HTTPS and QUIC endpoints. Follow `pending_targets` and `observations` in `certs status` during rollout. [Handshake checks](../crates/nozdormu-edge-tls/src/probe.rs) · [Deployment receipts](../crates/nozdormu-edge-tls/src/router.rs)
 
+Use `activity` in `certs status` for cumulative [per-binding measurements](../crates/nozdormu-ctrl-store/src/certificates/metrics.rs). Compare `orders` with saved ACME receipts. Divide `queue_delay_ms` by `claims` and `delivery_lag_ms` by `deliveries` when the denominator is positive. For a controller interval, compare the `certificate_*_total` counters from `POST` and `DELETE /obs/{session_id}` on the same replica. [Observation sessions](../crates/nozdormu-ctrl-api/src/routes.rs)
+
 ## Origin clients
 
 For standalone Edge, set `client_cert_path`, `client_key_path` and optionally `ca_path` under `upstreams.origin_mtls`. For server-only private trust supply just `ca_path`. Each pool accepts a matching key and valid chain together. [Local reload](../crates/nozdormu-edge/src/runtime/credentials.rs)

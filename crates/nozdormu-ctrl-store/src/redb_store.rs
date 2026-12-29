@@ -8,7 +8,7 @@ mod certificates;
 mod upstreams;
 use crate::nodes::{NodeCertificate, NodeRecord, NodeUpdate};
 
-use crate::certificates::{CertificateLifecycle, Change};
+use crate::certificates::{CertificateLifecycle, CertificateMetrics, Change};
 use std::path::Path;
 use std::sync::Arc;
 use zilliax::hosted::Intent;
@@ -78,6 +78,7 @@ pub struct RedbCtrlStore {
     dns_rev_tx: broadcast::Sender<Revision>,
     node_tx: broadcast::Sender<NodeId>,
     edge_commit_lock: Arc<Mutex<()>>,
+    certificate_metrics: Arc<CertificateMetrics>,
 }
 
 impl RedbCtrlStore {
@@ -140,6 +141,7 @@ impl RedbCtrlStore {
             dns_rev_tx,
             node_tx: broadcast::channel(256).0,
             edge_commit_lock: Arc::new(Mutex::new(())),
+            certificate_metrics: Arc::default(),
         })
     }
 
@@ -764,15 +766,26 @@ impl CtrlStore for RedbCtrlStore {
         })
     }
 
+    fn certificate_metrics(&self) -> crate::CertificateSamples {
+        self.certificate_metrics.snapshot()
+    }
+
     fn commit_certificate_lifecycle(
         &self,
         record: CertificateLifecycle,
     ) -> StoreFuture<'_, CertificateLifecycle> {
         Box::pin(async move {
-            self.change_certificate(record.id(), Change::Save(Box::new(record)))
+            let before = record.activity;
+            let saved = self
+                .change_certificate(
+                    record.id(),
+                    Change::Save(Box::new(record), Arc::clone(&self.certificate_metrics)),
+                )
                 .await?
                 .0
-                .ok_or(StoreError::Conflict)
+                .ok_or(StoreError::Conflict)?;
+            self.certificate_metrics.committed(before, saved.activity);
+            Ok(saved)
         })
     }
 
@@ -2300,6 +2313,7 @@ mod revision_write_tests {
                 dns_rev_tx,
                 node_tx: broadcast::channel(1).0,
                 edge_commit_lock: Arc::new(Mutex::new(())),
+                certificate_metrics: Arc::default(),
             };
             armed.store(true, Ordering::Relaxed);
             let result = if dns {

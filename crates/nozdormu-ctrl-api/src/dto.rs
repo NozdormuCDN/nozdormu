@@ -834,6 +834,8 @@ pub struct ManagedCertificateStatus {
     pub pending_targets: Vec<String>,
     #[doc = "Next scheduled action in Unix seconds."]
     pub next_action: Option<i64>,
+    #[doc = "Cumulative order, scheduling and delivery measurements."]
+    pub activity: nozdormu_ctrl_store::CertificateActivity,
     #[doc = "Consecutive failures."]
     pub failures: u32,
     #[doc = "Most recent issuer failure."]
@@ -870,6 +872,7 @@ impl From<nozdormu_ctrl_store::CertificateLifecycle> for CertificateStatus {
             observations: state.observations.into_values().collect(),
             pending_targets,
             next_action,
+            activity: record.activity,
             failures: state.failures,
             failure: state.failure,
             withdrawn: state.withdrawn,

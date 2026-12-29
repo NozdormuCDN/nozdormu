@@ -227,12 +227,14 @@ async fn ctrl_obs_metrics_with_depth(
         .await
         .map_or(0, nozdormu_proto::Revision::as_u64);
     let open_fds = nozdormu_proto::current_open_fds();
-    vec![
+    let mut samples = vec![
         ("edge_revision", edge_revision),
         ("connected_edge_nodes", connected_edge),
         ("open_fds", open_fds),
         ("queue_depth", queue_depth),
-    ]
+    ];
+    samples.extend(state.hub.store().certificate_metrics());
+    samples
 }
 
 async fn obs_start(

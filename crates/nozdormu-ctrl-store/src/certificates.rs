@@ -1,4 +1,10 @@
+mod metrics;
+
+pub(crate) use metrics::CertificateMetrics;
+pub use metrics::{CertificateActivity, CertificateSamples};
+
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use nozdormu_proto::{
     CertId, CertSource, CertificateBundleDto, CertificateDelivery, Revision, SealedBlob,
@@ -23,6 +29,13 @@ pub struct CertificateLifecycle {
     pub owners: BTreeSet<SiteId>,
     #[doc = "The issuer state, with envelope-encrypted private keys."]
     pub state: Managed<SealedBlob>,
+    #[doc = "Cumulative measurements across owners and renewals."]
+    #[serde(default)]
+    pub activity: CertificateActivity,
+    #[serde(default)]
+    queued_at_ms: Option<u64>,
+    #[serde(default)]
+    published_at_ms: Option<u64>,
 }
 
 impl CertificateLifecycle {
@@ -43,6 +56,9 @@ impl CertificateLifecycle {
             revision: Revision::ZERO,
             owners: BTreeSet::new(),
             state: Managed::new(intent),
+            activity: CertificateActivity::default(),
+            queued_at_ms: None,
+            published_at_ms: None,
         }
     }
 
@@ -61,16 +77,29 @@ impl CertificateLifecycle {
         TenantId::from(self.state.intent.plan.slot.tenant.as_str())
     }
 
-    fn validate_write(&self, old: Option<&Self>) -> Result<(), StoreError> {
+    fn validate_write(
+        &self,
+        old: Option<&Self>,
+        metrics: &CertificateMetrics,
+    ) -> Result<(), StoreError> {
         if self.version != old.map_or(0, |r| r.version)
             || old.is_some_and(|r| {
-                r.state.intent.plan.slot != self.state.intent.plan.slot
-                    || r.owners != self.owners
-                    || self.state.epoch < r.state.epoch
+                self.state.epoch < r.state.epoch
                     || self.state.generation < r.state.generation
                     || self.state.deployment < r.state.deployment
             })
-            || (old.is_none() && !self.owners.is_empty())
+        {
+            metrics.stale_write();
+            return Err(StoreError::Conflict);
+        }
+        if self.activity != old.map_or_else(CertificateActivity::default, |r| r.activity)
+            || old.map_or_else(
+                || !self.owners.is_empty(),
+                |r| {
+                    r.state.intent.plan.slot != self.state.intent.plan.slot
+                        || r.owners != self.owners
+                },
+            )
         {
             return Err(StoreError::Conflict);
         }
@@ -194,7 +223,7 @@ impl CertificateLifecycle {
 }
 
 pub(crate) enum Change {
-    Save(Box<CertificateLifecycle>),
+    Save(Box<CertificateLifecycle>, Arc<CertificateMetrics>),
     Adopt(Box<CertificateLifecycle>, Box<CertificateBundleDto>),
     Site(SiteId, Option<Box<Intent>>),
     Pool {
@@ -243,8 +272,8 @@ impl Change {
                 }
                 *record
             }
-            Self::Save(record) => {
-                record.validate_write(old)?;
+            Self::Save(record, metrics) => {
+                record.validate_write(old, &metrics)?;
                 if let Some(mut pool) = origin {
                     let original = pool.clone();
                     pool.bind_origin(&record)?;
@@ -295,6 +324,7 @@ impl Change {
         }
         record.revision = old.map_or(Revision::ZERO, |r| r.revision);
         if old != Some(&record) {
+            record.measure(old, crate::now_unix_ms());
             record.version = record
                 .version
                 .checked_add(1)
