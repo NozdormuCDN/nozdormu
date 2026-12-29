@@ -789,6 +789,9 @@ pub struct BackendPolicyTargetRef {
     pub kind: String,
     /// Name.
     pub name: String,
+    #[doc = "Name of the Service port selected by this policy."]
+    #[serde(default)]
+    pub section_name: Option<String>,
 }
 
 /// `BackendTlsValidation`.
@@ -801,6 +804,12 @@ pub struct BackendTlsValidation {
     /// Optional CA cert ConfigMap/Secret refs.
     #[serde(default)]
     pub ca_certificate_refs: Vec<SecretObjectReference>,
+    #[doc = "Predefined server trust, mutually exclusive with local CA references."]
+    #[serde(default, rename = "wellKnownCACertificates")]
+    pub well_known_ca_certificates: Option<String>,
+    #[doc = "Explicit SAN constraints require verification independent of the SNI."]
+    #[serde(default)]
+    pub subject_alt_names: Vec<serde_json::Value>,
 }
 
 impl KubeResource for BackendTlsPolicy {

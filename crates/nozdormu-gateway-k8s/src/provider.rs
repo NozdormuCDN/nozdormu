@@ -8,11 +8,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use nozdormu_gateway_ir::{GlobalFeatureGates, ProviderEvent};
+use nozdormu_gateway_ir::{EndpointDelta, GlobalFeatureGates, ProviderEvent};
 use nozdormu_k8s_client::{
     KubeClient, KubeClientConfig, KubeError, LeaseConfig, LeaseElector, LeaseHandle, Reflector,
     ReflectorStore, StatusDeduplicator,
 };
+use nozdormu_proto::UpstreamPoolId;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{Notify, mpsc, watch};
@@ -576,12 +577,21 @@ impl KubeEmbeddedProvider {
             }
 
             let mut dedup = StatusDeduplicator::new();
+            let mut published = HashMap::new();
             let emit_full = async |gen_num: u64,
+                                   published: &mut HashMap<UpstreamPoolId, bool>,
                                    dedup: &mut StatusDeduplicator,
                                    leader: bool|
                    -> bool {
                 let input = stores.snapshot_input();
                 let out = GatewayTranslator::translate(&input, &trans_cfg, gen_num, gen_num);
+                published.clear();
+                published.extend(out.snapshot.upstreams.iter().map(|pool| {
+                    (
+                        pool.id.clone(),
+                        pool.origin_sni.is_some() || pool.protocol.requires_tls(),
+                    )
+                }));
                 if let (Some(https), Some(policy)) = (&https_tx, &trans_cfg.auto_tls) {
                     let desired = Arc::new(Desired::build(
                         policy,
@@ -647,7 +657,7 @@ impl KubeEmbeddedProvider {
 
             let g1 = gen_bg.fetch_add(1, Ordering::AcqRel) + 1;
             let initial_leader = *leader_bg.borrow();
-            if !emit_full(g1, &mut dedup, initial_leader).await {
+            if !emit_full(g1, &mut published, &mut dedup, initial_leader).await {
                 return;
             }
             synced_bg.store(true, Ordering::Release);
@@ -662,7 +672,7 @@ impl KubeEmbeddedProvider {
                         }
                         let g = gen_bg.fetch_add(1, Ordering::AcqRel) + 1;
                         let is_leader = *leader_watch.borrow();
-                        if !emit_full(g, &mut dedup, is_leader).await {
+                        if !emit_full(g, &mut published, &mut dedup, is_leader).await {
                             break;
                         }
                     }
@@ -670,6 +680,11 @@ impl KubeEmbeddedProvider {
                         let input = stores.snapshot_input();
                         let deltas = GatewayTranslator::translate_endpoint_slice_deltas(&input, &es);
                         for d in deltas {
+                            if let EndpointDelta::UpsertPoolEndpoints { pool_id, endpoints } = &d
+                                && !published.get(pool_id).is_some_and(|tls| endpoints.iter().all(|ep| ep.tls == *tls))
+                            {
+                                continue;
+                            }
                             if tx.send(ProviderEvent::EndpointDelta(d)).await.is_err() {
                                 return;
                             }
@@ -681,7 +696,7 @@ impl KubeEmbeddedProvider {
                             // Newly elected leader: flush status updates.
                             dedup = StatusDeduplicator::new();
                             let g = gen_bg.fetch_add(1, Ordering::AcqRel) + 1;
-                            if !emit_full(g, &mut dedup, true).await {
+                            if !emit_full(g, &mut published, &mut dedup, true).await {
                                 break;
                             }
                         }

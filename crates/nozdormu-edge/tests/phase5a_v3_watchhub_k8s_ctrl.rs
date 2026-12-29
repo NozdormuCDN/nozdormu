@@ -166,12 +166,34 @@ async fn handle_mock(
     )
 }
 
-async fn spawn_tag_backend(tag: &'static str) -> SocketAddr {
+async fn spawn_tag_backend(tag: &'static str) -> (SocketAddr, String) {
+    use rustls_pki_types::{PrivateKeyDer, pem::PemObject as _};
+
+    let (leaf, root) = nozdormu_test_pki::server(["svc.app.svc.cluster.local"]);
+    let server =
+        rustls::ServerConfig::builder_with_provider(nozdormu_proto::tls::pqc_priority_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                leaf.chain.der().unwrap(),
+                PrivateKeyDer::from_pem_slice(leaf.key_pem().as_bytes()).unwrap(),
+            )
+            .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move {
         while let Ok((s, _)) = l.accept().await {
+            let acceptor = acceptor.clone();
             tokio::spawn(async move {
+                let Ok(s) = acceptor.accept(s).await else {
+                    return;
+                };
+                assert_eq!(
+                    s.get_ref().1.server_name(),
+                    Some("svc.app.svc.cluster.local")
+                );
                 let svc = service_fn(move |_req: Request<Incoming>| async move {
                     Ok::<_, Infallible>(
                         Response::builder()
@@ -186,7 +208,7 @@ async fn spawn_tag_backend(tag: &'static str) -> SocketAddr {
             });
         }
     });
-    addr
+    (addr, root)
 }
 
 async fn http_get_body(addr: SocketAddr, host: &str, uri: &str) -> (StatusCode, String) {
@@ -239,8 +261,30 @@ fn proto_v3_frames_preserve_legacy_wire_compatibility() {
 #[tokio::test]
 async fn stateless_k8s_ctrl_pushes_v3_snapshot_and_endpoint_delta_over_mtls() {
     let api = MockApi::start().await;
-    let pod_a = spawn_tag_backend("pod-a-v3").await;
-    let pod_b = spawn_tag_backend("pod-b-v3").await;
+    let (pod_a, root_a) = spawn_tag_backend("pod-a-v3").await;
+    let (pod_b, root_b) = spawn_tag_backend("pod-b-v3").await;
+    let set_root = |name: &str, pem: &str, event: &str| {
+        api.put_event(
+            event,
+            &format!("/api/v1/namespaces/app/configmaps/{name}"),
+            json!({
+                "metadata":{"name":name,"namespace":"app"}, "data":{"ca.crt":pem}
+            }),
+        );
+    };
+    set_root("current", &root_a, "ADDED");
+    set_root("next", &root_b, "ADDED");
+    api.put_event(
+        "ADDED",
+        "/apis/gateway.networking.k8s.io/v1/namespaces/app/backendtlspolicies/tls",
+        json!({
+            "metadata":{"namespace":"app", "name":"tls"},
+            "spec":{"targetRefs":[{"group":"","kind":"Service","name":"svc", "sectionName":"http"}],
+            "validation":{"hostname":"svc.app.svc.cluster.local", "caCertificateRefs":[
+                {"group":"","kind":"ConfigMap","name":"current"},
+                {"group":"","kind":"ConfigMap","name":"next"}]}}
+        }),
+    );
 
     api.put_event(
         "ADDED",
@@ -370,6 +414,19 @@ async fn stateless_k8s_ctrl_pushes_v3_snapshot_and_endpoint_delta_over_mtls() {
         http_get_body(http_addr, "v3.k8s.local", "/").await,
         (StatusCode::OK, "pod-b-v3".into())
     );
+    for (root, expected) in [
+        ("malformed", StatusCode::INTERNAL_SERVER_ERROR),
+        (root_b.as_str(), StatusCode::OK),
+    ] {
+        set_root("next", root, "MODIFIED");
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while http_get_body(http_addr, "v3.k8s.local", "/").await.0 != expected {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .expect("V3 must apply the active trust policy");
+    }
     rejoined.shutdown().await;
     let agent = cluster.to_agent_config(None).unwrap();
     assert!(

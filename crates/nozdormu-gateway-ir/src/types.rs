@@ -394,6 +394,14 @@ pub enum UpstreamProtocol {
     Udp,
 }
 
+impl UpstreamProtocol {
+    #[doc = "Whether the selected transport always uses TLS, even when no custom roots are configured."]
+    #[must_use]
+    pub const fn requires_tls(self) -> bool {
+        matches!(self, Self::H2Tls | Self::H3 | Self::AutoH3)
+    }
+}
+
 /// Endpoint lifecycle status mapped from Kubernetes `EndpointSlice` conditions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

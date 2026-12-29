@@ -108,7 +108,7 @@ fn automatic_binding_requires_an_accepted_granted_route_and_uses_scoped_ports() 
         out.snapshot.http_routes[1].matches[0].hostnames,
         ["app.example.org"]
     );
-    assert!(out.snapshot.certificates.is_empty());
+    assert_eq!(out.snapshot.certificates.len(), 0);
     for route in out.snapshot.http_routes {
         assert_eq!(route.policy.automatic_https.len(), 1);
         assert!(!route.flags.contains(RouteFeatureFlags::DIRECT_H1_ELIGIBLE));
@@ -261,11 +261,12 @@ fn serving_projection_binds_owner_uid_resource_version_and_live_observations() {
             .is_empty()
     );
     input.secrets[1] = foreign;
-    assert!(
+    assert_eq!(
         GatewayTranslator::translate(&input, &cfg, 5, 5)
             .snapshot
             .certificates
-            .is_empty()
+            .len(),
+        0
     );
 }
 
@@ -328,4 +329,133 @@ fn watch_hub_accepts_only_live_edge_pods_with_a_bound_audience() {
     }
     review["status"]["user"]["extra"] = json!({});
     assert!(!check(&review));
+}
+
+#[test]
+fn backend_tls_uses_local_trust_and_the_selected_port_for_every_endpoint_update() {
+    use nozdormu_gateway_ir::EndpointDelta;
+    use nozdormu_proto::EdgeOriginMtls;
+
+    let (mut input, cfg) = fixture();
+    let ca = || {
+        Authority::generate("origin", Algorithm::P256, OffsetDateTime::now_utc())
+            .unwrap()
+            .issuer
+            .root_pem()
+            .to_owned()
+    };
+    let (current, next) = (ca(), ca());
+    input.services[0].spec.ports = serde_json::from_value(json!([
+        {"port":80, "name":"secure"}, {"port":90, "name":"plain"}
+    ]))
+    .unwrap();
+    input.endpoint_slices[0] = serde_json::from_value(json!({
+        "metadata":{"namespace":"tenant","name":"origin-1","labels":{"kubernetes.io/service-name":"origin"}},
+        "ports":[{"name":"plain","port":9090}, {"name":"secure","port":8443}],
+        "endpoints":[{"addresses":["127.0.0.1"]}]
+    })).unwrap();
+    input.config_maps.push(
+        serde_json::from_value(json!({
+            "metadata":{"namespace":"tenant","name":"roots"},"data":{"ca.crt":current}
+        }))
+        .unwrap(),
+    );
+    input.secrets.push(serde_json::from_value(json!({
+        "metadata":{"namespace":"tenant","name":"rotation"},"data":{"ca.crt":BASE64_STANDARD.encode(&next)}
+    })).unwrap());
+    input.backend_tls_policies.push(serde_json::from_value(json!({
+        "metadata":{"namespace":"tenant","name":"verify"},
+        "spec":{"targetRefs":[{"group":"","kind":"Service","name":"origin","sectionName":"secure"}],
+            "validation":{"hostname":"origin.example.org","caCertificateRefs":[
+                {"group":"","kind":"ConfigMap","name":"roots"},
+                {"group":"","kind":"Secret","name":"rotation"}]}}
+    })).unwrap());
+    let translate = |src: &ClusterSnapshotInput| GatewayTranslator::translate(src, &cfg, 1, 1);
+    let out = translate(&input);
+    let pool = &out.snapshot.upstreams[0];
+    assert_eq!(pool.origin_sni.as_deref(), Some("origin.example.org"));
+    let Some(EdgeOriginMtls::ServerAuth(roots)) = &pool.origin_mtls else {
+        panic!("missing backend trust")
+    };
+    assert!(roots.contains(&current) && roots.contains(&next));
+    assert!(pool.endpoints[0].tls);
+    assert_eq!(pool.endpoints[0].addr, "127.0.0.1:8443");
+    let deltas =
+        GatewayTranslator::translate_endpoint_slice_deltas(&input, &input.endpoint_slices[0]);
+    assert!(
+        matches!(&deltas[0], EndpointDelta::UpsertPoolEndpoints { endpoints, .. } if endpoints == &pool.endpoints)
+    );
+    assert!(
+        matches!(&deltas[1], EndpointDelta::UpsertPoolEndpoints { endpoints, .. } if !endpoints[0].tls)
+    );
+    let invalid = |src: &ClusterSnapshotInput| {
+        let rejected = translate(src);
+        assert_eq!(rejected.snapshot.upstreams.len(), 0);
+        assert_eq!(
+            rejected.snapshot.http_routes[0].backends[0]
+                .pool_id
+                .as_str(),
+            nozdormu_gateway_ir::INVALID_BACKEND_POOL_ID
+        );
+        assert_eq!(
+            rejected.route_statuses[0].status_json["status"]["parents"][0]["conditions"][1]["status"],
+            "False"
+        );
+    };
+    input.secrets[0].metadata.namespace = Some("other".into());
+    invalid(&input);
+    input.backend_tls_policies[0]
+        .spec
+        .validation
+        .as_mut()
+        .unwrap()
+        .ca_certificate_refs[1]
+        .namespace = Some("other".into());
+    invalid(&input);
+    input.secrets[0].metadata.namespace = Some("tenant".into());
+    input.backend_tls_policies[0]
+        .spec
+        .validation
+        .as_mut()
+        .unwrap()
+        .ca_certificate_refs
+        .pop();
+    input.config_maps[0]
+        .data
+        .insert("ca.crt".into(), "garbage".into());
+    invalid(&input);
+}
+
+#[test]
+fn backend_tls_rejects_ambiguous_or_unsupported_trust() {
+    let (mut input, cfg) = fixture();
+    input.backend_tls_policies.push(
+        serde_json::from_value(json!({
+            "metadata":{"namespace":"tenant","name":"verify"},
+            "spec":{"targetRefs":[{"group":"","kind":"Service","name":"origin"}]}
+        }))
+        .unwrap(),
+    );
+    input.endpoint_slices[0] = serde_json::from_value(json!({
+        "metadata":{"namespace":"tenant","name":"origin-a","labels":{"kubernetes.io/service-name":"origin"}},
+        "endpoints":[{"addresses":["127.0.0.1"]}]
+    })).unwrap();
+    let translate = |src: &ClusterSnapshotInput| GatewayTranslator::translate(src, &cfg, 1, 1);
+    for validation in [
+        json!({"hostname":"origin.example.org"}),
+        json!({"hostname":"origin.example.org", "wellKnownCACertificates":"Unknown"}),
+        json!({"hostname":"*.example.org", "wellKnownCACertificates":"System"}),
+        json!({"hostname":"origin.example.org", "wellKnownCACertificates":"System", "caCertificateRefs":[{"name":"roots"}]}),
+        json!({"hostname":"origin.example.org", "wellKnownCACertificates":"System", "subjectAltNames":[{"type":"URI", "uri":"urn:tenant:other"}]}),
+    ] {
+        input.backend_tls_policies[0].spec.validation = serde_json::from_value(validation).unwrap();
+        assert_eq!(translate(&input).snapshot.upstreams.len(), 0);
+    }
+    input.backend_tls_policies[0].spec.validation = serde_json::from_value(
+        json!({"hostname":"origin.example.org", "wellKnownCACertificates":"System"}),
+    )
+    .unwrap();
+    let system = translate(&input);
+    assert!(system.snapshot.upstreams[0].origin_mtls.is_none());
+    assert!(system.snapshot.upstreams[0].endpoints[0].tls);
 }
