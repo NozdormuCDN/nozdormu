@@ -151,14 +151,21 @@ impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
         tenant: &TenantId,
         identity: &Identity,
     ) -> Result<CertificatePolicy, AcmeError> {
-        let policy = self
+        let entry = self
             .hub
             .store()
             .get_tenant(tenant)
             .await?
             .filter(|entry| entry.enabled)
-            .and_then(|entry| entry.certificates)
             .ok_or_else(|| AcmeError::Unauthorized(tenant.to_string()))?;
+        let policy = match entry.certificates {
+            Some(policy) => policy,
+            None if identity.profile == zilliax::Profile::Client => CertificatePolicy {
+                domains: std::collections::BTreeSet::new(),
+                targets: None,
+            },
+            None => return Err(AcmeError::Unauthorized(tenant.to_string())),
+        };
         if let Some(name) = identity.names.iter().find(|name| !policy.allows(name)) {
             return Err(AcmeError::Unauthorized(name.clone()));
         }
@@ -327,7 +334,11 @@ impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
             .state
             .claim(&bytes_to_hex(&random_bytes::<12>()?), instant, ttl)?;
         let refresh = record.state.refresh_due(instant);
-        let aad = SecretAad::certificate_key(tenant.as_str(), id.as_str());
+        let origin = record.origin_pool();
+        let aad = match &origin {
+            Some(pool) => SecretAad::upstream_origin_mtls(tenant.as_str(), pool.as_str()),
+            None => SecretAad::certificate_key(tenant.as_str(), id.as_str()),
+        };
         if !refresh && record.state.pending.is_none() {
             let algorithm = record.state.intent.plan.identity.algorithm;
             let key = tokio::task::spawn_blocking(move || algorithm.private_key_pem())
@@ -348,12 +359,13 @@ impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
         let result = async {
             self.authorize(&tenant, &state.intent.plan.identity).await?;
             if state.intent.plan.source == Source::Private {
-                let issuer = self
-                    .hub
-                    .cluster_ca()
-                    .site_issuer(&tenant)
-                    .await
-                    .map_err(|err| AcmeError::Authority(err.to_string()))?;
+                let ca = self.hub.cluster_ca();
+                let issuer = if origin.is_some() {
+                    ca.origin_issuer(&tenant).await
+                } else {
+                    ca.site_issuer(&tenant).await
+                }
+                .map_err(|err| AcmeError::Authority(err.to_string()))?;
                 state.issue_private(
                     epoch,
                     &issuer,
@@ -426,7 +438,19 @@ impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
             };
             binding.intent.clone()
         } else if record.state.withdrawn {
-            return Ok(None);
+            let Some(pool) = record.origin_pool() else {
+                return Ok(None);
+            };
+            if self
+                .hub
+                .store()
+                .get_upstream_pool(&pool)
+                .await?
+                .is_none_or(|p| p.managed_origin() != Some(&record.id()))
+            {
+                return Ok(None);
+            }
+            record.state.intent.clone()
         } else {
             record.state.intent.clone()
         };
@@ -606,9 +630,9 @@ impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
             loop {
                 tokio::select! {
                     biased;
-                    _=shutdown.changed()=>break,
-                    ()=manager.hub.certificate_notify().notified()=>{},
-                    ()=tokio::time::sleep(wait)=>{},
+                    _ = shutdown.changed() => break,
+                    () = manager.hub.certificate_notify().notified() => {},
+                    () = tokio::time::sleep(wait) => {},
                 }
                 let reports = manager.check_renewals().await;
                 let clock = OffsetDateTime::now_utc();

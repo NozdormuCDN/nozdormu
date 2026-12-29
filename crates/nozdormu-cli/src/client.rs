@@ -13,7 +13,7 @@ use nozdormu_ctrl_api::dto::{
     DnsRecordUpsertRequest, DnsZoneUpsertRequest, EnableDnssecRequest, EnableDnssecResponse,
     GeoOverrideUpsertRequest, GslbPoolUpsertRequest, HealthResponse, IssueCertRequest,
     MetricsSummaryResponse, PrefetchApiRequest, PrefetchApiResponse, PurgeApiRequest,
-    PurgeApiResponse, RenewNodeCertResponse, SiteResponse, SiteTrustBundle, UploadCertRequest,
+    PurgeApiResponse, RenewNodeCertResponse, SiteResponse, TenantTrustBundle, UploadCertRequest,
     UpsertRevisionResponse, UpstreamPoolResponse, WafAuditEventDto, ZoneDnssecDsResponse,
 };
 use nozdormu_proto::tls::provider_for_pqc_strict;
@@ -176,11 +176,17 @@ impl CtrlClient {
         }
 
         let mut upstreams_applied = 0usize;
+        let mut origin_clients = std::collections::BTreeMap::new();
         for upstream in manifest.upstreams {
             let resp: UpsertRevisionResponse<UpstreamPoolResponse> = self
                 .send_json(Method::POST, "/api/v1/upstreams", Some(&upstream))
                 .await?;
             latest_revision = Some(resp.revision);
+            if let Some(id) = resp.item.origin_mtls.and_then(|tls| tls.managed) {
+                origin_clients.insert(resp.item.id, id);
+            } else {
+                origin_clients.remove(&resp.item.id);
+            }
             upstreams_applied += 1;
         }
 
@@ -245,6 +251,7 @@ impl CtrlClient {
         }
 
         Ok(ApplyReport {
+            origin_clients,
             automatic_https,
             tenants_applied,
             upstreams_applied,
@@ -384,11 +391,22 @@ impl CtrlClient {
     #[doc = "Export private trust and revocation data for one tenant."]
     #[doc = "# Errors"]
     #[doc = "Returns an error if the authority does not exist or access is denied."]
-    pub async fn site_trust(&self, tenant: &str) -> Result<SiteTrustBundle, CliError> {
+    pub async fn tenant_trust(
+        &self,
+        tenant: &str,
+        origins: bool,
+    ) -> Result<TenantTrustBundle, CliError> {
         let mut url = self.endpoint_url("/api/v1/tenants")?;
         url.path_segments_mut()
             .map_err(|()| CliError::InvalidInput("invalid base URL".into()))?
-            .extend([tenant, "site-trust"]);
+            .extend([
+                tenant,
+                if origins {
+                    "origin-trust"
+                } else {
+                    "site-trust"
+                },
+            ]);
         self.send_url::<(), _>(Method::GET, url, None).await
     }
 

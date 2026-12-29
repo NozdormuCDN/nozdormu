@@ -218,10 +218,28 @@ impl From<&SiteConfig> for SiteResponse {
     }
 }
 
+#[doc = "Issuer selected for a controller-owned upstream client."]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OriginIssuer {
+    #[doc = "Use the tenant's dedicated client authority."]
+    Private,
+}
+
 #[doc = "Authentication for TLS connections to the upstream pool."]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum OriginMtlsInput {
+    #[doc = "Create or reuse a managed client for this pool."]
+    Managed {
+        #[doc = "Authority for mutual TLS."]
+        issuer: OriginIssuer,
+        #[doc = "Request an explicit handoff from a supplied client credential."]
+        #[serde(default)]
+        takeover: bool,
+        #[doc = "Custom trust for the origin server."]
+        ca_pem: Option<String>,
+    },
     #[doc = "Provide a client identity managed by an external issuer."]
     External {
         #[doc = "Client leaf and intermediate certificates in PEM format."]
@@ -241,6 +259,8 @@ pub enum OriginMtlsInput {
 /// Public origin client mTLS metadata returned by upstream read endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OriginMtlsSummary {
+    #[doc = "Use this id with the certificate status and operation endpoints."]
+    pub managed: Option<CertId>,
     #[doc = "Client certificate chain when the origin requests mutual TLS."]
     pub client_cert_pem: Option<String>,
     /// Optional custom root CA bundle in PEM format.
@@ -308,6 +328,7 @@ impl From<&UpstreamPoolConfig> for UpstreamPoolResponse {
             health_check: pool.health_check.clone(),
             origin_sni: pool.origin_sni.clone(),
             origin_mtls: pool.origin_mtls.as_ref().map(|m| OriginMtlsSummary {
+                managed: pool.managed_origin().cloned(),
                 client_cert_pem: m.client().map(|(chain, _)| chain.to_owned()),
                 ca_pem: m.ca_pem().map(str::to_owned),
                 has_client_key: m.client().is_some(),
@@ -763,9 +784,9 @@ pub struct GeoOverrideUpsertRequest {
 
 pub use nozdormu_ctrl_acme::CertificateAction;
 
-#[doc = "Trust anchors and revocations for one tenant's private sites."]
+#[doc = "Trust anchors and revocations for a single tenant trust domain."]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SiteTrustBundle {
+pub struct TenantTrustBundle {
     #[doc = "Trusted root PEM."]
     pub root_pem: String,
     #[doc = "Signed revocation list PEM."]

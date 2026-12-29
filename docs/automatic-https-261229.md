@@ -50,6 +50,19 @@ Deploy matching [WatchHub stream schemas](../crates/nozdormu-proto/src/framing.r
 
 An automatic binding returns 503 with `Retry-After` until the worker verifies the distributed leaf on the enabled HTTPS and QUIC endpoints. Follow `pending_targets` and `observations` in `certs status` during rollout. [Handshake checks](../crates/nozdormu-edge-tls/src/probe.rs) · [Deployment receipts](../crates/nozdormu-edge-tls/src/router.rs)
 
+## Origin clients
+
+Set `origin_mtls = { issuer = "private" }` on a manifest upstream with TLS endpoints. Set `ca_pem` inside that table for a private origin server. To hand an existing external client over to Ctrl, include `takeover = true`. [Pool authentication](../crates/nozdormu-ctrl-api/src/dto.rs) · [Authority selection](../crates/nozdormu-ctrl-acme/src/manager/lifecycle.rs)
+
+Use the certificate ID in `origin_clients` from `apply` with the same `certs` operations. Install the tenant's client trust on the origin, require a client certificate and authorize the pool URI `urn:nozdormu:origin:<tenant>:<pool>`. Refresh the signed CRL after a revocation. [Trust endpoint](../crates/nozdormu-ctrl-api/src/routes/certificates.rs)
+
+```sh
+nozdormu-cli certs trust --tenant shop --origins > clients.pem
+nozdormu-cli certs trust --tenant shop --origins --crl > clients.crl.pem
+```
+
+Send a request through each assigned Edge to the origin. A recipient stays pending until its first HTTP response over a connection presenting that identity. Compare the [receipt](../crates/nozdormu-edge-upstream/src/tls.rs) with the client leaf SHA-256 in the origin log. Edit or remove the pool to release its binding.
+
 ## Private trust
 
 Ctrl keeps independent, sealed server identities for enrollment and authenticated streams. Replicas sharing the same authority and names reuse each identity through restart. Set `api.tls_sans = ["admin.internal"]` to enable private HTTPS for the REST API. An empty list includes loopback and the specific bind address. External PEM pairs are watched for replacement. Set `hub.mtls_cert_path` and `hub.mtls_key_path` for a separate external stream identity. [Service credentials](../crates/nozdormu-ctrl-pki/src/service.rs)

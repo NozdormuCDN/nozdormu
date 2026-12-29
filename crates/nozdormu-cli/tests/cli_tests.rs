@@ -1016,6 +1016,11 @@ async fn cli_certificate_commands_share_the_site_owner() {
 id="acme"
 name="Acme"
 certificates={domains=["app.internal"],targets=["edge"]}
+[[upstreams]]
+id="pool"
+tenant_id="acme"
+endpoints=[{addr="127.0.0.1:8443",weight=1,tls=true}]
+origin_mtls={issuer="private"}
 [[sites]]
 id="app"
 tenant_id="acme"
@@ -1039,6 +1044,8 @@ upstream_pool="pool"
         serde_json::from_str::<serde_json::Value>(&run_cli_args(&command).await).unwrap()
     };
     let report = call(&["apply", "-f", manifest.to_str().unwrap()]).await;
+    let origin = report["origin_clients"]["pool"].as_str().unwrap();
+    assert_eq!(origin, "origin:acme:pool");
     let id = report["automatic_https"]["app.internal"].as_str().unwrap();
     let manual = call(&[
         "certs",
@@ -1061,7 +1068,12 @@ upstream_pool="pool"
     let hash = second["staged"]["info"]["fingerprint"].as_str().unwrap();
     let revoked = call(&["certs", "revoke", id, "--fingerprint", hash]).await;
     assert!(revoked["revocations"][hash].is_number());
+    let status = call(&["certs", "status", origin]).await;
+    assert_eq!(status["generation"], 1);
+    assert_eq!(status["pending_targets"][0], "edge");
+    let roots = call(&["certs", "trust", "--tenant", "acme", "--origins"]).await;
     let trust = call(&["certs", "trust", "--tenant", "acme"]).await;
+    assert_ne!(roots["root_pem"], trust["root_pem"]);
     assert!(
         trust["root_pem"]
             .as_str()

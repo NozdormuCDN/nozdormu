@@ -13,7 +13,7 @@ use axum::{
     http::HeaderMap,
 };
 use nozdormu_ctrl_store::{EncryptedOriginMtls, SecretAad, UpstreamPoolConfig};
-use nozdormu_proto::UpstreamPoolId;
+use nozdormu_proto::{CertId, TenantId, UpstreamPoolId};
 use std::sync::Arc;
 
 pub(super) async fn list_upstreams(
@@ -70,7 +70,6 @@ pub(super) async fn upsert_upstream(
         }
     }
 
-    let invalid = |error: zilliax::Error| ApiError::BadRequest(error.to_string());
     if let Some(tls) = &req.origin_mtls {
         if req.endpoints.iter().any(|ep| !ep.tls) {
             return Err(ApiError::BadRequest(
@@ -89,38 +88,23 @@ pub(super) async fn upsert_upstream(
             ));
         }
         let ca = match tls {
-            OriginMtlsInput::External { ca_pem, .. } => ca_pem.as_deref(),
+            OriginMtlsInput::Managed { ca_pem, .. } | OriginMtlsInput::External { ca_pem, .. } => {
+                ca_pem.as_deref()
+            }
             OriginMtlsInput::ServerAuth { ca_pem } => Some(ca_pem.as_str()),
         };
         if let Some(pem) = ca {
-            zilliax::Trust::from_pem(pem).map_err(invalid)?;
+            zilliax::Trust::from_pem(pem).map_err(|err| ApiError::BadRequest(err.to_string()))?;
         }
     }
     let origin_mtls = match req.origin_mtls {
-        Some(OriginMtlsInput::External {
-            client_cert_pem,
-            client_key_pem,
-            ca_pem,
-        }) => {
-            let chain = zilliax::Chain::from_pem(&client_cert_pem).map_err(invalid)?;
-            chain
-                .client_info(time::OffsetDateTime::now_utc())
-                .map_err(invalid)?;
-            let provider = nozdormu_proto::tls::provider_for_pqc_strict(req.pqc_strict);
-            chain
-                .certified_key(client_key_pem.expose_secret(), &provider)
-                .map_err(invalid)?;
-            let aad = SecretAad::upstream_origin_mtls(tenant_id.as_str(), req.id.as_str());
-            let encrypted_client_key = state.hub.cipher().seal_text(aad, &client_key_pem)?;
-            Some(EncryptedOriginMtls::External {
-                client_cert_pem,
-                encrypted_client_key,
-                ca_pem,
-            })
-        }
-        Some(OriginMtlsInput::ServerAuth { ca_pem }) => {
-            Some(EncryptedOriginMtls::ServerAuth { ca_pem })
-        }
+        Some(tls) => Some(tls.seal(
+            &state,
+            &tenant_id,
+            &req.id,
+            req.pqc_strict,
+            previous.as_ref().and_then(|p| p.origin_mtls.as_ref()),
+        )?),
         None => None,
     };
 
@@ -139,12 +123,69 @@ pub(super) async fn upsert_upstream(
         .store()
         .exchange_upstream_pool(previous, Some(pool.clone()))
         .await?;
+    if pool.managed_origin().is_some() {
+        state.acme.wake();
+    }
     state.hub.notify_revision();
-
     Ok(Json(UpsertRevisionResponse {
         revision,
         item: UpstreamPoolResponse::from(&pool),
     }))
+}
+
+impl OriginMtlsInput {
+    fn seal(
+        self,
+        state: &CtrlApiState,
+        tenant: &TenantId,
+        pool: &UpstreamPoolId,
+        strict: bool,
+        previous: Option<&EncryptedOriginMtls>,
+    ) -> Result<EncryptedOriginMtls, ApiError> {
+        let invalid = |error: zilliax::Error| ApiError::BadRequest(error.to_string());
+        Ok(match self {
+            Self::Managed {
+                takeover, ca_pem, ..
+            } => {
+                let current = match previous {
+                    Some(EncryptedOriginMtls::External { .. }) if !takeover => {
+                        return Err(ApiError::Conflict(
+                            "set takeover to replace the external origin client".into(),
+                        ));
+                    }
+                    Some(EncryptedOriginMtls::Managed { client, .. }) => client.clone(),
+                    _ => None,
+                };
+                EncryptedOriginMtls::Managed {
+                    managed: CertId::origin(tenant, pool),
+                    ca_pem,
+                    client: current,
+                }
+            }
+            Self::External {
+                client_cert_pem,
+                client_key_pem,
+                ca_pem,
+            } => {
+                let chain = zilliax::Chain::from_pem(&client_cert_pem).map_err(invalid)?;
+                chain
+                    .client_info(time::OffsetDateTime::now_utc())
+                    .map_err(invalid)?;
+                let provider = nozdormu_proto::tls::provider_for_pqc_strict(strict);
+                chain
+                    .certified_key(client_key_pem.expose_secret(), &provider)
+                    .map_err(invalid)?;
+                let aad = SecretAad::upstream_origin_mtls(tenant.as_str(), pool.as_str());
+                let encrypted_client_key = state.hub.cipher().seal_text(aad, &client_key_pem)?;
+                EncryptedOriginMtls::External {
+                    client_cert_pem,
+                    encrypted_client_key,
+                    ca_pem,
+                }
+            }
+            Self::ServerAuth { ca_pem } => EncryptedOriginMtls::ServerAuth { ca_pem },
+        })
+    }
 }
 
 pub(super) async fn delete_upstream(

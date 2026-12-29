@@ -624,12 +624,12 @@ impl ClusterStateApplier {
         if let Some(profiles) = profiles {
             self.waf_pool.publish(profiles);
         }
+        let deployments_changed = upstreams.is_some() || certs.is_some();
         if let Some(upstreams) = upstreams {
             self.upstreams.publish(upstreams);
         }
         if let Some(certs) = certs {
             self.tls_state.reload_table(certs);
-            self.listeners.send_modify(|_| {});
         }
         if sites_dirty {
             self.pipeline
@@ -650,6 +650,9 @@ impl ClusterStateApplier {
                 .is_some_and(|prev| prev.purge_watermarks.is_empty());
         let retained = snap.purge_watermarks.len();
         *guard = Some(snap);
+        if deployments_changed {
+            self.listeners.send_modify(|_| {});
+        }
         {
             let mut w = self.witness.lock();
             w.delta_batches_applied += 1;

@@ -238,6 +238,9 @@ pub enum CertsCommand {
         #[doc = "Owning tenant."]
         #[arg(long)]
         tenant: String,
+        #[doc = "Select the tenant's origin client trust domain."]
+        #[arg(long)]
+        origins: bool,
         #[doc = "Export the signed revocation list."]
         #[arg(long)]
         crl: bool,
@@ -658,6 +661,9 @@ pub async fn execute_cli<W: Write>(cli: Cli, out: &mut W) -> Result<(), CliError
                         .latest_revision
                         .map_or_else(|| "-".to_owned(), |r| r.to_string())
                 )?;
+                for (pool, id) in &report.origin_clients {
+                    writeln!(out, "{pool}\t{id}")?;
+                }
                 for (name, id) in &report.automatic_https {
                     writeln!(out, "{name}\t{id}")?;
                 }
@@ -827,8 +833,12 @@ pub async fn execute_cli<W: Write>(cli: Cli, out: &mut W) -> Result<(), CliError
                     )
                     .await?,
             )?,
-            CertsCommand::Trust { tenant, crl } => {
-                let trust = client.site_trust(&tenant).await?;
+            CertsCommand::Trust {
+                tenant,
+                crl,
+                origins,
+            } => {
+                let trust = client.tenant_trust(&tenant, origins).await?;
                 if cli.json {
                     write_json(out, &trust)?;
                 } else {

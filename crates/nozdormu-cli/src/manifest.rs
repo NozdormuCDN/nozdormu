@@ -206,6 +206,9 @@ pub struct CustomCertApplySpec {
 /// Summary of resources applied by [`ApplyManifest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyReport {
+    #[doc = "Accepted client certificate bindings by upstream pool."]
+    #[serde(default)]
+    pub origin_clients: std::collections::BTreeMap<nozdormu_proto::UpstreamPoolId, CertId>,
     #[doc = "Accepted automatic HTTPS bindings by hostname."]
     #[serde(default)]
     pub automatic_https: std::collections::BTreeMap<String, nozdormu_proto::CertId>,

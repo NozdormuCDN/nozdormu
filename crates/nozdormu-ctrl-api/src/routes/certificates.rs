@@ -2,16 +2,17 @@ use crate::{
     auth::AuthContext,
     dto::{
         CertMutationResponse, CertSummaryDto, CertificateAction, CertificateStatus,
-        DeleteRevisionResponse, IssueCertRequest, SiteTrustBundle, TenantFilterQuery,
+        DeleteRevisionResponse, IssueCertRequest, TenantFilterQuery, TenantTrustBundle,
         UploadCertRequest,
     },
     error::ApiError,
     server::CtrlApiState,
 };
 use axum::{
-    Json,
+    Json, Router,
     extract::{Path, Query, State},
     http::HeaderMap,
+    routing::{get, post},
 };
 use lers::proto::ChallengeType;
 use nozdormu_ctrl_acme::parse_key_algorithm;
@@ -20,7 +21,20 @@ use nozdormu_proto::{CertId, TenantId};
 use std::sync::Arc;
 use url::Url;
 
-pub(super) async fn list_certs(
+pub(super) fn router() -> Router<Arc<CtrlApiState>> {
+    Router::new()
+        .route("/api/v1/certs", get(list_certs))
+        .route("/api/v1/certs/issue", post(issue_cert))
+        .route("/api/v1/certs/upload", post(upload_cert))
+        .route(
+            "/api/v1/certs/{id}",
+            get(status).post(operate).delete(delete_cert),
+        )
+        .route("/api/v1/tenants/{id}/site-trust", get(trust::<false>))
+        .route("/api/v1/tenants/{id}/origin-trust", get(trust::<true>))
+}
+
+async fn list_certs(
     State(state): State<Arc<CtrlApiState>>,
     headers: HeaderMap,
     Query(query): Query<TenantFilterQuery>,
@@ -31,7 +45,7 @@ pub(super) async fn list_certs(
     Ok(Json(certs.iter().map(CertSummaryDto::from).collect()))
 }
 
-pub(super) async fn issue_cert(
+async fn issue_cert(
     State(state): State<Arc<CtrlApiState>>,
     headers: HeaderMap,
     Json(req): Json<IssueCertRequest>,
@@ -122,7 +136,7 @@ pub(super) async fn issue_cert(
     }))
 }
 
-pub(super) async fn upload_cert(
+async fn upload_cert(
     State(state): State<Arc<CtrlApiState>>,
     headers: HeaderMap,
     Json(req): Json<UploadCertRequest>,
@@ -153,7 +167,7 @@ pub(super) async fn upload_cert(
     }))
 }
 
-pub(super) async fn delete_cert(
+async fn delete_cert(
     State(state): State<Arc<CtrlApiState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
@@ -162,6 +176,11 @@ pub(super) async fn delete_cert(
     let cid = CertId::new(&id);
     if let Some(mut record) = state.hub.store().get_certificate_lifecycle(&cid).await? {
         auth.require_existing_write_tenant(Some(&record.tenant()))?;
+        if record.origin_pool().is_some() {
+            return Err(ApiError::Conflict(
+                "manage the client binding through its upstream pool".into(),
+            ));
+        }
         if record.is_resolver() {
             return Err(ApiError::Conflict(
                 "manage the resolver in embedded_dns".into(),
@@ -228,7 +247,7 @@ fn parse_challenge_type(raw: Option<&str>) -> Result<ChallengeType, ApiError> {
     }
 }
 
-pub(super) async fn status(
+async fn status(
     State(state): State<Arc<CtrlApiState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
@@ -250,7 +269,7 @@ pub(super) async fn status(
     ))))
 }
 
-pub(super) async fn operate(
+async fn operate(
     State(state): State<Arc<CtrlApiState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
@@ -283,29 +302,36 @@ pub(super) async fn operate(
     ))
 }
 
-pub(super) async fn site_trust(
+async fn trust<const ORIGINS: bool>(
     State(state): State<Arc<CtrlApiState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<Json<SiteTrustBundle>, ApiError> {
+) -> Result<Json<TenantTrustBundle>, ApiError> {
     let store = state.hub.store();
     let auth = AuthContext::authenticate(&headers, store.as_ref()).await?;
     let tenant = TenantId::new(id);
     auth.require_read_entity_tenant(Some(&tenant))?;
-    if store
-        .get_authority(AuthorityScope::Sites(tenant.clone()))
-        .await?
-        .is_none()
-    {
+    let scope = if ORIGINS {
+        AuthorityScope::Origins(tenant.clone())
+    } else {
+        AuthorityScope::Sites(tenant.clone())
+    };
+    if store.get_authority(scope).await?.is_none() {
         return Err(ApiError::NotFound(format!(
-            "no site authority for {tenant}"
+            "authority unavailable for {tenant}"
         )));
     }
-    let issuer = state.hub.cluster_ca().site_issuer(&tenant).await?;
+    let ca = state.hub.cluster_ca();
+    let issuer = if ORIGINS {
+        ca.origin_issuer(&tenant).await?
+    } else {
+        ca.site_issuer(&tenant).await?
+    };
     let records = store.list_certificate_lifecycles(Some(&tenant)).await?;
     let now = time::OffsetDateTime::now_utc();
     let revoked = records
         .iter()
+        .filter(|r| r.origin_pool().is_some() == ORIGINS)
         .flat_map(|r| r.state.revocations.values())
         .filter(|r| r.source == zilliax::Source::Private && r.expires > now.unix_timestamp());
     let crl_pem = issuer
@@ -315,7 +341,7 @@ pub(super) async fn site_trust(
             now,
         )
         .map_err(nozdormu_ctrl_acme::AcmeError::from)?;
-    Ok(Json(SiteTrustBundle {
+    Ok(Json(TenantTrustBundle {
         root_pem: issuer.root_pem().into(),
         crl_pem,
     }))

@@ -68,19 +68,7 @@ pub(crate) fn build_router(state: Arc<CtrlApiState>) -> Router {
             "/api/v1/waf-profiles/{id}",
             get(get_waf_profile).delete(delete_waf_profile),
         )
-        .route("/api/v1/certs", get(certificates::list_certs))
-        .route("/api/v1/certs/issue", post(certificates::issue_cert))
-        .route("/api/v1/certs/upload", post(certificates::upload_cert))
-        .route(
-            "/api/v1/certs/{id}",
-            get(certificates::status)
-                .post(certificates::operate)
-                .delete(certificates::delete_cert),
-        )
-        .route(
-            "/api/v1/tenants/{id}/site-trust",
-            get(certificates::site_trust),
-        )
+        .merge(certificates::router())
         .route("/api/v1/purge", post(purge))
         .route("/api/v1/prefetch", post(prefetch))
         .merge(nodes::router())
