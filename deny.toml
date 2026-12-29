@@ -24,6 +24,7 @@ clarify = [
     { name = "dredge-ng", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "LICENSE", hash = 0xce66e074 }] },
     { name = "lers-acme", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "LICENSE", hash = 0xce66e074 }] },
     { name = "windlord", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "LICENSE", hash = 0xce66e074 }] },
+    { name = "zilliax", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "LICENSE", hash = 0xce66e074 }] },
 ]
 allow = [
     "Apache-2.0",
@@ -80,6 +81,5 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
-    "ssh://git@github.com/NozdormuCDN/zilliax.git",
     "ssh://git@github.com/NozdormuCDN/zephrys.git",
 ]
