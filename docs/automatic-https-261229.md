@@ -18,6 +18,8 @@ For a full gateway configuration use `[auto_tls]`. For standalone Edge use `[tls
 
 For externally issued certificates, set `cert_path` and `key_path` in `[[certificates]]`. List each authorized name in `subjects`. Replace the pair together. A rejected pair can be repaired at the same paths without editing the gateway file. [File inputs](../crates/nozdormu-gateway-file/src/schema.rs) · [Reload](../crates/nozdormu-gateway-file/src/watcher.rs)
 
+For standalone Edge, use `[[tls.certificates]]` for named identities. Use `[tls.fallback_cert]` or `[[tls.fallback_certs]]` for local defaults in any mode. Supply one identity per signature family for each binding. [Listener settings](../crates/nozdormu-edge/src/config.rs) · [Rotation](../crates/nozdormu-edge/src/runtime/credentials.rs)
+
 Keep the TLS and HTTP/3 listeners reachable from the Edge process for each [activation check](../crates/nozdormu-gateway-l4/src/listener_manager.rs). Use the tenant, domain, name and state from the check with the Zilliax CLI. For example, inspect and renew a local site with a persistent request ID.
 
 ```sh

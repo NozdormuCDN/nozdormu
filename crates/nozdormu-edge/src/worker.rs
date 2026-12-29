@@ -20,7 +20,7 @@ use nozdormu_edge_proxy::{
     serve_http_stream_with_tuning, serve_https_stream_with_tuning,
 };
 use nozdormu_edge_rules::SiteGovernanceTable;
-use nozdormu_edge_tls::{CertRoutingTable, SniCertRouter, TlsIngressState};
+use nozdormu_edge_tls::{SniCertRouter, TlsIngressState};
 use nozdormu_edge_upstream::{UpstreamPoolManager, spawn_health_prober};
 use nozdormu_edge_waf::{ChannelWafAuditSink, WafAuditSink, WafProfilePool, noop_audit_sink};
 use nozdormu_proto::EdgeClusterSnapshotV2;
@@ -211,7 +211,7 @@ impl WorkerRuntime {
                     ));
                 }
                 EdgeMode::Cluster => {
-                    let (agent_cfg, fallback_cert) = config.validate_cluster()?;
+                    let (agent_cfg, sni_router) = config.validate_cluster()?;
                     let cluster_cfg = config
                         .cluster
                         .as_ref()
@@ -219,11 +219,6 @@ impl WorkerRuntime {
                     cache_cfg.enforce_l2_epoch_proof = true;
                     let upstreams = Arc::new(UpstreamPoolManager::new());
                     upstreams.set_transport_tuning(config.ingress_transport_tuning());
-                    let mut cert_table = CertRoutingTable::new().with_fallback(fallback_cert)?;
-                    for fb in config.load_fallback_certs()? {
-                        cert_table.insert_fallback(fb)?;
-                    }
-                    let sni_router = Arc::new(SniCertRouter::with_table(cert_table));
                     let tls_state = Arc::new(TlsIngressState::new_with_pqc(
                         sni_router,
                         config.tls.pqc_strict,
@@ -359,7 +354,12 @@ impl WorkerRuntime {
         {
             tasks.push(prefetch_h);
         }
-        tasks.extend(config.watch_origin_files(local_pools, &upstreams, shutdown_rx.clone()));
+        tasks.extend(config.watch_credential_files(
+            local_pools,
+            &upstreams,
+            &state.tls_state,
+            shutdown_rx.clone(),
+        ));
         tasks.push(spawn_health_prober(upstreams, shutdown_rx.clone()));
         tasks.push(tokio::spawn(accept_handed_tcp(
             data_listener,
@@ -549,8 +549,13 @@ async fn run_worker_ctrl(
                 }
             }
             _ = restore.tick(), if state.auto_tls.is_some() && state.lease_epoch.load(Ordering::Acquire) > 0 && !state.sealed.load(Ordering::Acquire) && !owner.is_active() => {
-                match owner.reconcile_fs(state.auto_tls.as_ref(),nozdormu_gateway_ir::GlobalFeatureMode::On,Arc::clone(&state.tls_state),state.listeners.clone()).await {
-                    Ok(active) => state.status.feature_auto_tls_active.store(active,Ordering::Release),
+                match owner.reconcile_fs(
+                    state.auto_tls.as_ref(),
+                    nozdormu_gateway_ir::GlobalFeatureMode::On,
+                    Arc::clone(&state.tls_state),
+                    state.listeners.clone(),
+                ).await {
+                    Ok(active) => state.status.feature_auto_tls_active.store(active, Ordering::Release),
                     Err(error) => tracing::warn!(%error, "worker waiting for certificate ownership"),
                 }
             }

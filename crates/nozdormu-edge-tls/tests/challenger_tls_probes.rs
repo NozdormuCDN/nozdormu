@@ -546,3 +546,20 @@ fn external_bundle_rejects_uncovered_names_and_non_server_keys_before_publicatio
         expected.cert
     );
 }
+
+#[test]
+fn standalone_identities_reject_duplicate_families_without_losing_dual_cert_support() {
+    let (ec, key, _) = make_cert_with_alg("*.example.org", &PKCS_ECDSA_P256_SHA256);
+    let (pq, pq_key, _) = make_cert_with_alg("web.example.org", &PKCS_ML_DSA_65);
+    let names = ["web.example.org".to_owned()];
+    let table = CertRoutingTable::new()
+        .with_pem(&names, &ec, &key)
+        .unwrap()
+        .with_pem(&names, &pq, &pq_key)
+        .unwrap();
+    assert!(
+        table
+            .with_pem(&["WEB.EXAMPLE.ORG.".into()], &ec, &key)
+            .is_err()
+    );
+}

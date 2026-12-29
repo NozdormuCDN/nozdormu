@@ -20,7 +20,7 @@ use nozdormu_edge_proxy::{
     serve_http_listener_with_tuning, serve_https_listener_with_tuning,
 };
 use nozdormu_edge_rules::SiteGovernanceTable;
-use nozdormu_edge_tls::{CertRoutingTable, SniCertRouter, TlsIngressState};
+use nozdormu_edge_tls::{SniCertRouter, TlsIngressState};
 use nozdormu_edge_upstream::{UpstreamPoolManager, spawn_health_prober};
 use nozdormu_edge_waf::{
     ChannelWafAuditSink, WafAuditSink, WafProfilePool, WafSubsystem, noop_audit_sink,
@@ -434,7 +434,12 @@ impl EdgeRuntime {
                 &upstreams,
             )?;
 
-        tasks.extend(config.watch_origin_files(compiled.upstream_configs, &upstreams, shutdown_rx));
+        tasks.extend(config.watch_credential_files(
+            compiled.upstream_configs,
+            &upstreams,
+            &tls_state,
+            shutdown_rx,
+        ));
         let auto_tls = compiled
             .auto_tls
             .as_ref()
@@ -593,8 +598,7 @@ impl EdgeRuntime {
         let source = config.validate_kubernetes()?;
         let upstreams = Arc::new(UpstreamPoolManager::new());
         upstreams.set_transport_tuning(config.ingress_transport_tuning());
-        let fallback_certs = config.load_fallback_certs()?;
-        let sni_router = Arc::new(SniCertRouter::new());
+        let sni_router = config.tls.managed_router()?;
         let tls_state = Arc::new(TlsIngressState::new_with_pqc(
             sni_router,
             config.tls.pqc_strict,
@@ -670,7 +674,6 @@ impl EdgeRuntime {
                 Arc::clone(&listener_manager),
                 Arc::clone(&auto_tls),
                 Arc::clone(&admin_status),
-                fallback_certs,
                 cache_l2_dir,
             )
             .with_static_h3_listeners(build_static_h3_listeners(config)),
@@ -739,6 +742,12 @@ impl EdgeRuntime {
 
         let prober_task = spawn_health_prober(Arc::clone(&upstreams), shutdown_rx.clone());
         tasks.extend([applier_task, prober_task]);
+        tasks.extend(config.watch_credential_files(
+            Vec::new(),
+            &upstreams,
+            &tls_state,
+            shutdown_rx,
+        ));
         let (http_addrs, tls) = listener_manager.http_endpoints().await;
         Ok(EdgeServerHandle {
             http_addrs,
@@ -782,8 +791,7 @@ impl EdgeRuntime {
 
         let upstreams = Arc::new(UpstreamPoolManager::new());
         upstreams.set_transport_tuning(config.ingress_transport_tuning());
-        let fallback_certs = config.load_fallback_certs()?;
-        let sni_router = Arc::new(SniCertRouter::new());
+        let sni_router = config.tls.managed_router()?;
         let tls_state = Arc::new(TlsIngressState::new_with_pqc(
             sni_router,
             config.tls.pqc_strict,
@@ -841,7 +849,6 @@ impl EdgeRuntime {
                 Arc::clone(&listener_manager),
                 Arc::clone(&auto_tls),
                 Arc::clone(&admin_status),
-                fallback_certs,
                 cache_l2_dir,
             )
             .with_static_h3_listeners(build_static_h3_listeners(config)),
@@ -887,7 +894,14 @@ impl EdgeRuntime {
             }
         });
 
-        let prober_task = spawn_health_prober(Arc::clone(&upstreams), shutdown_rx);
+        let prober_task = spawn_health_prober(Arc::clone(&upstreams), shutdown_rx.clone());
+        let mut tasks = vec![applier_task, prober_task];
+        tasks.extend(config.watch_credential_files(
+            Vec::new(),
+            &upstreams,
+            &tls_state,
+            shutdown_rx,
+        ));
         let (admin_addr, admin_handle) = match config.admin.to_admin_server_config() {
             Some(admin_cfg) => {
                 let h =
@@ -919,7 +933,7 @@ impl EdgeRuntime {
             admin: admin_handle,
             access_log: access_log_handle,
             shutdown_tx,
-            tasks: vec![applier_task, prober_task],
+            tasks,
             front: None,
             worker: None,
             mesh: None,
@@ -928,7 +942,7 @@ impl EdgeRuntime {
 
     #[allow(clippy::too_many_lines)]
     async fn start_cluster(config: &EdgeConfig) -> Result<EdgeServerHandle, EdgeError> {
-        let (mut agent_cfg, fallback_cert) = config.validate_cluster()?;
+        let (mut agent_cfg, sni_router) = config.validate_cluster()?;
         let cluster_cfg = config
             .cluster
             .as_ref()
@@ -936,11 +950,6 @@ impl EdgeRuntime {
 
         let upstreams = Arc::new(UpstreamPoolManager::new());
         upstreams.set_transport_tuning(config.ingress_transport_tuning());
-        let mut cert_table = CertRoutingTable::new().with_fallback(fallback_cert)?;
-        for extra_fb in config.load_fallback_certs()? {
-            cert_table.insert_fallback(extra_fb)?;
-        }
-        let sni_router = Arc::new(SniCertRouter::with_table(cert_table));
         let tls_state = Arc::new(TlsIngressState::new_with_pqc(
             sni_router,
             config.tls.pqc_strict,
@@ -1041,7 +1050,7 @@ impl EdgeRuntime {
         let admin_status = Arc::clone(agent_handle.status());
         sync_status_feature_flags(&admin_status, &pipeline, &cache_subsystem, &waf_subsystem);
 
-        let (shutdown_tx, _shutdown_rx, plain_addrs, tls_addrs, h3_addrs, tasks) =
+        let (shutdown_tx, shutdown_rx, plain_addrs, tls_addrs, h3_addrs, mut tasks) =
             spawn_listeners_and_workers(
                 config,
                 &pipeline,
@@ -1049,6 +1058,12 @@ impl EdgeRuntime {
                 &cache_subsystem,
                 &upstreams,
             )?;
+        tasks.extend(config.watch_credential_files(
+            Vec::new(),
+            &upstreams,
+            &tls_state,
+            shutdown_rx,
+        ));
         agent_handle.applier().set_serving_listeners(
             &plain_addrs,
             nozdormu_edge_tls::ServingListeners {

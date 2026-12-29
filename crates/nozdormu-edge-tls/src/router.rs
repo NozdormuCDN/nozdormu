@@ -122,7 +122,9 @@ impl CertRoutingTable {
     ) -> Result<Self, TlsError> {
         self.fallback = CertificateSet::default();
         for cert in certs {
-            self.insert_fallback(cert)?;
+            if self.fallback.insert(cert)?.is_some() {
+                return Err(zilliax::Error::Invalid("duplicate fallback signature family").into());
+            }
         }
         Ok(self)
     }
@@ -158,17 +160,33 @@ impl CertRoutingTable {
     #[doc = "Register an external PEM identity under its authorized bindings."]
     #[doc = "# Errors"]
     #[doc = "Rejects ineligible leaves, uncovered bindings and mismatched keys."]
-    pub fn insert_pem(
-        &mut self,
+    pub fn with_pem(
+        mut self,
         subjects: &[String],
         chain: &str,
         key: &str,
-    ) -> Result<(), TlsError> {
+    ) -> Result<Self, TlsError> {
         let (cert, _) = server_key(chain, key, subjects)?;
         for subject in subjects {
-            self.insert_subject(subject, Arc::clone(&cert))?;
+            if self.subject_slot(subject)?.insert(cert.clone())?.is_some() {
+                return Err(zilliax::Error::Invalid("ambiguous server certificate binding").into());
+            }
         }
-        Ok(())
+        Ok(self)
+    }
+
+    fn subject_slot(&mut self, subject: &str) -> Result<&mut CertificateSet, TlsError> {
+        if subject == "*" {
+            return Ok(&mut self.fallback);
+        }
+        let normalized = zilliax::normalize_name(subject)?;
+        if let Ok(ip) = normalized.parse::<IpAddr>() {
+            return Ok(self.ip_certs.entry(ip).or_default());
+        }
+        if let Some(base) = normalized.strip_prefix("*.") {
+            return Ok(self.wildcard.entry(base.to_owned()).or_default());
+        }
+        Ok(self.exact.entry(normalized).or_default())
     }
 
     #[doc = "Register a certificate for a fallback, single-label wildcard, hostname or IP."]
@@ -179,17 +197,8 @@ impl CertRoutingTable {
         subject: &str,
         cert: Arc<CertifiedKey>,
     ) -> Result<(), TlsError> {
-        if subject == "*" {
-            return self.insert_fallback(cert);
-        }
-        let normalized = zilliax::normalize_name(subject)?;
-        if let Ok(ip) = normalized.parse::<IpAddr>() {
-            return self.insert_ip(ip, cert);
-        }
-        if let Some(base) = normalized.strip_prefix("*.") {
-            return self.insert_wildcard(base, cert);
-        }
-        self.insert_exact(&normalized, cert)
+        self.subject_slot(subject)?.insert(cert)?;
+        Ok(())
     }
 
     #[doc = "Register an exact hostname."]
@@ -385,9 +394,35 @@ impl CertRoutingTable {
 pub struct SniCertRouter {
     table: ArcSwap<CertRoutingTable>,
     automatic: ArcSwapOption<AutomaticHttps>,
+    local_fallback: ArcSwapOption<CertificateSet>,
 }
 
 impl SniCertRouter {
+    #[doc = "Replace local defaults independently of controller and gateway publications."]
+    #[doc = "# Errors"]
+    #[doc = "The complete set must contain a valid leaf per supplied signature family."]
+    pub fn set_fallback_certs(
+        &self,
+        certs: impl IntoIterator<Item = Arc<CertifiedKey>>,
+    ) -> Result<(), TlsError> {
+        let defaults = CertRoutingTable::new().with_fallback_certs(certs)?.fallback;
+        self.local_fallback
+            .store((!defaults.is_empty()).then(|| Arc::new(defaults)));
+        Ok(())
+    }
+
+    fn select_or_default(
+        &self,
+        slot: Option<&CertificateSet>,
+        offered: &[SignatureScheme],
+    ) -> Option<Arc<CertifiedKey>> {
+        let now = OffsetDateTime::now_utc();
+        if let Some(slot) = slot.filter(|slot| !slot.is_empty()) {
+            return slot.select(offered, now);
+        }
+        self.local_fallback.load().as_ref()?.select(offered, now)
+    }
+
     #[doc = "Publish or detach the local automatic HTTPS view for TCP and QUIC."]
     pub fn set_automatic_https(&self, view: Option<AutomaticHttps>) {
         self.automatic.store(view.map(Arc::new));
@@ -415,6 +450,7 @@ impl SniCertRouter {
         Self {
             table: ArcSwap::from_pointee(table),
             automatic: ArcSwapOption::empty(),
+            local_fallback: ArcSwapOption::empty(),
         }
     }
 
@@ -471,7 +507,7 @@ impl SniCertRouter {
         if let Some(key) = self.managed(host) {
             return (offered.is_empty() || key.key.choose_scheme(offered).is_some()).then_some(key);
         }
-        self.table.load().resolve_host_for_schemes(host, offered)
+        self.select_or_default(self.table.load().resolve_host_slot(host), offered)
     }
 
     /// Resolves a certificate for an IP address (falling back to the fallback cert if configured).
@@ -521,7 +557,7 @@ impl SniCertRouter {
             return (offered.is_empty() || key.key.choose_scheme(offered).is_some()).then_some(key);
         }
         if fallback {
-            table.fallback_for_schemes(offered)
+            self.select_or_default(Some(&table.fallback), offered)
         } else {
             None
         }
@@ -549,7 +585,7 @@ impl SniCertRouter {
         match (server_name, local_ip) {
             (Some(host), _) => self.resolve_host_for_schemes(host, offered),
             (None, Some(ip)) => self.resolve_ip_for_schemes(ip, offered),
-            (None, None) => self.table.load().fallback_for_schemes(offered),
+            (None, None) => self.select_or_default(Some(&self.table.load().fallback), offered),
         }
     }
 }
@@ -585,6 +621,46 @@ mod tests {
             generate_simple_self_signed(vec![san.to_owned()]).expect("self-signed cert");
         certified_key_from_pem_strs(&cert.pem(), &signing_key.serialize_pem())
             .expect("valid certified key")
+    }
+
+    #[test]
+    fn local_fallback_survives_remote_revisions_and_keeps_exact_precedence() {
+        let router = SniCertRouter::new();
+        let initial = make_test_cert("default.example.org");
+        let rotated = make_test_cert("default.example.org");
+        let exact = make_mldsa_cert("only.example.org", &rcgen::PKCS_ML_DSA_65);
+        router.set_fallback_certs([initial.clone()]).unwrap();
+        let mut table = CertRoutingTable::new();
+        table
+            .insert_subject("only.example.org", exact.clone())
+            .unwrap();
+        router.reload(table);
+        assert!(Arc::ptr_eq(
+            &router.resolve_host("other.example.org").unwrap(),
+            &initial
+        ));
+        assert!(
+            router
+                .resolve_host_for_schemes(
+                    "only.example.org",
+                    &[SignatureScheme::ECDSA_NISTP256_SHA256]
+                )
+                .is_none()
+        );
+        router.set_fallback_certs([rotated.clone()]).unwrap();
+        assert!(Arc::ptr_eq(
+            &router.resolve_host("only.example.org").unwrap(),
+            &exact
+        ));
+        router.reload(CertRoutingTable::new());
+        assert!(Arc::ptr_eq(
+            &router.resolve_ip(Ipv4Addr::LOCALHOST.into()).unwrap(),
+            &rotated
+        ));
+        assert!(Arc::ptr_eq(
+            &router.resolve_with_local_ip(None, None).unwrap(),
+            &rotated
+        ));
     }
 
     #[test]

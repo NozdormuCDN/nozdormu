@@ -17,7 +17,6 @@ use nozdormu_gateway_ir::{
     EndpointDelta, GatewaySnapshot, ListenerProtocol, ListenerSpec, ProviderEvent,
 };
 use nozdormu_gateway_l4::ListenerManager;
-use rustls::sign::CertifiedKey;
 
 use crate::error::EdgeError;
 
@@ -32,7 +31,6 @@ pub struct GatewayApplier {
     listener_manager: Arc<ListenerManager>,
     auto_tls: Arc<AutoTlsSubsystem>,
     admin_status: Arc<AgentStatus>,
-    fallback_certs: Vec<Arc<CertifiedKey>>,
     cache_l2_dir: Option<std::path::PathBuf>,
     static_h3_listeners: Vec<ListenerSpec>,
 }
@@ -56,7 +54,6 @@ impl GatewayApplier {
         listener_manager: Arc<ListenerManager>,
         auto_tls: Arc<AutoTlsSubsystem>,
         admin_status: Arc<AgentStatus>,
-        fallback_certs: Vec<Arc<CertifiedKey>>,
         cache_l2_dir: Option<std::path::PathBuf>,
     ) -> Self {
         Self {
@@ -68,7 +65,6 @@ impl GatewayApplier {
             listener_manager,
             auto_tls,
             admin_status,
-            fallback_certs,
             cache_l2_dir,
             static_h3_listeners: Vec::new(),
         }
@@ -162,10 +158,7 @@ impl GatewayApplier {
                 .await?;
         }
 
-        let mut cert_table = nozdormu_edge_tls::CertRoutingTable::from_gateway(&snapshot)?;
-        for fb in &self.fallback_certs {
-            cert_table.insert_fallback(Arc::clone(fb))?;
-        }
+        let cert_table = nozdormu_edge_tls::CertRoutingTable::from_gateway(&snapshot)?;
         self.tls_state
             .challenges()
             .replace(&snapshot.https.proofs)
@@ -332,7 +325,6 @@ mod tests {
             listener_manager,
             auto_tls,
             Arc::clone(&admin_status),
-            Vec::new(),
             None,
         );
 

@@ -15,7 +15,7 @@ use nozdormu_edge_cache::{
 use nozdormu_edge_h3::{DEFAULT_H3_MAX_WINDOW_BYTES, H3CongestionAlgo, H3TransportOptions};
 use nozdormu_edge_proxy::{SiteTable, WafSpoolConfig};
 use nozdormu_edge_rules::SiteGovernanceTable;
-use nozdormu_edge_tls::{CertRoutingTable, certified_key_from_pem_strs};
+use nozdormu_edge_tls::{CertRoutingTable, SniCertRouter, certified_key_from_pem_strs};
 use nozdormu_edge_waf::compute_bundle_sha256;
 use nozdormu_gateway_ir::GlobalFeatureGates;
 use nozdormu_proto::{
@@ -1074,35 +1074,6 @@ impl EdgeConfig {
         Ok(cfg)
     }
 
-    /// Loads all configured fallback certificates (`tls.fallback_cert` and `tls.fallback_certs`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EdgeError`] if any fallback certificate or private key fails to load or parse.
-    pub fn load_fallback_certs(&self) -> Result<Vec<Arc<CertifiedKey>>, EdgeError> {
-        let mut out = Vec::new();
-        if let Some(pair) = &self.tls.fallback_cert {
-            out.push(load_cert_key(
-                pair.cert_pem.as_deref(),
-                pair.cert_path.as_deref(),
-                pair.key_pem.as_deref(),
-                pair.key_path.as_deref(),
-                "fallback_cert",
-            )?);
-        }
-        for (idx, pair) in self.tls.fallback_certs.iter().enumerate() {
-            let label = format!("fallback_certs[{idx}]");
-            out.push(load_cert_key(
-                pair.cert_pem.as_deref(),
-                pair.cert_path.as_deref(),
-                pair.key_pem.as_deref(),
-                pair.key_path.as_deref(),
-                &label,
-            )?);
-        }
-        Ok(out)
-    }
-
     /// Returns compiled [`H3TransportOptions`] for QUIC/HTTP/3 listeners.
     #[must_use]
     pub const fn h3_transport_options(&self) -> H3TransportOptions {
@@ -1181,6 +1152,7 @@ impl EdgeConfig {
                 Ok(None)
             }
             EdgeMode::FileWatch => {
+                self.tls.managed_router()?;
                 let path = self.gateway_file.as_ref().ok_or_else(|| {
                     EdgeError::Config(
                         "`file-watch` mode requires `gateway_file` (or `--gateway-file`)"
@@ -1194,6 +1166,7 @@ impl EdgeConfig {
                     .auto_tls)
             }
             EdgeMode::Kubernetes => {
+                self.tls.managed_router()?;
                 self.validate_kubernetes()?;
                 Ok(None)
             }
@@ -1224,35 +1197,18 @@ impl EdgeConfig {
         }
     }
 
-    /// Validates cluster-mode configuration (`[cluster]`, optional fallback TLS cert, `[access_log]`)
-    /// and returns the compiled [`AgentConfig`] plus optional fallback [`CertifiedKey`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EdgeError`] if `[cluster]` is missing or invalid.
-    pub fn validate_cluster(&self) -> Result<(AgentConfig, Option<Arc<CertifiedKey>>), EdgeError> {
+    #[doc = "Compile the cluster agent and the locally owned listener defaults."]
+    #[doc = "# Errors"]
+    #[doc = "Rejects invalid cluster, fallback identity and access log settings."]
+    pub fn validate_cluster(&self) -> Result<(AgentConfig, Arc<SniCertRouter>), EdgeError> {
         let cluster = self.cluster.as_ref().ok_or_else(|| {
             EdgeError::Config(
                 "cluster mode requires a `[cluster]` configuration section".to_owned(),
             )
         })?;
-        let fallback_cert = self
-            .tls
-            .fallback_cert
-            .as_ref()
-            .map(|pair| {
-                load_cert_key(
-                    pair.cert_pem.as_deref(),
-                    pair.cert_path.as_deref(),
-                    pair.key_pem.as_deref(),
-                    pair.key_path.as_deref(),
-                    "fallback_cert",
-                )
-            })
-            .transpose()?;
-        let agent_cfg = cluster.to_agent_config(fallback_cert.clone())?;
+        let agent_cfg = cluster.to_agent_config(None)?;
         let _ = self.access_log.to_access_log_config()?;
-        Ok((agent_cfg, fallback_cert))
+        Ok((agent_cfg, self.tls.managed_router()?))
     }
 
     /// Validates configuration semantics and translates TOML structures into edge-plane DTOs.
@@ -1274,7 +1230,7 @@ impl EdgeConfig {
         let waf_profiles = compile_waf_profiles(&self.waf_profiles)?;
         let governance_table = SiteGovernanceTable::new();
         governance_table.reload_from_sites(&site_configs)?;
-        let cert_table = build_cert_routing_table(&self.tls)?;
+        let cert_table = self.tls.standalone_table()?;
         let mut auto_tls = self
             .tls
             .auto_tls
@@ -1529,57 +1485,58 @@ pub struct CompiledStandaloneConfig {
     pub waf_profiles: Vec<WafProfileConfig>,
 }
 
-fn build_cert_routing_table(tls: &TlsConfig) -> Result<CertRoutingTable, EdgeError> {
-    let mut table = CertRoutingTable::new();
-    if let Some(pair) = &tls.fallback_cert {
-        let cert = load_cert_key(
-            pair.cert_pem.as_deref(),
-            pair.cert_path.as_deref(),
-            pair.key_pem.as_deref(),
-            pair.key_path.as_deref(),
-            "fallback_cert",
-        )?;
-        table.insert_fallback(cert)?;
+impl TlsConfig {
+    pub(crate) fn fallback_pairs(&self) -> impl Iterator<Item = &PemCertConfig> {
+        self.fallback_cert.iter().chain(&self.fallback_certs)
     }
-    for (idx, pair) in tls.fallback_certs.iter().enumerate() {
-        let label = format!("fallback_certs[{idx}]");
-        let cert = load_cert_key(
-            pair.cert_pem.as_deref(),
-            pair.cert_path.as_deref(),
-            pair.key_pem.as_deref(),
-            pair.key_path.as_deref(),
-            &label,
-        )?;
-        table.insert_fallback(cert)?;
-    }
-    for cert_cfg in &tls.certificates {
-        let chain = load_pem_field(
-            cert_cfg.cert_pem.as_deref(),
-            cert_cfg.cert_path.as_deref(),
-            &cert_cfg.id,
-            "cert",
-        )?;
-        let key = load_pem_field(
-            cert_cfg.key_pem.as_deref(),
-            cert_cfg.key_path.as_deref(),
-            &cert_cfg.id,
-            "key",
-        )?;
-        table.insert_pem(&cert_cfg.subjects, &chain, &key)?;
-    }
-    Ok(table)
-}
 
-fn load_cert_key(
-    cert_pem: Option<&str>,
-    cert_path: Option<&Path>,
-    key_pem: Option<&str>,
-    key_path: Option<&Path>,
-    label: &str,
-) -> Result<Arc<CertifiedKey>, EdgeError> {
-    let cert_str = load_pem_field(cert_pem, cert_path, label, "cert")?;
-    let key_str = load_pem_field(key_pem, key_path, label, "key")?;
-    Ok(certified_key_from_pem_strs(&cert_str, &key_str)?)
+    pub(crate) fn fallback_keys(&self) -> Result<Vec<Arc<CertifiedKey>>, EdgeError> {
+        self.fallback_pairs()
+            .enumerate()
+            .map(|(index, pair)| {
+                let label = format!("fallback certificate {index}");
+                let chain = load_pem_field(
+                    pair.cert_pem.as_deref(),
+                    pair.cert_path.as_deref(),
+                    &label,
+                    "cert",
+                )?;
+                let key = load_pem_field(
+                    pair.key_pem.as_deref(),
+                    pair.key_path.as_deref(),
+                    &label,
+                    "key",
+                )?;
+                Ok(certified_key_from_pem_strs(&chain, &key)?)
+            })
+            .collect()
+    }
+
+    pub(crate) fn managed_router(&self) -> Result<Arc<SniCertRouter>, EdgeError> {
+        let router = SniCertRouter::new();
+        router.set_fallback_certs(self.fallback_keys()?)?;
+        Ok(Arc::new(router))
+    }
+
+    pub(crate) fn standalone_table(&self) -> Result<CertRoutingTable, EdgeError> {
+        let mut table = CertRoutingTable::new().with_fallback_certs(self.fallback_keys()?)?;
+        for cert_cfg in &self.certificates {
+            let chain = load_pem_field(
+                cert_cfg.cert_pem.as_deref(),
+                cert_cfg.cert_path.as_deref(),
+                &cert_cfg.id,
+                "cert",
+            )?;
+            let key = load_pem_field(
+                cert_cfg.key_pem.as_deref(),
+                cert_cfg.key_path.as_deref(),
+                &cert_cfg.id,
+                "key",
+            )?;
+            table = table.with_pem(&cert_cfg.subjects, &chain, &key)?;
+        }
+        Ok(table)
+    }
 }
 
 pub(crate) fn load_origin_mtls(
