@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use crate::waf::{WafAuditSink, WafConnInfo, WafStore, WafSubsystem, noop_audit_sink};
@@ -45,8 +45,8 @@ use crate::filters::{
 use crate::gateway_router::GatewayRouter;
 use crate::headers::{
     apply_forwarding_headers_with_xff, clean_hop_by_hop_headers, extract_request_host,
-    extract_request_host_fast, is_websocket_upgrade, normalize_outbound_uri_in_place,
-    strip_public_mesh_headers,
+    extract_request_host_fast, extract_request_host_parts, is_websocket_upgrade,
+    normalize_outbound_uri_in_place, strip_public_mesh_headers,
 };
 use crate::hooks::{
     HookDecision, Http01FallbackClient, PipelineContext, ProxyHooks, ProxyTelemetry,
@@ -99,6 +99,21 @@ pub struct ConnContext {
 }
 
 static NEXT_PIPELINE_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_CONN_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+const CONN_SHARDS: usize = 128;
+const IDLE_EVICT_SHARDS: usize = 64;
+
+#[repr(align(128))]
+struct ConnCountShard(AtomicI64);
+
+#[inline]
+fn current_conn_shard() -> usize {
+    thread_local! {
+        static TL_CONN_SHARD: usize = NEXT_CONN_SHARD.fetch_add(1, Ordering::Relaxed) & (CONN_SHARDS - 1);
+    }
+    TL_CONN_SHARD.with(|&idx| idx)
+}
 
 #[inline]
 pub(crate) fn should_sample_latency() -> bool {
@@ -110,6 +125,240 @@ pub(crate) fn should_sample_latency() -> bool {
         c.set(v.wrapping_add(1));
         v.is_multiple_of(32)
     })
+}
+
+/// Zero-`BoxBody` local response produced by [`ProxyPipeline::try_handle_local_fast`] for direct
+/// HTTP/2 and HTTP/3 engines.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct LocalFastResponse {
+    pub status: StatusCode,
+    pub content_type: Option<HeaderValue>,
+    pub content_encoding: Option<&'static str>,
+    pub vary_accept_encoding: bool,
+    pub accept_ranges: bool,
+    pub content_range: Option<HeaderValue>,
+    pub allow: Option<&'static str>,
+    pub extra_headers: smallvec::SmallVec<[(HeaderName, HeaderValue); 4]>,
+    pub alt_svc: Option<HeaderValue>,
+    pub omit_content_length: bool,
+    pub content_length: usize,
+    pub body: bytes::Bytes,
+}
+
+/// Outcome returned by [`ProxyPipeline::try_handle_local_fast`].
+#[doc(hidden)]
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum LocalFastOutcome {
+    Handled(LocalFastResponse),
+    Misdirected,
+    NotFound,
+    DataPlaneNotReady,
+    NeedsFullPipeline,
+}
+
+enum CachedFastPath {
+    Exact(smallvec::SmallVec<[u8; 32]>),
+    Prefix(smallvec::SmallVec<[u8; 32]>),
+}
+
+impl CachedFastPath {
+    #[inline]
+    fn matches(&self, path: &[u8]) -> bool {
+        match self {
+            Self::Exact(p) => path == p.as_slice(),
+            Self::Prefix(pfx) => {
+                let p = pfx.as_slice();
+                path == p
+                    || (path.len() > p.len()
+                        && path.starts_with(p)
+                        && (p.ends_with(b"/") || path[p.len()] == b'/'))
+            }
+        }
+    }
+}
+
+enum CachedFastTarget {
+    Static(Arc<StaticFileServer>),
+    Module {
+        module: Arc<dyn crate::module::EdgeModule>,
+        caps: crate::module::ModuleCapabilities,
+    },
+}
+
+struct CachedFastEntry {
+    pipeline_addr: usize,
+    router_epoch: u64,
+    local_port: u16,
+    sni: smallvec::SmallVec<[u8; 32]>,
+    host: smallvec::SmallVec<[u8; 32]>,
+    path: CachedFastPath,
+    target: CachedFastTarget,
+}
+
+struct LocalFastCache {
+    entries: [Option<CachedFastEntry>; 4],
+    cursor: usize,
+}
+
+impl LocalFastCache {
+    const fn new() -> Self {
+        Self {
+            entries: [None, None, None, None],
+            cursor: 0,
+        }
+    }
+}
+
+thread_local! {
+    static TL_LOCAL_FAST_CACHE: RefCell<LocalFastCache> =
+        const { RefCell::new(LocalFastCache::new()) };
+}
+
+fn insert_local_fast_cache(
+    pipeline_addr: usize,
+    router_epoch: u64,
+    local_port: u16,
+    sni: smallvec::SmallVec<[u8; 32]>,
+    host: smallvec::SmallVec<[u8; 32]>,
+    path: CachedFastPath,
+    target: CachedFastTarget,
+) {
+    TL_LOCAL_FAST_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let idx = cache.cursor;
+        cache.entries[idx] = Some(CachedFastEntry {
+            pipeline_addr,
+            router_epoch,
+            local_port,
+            sni,
+            host,
+            path,
+            target,
+        });
+        cache.cursor = (idx + 1) & 3;
+    });
+}
+
+#[allow(clippy::too_many_lines)]
+fn exec_cached_local_fast(
+    target: &CachedFastTarget,
+    method: &Method,
+    uri: &http::Uri,
+    headers: &http::HeaderMap,
+    body_is_empty: bool,
+    conn_ctx: &ConnContext,
+    scratch_mod_resp: &mut ModuleResponse,
+) -> LocalFastOutcome {
+    match target {
+        CachedFastTarget::Static(static_srv) => {
+            let accept_enc = headers
+                .get(http::header::ACCEPT_ENCODING)
+                .and_then(|v| v.to_str().ok());
+            let range_hdr = headers
+                .get(http::header::RANGE)
+                .and_then(|v| v.to_str().ok());
+            let sresp = static_srv.serve_raw(
+                method.as_str().as_bytes(),
+                uri.path(),
+                accept_enc,
+                range_hdr,
+            );
+            let content_range = sresp
+                .content_range
+                .as_deref()
+                .and_then(|r| HeaderValue::from_str(r).ok());
+            let accept_ranges =
+                matches!(sresp.status, StatusCode::OK | StatusCode::PARTIAL_CONTENT);
+            LocalFastOutcome::Handled(LocalFastResponse {
+                status: sresp.status,
+                content_type: Some(HeaderValue::from_static(sresp.content_type)),
+                content_encoding: sresp.content_encoding,
+                vary_accept_encoding: sresp.vary_accept_encoding,
+                accept_ranges,
+                content_range,
+                allow: sresp.allow,
+                extra_headers: smallvec::SmallVec::new(),
+                alt_svc: None,
+                omit_content_length: false,
+                content_length: sresp.content_length,
+                body: sresp.body,
+            })
+        }
+        CachedFastTarget::Module { module, caps } => {
+            if caps.accepts_body && !body_is_empty {
+                return LocalFastOutcome::NeedsFullPipeline;
+            }
+            if let Some(cl_val) = headers.get(CONTENT_LENGTH) {
+                let Ok(cl_str) = cl_val.to_str() else {
+                    return LocalFastOutcome::NeedsFullPipeline;
+                };
+                let Ok(cl) = cl_str.trim().parse::<u64>() else {
+                    return LocalFastOutcome::NeedsFullPipeline;
+                };
+                if cl > caps.max_body_bytes as u64 {
+                    return LocalFastOutcome::NeedsFullPipeline;
+                }
+            }
+            let is_head = *method == Method::HEAD;
+            let header_pairs: smallvec::SmallVec<[(&[u8], &[u8]); 16]> = if caps.needs_headers {
+                headers
+                    .iter()
+                    .map(|(k, v)| (k.as_str().as_bytes(), v.as_bytes()))
+                    .collect()
+            } else {
+                smallvec::SmallVec::new()
+            };
+            let mreq = ModuleRequest {
+                method: method.as_str().as_bytes(),
+                path: uri.path().as_bytes(),
+                query: uri.query().map_or(b"", str::as_bytes),
+                headers: &header_pairs,
+                body: b"",
+                protocol: conn_ctx.protocol,
+                is_tls: conn_ctx.is_tls,
+            };
+            scratch_mod_resp.clear();
+            if scratch_mod_resp.body.capacity() < 4096 {
+                scratch_mod_resp.body.reserve(64 * 1024);
+            }
+            module.handle(&mreq, scratch_mod_resp);
+            let len = scratch_mod_resp.body_len();
+            let payload = if is_head {
+                scratch_mod_resp.clear_active_body();
+                bytes::Bytes::new()
+            } else if !scratch_mod_resp.vec_body_is_empty() {
+                let b = bytes::Bytes::copy_from_slice(scratch_mod_resp.body_bytes());
+                scratch_mod_resp.clear_active_body();
+                b
+            } else {
+                scratch_mod_resp.body.split().freeze()
+            };
+            let status = scratch_mod_resp.status;
+            let content_type = scratch_mod_resp.content_type.take();
+            let extra_headers = std::mem::take(&mut scratch_mod_resp.headers);
+            scratch_mod_resp.status = StatusCode::OK;
+            LocalFastOutcome::Handled(LocalFastResponse {
+                status,
+                content_type,
+                content_encoding: None,
+                vary_accept_encoding: false,
+                accept_ranges: false,
+                content_range: None,
+                allow: None,
+                extra_headers,
+                alt_svc: None,
+                omit_content_length: !is_head
+                    && matches!(
+                        conn_ctx.protocol,
+                        IngressProtocol::Http2 | IngressProtocol::Http3
+                    ),
+                content_length: len,
+                body: payload,
+            })
+        }
+    }
 }
 
 /// Protocol-agnostic CDN proxy pipeline.
@@ -133,15 +382,17 @@ pub struct ProxyPipeline {
     cache_subsystem: Arc<CacheSubsystem>,
     swr_tracker: Arc<SwrTracker>,
     global_features: ArcSwap<GlobalFeatureGates>,
-    h3_alt_svc_port: ArcSwap<Option<u16>>,
+    h3_alt_svc_cached: ArcSwap<Option<(u16, HeaderValue)>>,
     telemetry: Option<Arc<dyn ProxyTelemetry>>,
-    active_conns: AtomicU64,
+    active_conn_shards: Box<[ConnCountShard; CONN_SHARDS]>,
     max_client_conns: u64,
     idle_evict_notify: Arc<Notify>,
+    idle_evict_shards: Arc<[Notify; IDLE_EVICT_SHARDS]>,
     data_plane_ready: AtomicBool,
     skip_waf_on_cache_hit: AtomicBool,
     pure_passthrough_mode: AtomicBool,
     direct_h1_eligible: AtomicBool,
+    direct_h2_fast_eligible: AtomicBool,
     any_shield_enabled: AtomicBool,
     any_cache_enabled: AtomicBool,
     any_waf_enabled: AtomicBool,
@@ -190,15 +441,19 @@ impl ProxyPipeline {
             })),
             swr_tracker: Arc::new(SwrTracker::default()),
             global_features: ArcSwap::from_pointee(GlobalFeatureGates::cdn_defaults()),
-            h3_alt_svc_port: ArcSwap::from_pointee(None),
+            h3_alt_svc_cached: ArcSwap::from_pointee(None),
             telemetry: None,
-            active_conns: AtomicU64::new(0),
+            active_conn_shards: Box::new(std::array::from_fn(|_| {
+                ConnCountShard(AtomicI64::new(0))
+            })),
             max_client_conns: detect_max_client_conns(),
             idle_evict_notify: Arc::new(Notify::new()),
+            idle_evict_shards: Arc::new(std::array::from_fn(|_| Notify::new())),
             data_plane_ready: AtomicBool::new(true),
             skip_waf_on_cache_hit: AtomicBool::new(false),
             pure_passthrough_mode: AtomicBool::new(false),
             direct_h1_eligible: AtomicBool::new(false),
+            direct_h2_fast_eligible: AtomicBool::new(false),
             any_shield_enabled: AtomicBool::new(false),
             any_cache_enabled: AtomicBool::new(false),
             any_waf_enabled: AtomicBool::new(false),
@@ -222,6 +477,39 @@ impl ProxyPipeline {
                 .tls_router
                 .as_ref()
                 .is_none_or(|router| router.automatic_https().is_none())
+    }
+
+    /// Returns `true` when TLS HTTP/2 and HTTP/3 connections may enter the zero-`HeaderMap`,
+    /// zero-alloc fast engines (all loaded sites are pure passthrough, telemetry is off, and every
+    /// route is a simple Tier-1 local `Static`/`Module` route).
+    #[must_use]
+    pub fn is_direct_h2_fast_eligible(&self) -> bool {
+        self.direct_h2_fast_eligible.load(Ordering::Acquire)
+            && self.is_data_plane_ready()
+            && self
+                .tls_router
+                .as_ref()
+                .is_none_or(|router| router.automatic_https().is_none())
+    }
+
+    /// Returns the unique identifier of this pipeline instance.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn id(&self) -> u64 {
+        self.pipeline_id
+    }
+
+    /// Returns the monotonically increasing route/site table epoch used to invalidate
+    /// connection-local fast route caches on hot reloads.
+    #[inline]
+    #[must_use]
+    pub fn router_epoch(&self) -> u64 {
+        self.sites_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn with_router<R>(&self, f: impl FnOnce(&GatewayRouter) -> R) -> R {
+        self.with_router_snapshot(f)
     }
 
     /// Returns `true` when at least one active site has Origin Shield enabled under global gates.
@@ -291,6 +579,10 @@ impl ProxyPipeline {
             .store(all_plain_sites, Ordering::Release);
         self.direct_h1_eligible
             .store(any_direct_route, Ordering::Release);
+        self.direct_h2_fast_eligible.store(
+            all_plain_sites && router.all_local_fast_h2() && self.telemetry.is_none(),
+            Ordering::Release,
+        );
     }
 
     /// Configures whether fresh L1 cache hits on safe `GET`/`HEAD` requests bypass WAF Phase 1..4.
@@ -395,12 +687,22 @@ impl ProxyPipeline {
     /// Wakes idle keep-alive connections so they close promptly under descriptor pressure.
     pub fn evict_idle_connections(&self) {
         self.idle_evict_notify.notify_waiters();
+        for shard in self.idle_evict_shards.iter() {
+            shard.notify_waiters();
+        }
     }
 
     /// Returns the shared notifier used to wake idle connections under descriptor pressure.
     #[must_use]
     pub fn idle_evict_notifier(&self) -> &Arc<Notify> {
         &self.idle_evict_notify
+    }
+
+    /// Returns a sharded idle eviction notifier bound to the calling thread to avoid global
+    /// wait-list mutex contention across many cores.
+    #[inline]
+    pub(crate) fn current_idle_evict_notifier(&self) -> &Notify {
+        &self.idle_evict_shards[current_conn_shard() & (IDLE_EVICT_SHARDS - 1)]
     }
 
     /// Attaches a pre-built [`SiteGovernanceTable`] to this pipeline (Stage 3).
@@ -624,20 +926,30 @@ impl ProxyPipeline {
     /// Returns the current number of active downstream connections.
     #[must_use]
     pub fn active_connections(&self) -> u64 {
-        self.active_conns.load(Ordering::Relaxed)
+        let mut sum: i64 = 0;
+        for shard in &self.active_conn_shards {
+            sum = sum.saturating_add(shard.0.load(Ordering::Relaxed));
+        }
+        u64::try_from(sum.max(0)).unwrap_or(0)
     }
 
     /// Records a newly accepted downstream connection.
+    #[inline]
     pub fn connection_opened(&self) {
-        self.active_conns.fetch_add(1, Ordering::Relaxed);
+        self.active_conn_shards[current_conn_shard()]
+            .0
+            .fetch_add(1, Ordering::Relaxed);
         if let Some(t) = &self.telemetry {
             t.on_connection_open();
         }
     }
 
     /// Records a closed downstream connection.
+    #[inline]
     pub fn connection_closed(&self) {
-        self.active_conns.fetch_sub(1, Ordering::Relaxed);
+        self.active_conn_shards[current_conn_shard()]
+            .0
+            .fetch_sub(1, Ordering::Relaxed);
         if let Some(t) = &self.telemetry {
             t.on_connection_close();
         }
@@ -771,13 +1083,31 @@ impl ProxyPipeline {
 
     /// Sets the advertised HTTP/3 `Alt-Svc` UDP port for sites with `h3_alt_svc = true`.
     pub fn set_h3_alt_svc_port(&self, port: Option<u16>) {
-        self.h3_alt_svc_port.store(Arc::new(port));
+        let cached = port.and_then(|p| {
+            HeaderValue::from_str(&format!("h3=\":{p}\"; ma=86400"))
+                .ok()
+                .map(|val| (p, val))
+        });
+        self.h3_alt_svc_cached.store(Arc::new(cached));
     }
 
     /// Returns the currently configured HTTP/3 `Alt-Svc` UDP port, if any.
     #[must_use]
     pub fn h3_alt_svc_port(&self) -> Option<u16> {
-        *self.h3_alt_svc_port.load().as_ref()
+        self.h3_alt_svc_cached
+            .load()
+            .as_ref()
+            .as_ref()
+            .map(|(p, _)| *p)
+    }
+
+    #[inline]
+    fn cached_alt_svc_value(&self) -> Option<HeaderValue> {
+        self.h3_alt_svc_cached
+            .load()
+            .as_ref()
+            .as_ref()
+            .map(|(_, val)| val.clone())
     }
 
     /// Returns the underlying [`UpstreamPoolManager`].
@@ -2278,12 +2608,431 @@ impl ProxyPipeline {
                 conn_ctx.protocol,
                 IngressProtocol::Http1 | IngressProtocol::Http2
             )
-            && let Some(port) = *self.h3_alt_svc_port.load().as_ref()
             && !resp.headers().contains_key(ALT_SVC)
-            && let Ok(val) = HeaderValue::from_str(&format!("h3=\":{port}\"; ma=86400"))
+            && let Some(val) = self.cached_alt_svc_value()
         {
             resp.headers_mut().insert(ALT_SVC, val);
         }
+    }
+
+    /// Zero-`BoxBody`, zero-`Arc`-clone synchronous fast path for local `Static` and bodyless
+    /// `Module` routes on direct HTTP/2 and HTTP/3 engines.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_lines)]
+    pub fn try_handle_local_fast(
+        &self,
+        method: &Method,
+        uri: &http::Uri,
+        headers: &http::HeaderMap,
+        body_is_empty: bool,
+        conn_ctx: &ConnContext,
+        scratch_mod_resp: &mut ModuleResponse,
+    ) -> LocalFastOutcome {
+        if self.hooks.is_some() {
+            return LocalFastOutcome::NeedsFullPipeline;
+        }
+        if !conn_ctx.is_tls && uri.path().starts_with(WELL_KNOWN_PREFIX) {
+            return LocalFastOutcome::NeedsFullPipeline;
+        }
+        if !self.is_data_plane_ready() {
+            return LocalFastOutcome::DataPlaneNotReady;
+        }
+        if self.is_direct_h2_fast_eligible() && self.telemetry.is_none() {
+            let raw_host = uri
+                .authority()
+                .map_or_else(
+                    || {
+                        headers
+                            .get(http::header::HOST)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                    },
+                    http::uri::Authority::as_str,
+                )
+                .as_bytes();
+            let sni_bytes = conn_ctx.tls_sni.as_deref().unwrap_or("").as_bytes();
+            let path_bytes = uri.path().as_bytes();
+            let pipe_addr = std::ptr::from_ref(self).addr();
+            let epoch = self.router_epoch();
+            let port = conn_ctx.local_addr.port();
+
+            if let Some(hit) = TL_LOCAL_FAST_CACHE.with(|cell| {
+                let cache = cell.borrow();
+                for entry in cache.entries.iter().flatten() {
+                    if entry.pipeline_addr == pipe_addr
+                        && entry.router_epoch == epoch
+                        && entry.local_port == port
+                        && entry.sni.as_slice() == sni_bytes
+                        && entry.host.as_slice() == raw_host
+                        && entry.path.matches(path_bytes)
+                    {
+                        return Some(exec_cached_local_fast(
+                            &entry.target,
+                            method,
+                            uri,
+                            headers,
+                            body_is_empty,
+                            conn_ctx,
+                            scratch_mod_resp,
+                        ));
+                    }
+                }
+                None
+            }) {
+                return hit;
+            }
+        }
+        if self
+            .tls_router
+            .as_ref()
+            .and_then(|router| router.automatic_https())
+            .is_some()
+        {
+            return LocalFastOutcome::NeedsFullPipeline;
+        }
+        let host_borrow = extract_request_host_parts(uri, headers);
+        let sni_borrow = if host_borrow.is_none() {
+            conn_ctx.tls_sni.as_deref()
+        } else {
+            None
+        };
+        let norm_host_lookup: std::borrow::Cow<'_, str> = match host_borrow.as_ref() {
+            Some(h) => std::borrow::Cow::Borrowed(h.as_str()),
+            None => match sni_borrow {
+                Some(sni) if sni.bytes().any(|b| b.is_ascii_uppercase()) => {
+                    std::borrow::Cow::Owned(sni.to_ascii_lowercase())
+                }
+                Some(sni) => std::borrow::Cow::Borrowed(sni),
+                None => std::borrow::Cow::Borrowed(""),
+            },
+        };
+        let has_telemetry = self.telemetry.is_some();
+        let needs_path = self
+            .telemetry
+            .as_ref()
+            .is_some_and(|t| t.needs_request_path());
+        let start = if has_telemetry && (needs_path || should_sample_latency()) {
+            Some(Instant::now())
+        } else {
+            None
+        };
+
+        self.with_router_snapshot(|router| {
+            if conn_ctx.is_tls
+                && conn_ctx.tls_sni.is_some()
+                && router.is_misdirected_https(
+                    Some(conn_ctx.local_addr.port()),
+                    conn_ctx.tls_sni.as_deref(),
+                    &norm_host_lookup,
+                )
+            {
+                return LocalFastOutcome::Misdirected;
+            }
+            if router.is_single_catchall_host_only() {
+                return LocalFastOutcome::NeedsFullPipeline;
+            }
+            let Some(m) = router.resolve_full_ref(
+                Some(conn_ctx.local_addr.port()),
+                &norm_host_lookup,
+                method,
+                uri,
+                headers,
+            ) else {
+                return LocalFastOutcome::NotFound;
+            };
+            let site = &m.route.site_projection;
+            let alt_svc = if site.h3_alt_svc
+                && conn_ctx.is_tls
+                && matches!(
+                    conn_ctx.protocol,
+                    IngressProtocol::Http1 | IngressProtocol::Http2
+                ) {
+                self.cached_alt_svc_value()
+            } else {
+                None
+            };
+
+            if m.route.spec.static_dir.is_some() {
+                let accept_enc = headers
+                    .get(http::header::ACCEPT_ENCODING)
+                    .and_then(|v| v.to_str().ok());
+                let range_hdr = headers
+                    .get(http::header::RANGE)
+                    .and_then(|v| v.to_str().ok());
+                let Some(static_srv) = self.static_server_for_route(&m.route.spec.id) else {
+                    return LocalFastOutcome::NeedsFullPipeline;
+                };
+                if self.is_direct_h2_fast_eligible() && self.telemetry.is_none() {
+                    let sni_bytes = conn_ctx.tls_sni.as_deref().unwrap_or("").as_bytes();
+                    let raw_host = uri
+                        .authority()
+                        .map_or_else(
+                            || {
+                                headers
+                                    .get(http::header::HOST)
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("")
+                            },
+                            http::uri::Authority::as_str,
+                        )
+                        .as_bytes();
+                    let path_bytes = uri.path().as_bytes();
+                    if sni_bytes.len() <= 32 && raw_host.len() <= 32 {
+                        let cp = if m.is_leaf_prefix {
+                            let pfx = &path_bytes[..m.matched_prefix_len.min(path_bytes.len())];
+                            (pfx.len() <= 64).then(|| {
+                                CachedFastPath::Prefix(smallvec::SmallVec::from_slice(pfx))
+                            })
+                        } else {
+                            (path_bytes.len() <= 64).then(|| {
+                                CachedFastPath::Exact(smallvec::SmallVec::from_slice(path_bytes))
+                            })
+                        };
+                        if let Some(path) = cp {
+                            insert_local_fast_cache(
+                                std::ptr::from_ref(self).addr(),
+                                self.router_epoch(),
+                                conn_ctx.local_addr.port(),
+                                smallvec::SmallVec::from_slice(sni_bytes),
+                                smallvec::SmallVec::from_slice(raw_host),
+                                path,
+                                CachedFastTarget::Static(Arc::clone(&static_srv)),
+                            );
+                        }
+                    }
+                }
+                let sresp = static_srv.serve_raw(
+                    method.as_str().as_bytes(),
+                    uri.path(),
+                    accept_enc,
+                    range_hdr,
+                );
+                if let Some(ref telemetry) = self.telemetry {
+                    let duration_us =
+                        start.map(|s| u64::try_from(s.elapsed().as_micros()).unwrap_or(u64::MAX));
+                    if needs_path {
+                        let orig_path = uri
+                            .path_and_query()
+                            .map_or("/", http::uri::PathAndQuery::as_str)
+                            .to_owned();
+                        telemetry.record_request(RequestTelemetryEvent {
+                            site_id: site.id.clone(),
+                            client_ip: conn_ctx.client_addr.ip(),
+                            method: method.clone(),
+                            host: norm_host_lookup.into_owned(),
+                            path: orig_path,
+                            protocol: conn_ctx.protocol,
+                            status: sresp.status,
+                            cache_status: None,
+                            cache_revalidated: false,
+                            outcome: RequestOutcomeKind::Normal,
+                            bytes_in: 0,
+                            bytes_out: sresp.content_length as u64,
+                            duration_us: duration_us.unwrap_or(0),
+                            trace_id: None,
+                        });
+                    } else {
+                        telemetry.record_request_borrowed_sampled(
+                            &site.id,
+                            conn_ctx.client_addr.ip(),
+                            method,
+                            conn_ctx.protocol,
+                            sresp.status,
+                            None,
+                            false,
+                            RequestOutcomeKind::Normal,
+                            0,
+                            sresp.content_length as u64,
+                            duration_us,
+                        );
+                    }
+                }
+                let content_range = sresp
+                    .content_range
+                    .as_deref()
+                    .and_then(|r| HeaderValue::from_str(r).ok());
+                let accept_ranges =
+                    matches!(sresp.status, StatusCode::OK | StatusCode::PARTIAL_CONTENT);
+                return LocalFastOutcome::Handled(LocalFastResponse {
+                    status: sresp.status,
+                    content_type: Some(HeaderValue::from_static(sresp.content_type)),
+                    content_encoding: sresp.content_encoding,
+                    vary_accept_encoding: sresp.vary_accept_encoding,
+                    accept_ranges,
+                    content_range,
+                    allow: sresp.allow,
+                    extra_headers: smallvec::SmallVec::new(),
+                    alt_svc,
+                    omit_content_length: false,
+                    content_length: sresp.content_length,
+                    body: sresp.body,
+                });
+            }
+
+            if let Some(ref mod_name) = m.route.spec.module {
+                let Some(module) = self.modules.get(mod_name) else {
+                    return LocalFastOutcome::NeedsFullPipeline;
+                };
+                let caps = module.capabilities();
+                if self.is_direct_h2_fast_eligible() && self.telemetry.is_none() {
+                    let sni_bytes = conn_ctx.tls_sni.as_deref().unwrap_or("").as_bytes();
+                    let raw_host = uri
+                        .authority()
+                        .map_or_else(
+                            || {
+                                headers
+                                    .get(http::header::HOST)
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("")
+                            },
+                            http::uri::Authority::as_str,
+                        )
+                        .as_bytes();
+                    let path_bytes = uri.path().as_bytes();
+                    if sni_bytes.len() <= 32 && raw_host.len() <= 32 {
+                        let cp = if m.is_leaf_prefix {
+                            let pfx = &path_bytes[..m.matched_prefix_len.min(path_bytes.len())];
+                            (pfx.len() <= 64).then(|| {
+                                CachedFastPath::Prefix(smallvec::SmallVec::from_slice(pfx))
+                            })
+                        } else {
+                            (path_bytes.len() <= 64).then(|| {
+                                CachedFastPath::Exact(smallvec::SmallVec::from_slice(path_bytes))
+                            })
+                        };
+                        if let Some(path) = cp {
+                            insert_local_fast_cache(
+                                std::ptr::from_ref(self).addr(),
+                                self.router_epoch(),
+                                conn_ctx.local_addr.port(),
+                                smallvec::SmallVec::from_slice(sni_bytes),
+                                smallvec::SmallVec::from_slice(raw_host),
+                                path,
+                                CachedFastTarget::Module {
+                                    module: Arc::clone(module),
+                                    caps,
+                                },
+                            );
+                        }
+                    }
+                }
+                if caps.accepts_body && !body_is_empty {
+                    return LocalFastOutcome::NeedsFullPipeline;
+                }
+                if let Some(cl_val) = headers.get(CONTENT_LENGTH) {
+                    let Ok(cl_str) = cl_val.to_str() else {
+                        return LocalFastOutcome::NeedsFullPipeline;
+                    };
+                    let Ok(cl) = cl_str.trim().parse::<u64>() else {
+                        return LocalFastOutcome::NeedsFullPipeline;
+                    };
+                    if cl > caps.max_body_bytes as u64 {
+                        return LocalFastOutcome::NeedsFullPipeline;
+                    }
+                }
+                let is_head = *method == Method::HEAD;
+                let header_pairs: smallvec::SmallVec<[(&[u8], &[u8]); 16]> = if caps.needs_headers {
+                    headers
+                        .iter()
+                        .map(|(k, v)| (k.as_str().as_bytes(), v.as_bytes()))
+                        .collect()
+                } else {
+                    smallvec::SmallVec::new()
+                };
+                let mreq = ModuleRequest {
+                    method: method.as_str().as_bytes(),
+                    path: uri.path().as_bytes(),
+                    query: uri.query().map_or(b"", str::as_bytes),
+                    headers: &header_pairs,
+                    body: b"",
+                    protocol: conn_ctx.protocol,
+                    is_tls: conn_ctx.is_tls,
+                };
+                scratch_mod_resp.clear();
+                if scratch_mod_resp.body.capacity() < 4096 {
+                    scratch_mod_resp.body.reserve(64 * 1024);
+                }
+                module.handle(&mreq, scratch_mod_resp);
+                let len = scratch_mod_resp.body_len();
+                let payload = if is_head {
+                    scratch_mod_resp.clear_active_body();
+                    bytes::Bytes::new()
+                } else if !scratch_mod_resp.vec_body_is_empty() {
+                    let b = bytes::Bytes::copy_from_slice(scratch_mod_resp.body_bytes());
+                    scratch_mod_resp.clear_active_body();
+                    b
+                } else {
+                    scratch_mod_resp.body.split().freeze()
+                };
+                let status = scratch_mod_resp.status;
+                let content_type = scratch_mod_resp.content_type.take();
+                let mut extra_headers = std::mem::take(&mut scratch_mod_resp.headers);
+                let has_alt_svc = extra_headers.iter().any(|(k, _)| *k == ALT_SVC);
+                let final_alt_svc = if has_alt_svc { None } else { alt_svc };
+                scratch_mod_resp.status = StatusCode::OK;
+                if let Some(ref telemetry) = self.telemetry {
+                    let duration_us =
+                        start.map(|s| u64::try_from(s.elapsed().as_micros()).unwrap_or(u64::MAX));
+                    if needs_path {
+                        let orig_path = uri
+                            .path_and_query()
+                            .map_or("/", http::uri::PathAndQuery::as_str)
+                            .to_owned();
+                        telemetry.record_request(RequestTelemetryEvent {
+                            site_id: site.id.clone(),
+                            client_ip: conn_ctx.client_addr.ip(),
+                            method: method.clone(),
+                            host: norm_host_lookup.into_owned(),
+                            path: orig_path,
+                            protocol: conn_ctx.protocol,
+                            status,
+                            cache_status: None,
+                            cache_revalidated: false,
+                            outcome: RequestOutcomeKind::Normal,
+                            bytes_in: 0,
+                            bytes_out: len as u64,
+                            duration_us: duration_us.unwrap_or(0),
+                            trace_id: None,
+                        });
+                    } else {
+                        telemetry.record_request_borrowed_sampled(
+                            &site.id,
+                            conn_ctx.client_addr.ip(),
+                            method,
+                            conn_ctx.protocol,
+                            status,
+                            None,
+                            false,
+                            RequestOutcomeKind::Normal,
+                            0,
+                            len as u64,
+                            duration_us,
+                        );
+                    }
+                }
+                let _ = &mut extra_headers;
+                return LocalFastOutcome::Handled(LocalFastResponse {
+                    status,
+                    content_type,
+                    content_encoding: None,
+                    vary_accept_encoding: false,
+                    accept_ranges: false,
+                    content_range: None,
+                    allow: None,
+                    extra_headers,
+                    alt_svc: final_alt_svc,
+                    omit_content_length: !is_head
+                        && matches!(
+                            conn_ctx.protocol,
+                            IngressProtocol::Http2 | IngressProtocol::Http3
+                        ),
+                    content_length: len,
+                    body: payload,
+                });
+            }
+
+            LocalFastOutcome::NeedsFullPipeline
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2578,12 +3327,7 @@ fn invoke_module_with_slab(
     is_head: bool,
 ) -> Response<BoxBody> {
     thread_local! {
-        static TL_MOD_RESP: RefCell<ModuleResponse> = RefCell::new(ModuleResponse {
-            status: StatusCode::OK,
-            content_type: None,
-            headers: smallvec::SmallVec::new(),
-            body: bytes::BytesMut::with_capacity(64 * 1024),
-        });
+        static TL_MOD_RESP: RefCell<ModuleResponse> = RefCell::new(ModuleResponse::new());
     }
     TL_MOD_RESP.with(|cell| {
         if let Ok(mut mresp) = cell.try_borrow_mut() {
@@ -2710,6 +3454,37 @@ async fn execute_module_request(
         is_tls: conn_ctx.is_tls,
     };
     invoke_module_with_slab(module, &mreq, is_head)
+}
+
+/// Returns a 1-second thread-local cached RFC 7231 `Date` header value without formatting per
+/// request (shared by direct HTTP/2 and HTTP/3 engines).
+#[doc(hidden)]
+#[must_use]
+pub fn cached_http_date_header_value() -> HeaderValue {
+    thread_local! {
+        static TL_DATE_VAL: RefCell<(u64, HeaderValue)> = const {
+            RefCell::new((
+                0,
+                HeaderValue::from_static("Thu, 01 Jan 1970 00:00:00 GMT"),
+            ))
+        };
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    TL_DATE_VAL.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.0 != secs {
+            let mut full = [0u8; 37];
+            crate::direct_ingress_h1::format_http_date_header(secs, &mut full);
+            if let Ok(val) = HeaderValue::from_bytes(&full[6..35]) {
+                guard.0 = secs;
+                guard.1 = val;
+            }
+        }
+        guard.1.clone()
+    })
 }
 
 fn plain_error(status: StatusCode, msg: &str) -> Response<BoxBody> {

@@ -12,7 +12,7 @@ mod pem;
 mod router;
 
 pub use error::TlsError;
-pub use ingress::TlsIngressState;
+pub use ingress::{TlsIngressState, edge_ingress_provider};
 pub use pem::{certified_key_from_pem, certified_key_from_pem_strs};
 pub use router::{CertRoutingTable, Deployment, SniCertRouter};
 pub use tokio_rustls::server::TlsStream;

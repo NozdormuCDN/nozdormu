@@ -7,7 +7,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use nozdormu_edge_h3::{H3TransportOptions, bind_h3_endpoint_with_router, serve_h3_endpoint};
+use nozdormu_edge_h3::{
+    H3FastShardBalancer, H3TransportOptions, HandedOffH3Initial, bind_h3_optimal_with_router,
+    serve_h3_optimal_endpoint, serve_h3_optimal_endpoint_balanced,
+};
 use nozdormu_edge_proxy::{ProxyPipeline, ServerDrainConfig};
 use nozdormu_edge_tls::{CertRoutingTable, ServingListeners, SniCertRouter, TlsIngressState};
 use nozdormu_edge_upstream::{
@@ -19,14 +22,19 @@ use nozdormu_gateway_ir::{
 use nozdormu_proto::CertId;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::error::L4Error;
 use crate::router::{L4RouteTable, compile_trusted_proxy_acl};
 use crate::tcp_tls::{
-    L4ListenerDeps, ListenerRuntimeConfig, serve_http_gateway_listener_with_tuning,
+    HandedOffTcpConn, L4ListenerDeps, ListenerRuntimeConfig, PaddedShardLoad, TcpShardBalancer,
+    run_tcp_handoff_receiver, serve_http_gateway_listener_with_tuning,
     serve_tcp_listener_with_tuning, serve_tls_or_https_listener_with_tuning,
+};
+#[cfg(unix)]
+use crate::tcp_tls::{
+    serve_http_gateway_std_listener_balanced, serve_tls_or_https_std_listener_balanced,
 };
 use crate::udp::serve_udp_listener;
 
@@ -96,6 +104,7 @@ enum ShardListenerCmd {
         pipeline: Arc<ProxyPipeline>,
         shutdown_rx: watch::Receiver<bool>,
         drain: ServerDrainConfig,
+        handoff_rx: Option<mpsc::UnboundedReceiver<HandedOffH3Initial>>,
         init_tx: std::sync::mpsc::SyncSender<Result<(), L4Error>>,
         done_tx: oneshot::Sender<()>,
     },
@@ -111,6 +120,8 @@ enum ShardListenerCmd {
 
 struct DedicatedShardPool {
     senders: Vec<mpsc::UnboundedSender<ShardListenerCmd>>,
+    h3_balancer: Arc<H3FastShardBalancer>,
+    h3_receivers: Mutex<Option<Vec<mpsc::UnboundedReceiver<HandedOffH3Initial>>>>,
     threads: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -119,8 +130,24 @@ impl DedicatedShardPool {
     fn spawn(shards: usize) -> Result<Self, L4Error> {
         let mut senders = Vec::with_capacity(shards);
         let mut threads = Vec::with_capacity(shards);
-        for idx in 0..shards {
+        let loads = Arc::new(
+            (0..shards)
+                .map(|_| PaddedShardLoad::new())
+                .collect::<Vec<_>>(),
+        );
+        let mut handoff_txs = Vec::with_capacity(shards);
+        let mut handoff_receivers = Vec::with_capacity(shards);
+        for _ in 0..shards {
+            let (htx, hrx) = mpsc::unbounded_channel::<HandedOffTcpConn>();
+            handoff_txs.push(htx);
+            handoff_receivers.push(hrx);
+        }
+        let tcp_balancer = Arc::new(TcpShardBalancer { loads, handoff_txs });
+        let (h3_balancer, h3_receivers) = H3FastShardBalancer::new_pool(shards);
+        for (idx, handoff_rx) in handoff_receivers.into_iter().enumerate() {
             let (tx, mut rx) = mpsc::unbounded_channel::<ShardListenerCmd>();
+            let shard_balancer = Arc::clone(&tcp_balancer);
+            let shard_h3_balancer = Arc::clone(&h3_balancer);
             let handle = std::thread::Builder::new()
                 .name(format!("nozdormu-gw-io-{idx}"))
                 .spawn(move || {
@@ -141,6 +168,12 @@ impl DedicatedShardPool {
                     };
                     rt.block_on(async move {
                         let (gc_stop_tx, mut gc_stop_rx) = watch::channel(false);
+                        let tls_sem = Arc::new(Semaphore::new(12));
+                        let handoff_task = tokio::spawn(run_tcp_handoff_receiver(
+                            handoff_rx,
+                            Arc::clone(&tls_sem),
+                            gc_stop_rx.clone(),
+                        ));
                         let gc_task = tokio::spawn(async move {
                             let mut ticker = tokio::time::interval(Duration::from_secs(5));
                             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -174,30 +207,51 @@ impl DedicatedShardPool {
                                     drain,
                                     tuning,
                                     done_tx,
-                                } => match TcpListener::from_std(listener) {
-                                    Ok(listener) => {
+                                } => {
+                                    #[cfg(unix)]
+                                    {
+                                        let bal = Arc::clone(&shard_balancer);
                                         local_tasks.push(tokio::spawn(async move {
-                                            serve_http_gateway_listener_with_tuning(
+                                            serve_http_gateway_std_listener_balanced(
                                                 listener,
                                                 cfg,
                                                 deps,
                                                 shutdown_rx,
                                                 drain,
                                                 tuning,
+                                                idx,
+                                                bal,
                                             )
                                             .await;
                                             let _ = done_tx.send(());
                                         }));
                                     }
-                                    Err(err) => {
-                                        tracing::error!(
-                                            error = %err,
-                                            shard = idx,
-                                            "failed to register HTTP listener on gateway shard"
-                                        );
-                                        let _ = done_tx.send(());
+                                    #[cfg(not(unix))]
+                                    match TcpListener::from_std(listener) {
+                                        Ok(listener) => {
+                                            local_tasks.push(tokio::spawn(async move {
+                                                serve_http_gateway_listener_with_tuning(
+                                                    listener,
+                                                    cfg,
+                                                    deps,
+                                                    shutdown_rx,
+                                                    drain,
+                                                    tuning,
+                                                )
+                                                .await;
+                                                let _ = done_tx.send(());
+                                            }));
+                                        }
+                                        Err(err) => {
+                                            tracing::error!(
+                                                error = %err,
+                                                shard = idx,
+                                                "failed to register HTTP listener on gateway shard"
+                                            );
+                                            let _ = done_tx.send(());
+                                        }
                                     }
-                                },
+                                }
                                 ShardListenerCmd::Https {
                                     listener,
                                     cfg,
@@ -206,30 +260,53 @@ impl DedicatedShardPool {
                                     drain,
                                     tuning,
                                     done_tx,
-                                } => match TcpListener::from_std(listener) {
-                                    Ok(listener) => {
+                                } => {
+                                    #[cfg(unix)]
+                                    {
+                                        let bal = Arc::clone(&shard_balancer);
+                                        let sem = Arc::clone(&tls_sem);
                                         local_tasks.push(tokio::spawn(async move {
-                                            serve_tls_or_https_listener_with_tuning(
+                                            serve_tls_or_https_std_listener_balanced(
                                                 listener,
                                                 cfg,
                                                 deps,
                                                 shutdown_rx,
                                                 drain,
                                                 tuning,
+                                                idx,
+                                                bal,
+                                                sem,
                                             )
                                             .await;
                                             let _ = done_tx.send(());
                                         }));
                                     }
-                                    Err(err) => {
-                                        tracing::error!(
-                                            error = %err,
-                                            shard = idx,
-                                            "failed to register HTTPS listener on gateway shard"
-                                        );
-                                        let _ = done_tx.send(());
+                                    #[cfg(not(unix))]
+                                    match TcpListener::from_std(listener) {
+                                        Ok(listener) => {
+                                            local_tasks.push(tokio::spawn(async move {
+                                                serve_tls_or_https_listener_with_tuning(
+                                                    listener,
+                                                    cfg,
+                                                    deps,
+                                                    shutdown_rx,
+                                                    drain,
+                                                    tuning,
+                                                )
+                                                .await;
+                                                let _ = done_tx.send(());
+                                            }));
+                                        }
+                                        Err(err) => {
+                                            tracing::error!(
+                                                error = %err,
+                                                shard = idx,
+                                                "failed to register HTTPS listener on gateway shard"
+                                            );
+                                            let _ = done_tx.send(());
+                                        }
                                     }
-                                },
+                                }
                                 ShardListenerCmd::Tcp {
                                     listener,
                                     cfg,
@@ -271,31 +348,41 @@ impl DedicatedShardPool {
                                     pipeline,
                                     shutdown_rx,
                                     drain,
+                                    handoff_rx: h3_rx,
                                     init_tx,
                                     done_tx,
-                                } => match bind_h3_endpoint_with_router(
-                                    socket,
-                                    scoped_router,
-                                    pqc_strict,
-                                    h3_options,
-                                    &alpn_protocols,
-                                ) {
-                                    Ok(endpoint) => {
-                                        let _ = init_tx.send(Ok(()));
-                                        local_tasks.push(tokio::spawn(async move {
-                                            serve_h3_endpoint(
-                                                endpoint,
-                                                pipeline,
-                                                shutdown_rx,
-                                                drain,
-                                            )
-                                            .await;
+                                } => {
+                                    let fast_ok = pipeline.is_direct_h2_fast_eligible();
+                                    let max_win = h3_options.max_window_bytes;
+                                    match bind_h3_optimal_with_router(
+                                        socket,
+                                        scoped_router,
+                                        pqc_strict,
+                                        h3_options,
+                                        &alpn_protocols,
+                                        fast_ok,
+                                    ) {
+                                        Ok(endpoint) => {
+                                            let _ = init_tx.send(Ok(()));
+                                            let bal = h3_rx
+                                                .map(|hrx| (idx, Arc::clone(&shard_h3_balancer), hrx));
+                                            local_tasks.push(tokio::spawn(async move {
+                                                serve_h3_optimal_endpoint_balanced(
+                                                    endpoint,
+                                                    pipeline,
+                                                    shutdown_rx,
+                                                    drain,
+                                                    bal,
+                                                    max_win,
+                                                )
+                                                .await;
+                                                let _ = done_tx.send(());
+                                            }));
+                                        }
+                                        Err(err) => {
+                                            let _ = init_tx.send(Err(L4Error::from(err)));
                                             let _ = done_tx.send(());
-                                        }));
-                                    }
-                                    Err(err) => {
-                                        let _ = init_tx.send(Err(L4Error::from(err)));
-                                        let _ = done_tx.send(());
+                                        }
                                     }
                                 },
                                 ShardListenerCmd::Udp {
@@ -333,10 +420,14 @@ impl DedicatedShardPool {
                         }
                         let _ = gc_stop_tx.send(true);
                         let _ = gc_task.await;
+                        let _ = handoff_task.await;
                         for task in local_tasks {
                             let _ = task.await;
                         }
+                        drop(shard_balancer);
+                        drop(shard_h3_balancer);
                         nozdormu_edge_upstream::clear_thread_local_h1_pool();
+                        nozdormu_edge_proxy::clear_thread_local_h1_scratch();
                     });
                 })
                 .map_err(|source| L4Error::Bind {
@@ -346,7 +437,12 @@ impl DedicatedShardPool {
             senders.push(tx);
             threads.push(handle);
         }
-        Ok(Self { senders, threads })
+        Ok(Self {
+            senders,
+            h3_balancer,
+            h3_receivers: Mutex::new(Some(h3_receivers)),
+            threads,
+        })
     }
 }
 
@@ -648,8 +744,16 @@ impl ListenerManager {
             }
         }
         let pool = self.shard_pool.lock().await.take();
-        if let Some(DedicatedShardPool { senders, threads }) = pool {
+        if let Some(DedicatedShardPool {
+            senders,
+            h3_balancer,
+            h3_receivers,
+            threads,
+        }) = pool
+        {
             drop(senders);
+            drop(h3_receivers);
+            drop(h3_balancer);
             let _ = tokio::task::spawn_blocking(move || {
                 for handle in threads {
                     let _ = handle.join();
@@ -670,6 +774,12 @@ impl ListenerManager {
             *guard = Some(DedicatedShardPool::spawn(self.shards)?);
         }
         Ok(guard.as_ref().map(|p| p.senders.clone()))
+    }
+
+    async fn take_h3_receivers(&self) -> Option<Vec<mpsc::UnboundedReceiver<HandedOffH3Initial>>> {
+        let guard = self.shard_pool.lock().await;
+        let pool = guard.as_ref()?;
+        pool.h3_receivers.lock().await.take()
     }
 
     #[allow(clippy::too_many_lines)]
@@ -827,7 +937,16 @@ impl ListenerManager {
                     }
                 }
                 if let Some(senders) = shard_senders {
-                    for (socket, sender) in sockets.into_iter().zip(senders.iter()) {
+                    let mut h3_rxs: Vec<Option<mpsc::UnboundedReceiver<HandedOffH3Initial>>> =
+                        self.take_h3_receivers().await.map_or_else(
+                            || (0..senders.len()).map(|_| None).collect(),
+                            |v| v.into_iter().map(Some).collect(),
+                        );
+                    for ((socket, sender), hrx) in sockets
+                        .into_iter()
+                        .zip(senders.iter())
+                        .zip(h3_rxs.drain(..))
+                    {
                         let (init_tx, init_rx) = std::sync::mpsc::sync_channel(1);
                         let (done_tx, done_rx) = oneshot::channel();
                         let cmd = ShardListenerCmd::H3 {
@@ -839,6 +958,7 @@ impl ListenerManager {
                             pipeline: Arc::clone(&self.deps.pipeline),
                             shutdown_rx: shutdown_rx.clone(),
                             drain: self.drain,
+                            handoff_rx: hrx,
                             init_tx,
                             done_tx,
                         };
@@ -868,18 +988,19 @@ impl ListenerManager {
                     }
                 } else {
                     for socket in sockets {
-                        let endpoint = bind_h3_endpoint_with_router(
+                        let endpoint = bind_h3_optimal_with_router(
                             socket,
                             Arc::clone(&scoped_router),
                             spec.pqc_strict,
                             self.h3_options,
                             &spec.alpn_protocols,
+                            self.deps.pipeline.is_direct_h2_fast_eligible(),
                         )?;
                         let pipeline = Arc::clone(&self.deps.pipeline);
                         let rx = shutdown_rx.clone();
                         let drain = self.drain;
                         tasks.push(ListenerTaskHandle::Local(tokio::spawn(async move {
-                            serve_h3_endpoint(endpoint, pipeline, rx, drain).await;
+                            serve_h3_optimal_endpoint(endpoint, pipeline, rx, drain).await;
                         })));
                     }
                 }

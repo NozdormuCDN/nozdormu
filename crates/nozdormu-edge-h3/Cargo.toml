@@ -16,20 +16,26 @@ required-features = ["experimental-generation"]
 
 [dependencies]
 bytes.workspace = true
+futures-util.workspace = true
 h3.workspace = true
 h3-quinn.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 nozdormu-edge-proxy.workspace = true
+nozdormu-edge-static.workspace = true
 nozdormu-edge-tls.workspace = true
 nozdormu-edge-upstream.workspace = true
 nozdormu-proto = { workspace = true, features = ["tls"] }
 parking_lot.workspace = true
 quinn.workspace = true
 quinn-proto.workspace = true
+quinn-udp.workspace = true
+rustc-hash.workspace = true
 rustls.workspace = true
 serde.workspace = true
+smallvec.workspace = true
+socket2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "sync", "time"] }
 tracing.workspace = true

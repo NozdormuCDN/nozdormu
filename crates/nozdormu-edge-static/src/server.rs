@@ -93,6 +93,8 @@ pub struct StaticResponse {
     pub allow: Option<&'static str>,
     /// Total entity byte length reported in `Content-Length` (even when `body` is empty on `HEAD`).
     pub content_length: usize,
+    /// Pre-formatted HTTP/1.1 `200 OK` header prefix (excluding `date:` and `connection:`/`\r\n`).
+    pub h1_head_prefix: Option<Bytes>,
     /// Response body bytes (empty on `HEAD`).
     pub body: Bytes,
 }
@@ -135,9 +137,34 @@ impl StaticResponse {
             content_range: None,
             allow,
             content_length: body.len(),
+            h1_head_prefix: None,
             body: Bytes::from_static(body),
         }
     }
+}
+
+fn build_h1_static_ok_prefix(
+    content_type: &str,
+    content_len: usize,
+    content_encoding: Option<&str>,
+    vary_ae: bool,
+) -> Bytes {
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(144);
+    s.push_str("HTTP/1.1 200 OK\r\ncontent-type: ");
+    s.push_str(content_type);
+    s.push_str("\r\ncontent-length: ");
+    let _ = write!(&mut s, "{content_len}");
+    s.push_str("\r\naccept-ranges: bytes\r\n");
+    if let Some(enc) = content_encoding {
+        s.push_str("content-encoding: ");
+        s.push_str(enc);
+        s.push_str("\r\n");
+    }
+    if vary_ae {
+        s.push_str("vary: Accept-Encoding\r\n");
+    }
+    Bytes::from(s.into_bytes())
 }
 
 const MAX_FAST_INDEX_PATHS: usize = 4096;
@@ -146,12 +173,45 @@ static STATIC_SERVER_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone)]
 struct FastStaticEntry {
     bytes: Bytes,
+    h1_head_prefix: Bytes,
     content_type: &'static str,
     content_encoding: Option<&'static str>,
     cached_at: Instant,
 }
 
 type FastStaticMap = FxHashMap<String, [Option<FastStaticEntry>; 5]>;
+
+#[inline]
+fn fast_parse_accept_encoding(raw: &str) -> AcceptedEncodings {
+    match raw.trim() {
+        "br" => AcceptedEncodings {
+            br: true,
+            gzip: false,
+            br_q: 1000,
+            gzip_q: 0,
+        },
+        "gzip" => AcceptedEncodings {
+            br: false,
+            gzip: true,
+            br_q: 0,
+            gzip_q: 1000,
+        },
+        "br, gzip" | "gzip, br" | "gzip, deflate, br" | "br, gzip, deflate" => AcceptedEncodings {
+            br: true,
+            gzip: true,
+            br_q: 1000,
+            gzip_q: 1000,
+        },
+        "br;q=1, gzip;q=0.8" | "br;q=1.0, gzip;q=0.8" | "br, gzip;q=0.8" => AcceptedEncodings {
+            br: true,
+            gzip: true,
+            br_q: 1000,
+            gzip_q: 800,
+        },
+        "" | "identity" => AcceptedEncodings::default(),
+        other => parse_accept_encoding_str(other),
+    }
+}
 
 #[inline]
 const fn accepted_bits(accepted: AcceptedEncodings) -> usize {
@@ -273,6 +333,20 @@ impl StaticFileServer {
         &self.config
     }
 
+    /// Returns the current fast-cache epoch (incremented whenever cached entries change).
+    #[inline]
+    #[must_use]
+    pub fn fast_epoch(&self) -> u64 {
+        self.fast_index_epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns the configured metadata revalidation TTL (`Duration::ZERO` when disabled).
+    #[inline]
+    #[must_use]
+    pub const fn revalidate_ttl(&self) -> Duration {
+        Duration::from_millis(self.config.revalidate_interval_ms)
+    }
+
     #[cfg(test)]
     pub(crate) fn cached_bytes(&self) -> usize {
         self.cache.cached_bytes()
@@ -302,7 +376,7 @@ impl StaticFileServer {
             .into_http_response()
     }
 
-    /// Zero-`HeaderMap` serving entry point used by direct HTTP/1.1 ingress.
+    /// Zero-`HeaderMap` serving entry point used by direct HTTP/1.1, HTTP/2, and HTTP/3 ingress.
     #[must_use]
     pub fn serve_raw(
         &self,
@@ -312,7 +386,7 @@ impl StaticFileServer {
         range_header: Option<&str>,
     ) -> StaticResponse {
         let accepted = if self.config.precompressed {
-            accept_encoding.map_or_else(AcceptedEncodings::default, parse_accept_encoding_str)
+            accept_encoding.map_or_else(AcceptedEncodings::default, fast_parse_accept_encoding)
         } else {
             AcceptedEncodings::default()
         };
@@ -326,20 +400,27 @@ impl StaticFileServer {
         is_head: bool,
         ttl: Duration,
     ) -> Option<StaticResponse> {
-        type TlFastCache = (u64, u64, Arc<FastStaticMap>);
+        const MAX_TL_PRIVATE_COPY_BYTES: usize = 4 * 1024 * 1024;
+        const MAX_TL_PRIVATE_ENTRY_BYTES: usize = 256 * 1024;
+        struct TlPrivateStaticCache {
+            server_id: u64,
+            epoch: u64,
+            map: FastStaticMap,
+        }
         thread_local! {
-            static TL_STATIC_FAST: RefCell<Option<TlFastCache>> = const { RefCell::new(None) };
+            static TL_STATIC_FAST: RefCell<Option<TlPrivateStaticCache>> =
+                const { RefCell::new(None) };
         }
         let epoch = self.fast_index_epoch.load(Ordering::Acquire);
         let now = Instant::now();
         let vary = self.config.precompressed;
         let hit = TL_STATIC_FAST.with(|cell| {
             let borrow = cell.borrow();
-            let (sid, cached_epoch, map) = borrow.as_ref()?;
-            if *sid != self.server_id || *cached_epoch != epoch {
+            let cache = borrow.as_ref()?;
+            if cache.server_id != self.server_id || cache.epoch != epoch {
                 return None;
             }
-            let entry = map.get(raw_path)?[enc_bits].as_ref()?;
+            let entry = cache.map.get(raw_path)?[enc_bits].as_ref()?;
             if now.saturating_duration_since(entry.cached_at) >= ttl {
                 return None;
             }
@@ -351,6 +432,7 @@ impl StaticFileServer {
                 content_range: None,
                 allow: None,
                 content_length: entry.bytes.len(),
+                h1_head_prefix: Some(entry.h1_head_prefix.clone()),
                 body: if is_head {
                     Bytes::new()
                 } else {
@@ -363,7 +445,32 @@ impl StaticFileServer {
         }
         let fresh = self.fast_index.load_full();
         let fresh_epoch = self.fast_index_epoch.load(Ordering::Acquire);
-        let res = fresh
+        let mut private_copied = 0usize;
+        let mut private_map: FastStaticMap =
+            FxHashMap::with_capacity_and_hasher(fresh.len(), rustc_hash::FxBuildHasher);
+        for (path, slots) in fresh.iter() {
+            let cloned_slots = std::array::from_fn(|i| {
+                slots[i].as_ref().map(|e| {
+                    let bytes = if e.bytes.len() <= MAX_TL_PRIVATE_ENTRY_BYTES
+                        && private_copied.saturating_add(e.bytes.len()) <= MAX_TL_PRIVATE_COPY_BYTES
+                    {
+                        private_copied = private_copied.saturating_add(e.bytes.len());
+                        Bytes::copy_from_slice(&e.bytes)
+                    } else {
+                        e.bytes.clone()
+                    };
+                    FastStaticEntry {
+                        bytes,
+                        h1_head_prefix: Bytes::copy_from_slice(&e.h1_head_prefix),
+                        content_type: e.content_type,
+                        content_encoding: e.content_encoding,
+                        cached_at: e.cached_at,
+                    }
+                })
+            });
+            private_map.insert(path.clone(), cloned_slots);
+        }
+        let res = private_map
             .get(raw_path)
             .and_then(|slots| slots[enc_bits].as_ref())
             .filter(|entry| now.saturating_duration_since(entry.cached_at) < ttl)
@@ -375,6 +482,7 @@ impl StaticFileServer {
                 content_range: None,
                 allow: None,
                 content_length: entry.bytes.len(),
+                h1_head_prefix: Some(entry.h1_head_prefix.clone()),
                 body: if is_head {
                     Bytes::new()
                 } else {
@@ -382,7 +490,11 @@ impl StaticFileServer {
                 },
             });
         TL_STATIC_FAST.with(|cell| {
-            *cell.borrow_mut() = Some((self.server_id, fresh_epoch, fresh));
+            *cell.borrow_mut() = Some(TlPrivateStaticCache {
+                server_id: self.server_id,
+                epoch: fresh_epoch,
+                map: private_map,
+            });
         });
         res
     }
@@ -395,7 +507,10 @@ impl StaticFileServer {
         content_type: &'static str,
         content_encoding: Option<&'static str>,
     ) {
-        if bytes.len() > self.config.max_entry_bytes || self.config.max_cache_bytes == 0 {
+        if bytes.len() > self.config.max_entry_bytes
+            || self.config.max_cache_bytes == 0
+            || !is_fast_cache_clean_path(raw_path)
+        {
             return;
         }
         let mut total_bytes = self.fast_index_bytes.lock();
@@ -416,8 +531,15 @@ impl StaticFileServer {
             *total_bytes = total_bytes.saturating_sub(prev.bytes.len());
         }
         *total_bytes = total_bytes.saturating_add(entry_len);
+        let h1_head_prefix = build_h1_static_ok_prefix(
+            content_type,
+            entry_len,
+            content_encoding,
+            self.config.precompressed,
+        );
         slots[enc_bits] = Some(FastStaticEntry {
             bytes: bytes.clone(),
+            h1_head_prefix,
             content_type,
             content_encoding,
             cached_at: Instant::now(),
@@ -446,16 +568,34 @@ impl StaticFileServer {
             }
         };
 
+        // Reject excessive multi-range probes (`range-bomb`) immediately before touching disk.
+        let effective_range = if let Some(raw_range) = range_header {
+            let comma_count = raw_range.bytes().filter(|&b| b == b',').take(17).count();
+            if comma_count > 16 {
+                return StaticResponse::text(
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    b"range not satisfiable",
+                    None,
+                );
+            }
+            if comma_count > 0 {
+                // Multi-range requests fall back to full 200 OK per RFC 9110 §14.2.
+                None
+            } else {
+                Some(raw_range)
+            }
+        } else {
+            None
+        };
+
         let fast_ttl = Duration::from_millis(self.config.revalidate_interval_ms);
         let enc_bits = if self.config.precompressed {
             accepted_bits(accepted)
         } else {
             0
         };
-        let fast_eligible = !fast_ttl.is_zero()
-            && range_header.is_none()
-            && self.config.max_cache_bytes > 0
-            && is_fast_cache_clean_path(raw_path);
+        let fast_eligible =
+            !fast_ttl.is_zero() && effective_range.is_none() && self.config.max_cache_bytes > 0;
         if fast_eligible
             && let Some(resp) = self.try_serve_fast(raw_path, enc_bits, is_head, fast_ttl)
         {
@@ -488,7 +628,7 @@ impl StaticFileServer {
         };
 
         // Disable precompressed substitution when a single Range request targets byte offsets.
-        let use_precompressed = self.config.precompressed && range_header.is_none();
+        let use_precompressed = self.config.precompressed && effective_range.is_none();
         let (encoding, disk_path) = if use_precompressed {
             select_representation(&canonical_root, &target_path, accepted)
         } else {
@@ -502,7 +642,7 @@ impl StaticFileServer {
 
         let total = bytes.len();
         if !is_head
-            && let Some(raw_range) = range_header
+            && let Some(raw_range) = effective_range
             && let Some(range_outcome) = parse_single_byte_range(raw_range, total)
         {
             return match range_outcome {
@@ -517,6 +657,7 @@ impl StaticFileServer {
                         content_range: Some(format!("bytes {start}-{end}/{total}")),
                         allow: None,
                         content_length: len,
+                        h1_head_prefix: None,
                         body: sliced,
                     }
                 }
@@ -528,15 +669,24 @@ impl StaticFileServer {
                     content_range: Some(format!("bytes */{total}")),
                     allow: None,
                     content_length: 0,
+                    h1_head_prefix: None,
                     body: Bytes::new(),
                 },
             };
         }
 
         let content_encoding = encoding.content_encoding_header();
-        if fast_eligible {
+        let h1_head_prefix = if fast_eligible {
             self.record_fast_entry(raw_path, enc_bits, &bytes, content_type, content_encoding);
-        }
+            Some(build_h1_static_ok_prefix(
+                content_type,
+                total,
+                content_encoding,
+                self.config.precompressed,
+            ))
+        } else {
+            None
+        };
 
         StaticResponse {
             status: StatusCode::OK,
@@ -546,6 +696,7 @@ impl StaticFileServer {
             content_range: None,
             allow: None,
             content_length: total,
+            h1_head_prefix,
             body: if is_head { Bytes::new() } else { bytes },
         }
     }

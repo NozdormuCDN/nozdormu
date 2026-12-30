@@ -57,6 +57,13 @@ pub struct ModuleRequest<'a> {
     pub is_tls: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyKind {
+    Bytes,
+    Vec,
+    Framed,
+}
+
 /// Reusable response buffer populated by [`EdgeModule::handle`].
 #[derive(Debug)]
 pub struct ModuleResponse {
@@ -68,6 +75,11 @@ pub struct ModuleResponse {
     pub headers: SmallVec<[(HeaderName, HeaderValue); 4]>,
     /// Response body buffer reused across keep-alive requests.
     pub body: BytesMut,
+    /// Optional plain `Vec<u8>` response body buffer avoiding `BytesMut` per-field checks.
+    vec_body: Vec<u8>,
+    body_kind: BodyKind,
+    vec_body_start: usize,
+    vec_body_end: usize,
 }
 
 impl Default for ModuleResponse {
@@ -77,6 +89,10 @@ impl Default for ModuleResponse {
 }
 
 impl ModuleResponse {
+    /// Prefix headroom reserved before framed module response bodies for in-place HTTP header
+    /// prepending without copying the response body.
+    pub const FRAMED_HEADROOM_BYTES: usize = 192;
+
     /// Creates an empty `200 OK` reusable response buffer.
     #[must_use]
     pub fn new() -> Self {
@@ -85,23 +101,30 @@ impl ModuleResponse {
             content_type: None,
             headers: SmallVec::new(),
             body: BytesMut::with_capacity(256),
+            vec_body: Vec::new(),
+            body_kind: BodyKind::Bytes,
+            vec_body_start: 0,
+            vec_body_end: 0,
         }
     }
 
     /// Resets status, headers, and body length while preserving allocated capacity.
+    #[inline]
     pub fn clear(&mut self) {
         self.status = StatusCode::OK;
         self.content_type = None;
         self.headers.clear();
-        self.body.clear();
+        self.clear_active_body();
     }
 
     /// Sets the HTTP status code (`200` if `code` is invalid).
+    #[inline]
     pub fn set_status(&mut self, code: u16) {
         self.status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     /// Sets `Content-Type` from a static MIME string.
+    #[inline]
     pub fn set_content_type(&mut self, value: &'static str) {
         self.content_type = Some(HeaderValue::from_static(value));
     }
@@ -121,25 +144,177 @@ impl ModuleResponse {
     }
 
     /// Replaces the response body bytes.
+    #[inline]
     pub fn set_body(&mut self, bytes: &[u8]) {
+        self.body_kind = BodyKind::Bytes;
+        self.vec_body_start = 0;
+        self.vec_body_end = 0;
         self.body.clear();
         self.body.extend_from_slice(bytes);
     }
 
-    /// Returns a mutable reference to the reusable body buffer.
+    /// Returns a mutable reference to the reusable `BytesMut` body buffer.
+    #[inline]
     pub fn body_mut(&mut self) -> &mut BytesMut {
+        self.body_kind = BodyKind::Bytes;
+        self.vec_body_start = 0;
+        self.vec_body_end = 0;
         &mut self.body
+    }
+
+    /// Returns a mutable reference to the reusable plain `Vec<u8>` body buffer.
+    #[inline]
+    pub fn vec_body_mut(&mut self) -> &mut Vec<u8> {
+        self.body.clear();
+        self.body_kind = BodyKind::Vec;
+        self.vec_body_start = 0;
+        self.vec_body_end = 0;
+        self.vec_body.clear();
+        &mut self.vec_body
+    }
+
+    /// Returns a mutable slice of at least `max_body_bytes` positioned after
+    /// [`Self::FRAMED_HEADROOM_BYTES`] bytes of prefix headroom so callers can serialize fresh
+    /// response bodies once and let direct HTTP/1.1 ingress prepend headers in-place.
+    ///
+    /// Existing initialized buffer capacity is preserved across requests to avoid per-request
+    /// zero-filling.
+    #[inline]
+    pub fn framed_body_slice_mut(&mut self, max_body_bytes: usize) -> &mut [u8] {
+        self.body.clear();
+        let total = Self::FRAMED_HEADROOM_BYTES.saturating_add(max_body_bytes);
+        if self.vec_body.len() < total {
+            self.vec_body.resize(total, 0);
+        }
+        self.body_kind = BodyKind::Framed;
+        self.vec_body_start = Self::FRAMED_HEADROOM_BYTES;
+        self.vec_body_end = Self::FRAMED_HEADROOM_BYTES;
+        &mut self.vec_body[Self::FRAMED_HEADROOM_BYTES..total]
+    }
+
+    /// Commits the exact number of bytes written into the slice returned by
+    /// [`Self::framed_body_slice_mut`].
+    #[inline]
+    pub fn commit_framed_body(&mut self, written_len: usize) {
+        if self.body_kind == BodyKind::Framed {
+            self.vec_body_end = Self::FRAMED_HEADROOM_BYTES
+                .saturating_add(written_len)
+                .min(self.vec_body.len());
+        }
+    }
+
+    /// Prepends `head` directly into reserved prefix headroom ahead of a framed body, returning
+    /// the single contiguous `[head | body]` slice on success.
+    #[inline]
+    pub(crate) fn prepend_framed_head(&mut self, head: &[u8]) -> Option<&[u8]> {
+        if self.body_kind != BodyKind::Framed || head.len() > self.vec_body_start {
+            return None;
+        }
+        let start = self.vec_body_start - head.len();
+        self.vec_body[start..self.vec_body_start].copy_from_slice(head);
+        Some(&self.vec_body[start..self.vec_body_end])
+    }
+
+    /// Returns the active response body bytes regardless of which backing buffer was written.
+    #[inline]
+    #[must_use]
+    pub fn body_bytes(&self) -> &[u8] {
+        match self.body_kind {
+            BodyKind::Bytes => &self.body,
+            BodyKind::Vec => &self.vec_body,
+            BodyKind::Framed => &self.vec_body[self.vec_body_start..self.vec_body_end],
+        }
+    }
+
+    /// Returns the active response body length regardless of which backing buffer was written.
+    #[inline]
+    #[must_use]
+    pub fn body_len(&self) -> usize {
+        match self.body_kind {
+            BodyKind::Bytes => self.body.len(),
+            BodyKind::Vec => self.vec_body.len(),
+            BodyKind::Framed => self.vec_body_end.saturating_sub(self.vec_body_start),
+        }
+    }
+
+    /// Returns `true` when the secondary `Vec<u8>` response buffer is not active or empty.
+    #[inline]
+    #[must_use]
+    pub fn vec_body_is_empty(&self) -> bool {
+        match self.body_kind {
+            BodyKind::Bytes => true,
+            BodyKind::Vec => self.vec_body.is_empty(),
+            BodyKind::Framed => self.vec_body_end <= self.vec_body_start,
+        }
+    }
+
+    /// Clears only the active body buffer without dropping response status/header storage.
+    #[inline]
+    pub fn clear_active_body(&mut self) {
+        self.body.clear();
+        match self.body_kind {
+            BodyKind::Framed => {
+                // Keep initialized `vec_body.len()` intact so subsequent framed writes skip memset.
+                self.body_kind = BodyKind::Bytes;
+                self.vec_body_start = 0;
+                self.vec_body_end = 0;
+            }
+            BodyKind::Vec => {
+                self.vec_body.clear();
+                self.body_kind = BodyKind::Bytes;
+                self.vec_body_start = 0;
+                self.vec_body_end = 0;
+            }
+            BodyKind::Bytes => {}
+        }
+    }
+
+    pub(crate) fn trim_excess_capacity(&mut self, max_cap: usize) {
+        if self.body.capacity() > max_cap {
+            self.body = BytesMut::with_capacity(256);
+        }
+        if self.vec_body.capacity() > max_cap {
+            self.vec_body = Vec::new();
+            self.vec_body_start = 0;
+            self.vec_body_end = 0;
+            if self.body_kind != BodyKind::Bytes {
+                self.body_kind = BodyKind::Bytes;
+            }
+        }
     }
 
     /// Converts this response into a boxed `http::Response<BoxBody>`, omitting body bytes for
     /// `HEAD` requests while keeping `Content-Length` equal to the entity length.
     #[must_use]
     pub fn into_http_response(self, is_head: bool) -> Response<BoxBody> {
-        let len = self.body.len();
-        let payload = if is_head {
-            bytes::Bytes::new()
-        } else {
-            self.body.freeze()
+        let (len, payload) = match self.body_kind {
+            BodyKind::Bytes => (
+                self.body.len(),
+                if is_head {
+                    bytes::Bytes::new()
+                } else {
+                    self.body.freeze()
+                },
+            ),
+            BodyKind::Vec => (
+                self.vec_body.len(),
+                if is_head {
+                    bytes::Bytes::new()
+                } else {
+                    bytes::Bytes::from(self.vec_body)
+                },
+            ),
+            BodyKind::Framed => {
+                let slice = &self.vec_body[self.vec_body_start..self.vec_body_end];
+                (
+                    slice.len(),
+                    if is_head {
+                        bytes::Bytes::new()
+                    } else {
+                        bytes::Bytes::copy_from_slice(slice)
+                    },
+                )
+            }
         };
         let mut resp = Response::new(full_body(payload));
         *resp.status_mut() = self.status;
@@ -158,13 +333,43 @@ impl ModuleResponse {
     /// payload bytes while preserving any remaining slab capacity inside `self.body` for reuse.
     #[must_use]
     pub fn take_http_response(&mut self, is_head: bool) -> Response<BoxBody> {
-        let len = self.body.len();
-        let payload = if is_head {
-            self.body.clear();
-            bytes::Bytes::new()
-        } else {
-            self.body.split().freeze()
+        let (len, payload) = match self.body_kind {
+            BodyKind::Bytes => {
+                let len = self.body.len();
+                let payload = if is_head {
+                    self.body.clear();
+                    bytes::Bytes::new()
+                } else {
+                    self.body.split().freeze()
+                };
+                (len, payload)
+            }
+            BodyKind::Vec => {
+                let len = self.vec_body.len();
+                let payload = if is_head {
+                    self.vec_body.clear();
+                    bytes::Bytes::new()
+                } else {
+                    let b = bytes::Bytes::copy_from_slice(&self.vec_body);
+                    self.vec_body.clear();
+                    b
+                };
+                (len, payload)
+            }
+            BodyKind::Framed => {
+                let slice = &self.vec_body[self.vec_body_start..self.vec_body_end];
+                let len = slice.len();
+                let payload = if is_head {
+                    bytes::Bytes::new()
+                } else {
+                    bytes::Bytes::copy_from_slice(slice)
+                };
+                (len, payload)
+            }
         };
+        self.body_kind = BodyKind::Bytes;
+        self.vec_body_start = 0;
+        self.vec_body_end = 0;
         let mut resp = Response::new(full_body(payload));
         *resp.status_mut() = self.status;
         let headers = resp.headers_mut();

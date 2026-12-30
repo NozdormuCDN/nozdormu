@@ -547,6 +547,12 @@ impl SniCertRouter {
         self.select_ip(ip, offered, true)
     }
 
+    /// Returns `true` when at least one explicit IP-SAN certificate is loaded.
+    #[must_use]
+    pub fn has_exact_ip_certs(&self) -> bool {
+        !self.table.load().ip_certs.is_empty()
+    }
+
     /// Looks up an explicit IP certificate without returning the fallback cert.
     #[must_use]
     pub fn lookup_exact_ip(&self, ip: IpAddr) -> Option<Arc<CertifiedKey>> {

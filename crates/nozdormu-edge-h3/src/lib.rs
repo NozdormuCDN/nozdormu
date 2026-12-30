@@ -9,8 +9,10 @@
 
 mod congestion;
 mod error;
+mod fast_reactor;
 #[cfg(unix)]
 pub mod generation;
+mod qpack_fast;
 mod server;
 mod tls;
 
@@ -19,6 +21,10 @@ pub use congestion::{
     ProbConfig, ProbController, build_controller_factory,
 };
 pub use error::H3Error;
+pub use fast_reactor::{
+    BoundH3FastEndpoint, H3FastShardBalancer, H3OptimalEndpoint, HandedOffH3Initial,
+    bind_h3_optimal_with_router, serve_h3_optimal_endpoint, serve_h3_optimal_endpoint_balanced,
+};
 pub use server::{
     bind_h3_endpoint, bind_h3_endpoint_with_options, bind_h3_endpoint_with_pqc,
     bind_h3_endpoint_with_router, serve_h3_endpoint,

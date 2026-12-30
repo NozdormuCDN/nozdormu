@@ -696,6 +696,7 @@ impl EdgeRuntime {
         let auto_tls = Arc::new(AutoTlsSubsystem::dormant());
         let metrics = Arc::new(MetricsRegistry::new());
         metrics.set_h3_congestion_algo(config.h3_congestion.as_str());
+        let admin_cfg = config.admin.to_admin_server_config();
         let (access_log_writer, access_log_handle) =
             match config.access_log.to_access_log_config()? {
                 Some(cfg) => {
@@ -704,15 +705,18 @@ impl EdgeRuntime {
                 }
                 None => (None, None),
             };
-        let telemetry: Arc<dyn ProxyTelemetry> = Arc::new(EdgeTelemetrySink::new(
-            Arc::clone(&metrics),
-            access_log_writer,
-        ));
+        let attach_telemetry = admin_cfg.is_some() || access_log_writer.is_some();
+        let telemetry: Option<Arc<dyn ProxyTelemetry>> = attach_telemetry.then(|| {
+            Arc::new(EdgeTelemetrySink::new(
+                Arc::clone(&metrics),
+                access_log_writer,
+            )) as Arc<dyn ProxyTelemetry>
+        });
         let audit_sink = extensions
             .waf_audit_sink()
             .cloned()
             .unwrap_or_else(noop_audit_sink);
-        let pipeline = Arc::new(
+        let mut pipeline_builder =
             ProxyPipeline::new(Arc::clone(&upstreams), tls_state.challenges().clone())
                 .with_tls_router(Arc::clone(tls_state.sni_router()))
                 .with_global_features(config.features.clone())
@@ -721,9 +725,11 @@ impl EdgeRuntime {
                 .with_waf_subsystem(Arc::clone(&waf_subsystem))
                 .with_waf_audit_sink(audit_sink)
                 .with_waf_spool_config(config.waf_spool.clone())
-                .with_modules(Arc::clone(extensions.modules()))
-                .with_telemetry(telemetry),
-        );
+                .with_modules(Arc::clone(extensions.modules()));
+        if let Some(telemetry) = telemetry {
+            pipeline_builder = pipeline_builder.with_telemetry(telemetry);
+        }
+        let pipeline = Arc::new(pipeline_builder);
         let listener_manager = Arc::new(
             ListenerManager::new(
                 Arc::clone(&pipeline),
@@ -899,6 +905,7 @@ impl EdgeRuntime {
         let auto_tls = Arc::new(AutoTlsSubsystem::dormant());
         let metrics = Arc::new(MetricsRegistry::new());
         metrics.set_h3_congestion_algo(config.h3_congestion.as_str());
+        let admin_cfg = config.admin.to_admin_server_config();
         let (access_log_writer, access_log_handle) =
             match config.access_log.to_access_log_config()? {
                 Some(cfg) => {
@@ -907,15 +914,18 @@ impl EdgeRuntime {
                 }
                 None => (None, None),
             };
-        let telemetry: Arc<dyn ProxyTelemetry> = Arc::new(EdgeTelemetrySink::new(
-            Arc::clone(&metrics),
-            access_log_writer,
-        ));
+        let attach_telemetry = admin_cfg.is_some() || access_log_writer.is_some();
+        let telemetry: Option<Arc<dyn ProxyTelemetry>> = attach_telemetry.then(|| {
+            Arc::new(EdgeTelemetrySink::new(
+                Arc::clone(&metrics),
+                access_log_writer,
+            )) as Arc<dyn ProxyTelemetry>
+        });
         let audit_sink = extensions
             .waf_audit_sink()
             .cloned()
             .unwrap_or_else(noop_audit_sink);
-        let pipeline = Arc::new(
+        let mut pipeline_builder =
             ProxyPipeline::new(Arc::clone(&upstreams), tls_state.challenges().clone())
                 .with_tls_router(Arc::clone(tls_state.sni_router()))
                 .with_global_features(initial_snapshot.features.clone())
@@ -924,9 +934,11 @@ impl EdgeRuntime {
                 .with_waf_subsystem(Arc::clone(&waf_subsystem))
                 .with_waf_audit_sink(audit_sink)
                 .with_waf_spool_config(config.waf_spool.clone())
-                .with_modules(Arc::clone(extensions.modules()))
-                .with_telemetry(telemetry),
-        );
+                .with_modules(Arc::clone(extensions.modules()));
+        if let Some(telemetry) = telemetry {
+            pipeline_builder = pipeline_builder.with_telemetry(telemetry);
+        }
+        let pipeline = Arc::new(pipeline_builder);
         let listener_manager = Arc::new(
             ListenerManager::new(
                 Arc::clone(&pipeline),

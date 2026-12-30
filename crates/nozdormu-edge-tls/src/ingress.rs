@@ -4,6 +4,7 @@ use nozdormu_proto::tls::provider_for_pqc_strict;
 use nozdormu_proto::{ChallengeOp, EdgeCertificateBundle};
 use rustls::ServerConfig;
 use rustls::crypto::CryptoProvider;
+use rustls::crypto::aws_lc_rs::{self, cipher_suite, kx_group};
 use rustls::server::WebPkiClientVerifier;
 use rustls::server::danger::ClientCertVerifier;
 use rustls::sign::CertifiedKey;
@@ -21,6 +22,40 @@ use crate::router::{CertRoutingTable, SniCertRouter};
 
 const ACME_TLS_ALPN_PROTOCOL: &[u8] = b"acme-tls/1";
 
+/// Returns the public edge ingress [`CryptoProvider`]:
+/// - When `pqc_strict` is `true`, delegates strictly to [`provider_for_pqc_strict`].
+/// - When `pqc_strict` is `false`, keeps hybrid ML-KEM groups prioritized with classical
+///   `X25519` -> `SECP256R1` fallback (omitting `SECP384R1` because `rustls` ranks `secp384r1`
+///   above `X25519`, forcing an extra `HelloRetryRequest` RTT on classical `X25519` clients) and
+///   prioritizes `TLS13_AES_128_GCM_SHA256` ahead of 256-bit and `ChaCha20` for optimal AES-NI
+///   throughput.
+#[must_use]
+pub fn edge_ingress_provider(pqc_strict: bool) -> Arc<CryptoProvider> {
+    if pqc_strict {
+        return provider_for_pqc_strict(true);
+    }
+    let mut provider = aws_lc_rs::default_provider();
+    provider.kx_groups = vec![
+        kx_group::X25519MLKEM768,
+        kx_group::SECP256R1MLKEM768,
+        kx_group::MLKEM1024,
+        kx_group::MLKEM768,
+        kx_group::X25519,
+        kx_group::SECP256R1,
+    ];
+    let mut suites = Vec::with_capacity(provider.cipher_suites.len() + 3);
+    suites.push(cipher_suite::TLS13_AES_128_GCM_SHA256);
+    suites.push(cipher_suite::TLS13_AES_256_GCM_SHA384);
+    suites.push(cipher_suite::TLS13_CHACHA20_POLY1305_SHA256);
+    for suite in provider.cipher_suites {
+        if !suites.contains(&suite) {
+            suites.push(suite);
+        }
+    }
+    provider.cipher_suites = suites;
+    Arc::new(provider)
+}
+
 struct ProofListeners {
     http: Vec<SocketAddr>,
     https: Vec<SocketAddr>,
@@ -33,6 +68,7 @@ pub struct TlsIngressState {
     crypto_provider: Arc<CryptoProvider>,
     pqc_strict: bool,
     challenges: Challenges,
+    has_tls_alpn_challenges: std::sync::atomic::AtomicBool,
     proof_listeners: ArcSwapOption<ProofListeners>,
 }
 
@@ -86,7 +122,7 @@ impl TlsIngressState {
         pqc_strict: bool,
         client_mtls: &ClientMtlsSpec,
     ) -> Result<Self, TlsError> {
-        let crypto_provider = provider_for_pqc_strict(pqc_strict);
+        let crypto_provider = edge_ingress_provider(pqc_strict);
         let client_verifier = build_client_verifier(client_mtls, &crypto_provider)?;
         let server_config = Arc::new(build_alpn_server_config(
             Arc::clone(&sni_router),
@@ -100,6 +136,7 @@ impl TlsIngressState {
             crypto_provider,
             pqc_strict,
             challenges: Challenges::default(),
+            has_tls_alpn_challenges: std::sync::atomic::AtomicBool::new(false),
             proof_listeners: ArcSwapOption::empty(),
         })
     }
@@ -131,7 +168,7 @@ impl TlsIngressState {
         client_mtls: &ClientMtlsSpec,
         alpn_protocols: &[String],
     ) -> Result<Arc<ServerConfig>, TlsError> {
-        let provider = provider_for_pqc_strict(pqc_strict);
+        let provider = edge_ingress_provider(pqc_strict);
         let client_verifier = build_client_verifier(client_mtls, &provider)?;
         let mut cfg = build_alpn_server_config(router, provider, pqc_strict, client_verifier)?;
         if !alpn_protocols.is_empty() {
@@ -262,6 +299,17 @@ impl TlsIngressState {
         router: &Arc<SniCertRouter>,
         pqc_strict: bool,
     ) -> Result<TlsStream<S>, TlsError> {
+        if !self
+            .has_tls_alpn_challenges
+            .load(std::sync::atomic::Ordering::Acquire)
+            && router.automatic_https().is_none()
+            && !router.has_exact_ip_certs()
+        {
+            let tls_stream = tokio_rustls::TlsAcceptor::from(Arc::clone(server_config))
+                .accept(stream)
+                .await?;
+            return Ok(tls_stream);
+        }
         let start = LazyConfigAcceptor::new(Acceptor::default(), stream).await?;
         let hello = start.client_hello();
 
@@ -278,7 +326,7 @@ impl TlsIngressState {
         {
             let mut config = build_fixed_cert_config(
                 Some(key),
-                provider_for_pqc_strict(pqc_strict),
+                edge_ingress_provider(pqc_strict),
                 pqc_strict,
                 None,
             )?;
@@ -372,6 +420,10 @@ impl TlsIngressState {
             authorization: authorization.clone(),
             expires: i64::try_from(expires).unwrap_or(i64::MAX),
         };
+        if method == Challenge::TlsAlpn01 {
+            self.has_tls_alpn_challenges
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         self.challenges.present(&proof)?;
         if let Some(listeners) = self.proof_listeners.load_full() {
             let addresses = if method == Challenge::Http01 {
@@ -422,6 +474,8 @@ impl TlsIngressState {
 
     #[doc = "Remove all proofs at shutdown."]
     pub fn shutdown(&self) {
+        self.has_tls_alpn_challenges
+            .store(false, std::sync::atomic::Ordering::Release);
         self.challenges.clear();
     }
 }
@@ -472,6 +526,8 @@ fn build_alpn_server_config(
             .with_no_client_auth()
             .with_cert_resolver(resolver_trait),
     };
+    cfg.ignore_client_order = true;
+    cfg.send_tls13_tickets = 1;
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(cfg)
 }
@@ -513,6 +569,8 @@ fn build_fixed_cert_config(
             .with_cert_resolver(resolver),
         None => builder.with_no_client_auth().with_cert_resolver(resolver),
     };
+    cfg.ignore_client_order = true;
+    cfg.send_tls13_tickets = 1;
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(cfg)
 }
@@ -877,7 +935,7 @@ mod tests {
             .unwrap()
             .name();
         assert!(!cls_kx.post_quantum_secure());
-        assert_eq!(cls_kx, rustls::NamedGroup::secp384r1);
+        assert_eq!(cls_kx, rustls::NamedGroup::X25519);
         assert_eq!(
             tls.get_ref().1.peer_certificates().unwrap()[0],
             sni_ec.cert[0]
@@ -919,7 +977,7 @@ mod tests {
             .unwrap()
             .name();
         assert!(!cls_ip_kx.post_quantum_secure());
-        assert_eq!(cls_ip_kx, rustls::NamedGroup::secp384r1);
+        assert_eq!(cls_ip_kx, rustls::NamedGroup::X25519);
         assert_eq!(
             tls.get_ref().1.peer_certificates().unwrap()[0],
             ip_ec.cert[0]

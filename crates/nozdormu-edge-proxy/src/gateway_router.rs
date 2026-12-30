@@ -442,6 +442,7 @@ pub struct GatewayRouter {
     by_site_id: FxHashMap<String, Arc<EdgeSiteConfig>>,
     all_sites: Vec<EdgeSiteConfig>,
     any_direct_h1: bool,
+    all_local_fast_h2: bool,
     is_single_catchall_host_only: bool,
 }
 
@@ -456,6 +457,13 @@ impl GatewayRouter {
     #[must_use]
     pub const fn any_direct_h1(&self) -> bool {
         self.any_direct_h1
+    }
+
+    /// Returns `true` when every compiled route is a simple Tier-1 local `Static`/`Module` route
+    /// eligible for the zero-`HeaderMap`, zero-alloc HTTP/2 ingress engine.
+    #[must_use]
+    pub const fn all_local_fast_h2(&self) -> bool {
+        self.all_local_fast_h2
     }
 
     /// Returns `true` when this router contains only host-level catch-all `PathPrefix("/")` rules
@@ -631,6 +639,7 @@ impl GatewayRouter {
 
         let mut all_simple_catchall = built.port_listeners.is_empty();
         let mut any_direct = false;
+        let mut all_local_h2 = !routes.is_empty();
 
         for spec in routes {
             let site_proj = Arc::new(l7_route_to_site(spec));
@@ -644,11 +653,17 @@ impl GatewayRouter {
                 spec: spec_arc,
                 site_projection: site_proj,
             });
-            if spec
+            let is_direct_route = spec
                 .flags
-                .contains(nozdormu_gateway_ir::RouteFeatureFlags::DIRECT_H1_ELIGIBLE)
-            {
+                .contains(nozdormu_gateway_ir::RouteFeatureFlags::DIRECT_H1_ELIGIBLE);
+            if is_direct_route {
                 any_direct = true;
+            }
+            if !is_direct_route
+                || (spec.static_dir.is_none() && spec.module.is_none())
+                || spec.policy.h3_alt_svc
+            {
+                all_local_h2 = false;
             }
             if spec.listener_port.is_some() {
                 all_simple_catchall = false;
@@ -677,6 +692,9 @@ impl GatewayRouter {
                     && m.headers.is_empty()
                     && m.query_params.is_empty()
                     && !matches!(m.path, Some(PathMatch::RegularExpression(_)));
+                if !is_simple {
+                    all_local_h2 = false;
+                }
 
                 let is_root_path = match &m.path {
                     None => true,
@@ -723,6 +741,7 @@ impl GatewayRouter {
         built.global_tables = global_builder.finalize()?;
         built.all_sites = built.by_site_id.values().map(|s| (**s).clone()).collect();
         built.any_direct_h1 = any_direct;
+        built.all_local_fast_h2 = all_local_h2;
         built.is_single_catchall_host_only = all_simple_catchall;
         Ok(built)
     }

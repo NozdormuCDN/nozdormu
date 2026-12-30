@@ -20,11 +20,11 @@
 
 use std::cell::RefCell;
 use std::convert::Infallible;
-use std::io::{self, Cursor, IoSlice, Write as _};
+use std::io::{self, BufRead as _, Cursor, IoSlice, Write as _};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::waf::{InboundWafFastHandle, WafInterruption, WafInterruptionAction};
@@ -48,7 +48,351 @@ use crate::module::{EdgeModule, ModuleCapabilities, ModuleRequest, ModuleRespons
 use crate::pipeline::{ConnContext, IngressProtocol, ProxyPipeline, should_sample_latency};
 use crate::server::{ReclaimableTlsIo, finish_reclaimed_tls_shutdown};
 
-const COALESCE_RESPONSE_MAX_BYTES: usize = 8 * 1024;
+const COALESCE_RESPONSE_MAX_BYTES: usize = 16 * 1024;
+const INLINE_SINGLE_WRITE_MAX_BYTES: usize = 256;
+const INLINE_SINGLE_WRITE_MAX_BYTES_TLS: usize = 16 * 1024;
+const MAX_PIPELINED_BATCH: usize = 16;
+const MAX_PIPELINED_BATCH_BYTES: usize = 32 * 1024;
+const MAX_PIPELINE_FLOOD_STREAK: u32 = 64;
+const ACTIVE_KEEPALIVE_WINDOW: Duration = Duration::from_millis(500);
+const ACTIVE_KEEPALIVE_REARM_SLACK: Duration = Duration::from_millis(200);
+const MAX_POOLED_SCRATCH_PER_THREAD: usize = 512;
+const MAX_POOLED_BUF_CAP: usize = 32 * 1024;
+const MAX_RANGE_COMMAS: usize = 16;
+
+const RANGE_NOT_SATISFIABLE_CLOSE_RESP: &[u8] = b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 21\r\nConnection: close\r\n\r\nrange not satisfiable";
+
+struct H1ConnScratch {
+    read_buf: BytesMut,
+    write_buf: BytesMut,
+    header_spans: Vec<HeaderSpan>,
+    local_body_buf: Vec<u8>,
+    cached_routes: [Option<CachedRoute>; 4],
+    cache_insert_idx: usize,
+    keepalive_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    sleep_armed_until: Option<tokio::time::Instant>,
+}
+
+impl H1ConnScratch {
+    fn new() -> Self {
+        Self {
+            read_buf: BytesMut::with_capacity(INITIAL_READ_BUF_CAP),
+            write_buf: BytesMut::new(),
+            header_spans: Vec::new(),
+            local_body_buf: Vec::new(),
+            cached_routes: [None, None, None, None],
+            cache_insert_idx: 0,
+            keepalive_sleep: None,
+            sleep_armed_until: None,
+        }
+    }
+
+    fn acquire() -> Self {
+        TL_H1_SCRATCH_POOL.with(|cell| cell.borrow_mut().pop().unwrap_or_else(Self::new))
+    }
+
+    fn release(mut self) {
+        self.read_buf.clear();
+        self.write_buf.clear();
+        self.header_spans.clear();
+        self.local_body_buf.clear();
+        if self.read_buf.capacity() > MAX_POOLED_BUF_CAP {
+            self.read_buf = BytesMut::with_capacity(INITIAL_READ_BUF_CAP);
+        }
+        if self.write_buf.capacity() > MAX_POOLED_BUF_CAP {
+            self.write_buf = BytesMut::new();
+        }
+        if self.local_body_buf.capacity() > MAX_POOLED_BUF_CAP {
+            self.local_body_buf = Vec::new();
+        }
+        TL_H1_SCRATCH_POOL.with(|cell| {
+            let mut pool = cell.borrow_mut();
+            if pool.len() < MAX_POOLED_SCRATCH_PER_THREAD {
+                pool.push(self);
+            }
+        });
+    }
+}
+
+struct TlH1ExecScratch {
+    mod_resp: ModuleResponse,
+    tx_buf: BytesMut,
+}
+
+impl TlH1ExecScratch {
+    fn new() -> Self {
+        Self {
+            mod_resp: ModuleResponse::new(),
+            tx_buf: BytesMut::with_capacity(COALESCE_RESPONSE_MAX_BYTES + 512),
+        }
+    }
+}
+
+thread_local! {
+    static TL_H1_SCRATCH_POOL: RefCell<Vec<H1ConnScratch>> = const { RefCell::new(Vec::new()) };
+    static TL_H1_EXEC_SCRATCH: RefCell<TlH1ExecScratch> =
+        RefCell::new(TlH1ExecScratch::new());
+}
+
+/// Drops cached per-thread HTTP/1.1 scratch buffers when an IO worker thread shuts down.
+pub fn clear_thread_local_h1_scratch() {
+    let _ = TL_H1_SCRATCH_POOL.try_with(|cell| {
+        if let Ok(mut pool) = cell.try_borrow_mut() {
+            pool.clear();
+        }
+    });
+    let _ = TL_H1_EXEC_SCRATCH.try_with(|cell| {
+        if let Ok(mut exec) = cell.try_borrow_mut() {
+            exec.mod_resp.clear();
+            exec.mod_resp.trim_excess_capacity(0);
+            exec.tx_buf = BytesMut::new();
+        }
+    });
+}
+
+enum ModuleExecOutcome {
+    Done {
+        status: StatusCode,
+        resp_len: u64,
+    },
+    FlushPending {
+        status: StatusCode,
+        resp_len: u64,
+        need_tls_flush: bool,
+    },
+    FlushWriteBuf {
+        status: StatusCode,
+        resp_len: u64,
+        flood: bool,
+    },
+    WriteLargeBody {
+        status: StatusCode,
+        resp_len: u64,
+        body: bytes::Bytes,
+    },
+    FatalErr,
+}
+
+#[inline]
+fn try_write_all_nonblocking(
+    stream: &mut DirectH1Stream,
+    data: &[u8],
+) -> io::Result<(usize, bool)> {
+    let mut off = 0usize;
+    while off < data.len() {
+        match stream.try_write_slice(&data[off..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            Ok(n) => off += n,
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => return Ok((off, false)),
+            Err(e) => return Err(e),
+        }
+    }
+    if !stream.tls_wants_write() {
+        return Ok((off, true));
+    }
+    match stream.try_flush_tls() {
+        Ok(()) => Ok((off, true)),
+        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => Ok((off, false)),
+        Err(e) => Err(e),
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::fn_params_excessive_bools
+)]
+fn finish_module_exec(
+    client_stream: &mut DirectH1Stream,
+    tl: &mut TlH1ExecScratch,
+    write_buf: &mut BytesMut,
+    read_buf_empty: bool,
+    req_is_head: bool,
+    client_ver_11: bool,
+    close: bool,
+    alt_svc_port: Option<u16>,
+    pipeline_batch_count: &mut usize,
+    pipeline_streak: &mut u32,
+    batch_unix_secs: &mut Option<u64>,
+) -> ModuleExecOutcome {
+    let status = tl.mod_resp.status;
+    let body_len = tl.mod_resp.body_len();
+    let resp_len = body_len as u64;
+    let effective_body_len = if req_is_head { 0 } else { body_len };
+    let can_batch = !close
+        && !read_buf_empty
+        && effective_body_len <= COALESCE_RESPONSE_MAX_BYTES
+        && *pipeline_batch_count + 1 < MAX_PIPELINED_BATCH
+        && write_buf.len() + effective_body_len + 256 < MAX_PIPELINED_BATCH_BYTES;
+
+    let outcome = if can_batch {
+        if *pipeline_batch_count == 0 {
+            write_buf.clear();
+        }
+        append_module_response_head(
+            write_buf,
+            &tl.mod_resp,
+            client_ver_11,
+            close,
+            alt_svc_port,
+            batch_unix_secs,
+        );
+        if effective_body_len > 0 {
+            write_buf.extend_from_slice(tl.mod_resp.body_bytes());
+        }
+        *pipeline_batch_count += 1;
+        *pipeline_streak = pipeline_streak.saturating_add(1);
+        ModuleExecOutcome::Done { status, resp_len }
+    } else if *pipeline_batch_count == 0 && effective_body_len <= COALESCE_RESPONSE_MAX_BYTES {
+        tl.tx_buf.clear();
+        append_module_response_head(
+            &mut tl.tx_buf,
+            &tl.mod_resp,
+            client_ver_11,
+            close,
+            alt_svc_port,
+            batch_unix_secs,
+        );
+        let write_res =
+            if !req_is_head && let Some(framed) = tl.mod_resp.prepend_framed_head(&tl.tx_buf) {
+                match try_write_all_nonblocking(client_stream, framed) {
+                    Ok((written, true)) if written >= framed.len() => Ok(None),
+                    Ok((written, flushed)) => {
+                        write_buf.clear();
+                        if written < framed.len() {
+                            write_buf.extend_from_slice(&framed[written..]);
+                        }
+                        Ok(Some(!flushed))
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                if effective_body_len > 0 {
+                    tl.tx_buf.extend_from_slice(tl.mod_resp.body_bytes());
+                }
+                match try_write_all_nonblocking(client_stream, &tl.tx_buf) {
+                    Ok((written, true)) if written >= tl.tx_buf.len() => Ok(None),
+                    Ok((written, flushed)) => {
+                        write_buf.clear();
+                        if written < tl.tx_buf.len() {
+                            write_buf.extend_from_slice(&tl.tx_buf[written..]);
+                        }
+                        Ok(Some(!flushed))
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+        match write_res {
+            Ok(None) => ModuleExecOutcome::Done { status, resp_len },
+            Ok(Some(need_tls_flush)) => ModuleExecOutcome::FlushPending {
+                status,
+                resp_len,
+                need_tls_flush,
+            },
+            Err(_) => ModuleExecOutcome::FatalErr,
+        }
+    } else if *pipeline_batch_count > 0 && effective_body_len <= COALESCE_RESPONSE_MAX_BYTES {
+        append_module_response_head(
+            write_buf,
+            &tl.mod_resp,
+            client_ver_11,
+            close,
+            alt_svc_port,
+            batch_unix_secs,
+        );
+        if effective_body_len > 0 {
+            write_buf.extend_from_slice(tl.mod_resp.body_bytes());
+        }
+        let flood = *pipeline_streak > MAX_PIPELINE_FLOOD_STREAK;
+        *pipeline_batch_count = 0;
+        ModuleExecOutcome::FlushWriteBuf {
+            status,
+            resp_len,
+            flood,
+        }
+    } else if *pipeline_batch_count == 0 {
+        let body = if effective_body_len == 0 {
+            bytes::Bytes::new()
+        } else {
+            bytes::Bytes::copy_from_slice(tl.mod_resp.body_bytes())
+        };
+        write_buf.clear();
+        append_module_response_head(
+            write_buf,
+            &tl.mod_resp,
+            client_ver_11,
+            close,
+            alt_svc_port,
+            batch_unix_secs,
+        );
+        ModuleExecOutcome::WriteLargeBody {
+            status,
+            resp_len,
+            body,
+        }
+    } else {
+        // Rare: a large (> 16 KiB) response immediately following a pipelined batch.
+        let flood = *pipeline_streak > MAX_PIPELINE_FLOOD_STREAK;
+        append_module_response_head(
+            write_buf,
+            &tl.mod_resp,
+            client_ver_11,
+            close,
+            alt_svc_port,
+            batch_unix_secs,
+        );
+        if effective_body_len > 0 {
+            write_buf.extend_from_slice(tl.mod_resp.body_bytes());
+        }
+        *pipeline_batch_count = 0;
+        ModuleExecOutcome::FlushWriteBuf {
+            status,
+            resp_len,
+            flood,
+        }
+    };
+    tl.mod_resp.clear();
+    if resp_len > MAX_POOLED_BUF_CAP as u64 {
+        tl.mod_resp.trim_excess_capacity(MAX_POOLED_BUF_CAP);
+    }
+    if tl.tx_buf.capacity() > MAX_POOLED_BUF_CAP {
+        tl.tx_buf = BytesMut::with_capacity(COALESCE_RESPONSE_MAX_BYTES + 512);
+    }
+    outcome
+}
+
+/// Non-blocking `std::io::{Read, Write}` adapter over `&TcpStream` avoiding `Waker::noop()`
+/// polling through Tokio's `ScheduledIo` readiness waker slot inside `rustls`.
+struct TryTcpIo<'a>(&'a TcpStream);
+
+impl io::Read for TryTcpIo<'_> {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.try_read(buf)
+    }
+}
+
+impl io::Write for TryTcpIo<'_> {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.try_write(buf)
+    }
+
+    #[inline]
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        self.0.try_write_vectored(bufs)
+    }
+
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 /// Concrete two-variant transport avoiding generic async state-machine monomorphization bloat
 /// across plain TCP and TLS HTTP/1.1 connections.
@@ -59,25 +403,136 @@ pub(crate) enum DirectH1Stream {
 
 impl DirectH1Stream {
     #[inline]
+    const fn is_tls(&self) -> bool {
+        matches!(self, Self::Tls(_))
+    }
+
+    #[inline]
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        match self {
+            Self::Plain(s) => s.local_addr(),
+            Self::Tls(s) => s.get_ref().0.local_addr(),
+        }
+    }
+
+    #[inline]
     fn try_read_into(&mut self, buf: &mut BytesMut) -> io::Result<usize> {
         match self {
             Self::Plain(s) => s.try_read_buf(buf),
             Self::Tls(s) => {
-                let mut tmp = [0u8; 4096];
-                let mut rb = ReadBuf::new(&mut tmp);
-                let mut cx = Context::from_waker(Waker::noop());
-                match Pin::new(s.as_mut()).poll_read(&mut cx, &mut rb) {
-                    Poll::Ready(Ok(())) => {
-                        let filled = rb.filled();
-                        if !filled.is_empty() {
-                            buf.extend_from_slice(filled);
-                        }
-                        Ok(filled.len())
+                let (io, session) = s.get_mut();
+                // 1. Drain any already-decrypted plaintext directly via `BufRead` (zero stack memset).
+                let mut reader = session.reader();
+                match reader.fill_buf() {
+                    Ok([]) => {}
+                    Ok(chunk) => {
+                        let n = chunk.len();
+                        buf.extend_from_slice(chunk);
+                        reader.consume(n);
+                        return Ok(n);
                     }
-                    Poll::Ready(Err(err)) => Err(err),
-                    Poll::Pending => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
+                }
+                // 2. Pull fresh TLS records directly via `TcpStream::try_read`.
+                loop {
+                    let read_tls = session.read_tls(&mut TryTcpIo(io))?;
+                    if read_tls == 0 {
+                        return Ok(0);
+                    }
+                    session
+                        .process_new_packets()
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    let mut reader = session.reader();
+                    match reader.fill_buf() {
+                        Ok([]) => {}
+                        Ok(chunk) => {
+                            let n = chunk.len();
+                            buf.extend_from_slice(chunk);
+                            reader.consume(n);
+                            return Ok(n);
+                        }
+                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(e) => return Err(e),
+                    }
                 }
             }
+        }
+    }
+
+    #[inline]
+    async fn read_into(&mut self, buf: &mut BytesMut) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read_buf(buf).await,
+            Self::Tls(s) => loop {
+                let res = {
+                    let (io, session) = s.get_mut();
+                    let mut out = None;
+                    let mut reader = session.reader();
+                    match reader.fill_buf() {
+                        Ok([]) => {}
+                        Ok(chunk) => {
+                            let n = chunk.len();
+                            buf.extend_from_slice(chunk);
+                            reader.consume(n);
+                            out = Some(Ok(n));
+                        }
+                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(e) => out = Some(Err(e)),
+                    }
+                    if let Some(r) = out {
+                        r
+                    } else {
+                        loop {
+                            match session.read_tls(&mut TryTcpIo(io)) {
+                                Ok(0) => break Ok(0),
+                                Ok(_) => {
+                                    if let Err(e) = session.process_new_packets() {
+                                        break Err(io::Error::new(io::ErrorKind::InvalidData, e));
+                                    }
+                                    let mut reader = session.reader();
+                                    match reader.fill_buf() {
+                                        Ok([]) => {}
+                                        Ok(chunk) => {
+                                            let n = chunk.len();
+                                            buf.extend_from_slice(chunk);
+                                            reader.consume(n);
+                                            break Ok(n);
+                                        }
+                                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                                        Err(e) => break Err(e),
+                                    }
+                                }
+                                Err(e) => break Err(e),
+                            }
+                        }
+                    }
+                };
+                match res {
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        s.get_ref().0.readable().await?;
+                    }
+                    other => return other,
+                }
+            },
+        }
+    }
+
+    /// Awaits socket readability after a prior `try_read_into` returned `WouldBlock`, avoiding
+    /// a redundant `read() -> EAGAIN` kernel syscall on TLS streams.
+    #[inline]
+    async fn wait_and_read_into(&mut self, buf: &mut BytesMut) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read_buf(buf).await,
+            Self::Tls(_) => loop {
+                if let Self::Tls(s) = self {
+                    s.get_ref().0.readable().await?;
+                }
+                match self.try_read_into(buf) {
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    other => return other,
+                }
+            },
         }
     }
 
@@ -86,11 +541,110 @@ impl DirectH1Stream {
         match self {
             Self::Plain(s) => s.try_write(data),
             Self::Tls(s) => {
-                let mut cx = Context::from_waker(Waker::noop());
-                match Pin::new(s.as_mut()).poll_write(&mut cx, data) {
-                    Poll::Ready(res) => res,
-                    Poll::Pending => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                if data.is_empty() {
+                    return Ok(0);
                 }
+                let (io, session) = s.get_mut();
+                let mut written = session.writer().write(data)?;
+                let mut hit_would_block = false;
+                while session.wants_write() {
+                    match session.write_tls(&mut TryTcpIo(io)) {
+                        Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+                        Ok(_) => {}
+                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            hit_would_block = true;
+                            break;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                if written == 0 {
+                    if !hit_would_block {
+                        written = session.writer().write(data)?;
+                        while session.wants_write() {
+                            match session.write_tls(&mut TryTcpIo(io)) {
+                                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+                                Ok(_) => {}
+                                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    }
+                    if written == 0 {
+                        return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                    }
+                }
+                Ok(written)
+            }
+        }
+    }
+
+    #[inline]
+    fn tls_wants_write(&self) -> bool {
+        match self {
+            Self::Plain(_) => false,
+            Self::Tls(s) => s.get_ref().1.wants_write(),
+        }
+    }
+
+    #[inline]
+    fn try_flush_tls(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(_) => Ok(()),
+            Self::Tls(s) => {
+                let (io, session) = s.get_mut();
+                while session.wants_write() {
+                    match session.write_tls(&mut TryTcpIo(io)) {
+                        Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+                        Ok(_) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    #[inline]
+    fn try_write_pair(&mut self, a: &[u8], b: &[u8]) -> io::Result<usize> {
+        let slices = [IoSlice::new(a), IoSlice::new(b)];
+        match self {
+            Self::Plain(s) => s.try_write_vectored(&slices),
+            Self::Tls(s) => {
+                if a.is_empty() && b.is_empty() {
+                    return Ok(0);
+                }
+                let (io, session) = s.get_mut();
+                let mut written = session.writer().write_vectored(&slices)?;
+                let mut hit_would_block = false;
+                while session.wants_write() {
+                    match session.write_tls(&mut TryTcpIo(io)) {
+                        Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+                        Ok(_) => {}
+                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            hit_would_block = true;
+                            break;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                if written == 0 {
+                    if !hit_would_block {
+                        written = session.writer().write_vectored(&slices)?;
+                        while session.wants_write() {
+                            match session.write_tls(&mut TryTcpIo(io)) {
+                                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+                                Ok(_) => {}
+                                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    }
+                    if written == 0 {
+                        return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                    }
+                }
+                Ok(written)
             }
         }
     }
@@ -160,7 +714,7 @@ impl AsyncWrite for DirectH1Stream {
     }
 }
 
-const INITIAL_READ_BUF_CAP: usize = 16 * 1024;
+const INITIAL_READ_BUF_CAP: usize = 4 * 1024;
 const MEDIUM_READ_BUF_CAP: usize = 72 * 1024;
 const STREAM_READ_BUF_CAP: usize = 128 * 1024;
 const MAX_RETAINED_BUF_CAP: usize = 256 * 1024;
@@ -170,15 +724,13 @@ const MAX_TRAILER_BYTES: usize = 16 * 1024;
 const MAX_TRAILER_LINES: usize = 64;
 const MAX_CHUNK_EXT_BYTES: usize = 4 * 1024;
 const MAX_STACK_HEADERS: usize = 128;
-const MAX_SPAN_CACHE: usize = 64;
 const MAX_HEAP_HEADERS: usize = 256;
-const CLIENT_WRITE_BUF_CAP: usize = 4 * 1024;
 const FALLBACK_IDLE_IO_TIMEOUT: Duration = Duration::from_secs(120);
 const IDLE_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(15);
 const PRESSURE_KEEPALIVE_TIMEOUT: Duration = Duration::from_millis(200);
 const HEADER_READ_DEADLINE: Duration = Duration::from_secs(10);
 const BODY_READ_DEADLINE: Duration = Duration::from_secs(15);
-const BODY_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+const BODY_STALL_TIMEOUT: Duration = Duration::from_secs(8);
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const WELL_KNOWN_PREFIX: &[u8] = b"/.well-known/acme-challenge/";
@@ -217,19 +769,19 @@ enum DirectRouteTarget {
 
 enum CachedPathMatcher {
     Any,
-    Exact(String),
-    LeafPrefix(String),
+    Exact(smallvec::SmallVec<[u8; 48]>),
+    LeafPrefix(smallvec::SmallVec<[u8; 48]>),
 }
 
 impl CachedPathMatcher {
     #[inline]
-    fn matches(&self, path: &str) -> bool {
+    fn matches_bytes(&self, path: &[u8]) -> bool {
         match self {
             Self::Any => true,
-            Self::Exact(p) => p == path,
+            Self::Exact(p) => p.as_slice() == path,
             Self::LeafPrefix(prefix) => {
-                path.starts_with(prefix.as_str())
-                    && (path.len() == prefix.len() || path.as_bytes()[prefix.len()] == b'/')
+                let p = prefix.as_slice();
+                path.starts_with(p) && (path.len() == p.len() || path[p.len()] == b'/')
             }
         }
     }
@@ -239,11 +791,15 @@ impl CachedPathMatcher {
 /// `SiteTable` lookups, `Arc<UpstreamPool>` atomic refcount bumps, and WAF profile lookups on
 /// steady-state keep-alive.
 struct CachedRoute {
+    pipeline_id: u64,
+    local_port: u16,
+    is_tls: bool,
+    raw_sni: smallvec::SmallVec<[u8; 32]>,
     sites_epoch: u64,
     pools_epoch: u64,
     waf_epoch: u64,
     is_wildcard_only: bool,
-    host: String,
+    raw_host: smallvec::SmallVec<[u8; 32]>,
     path_matcher: CachedPathMatcher,
     site_id: SiteId,
     h3_alt_svc: bool,
@@ -274,22 +830,20 @@ fn span_of(base: usize, slice: &[u8]) -> Span {
 
 /// Serves a plain-TCP HTTP/1.1 connection using the direct zero-`HeaderMap` reverse-proxy path,
 /// falling back losslessly to Hyper via [`PrefixedIo`] when non-passthrough features are needed.
-pub(crate) async fn serve_direct_h1_connection<G>(
+pub(crate) async fn serve_direct_h1_connection(
     client_stream: TcpStream,
     client_addr: SocketAddr,
     local_addr: SocketAddr,
-    pipeline: Arc<ProxyPipeline>,
     drain_rx: watch::Receiver<bool>,
-    conn_guard: G,
+    conn_guard: crate::server::ConnGuard,
 ) {
-    let _guard = conn_guard;
     serve_direct_h1_stream(
         DirectH1Stream::Plain(client_stream),
         client_addr,
         local_addr,
         false,
         None,
-        pipeline,
+        conn_guard,
         drain_rx,
     )
     .await;
@@ -298,23 +852,22 @@ pub(crate) async fn serve_direct_h1_connection<G>(
 /// Serves an already-accepted TLS HTTP/1.1 TCP connection using the direct zero-`HeaderMap` path,
 /// guaranteeing TLS `close_notify` on exit and lossless Hyper fallback when required.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn serve_direct_h1_tls_connection<G>(
-    client_stream: nozdormu_edge_tls::TlsStream<TcpStream>,
+pub(crate) async fn serve_direct_h1_tls_connection(
+    mut client_stream: nozdormu_edge_tls::TlsStream<TcpStream>,
     client_addr: SocketAddr,
     local_addr: SocketAddr,
     tls_sni: Option<String>,
-    pipeline: Arc<ProxyPipeline>,
     drain_rx: watch::Receiver<bool>,
-    conn_guard: G,
+    conn_guard: crate::server::ConnGuard,
 ) {
-    let _guard = conn_guard;
+    client_stream.get_mut().1.set_buffer_limit(Some(64 * 1024));
     serve_direct_h1_stream(
         DirectH1Stream::Tls(Box::new(client_stream)),
         client_addr,
         local_addr,
         true,
         tls_sni,
-        pipeline,
+        conn_guard,
         drain_rx,
     )
     .await;
@@ -327,7 +880,7 @@ async fn serve_direct_h1_stream(
     local_addr: SocketAddr,
     is_tls: bool,
     tls_sni: Option<String>,
-    pipeline: Arc<ProxyPipeline>,
+    conn_guard: crate::server::ConnGuard,
     mut drain_rx: watch::Receiver<bool>,
 ) {
     if let Some(prefix) = run_direct_h1_loop(
@@ -336,11 +889,13 @@ async fn serve_direct_h1_stream(
         local_addr,
         is_tls,
         tls_sni.as_deref(),
-        &pipeline,
+        conn_guard.pipeline(),
         &mut drain_rx,
     )
     .await
     {
+        let pipeline = Arc::clone(conn_guard.pipeline());
+        drop(conn_guard);
         handoff_to_hyper(
             client_stream,
             prefix,
@@ -367,92 +922,178 @@ async fn run_direct_h1_loop(
     pipeline: &ProxyPipeline,
     drain_rx: &mut watch::Receiver<bool>,
 ) -> Option<BytesMut> {
-    let mut read_buf = BytesMut::with_capacity(INITIAL_READ_BUF_CAP);
-    let mut write_buf = BytesMut::with_capacity(CLIENT_WRITE_BUF_CAP);
+    #[allow(clippy::large_enum_variant)]
+    enum RouteRefresh {
+        Ok(CachedRoute),
+        Unknown,
+        FallbackToHyper,
+        PoolMissing(SiteId, UpstreamPoolId),
+        ModuleMissing(SiteId, String),
+    }
+
+    type FastSliceResult<'a> = Result<(&'a [u8], usize, bool), &'static [u8]>;
+
+    let mut scratch = H1ConnScratch::acquire();
     let mut target_read_cap = INITIAL_READ_BUF_CAP;
 
+    if *drain_rx.borrow() {
+        scratch.release();
+        return None;
+    }
+
     let mut ip_buf = [0u8; 48];
-    let ip_len = {
-        let mut cursor = Cursor::new(&mut ip_buf[..]);
-        let _ = write!(cursor, "{}", client_addr.ip());
-        usize::try_from(cursor.position()).unwrap_or(0)
-    };
-    let client_ip_bytes = &ip_buf[..ip_len];
-    let client_ip_str = std::str::from_utf8(client_ip_bytes).unwrap_or("");
-
+    let mut ip_len: Option<usize> = None;
     let mut local_ip_buf = [0u8; 48];
-    let local_ip_len = {
-        let mut cursor = Cursor::new(&mut local_ip_buf[..]);
-        let _ = write!(cursor, "{}", local_addr.ip());
-        usize::try_from(cursor.position()).unwrap_or(0)
-    };
-    let local_ip_str = std::str::from_utf8(&local_ip_buf[..local_ip_len]).unwrap_or("");
+    let mut local_ip_len: Option<usize> = None;
 
-    let mut cached_route: Option<CachedRoute> = None;
     let mut retain_large_buf = false;
-    let mut mod_resp = ModuleResponse::new();
-    let mut local_body_buf = Vec::<u8>::new();
+    let mut pipeline_batch_count: usize = 0;
+    let mut pipeline_streak: u32 = 0;
+    let mut batch_unix_secs: Option<u64> = None;
+    let mut host_stack = [0u8; 256];
+    let mut skip_header_spans = true;
+    let mut timer_rearm_skip: u8 = 0;
 
-    loop {
-        if *drain_rx.borrow() {
-            return None;
+    let fallback_prefix: Option<BytesMut> = 'conn: loop {
+        if is_draining(drain_rx) {
+            if pipeline_batch_count > 0 && !scratch.write_buf.is_empty() {
+                let _ = write_with_timeout(client_stream, &scratch.write_buf).await;
+                scratch.write_buf.clear();
+            }
+            break None;
         }
         // Only shrink buffers if they exceeded MAX_RETAINED_BUF_CAP while completely empty
         // and the connection is not actively streaming `> 128 KiB` WAF-inspected bodies.
-        if read_buf.is_empty() && read_buf.capacity() > MAX_RETAINED_BUF_CAP && !retain_large_buf {
-            read_buf = BytesMut::with_capacity(target_read_cap.min(STREAM_READ_BUF_CAP));
+        if scratch.read_buf.is_empty()
+            && scratch.read_buf.capacity() > MAX_RETAINED_BUF_CAP
+            && !retain_large_buf
+        {
+            scratch.read_buf = BytesMut::with_capacity(target_read_cap.min(STREAM_READ_BUF_CAP));
         }
 
-        // Wait for at least one complete HTTP/1.x request head in `read_buf`.
+        // Flush any buffered pipelined responses if we have no more complete buffered bytes waiting.
+        if pipeline_batch_count > 0 && !scratch.write_buf.is_empty() && scratch.read_buf.is_empty()
+        {
+            if write_with_timeout_checked(
+                client_stream,
+                &scratch.write_buf,
+                pipeline_streak > MAX_PIPELINE_FLOOD_STREAK,
+            )
+            .await
+            .is_err()
+            {
+                break None;
+            }
+            scratch.write_buf.clear();
+            pipeline_batch_count = 0;
+        }
+
+        if pipeline_batch_count == 0 {
+            batch_unix_secs = None;
+        }
+        // Wait for at least one complete HTTP/1.x request head in `read_buf`, activating
+        // single-pass parsing for both pipelined and non-pipelined common requests.
         let head_res = read_next_request_head(
             client_stream,
-            &mut read_buf,
+            &mut scratch.read_buf,
+            &mut scratch.write_buf,
             target_read_cap,
+            skip_header_spans,
+            &mut scratch.keepalive_sleep,
+            &mut scratch.sleep_armed_until,
+            &mut timer_rearm_skip,
             drain_rx,
             pipeline,
+            &mut pipeline_batch_count,
+            &mut pipeline_streak,
         )
         .await;
-        let hdr_len = match head_res {
-            ReadReqHeadOutcome::Ready(len) => len,
-            ReadReqHeadOutcome::Eof | ReadReqHeadOutcome::Drained => return None,
+        let (hdr_len, collected_spans, parsed) = match head_res {
+            ReadReqHeadOutcome::ReadyFast(len, p) => (len, false, p),
+            ReadReqHeadOutcome::Ready(len) => {
+                // Fast single-pass zero-`memset` inspection & decision without allocating `HeaderMap`.
+                let collected_spans = !skip_header_spans;
+                let parsed = match parse_and_classify_request_into(
+                    &scratch.read_buf[..len],
+                    &mut scratch.header_spans,
+                    collected_spans,
+                ) {
+                    Ok(p) => p,
+                    Err(ClassifyError::BadRequest) => {
+                        if pipeline_batch_count > 0 && !scratch.write_buf.is_empty() {
+                            let _ = write_with_timeout(client_stream, &scratch.write_buf).await;
+                            scratch.write_buf.clear();
+                        }
+                        let _ = write_with_timeout(client_stream, BAD_REQUEST_RESP).await;
+                        break None;
+                    }
+                    Err(ClassifyError::HeadersTooLarge) => {
+                        if pipeline_batch_count > 0 && !scratch.write_buf.is_empty() {
+                            let _ = write_with_timeout(client_stream, &scratch.write_buf).await;
+                            scratch.write_buf.clear();
+                        }
+                        let _ = write_with_timeout(client_stream, HEADERS_TOO_LARGE_RESP).await;
+                        break None;
+                    }
+                    Err(ClassifyError::VersionNotSupported) => {
+                        if pipeline_batch_count > 0 && !scratch.write_buf.is_empty() {
+                            let _ = write_with_timeout(client_stream, &scratch.write_buf).await;
+                            scratch.write_buf.clear();
+                        }
+                        let _ = write_with_timeout(client_stream, VERSION_NOT_SUPPORTED_RESP).await;
+                        break None;
+                    }
+                    Err(ClassifyError::NotImplemented) => {
+                        if pipeline_batch_count > 0 && !scratch.write_buf.is_empty() {
+                            let _ = write_with_timeout(client_stream, &scratch.write_buf).await;
+                            scratch.write_buf.clear();
+                        }
+                        let _ = write_with_timeout(client_stream, NOT_IMPLEMENTED_RESP).await;
+                        break None;
+                    }
+                    Err(ClassifyError::ExpectationFailed) => {
+                        if pipeline_batch_count > 0 && !scratch.write_buf.is_empty() {
+                            let _ = write_with_timeout(client_stream, &scratch.write_buf).await;
+                            scratch.write_buf.clear();
+                        }
+                        let _ = write_with_timeout(client_stream, EXPECTATION_FAILED_RESP).await;
+                        break None;
+                    }
+                    Err(ClassifyError::FallbackToHyper) => {
+                        if pipeline_batch_count > 0 && !scratch.write_buf.is_empty() {
+                            let _ = write_with_timeout(client_stream, &scratch.write_buf).await;
+                            scratch.write_buf.clear();
+                        }
+                        break Some(std::mem::take(&mut scratch.read_buf));
+                    }
+                };
+                (len, collected_spans, parsed)
+            }
+            ReadReqHeadOutcome::Eof | ReadReqHeadOutcome::Drained => break None,
             ReadReqHeadOutcome::BadRequest => {
+                if pipeline_batch_count > 0 && !scratch.write_buf.is_empty() {
+                    let _ = write_with_timeout(client_stream, &scratch.write_buf).await;
+                    scratch.write_buf.clear();
+                }
                 let _ = write_with_timeout(client_stream, BAD_REQUEST_RESP).await;
-                return None;
+                break None;
             }
             ReadReqHeadOutcome::HeadersTooLarge => {
+                if pipeline_batch_count > 0 && !scratch.write_buf.is_empty() {
+                    let _ = write_with_timeout(client_stream, &scratch.write_buf).await;
+                    scratch.write_buf.clear();
+                }
                 let _ = write_with_timeout(client_stream, HEADERS_TOO_LARGE_RESP).await;
-                return None;
+                break None;
             }
             ReadReqHeadOutcome::Timeout => {
+                if pipeline_batch_count > 0 && !scratch.write_buf.is_empty() {
+                    let _ = write_with_timeout(client_stream, &scratch.write_buf).await;
+                    scratch.write_buf.clear();
+                }
                 let _ = write_with_timeout(client_stream, REQUEST_TIMEOUT_RESP).await;
-                return None;
+                break None;
             }
-        };
-
-        // Fast inspection & decision without allocating `HeaderMap`.
-        let parsed = match parse_and_classify_request(&read_buf[..hdr_len]) {
-            Ok(p) => p,
-            Err(ClassifyError::BadRequest) => {
-                let _ = write_with_timeout(client_stream, BAD_REQUEST_RESP).await;
-                return None;
-            }
-            Err(ClassifyError::HeadersTooLarge) => {
-                let _ = write_with_timeout(client_stream, HEADERS_TOO_LARGE_RESP).await;
-                return None;
-            }
-            Err(ClassifyError::VersionNotSupported) => {
-                let _ = write_with_timeout(client_stream, VERSION_NOT_SUPPORTED_RESP).await;
-                return None;
-            }
-            Err(ClassifyError::NotImplemented) => {
-                let _ = write_with_timeout(client_stream, NOT_IMPLEMENTED_RESP).await;
-                return None;
-            }
-            Err(ClassifyError::ExpectationFailed) => {
-                let _ = write_with_timeout(client_stream, EXPECTATION_FAILED_RESP).await;
-                return None;
-            }
-            Err(ClassifyError::FallbackToHyper) => return Some(read_buf),
         };
 
         // Fall back losslessly if runtime state changed, mesh routing is active, or rare feature is hit.
@@ -461,23 +1102,29 @@ async fn run_direct_h1_loop(
             || pipeline.upstreams().has_mesh_relay()
             || parsed.needs_hyper_fallback
         {
-            return Some(read_buf);
+            if pipeline_batch_count > 0 && !scratch.write_buf.is_empty() {
+                let _ = write_with_timeout(client_stream, &scratch.write_buf).await;
+                scratch.write_buf.clear();
+            }
+            break Some(std::mem::take(&mut scratch.read_buf));
         }
 
         if !pipeline.is_data_plane_ready() {
+            if pipeline_batch_count > 0 && !scratch.write_buf.is_empty() {
+                let _ = write_with_timeout(client_stream, &scratch.write_buf).await;
+                scratch.write_buf.clear();
+            }
             let _ = client_stream.write_all(NOT_READY_CLOSE_RESP).await;
-            return None;
+            break None;
         }
 
-        // Promote non-shrinking read buffer target on medium/large request bodies.
+        // Promote non-shrinking read buffer target only on genuinely large Content-Length bodies.
         if let Some(cl) = parsed.content_length {
             if cl > 128 * 1024 {
                 target_read_cap = target_read_cap.max(STREAM_READ_BUF_CAP);
-            } else if cl > 8 * 1024 {
+            } else if cl > 16 * 1024 {
                 target_read_cap = target_read_cap.max(MEDIUM_READ_BUF_CAP);
             }
-        } else if parsed.is_chunked {
-            target_read_cap = target_read_cap.max(MEDIUM_READ_BUF_CAP);
         }
 
         let needs_telemetry = pipeline.telemetry().is_some();
@@ -487,31 +1134,13 @@ async fn run_direct_h1_loop(
             None
         };
 
-        // Normalize host on stack (`<= 256 B`) for site lookup & `x-forwarded-host`.
-        let mut host_stack = [0u8; 256];
-        let mut host_overflow: Option<String> = None;
-        let host_bytes: &[u8] = if let Some(hs) = parsed.host_span {
-            let raw_host = &read_buf[hs.start..hs.end];
-            match normalize_host_bytes(raw_host, &mut host_stack) {
-                HostNorm::Inline(len) => &host_stack[..len],
-                HostNorm::Owned(s) => host_overflow.insert(s).as_bytes(),
-                HostNorm::Empty => b"",
-            }
-        } else if is_tls && let Some(sni) = tls_sni {
-            match normalize_host_bytes(sni.as_bytes(), &mut host_stack) {
-                HostNorm::Inline(len) => &host_stack[..len],
-                HostNorm::Owned(s) => host_overflow.insert(s).as_bytes(),
-                HostNorm::Empty => b"",
-            }
-        } else {
-            b""
-        };
-        let host_str = std::str::from_utf8(host_bytes).unwrap_or("");
-
         // Snapshot metadata strictly as Copy spans/scalars (zero borrows into `read_buf`).
         let method_span = parsed.method_span;
         let origin_path_span = parsed.origin_path_span;
-        let method_slice_tmp = &read_buf[method_span.start..method_span.end];
+        let host_span = parsed.host_span;
+        let accept_enc_span = parsed.accept_encoding_span;
+        let range_span = parsed.range_span;
+        let method_slice_tmp = &scratch.read_buf[method_span.start..method_span.end];
         let mut method_stack = [0u8; 24];
         let method_len = method_slice_tmp.len().min(method_stack.len());
         method_stack[..method_len].copy_from_slice(&method_slice_tmp[..method_len]);
@@ -522,38 +1151,75 @@ async fn run_direct_h1_loop(
         let req_cl = parsed.content_length;
         let req_chunked = parsed.is_chunked;
         let uri_auth_span = parsed.uri_auth_span;
-        let header_spans = parsed.header_spans;
-        let span_count = parsed.span_count;
-        let spans_overflow = parsed.spans_overflow;
         let has_dynamic_connection_hops = parsed.has_dynamic_connection_hops;
         let has_expect_continue = parsed.has_expect_continue;
 
-        // Fast zero-alloc route cache lookup (0 String clones, 0 Arc clones on steady state).
+        let raw_host_bytes: &[u8] = if let Some(hs) = host_span {
+            &scratch.read_buf[hs.start..hs.end]
+        } else if is_tls && let Some(sni) = tls_sni {
+            sni.as_bytes()
+        } else {
+            b""
+        };
+
+        // Fast zero-alloc 4-slot route cache lookup comparing raw `Host:` bytes directly.
         let upstreams_mgr = pipeline.upstreams();
+        let cur_pipeline_id = pipeline.id();
+        let cur_local_port = local_addr.port();
+        let tls_sni_bytes: &[u8] = tls_sni.map_or(b"", str::as_bytes);
         let cur_sites_epoch = pipeline.sites_epoch();
         let cur_pools_epoch = upstreams_mgr.epoch();
         let cur_waf_epoch = pipeline.waf_epoch();
-        let req_path_slice = {
-            let raw = std::str::from_utf8(&read_buf[origin_path_span.start..origin_path_span.end])
-                .unwrap_or("/");
-            raw.split_once('?').map_or(raw, |(p, _)| p)
+        let req_path_bytes = {
+            let raw_pq = &scratch.read_buf[origin_path_span.start..origin_path_span.end];
+            memchr::memchr(b'?', raw_pq).map_or(raw_pq, |i| &raw_pq[..i])
         };
-        let cache_hit = cached_route.as_ref().is_some_and(|r| {
-            r.sites_epoch == cur_sites_epoch
+        let mut hit_idx: Option<usize> = None;
+        for (idx, slot) in scratch.cached_routes.iter().enumerate() {
+            if let Some(r) = slot.as_ref()
+                && r.pipeline_id == cur_pipeline_id
+                && r.local_port == cur_local_port
+                && r.is_tls == is_tls
+                && r.raw_sni.as_slice() == tls_sni_bytes
+                && r.sites_epoch == cur_sites_epoch
                 && r.pools_epoch == cur_pools_epoch
                 && r.waf_epoch == cur_waf_epoch
-                && (r.is_wildcard_only || r.host == host_str)
-                && r.path_matcher.matches(req_path_slice)
-        });
-
-        if !cache_hit {
-            enum RouteRefresh {
-                Ok(CachedRoute),
-                Unknown,
-                FallbackToHyper,
-                PoolMissing(SiteId, UpstreamPoolId),
-                ModuleMissing(SiteId, String),
+                && (r.is_wildcard_only || r.raw_host.as_slice() == raw_host_bytes)
+                && r.path_matcher.matches_bytes(req_path_bytes)
+            {
+                hit_idx = Some(idx);
+                break;
             }
+        }
+
+        // Only normalize host bytes on cache miss or when entering Upstream/WAF paths.
+        let mut host_overflow: Option<String> = None;
+        let mut host_bytes_opt: Option<&[u8]> = None;
+
+        let route_idx = if let Some(idx) = hit_idx {
+            idx
+        } else {
+            let hb: &[u8] = if let Some(hs) = host_span {
+                let raw_host = &scratch.read_buf[hs.start..hs.end];
+                match normalize_host_bytes(raw_host, &mut host_stack) {
+                    HostNorm::Inline(len) => &host_stack[..len],
+                    HostNorm::Owned(s) => host_overflow.insert(s).as_bytes(),
+                    HostNorm::Empty => b"",
+                }
+            } else if is_tls && let Some(sni) = tls_sni {
+                match normalize_host_bytes(sni.as_bytes(), &mut host_stack) {
+                    HostNorm::Inline(len) => &host_stack[..len],
+                    HostNorm::Owned(s) => host_overflow.insert(s).as_bytes(),
+                    HostNorm::Empty => b"",
+                }
+            } else {
+                b""
+            };
+            host_bytes_opt = Some(hb);
+            let host_str = std::str::from_utf8(hb).unwrap_or("");
+            let raw_host_sv = smallvec::SmallVec::from_slice(raw_host_bytes);
+
+            let req_path_slice = std::str::from_utf8(req_path_bytes).unwrap_or("/");
             let refresh = pipeline.with_router_snapshot(|router| {
                 if is_tls
                     && tls_sni.is_some()
@@ -580,11 +1246,13 @@ async fn run_direct_h1_loop(
                     }
                     let path_matcher =
                         if m.is_leaf_prefix && m.matched_prefix_len <= req_path_slice.len() {
-                            CachedPathMatcher::LeafPrefix(
-                                req_path_slice[..m.matched_prefix_len].to_owned(),
-                            )
+                            CachedPathMatcher::LeafPrefix(smallvec::SmallVec::from_slice(
+                                &req_path_slice.as_bytes()[..m.matched_prefix_len],
+                            ))
                         } else {
-                            CachedPathMatcher::Exact(req_path_slice.to_owned())
+                            CachedPathMatcher::Exact(smallvec::SmallVec::from_slice(
+                                req_path_slice.as_bytes(),
+                            ))
                         };
                     if m.route.spec.static_dir.is_some() {
                         let Some(server) = pipeline.static_server_for_route(&m.route.spec.id)
@@ -595,11 +1263,15 @@ async fn run_direct_h1_loop(
                             );
                         };
                         return RouteRefresh::Ok(CachedRoute {
+                            pipeline_id: cur_pipeline_id,
+                            local_port: cur_local_port,
+                            is_tls,
+                            raw_sni: smallvec::SmallVec::from_slice(tls_sni_bytes),
                             sites_epoch: cur_sites_epoch,
                             pools_epoch: cur_pools_epoch,
                             waf_epoch: cur_waf_epoch,
                             is_wildcard_only: false,
-                            host: host_str.to_owned(),
+                            raw_host: raw_host_sv,
                             path_matcher,
                             site_id: site.id.clone(),
                             h3_alt_svc: site.h3_alt_svc,
@@ -613,11 +1285,15 @@ async fn run_direct_h1_loop(
                         };
                         let caps = module.capabilities();
                         return RouteRefresh::Ok(CachedRoute {
+                            pipeline_id: cur_pipeline_id,
+                            local_port: cur_local_port,
+                            is_tls,
+                            raw_sni: smallvec::SmallVec::from_slice(tls_sni_bytes),
                             sites_epoch: cur_sites_epoch,
                             pools_epoch: cur_pools_epoch,
                             waf_epoch: cur_waf_epoch,
                             is_wildcard_only: false,
-                            host: host_str.to_owned(),
+                            raw_host: raw_host_sv,
                             path_matcher,
                             site_id: site.id.clone(),
                             h3_alt_svc: site.h3_alt_svc,
@@ -657,11 +1333,15 @@ async fn run_direct_h1_loop(
                         return RouteRefresh::FallbackToHyper;
                     }
                     return RouteRefresh::Ok(CachedRoute {
+                        pipeline_id: cur_pipeline_id,
+                        local_port: cur_local_port,
+                        is_tls,
+                        raw_sni: smallvec::SmallVec::from_slice(tls_sni_bytes),
                         sites_epoch: cur_sites_epoch,
                         pools_epoch: cur_pools_epoch,
                         waf_epoch: cur_waf_epoch,
                         is_wildcard_only: false,
-                        host: host_str.to_owned(),
+                        raw_host: raw_host_sv,
                         path_matcher,
                         site_id: site.id.clone(),
                         h3_alt_svc: site.h3_alt_svc,
@@ -712,14 +1392,18 @@ async fn run_direct_h1_loop(
                         return RouteRefresh::FallbackToHyper;
                     }
                     RouteRefresh::Ok(CachedRoute {
+                        pipeline_id: cur_pipeline_id,
+                        local_port: cur_local_port,
+                        is_tls,
+                        raw_sni: smallvec::SmallVec::from_slice(tls_sni_bytes),
                         sites_epoch: cur_sites_epoch,
                         pools_epoch: cur_pools_epoch,
                         waf_epoch: cur_waf_epoch,
                         is_wildcard_only: is_wc,
-                        host: if is_wc {
-                            String::new()
+                        raw_host: if is_wc {
+                            smallvec::SmallVec::new()
                         } else {
-                            host_str.to_owned()
+                            raw_host_sv
                         },
                         path_matcher: CachedPathMatcher::Any,
                         site_id: site.id.clone(),
@@ -732,9 +1416,17 @@ async fn run_direct_h1_loop(
 
             match refresh {
                 RouteRefresh::Ok(route) => {
-                    cached_route = Some(route);
+                    let slot = scratch.cache_insert_idx & 3;
+                    scratch.cache_insert_idx = scratch.cache_insert_idx.wrapping_add(1);
+                    scratch.cached_routes[slot] = Some(route);
+                    slot
                 }
                 RouteRefresh::Unknown => {
+                    if pipeline_batch_count > 0 && !scratch.write_buf.is_empty() {
+                        let _ = write_with_timeout(client_stream, &scratch.write_buf).await;
+                        scratch.write_buf.clear();
+                        pipeline_batch_count = 0;
+                    }
                     let bytes = if client_keep_alive {
                         UNKNOWN_SITE_RESP
                     } else {
@@ -753,27 +1445,37 @@ async fn run_direct_h1_loop(
                         start,
                     );
                     if !client_keep_alive {
-                        return None;
+                        break None;
                     }
                     if !discard_request_body_after_early_reply(
                         client_stream,
-                        &mut read_buf,
+                        &mut scratch.read_buf,
                         hdr_len,
                         req_cl,
                         req_chunked,
                     )
                     .await
                     {
-                        return None;
+                        break None;
                     }
                     continue;
                 }
-                RouteRefresh::FallbackToHyper => return Some(read_buf),
+                RouteRefresh::FallbackToHyper => {
+                    if pipeline_batch_count > 0 && !scratch.write_buf.is_empty() {
+                        let _ = write_with_timeout(client_stream, &scratch.write_buf).await;
+                        scratch.write_buf.clear();
+                    }
+                    break Some(std::mem::take(&mut scratch.read_buf));
+                }
                 RouteRefresh::ModuleMissing(site_id, mod_name) => {
+                    if pipeline_batch_count > 0 && !scratch.write_buf.is_empty() {
+                        let _ = write_with_timeout(client_stream, &scratch.write_buf).await;
+                        scratch.write_buf.clear();
+                    }
                     let msg = format!("route target not available: {mod_name}");
                     let _ = write_plain_error(
                         client_stream,
-                        &mut write_buf,
+                        &mut scratch.write_buf,
                         StatusCode::INTERNAL_SERVER_ERROR,
                         &msg,
                         true,
@@ -790,9 +1492,13 @@ async fn run_direct_h1_loop(
                         msg.len() as u64,
                         start,
                     );
-                    return None;
+                    break None;
                 }
                 RouteRefresh::PoolMissing(site_id, pool_id) => {
+                    if pipeline_batch_count > 0 && !scratch.write_buf.is_empty() {
+                        let _ = write_with_timeout(client_stream, &scratch.write_buf).await;
+                        scratch.write_buf.clear();
+                    }
                     let close_client =
                         !client_keep_alive || req_cl.is_some_and(|n| n > 0) || req_chunked;
                     let is_invalid = pool_id.as_str()
@@ -806,7 +1512,7 @@ async fn run_direct_h1_loop(
                     let msg = format!("upstream pool not found: {}", pool_id.as_str());
                     let _ = write_plain_error(
                         client_stream,
-                        &mut write_buf,
+                        &mut scratch.write_buf,
                         status,
                         &msg,
                         close_client,
@@ -823,12 +1529,14 @@ async fn run_direct_h1_loop(
                         msg.len() as u64,
                         start,
                     );
-                    return None;
+                    break None;
                 }
             }
-        }
+        };
 
-        let route_ref = cached_route.as_ref()?;
+        let Some(route_ref) = scratch.cached_routes[route_idx].as_ref() else {
+            break None;
+        };
         let site_id = &route_ref.site_id;
         let alt_svc_port = if is_tls && route_ref.h3_alt_svc {
             pipeline.h3_alt_svc_port()
@@ -837,68 +1545,160 @@ async fn run_direct_h1_loop(
         };
         let pool_arc = match &route_ref.target {
             DirectRouteTarget::Upstream(pool) => {
+                if pipeline_batch_count > 0 && !scratch.write_buf.is_empty() {
+                    if write_with_timeout(client_stream, &scratch.write_buf)
+                        .await
+                        .is_err()
+                    {
+                        break None;
+                    }
+                    scratch.write_buf.clear();
+                    pipeline_batch_count = 0;
+                }
                 if has_expect_continue {
-                    return Some(read_buf);
+                    break Some(std::mem::take(&mut scratch.read_buf));
                 }
                 pool
             }
             DirectRouteTarget::Static(static_server) => {
-                let mut accept_enc: Option<&str> = None;
-                let mut range_hdr: Option<&str> = None;
-                for hs in &header_spans[..span_count] {
-                    let name = &read_buf[hs.name.start..hs.name.end];
-                    if name.len() == 15 && name.eq_ignore_ascii_case(b"accept-encoding") {
-                        accept_enc =
-                            std::str::from_utf8(trim_ascii(&read_buf[hs.val.start..hs.val.end]))
-                                .ok();
-                    } else if name.len() == 5 && name.eq_ignore_ascii_case(b"range") {
-                        range_hdr =
-                            std::str::from_utf8(trim_ascii(&read_buf[hs.val.start..hs.val.end]))
-                                .ok();
+                skip_header_spans = true;
+                let accept_enc = accept_enc_span.and_then(|s| {
+                    std::str::from_utf8(trim_ascii(&scratch.read_buf[s.start..s.end])).ok()
+                });
+                let range_hdr = range_span.and_then(|s| {
+                    std::str::from_utf8(trim_ascii(&scratch.read_buf[s.start..s.end])).ok()
+                });
+                if let Some(rh) = range_hdr
+                    && memchr::memchr_iter(b',', rh.as_bytes())
+                        .take(MAX_RANGE_COMMAS + 1)
+                        .count()
+                        > MAX_RANGE_COMMAS
+                {
+                    if pipeline_batch_count > 0 && !scratch.write_buf.is_empty() {
+                        let _ = write_with_timeout(client_stream, &scratch.write_buf).await;
+                        scratch.write_buf.clear();
                     }
+                    let _ =
+                        write_with_timeout(client_stream, RANGE_NOT_SATISFIABLE_CLOSE_RESP).await;
+                    break None;
                 }
+                let req_path_str = std::str::from_utf8(req_path_bytes).unwrap_or("/");
                 let sresp =
-                    static_server.serve_raw(method_bytes, req_path_slice, accept_enc, range_hdr);
+                    static_server.serve_raw(method_bytes, req_path_str, accept_enc, range_hdr);
                 let status = sresp.status;
                 let body_len = sresp.content_length as u64;
                 if has_expect_continue && (req_cl.is_some_and(|n| n > 0) || req_chunked) {
+                    if pipeline_batch_count > 0 && !scratch.write_buf.is_empty() {
+                        if write_with_timeout(client_stream, &scratch.write_buf)
+                            .await
+                            .is_err()
+                        {
+                            break None;
+                        }
+                        scratch.write_buf.clear();
+                        pipeline_batch_count = 0;
+                    }
                     let _ = write_with_timeout(client_stream, CONTINUE_100_RESP).await;
                 }
                 let drained = discard_request_body_after_early_reply(
                     client_stream,
-                    &mut read_buf,
+                    &mut scratch.read_buf,
                     hdr_len,
                     req_cl,
                     req_chunked,
                 )
                 .await;
                 let close = !client_keep_alive || !drained;
-                if write_static_response(
-                    client_stream,
-                    &mut write_buf,
-                    &sresp,
-                    client_ver_11,
-                    close,
-                    alt_svc_port,
-                )
-                .await
-                .is_err()
+                let can_batch = !close
+                    && !scratch.read_buf.is_empty()
+                    && sresp.body.len() <= COALESCE_RESPONSE_MAX_BYTES
+                    && pipeline_batch_count + 1 < MAX_PIPELINED_BATCH
+                    && scratch.write_buf.len() + sresp.body.len() + 256 < MAX_PIPELINED_BATCH_BYTES;
+                if can_batch {
+                    if pipeline_batch_count == 0 {
+                        scratch.write_buf.clear();
+                    }
+                    append_static_response_head(
+                        &mut scratch.write_buf,
+                        &sresp,
+                        client_ver_11,
+                        close,
+                        alt_svc_port,
+                        &mut batch_unix_secs,
+                    );
+                    if !sresp.body.is_empty() {
+                        scratch.write_buf.extend_from_slice(&sresp.body);
+                    }
+                    pipeline_batch_count += 1;
+                    pipeline_streak = pipeline_streak.saturating_add(1);
+                } else if pipeline_batch_count > 0
+                    && sresp.body.len() <= COALESCE_RESPONSE_MAX_BYTES
                 {
-                    return None;
+                    append_static_response_head(
+                        &mut scratch.write_buf,
+                        &sresp,
+                        client_ver_11,
+                        close,
+                        alt_svc_port,
+                        &mut batch_unix_secs,
+                    );
+                    if !sresp.body.is_empty() {
+                        scratch.write_buf.extend_from_slice(&sresp.body);
+                    }
+                    let flood = pipeline_streak > MAX_PIPELINE_FLOOD_STREAK;
+                    let res =
+                        write_with_timeout_checked(client_stream, &scratch.write_buf, flood).await;
+                    scratch.write_buf.clear();
+                    pipeline_batch_count = 0;
+                    if res.is_err() {
+                        break None;
+                    }
+                } else {
+                    if pipeline_batch_count > 0 && !scratch.write_buf.is_empty() {
+                        if write_with_timeout_checked(
+                            client_stream,
+                            &scratch.write_buf,
+                            pipeline_streak > MAX_PIPELINE_FLOOD_STREAK,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break None;
+                        }
+                        scratch.write_buf.clear();
+                        pipeline_batch_count = 0;
+                    }
+                    if write_static_response(
+                        client_stream,
+                        &mut scratch.write_buf,
+                        &sresp,
+                        client_ver_11,
+                        close,
+                        alt_svc_port,
+                        &mut batch_unix_secs,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        break None;
+                    }
+                    scratch.write_buf.clear();
                 }
-                emit_direct_telemetry(
-                    pipeline,
-                    site_id,
-                    client_addr,
-                    method_bytes,
-                    status,
-                    RequestOutcomeKind::Normal,
-                    req_cl.unwrap_or(0),
-                    body_len,
-                    start,
-                );
+                if needs_telemetry {
+                    emit_direct_telemetry(
+                        pipeline,
+                        site_id,
+                        client_addr,
+                        method_bytes,
+                        status,
+                        RequestOutcomeKind::Normal,
+                        req_cl.unwrap_or(0),
+                        body_len,
+                        start,
+                    );
+                }
                 if close {
-                    return None;
+                    break None;
                 }
                 continue;
             }
@@ -906,157 +1706,416 @@ async fn run_direct_h1_loop(
                 if let Some(cl) = req_cl
                     && cl > caps.max_body_bytes as u64
                 {
+                    if pipeline_batch_count > 0 && !scratch.write_buf.is_empty() {
+                        let _ = write_with_timeout(client_stream, &scratch.write_buf).await;
+                        scratch.write_buf.clear();
+                    }
                     let _ = write_with_timeout(client_stream, PAYLOAD_TOO_LARGE_RESP).await;
-                    return None;
+                    break None;
                 }
-                if has_expect_continue
-                    && client_ver_11
-                    && (req_cl.is_some_and(|n| n > 0) || req_chunked)
-                    && write_with_timeout(client_stream, CONTINUE_100_RESP)
-                        .await
-                        .is_err()
-                {
-                    return None;
-                }
-                // Copy path/query into small stack/local slices before advancing read_buf.
-                let mut pq_stack = [0u8; 512];
-                let pq_overflow: Option<Vec<u8>>;
-                let raw_pq = &read_buf[origin_path_span.start..origin_path_span.end];
-                let pq_bytes: &[u8] = if raw_pq.len() <= pq_stack.len() {
-                    pq_stack[..raw_pq.len()].copy_from_slice(raw_pq);
-                    &pq_stack[..raw_pq.len()]
-                } else {
-                    pq_overflow = Some(raw_pq.to_vec());
-                    pq_overflow.as_deref().unwrap_or(b"/")
-                };
-                let (m_path, m_query) = pq_bytes
-                    .iter()
-                    .position(|&b| b == b'?')
-                    .map_or((pq_bytes, &[][..]), |i| {
-                        (&pq_bytes[..i], &pq_bytes[i + 1..])
-                    });
 
-                // Collect header bytes into a temporary buffer only when module requests headers.
-                let raw_hdr_copy: Option<Vec<u8>> = if caps.needs_headers {
-                    Some(read_buf[..hdr_len].to_vec())
-                } else {
-                    None
-                };
-                let mut overflow_headers = [httparse::EMPTY_HEADER; MAX_STACK_HEADERS];
-                let mut hdr_pairs: Vec<(&[u8], &[u8])> = Vec::new();
-                if let Some(ref copy) = raw_hdr_copy {
-                    if spans_overflow {
-                        let mut hreq = httparse::Request::new(&mut overflow_headers);
-                        if hreq.parse(copy).is_ok() {
-                            hdr_pairs.reserve(hreq.headers.len());
-                            for h in hreq.headers {
-                                hdr_pairs.push((h.name.as_bytes(), h.value));
+                // Zero-copy synchronous in-buffer fast path for GET, HEAD, POST Content-Length,
+                // and single-chunk POST Transfer-Encoding: chunked when `!caps.needs_headers`.
+                let close = !client_keep_alive;
+                let mut fast_body_bytes_in: u64 = 0;
+                let mut exec_outcome: Option<ModuleExecOutcome> = None;
+                if !caps.needs_headers && !has_expect_continue {
+                    let body_avail = &scratch.read_buf[hdr_len..];
+                    let fast_slice_res: Option<FastSliceResult<'_>> = if !req_chunked
+                        && req_cl.unwrap_or(0) == 0
+                    {
+                        Some(Ok((b"", hdr_len, false)))
+                    } else if !caps.accepts_body {
+                        None
+                    } else if req_chunked {
+                        if body_avail.is_empty() {
+                            None
+                        } else {
+                            match try_decode_chunked_in_buf(
+                                body_avail,
+                                caps.max_body_bytes,
+                                &mut scratch.local_body_buf,
+                            ) {
+                                ChunkFastOutcome::ZeroCopySlice {
+                                    rel_start,
+                                    rel_end,
+                                    consumed,
+                                } => {
+                                    let len = rel_end - rel_start;
+                                    if len > 16 * 1024 {
+                                        target_read_cap = target_read_cap.max(MEDIUM_READ_BUF_CAP);
+                                    }
+                                    Some(Ok((
+                                        &body_avail[rel_start..rel_end],
+                                        hdr_len + consumed,
+                                        false,
+                                    )))
+                                }
+                                ChunkFastOutcome::Buffered { consumed } => {
+                                    if scratch.local_body_buf.len() > 16 * 1024 {
+                                        target_read_cap = target_read_cap.max(MEDIUM_READ_BUF_CAP);
+                                    }
+                                    Some(Ok((&[][..], hdr_len + consumed, true)))
+                                }
+                                ChunkFastOutcome::NeedMore => None,
+                                ChunkFastOutcome::TooLarge => Some(Err(PAYLOAD_TOO_LARGE_RESP)),
+                                ChunkFastOutcome::BadRequest => Some(Err(BAD_REQUEST_RESP)),
                             }
                         }
+                    } else if let Some(cl) = req_cl {
+                        if let Ok(cl_usize) = usize::try_from(cl)
+                            && body_avail.len() >= cl_usize
+                        {
+                            Some(Ok((&body_avail[..cl_usize], hdr_len + cl_usize, false)))
+                        } else {
+                            None
+                        }
                     } else {
-                        hdr_pairs.reserve(span_count);
-                        for hs in &header_spans[..span_count] {
+                        None
+                    };
+
+                    if let Some(Err(err_resp)) = fast_slice_res {
+                        if pipeline_batch_count > 0 && !scratch.write_buf.is_empty() {
+                            let _ = write_with_timeout(client_stream, &scratch.write_buf).await;
+                            scratch.write_buf.clear();
+                        }
+                        let _ = write_with_timeout(client_stream, err_resp).await;
+                        break None;
+                    }
+
+                    if let Some(Ok((body_slice, total_consumed, use_local_buf))) = fast_slice_res {
+                        let raw_pq =
+                            &scratch.read_buf[origin_path_span.start..origin_path_span.end];
+                        let (m_path, m_query) = memchr::memchr(b'?', raw_pq)
+                            .map_or((raw_pq, &[][..]), |i| (&raw_pq[..i], &raw_pq[i + 1..]));
+                        let actual_body = if use_local_buf {
+                            scratch.local_body_buf.as_slice()
+                        } else {
+                            body_slice
+                        };
+                        fast_body_bytes_in = actual_body.len() as u64;
+                        let mreq = ModuleRequest {
+                            method: method_bytes,
+                            path: m_path,
+                            query: m_query,
+                            headers: &[],
+                            body: actual_body,
+                            protocol: IngressProtocol::Http1,
+                            is_tls,
+                        };
+                        let read_buf_empty = total_consumed >= scratch.read_buf.len();
+                        let out = TL_H1_EXEC_SCRATCH.with(|cell| {
+                            let mut tl = cell.borrow_mut();
+                            tl.mod_resp.clear();
+                            module.handle(&mreq, &mut tl.mod_resp);
+                            finish_module_exec(
+                                client_stream,
+                                &mut tl,
+                                &mut scratch.write_buf,
+                                read_buf_empty,
+                                req_is_head,
+                                client_ver_11,
+                                close,
+                                alt_svc_port,
+                                &mut pipeline_batch_count,
+                                &mut pipeline_streak,
+                                &mut batch_unix_secs,
+                            )
+                        });
+                        scratch.read_buf.advance(total_consumed);
+                        if scratch.read_buf.is_empty() {
+                            scratch.read_buf.clear();
+                        }
+                        exec_outcome = Some(out);
+                    }
+                }
+
+                let out = if let Some(o) = exec_outcome {
+                    o
+                } else {
+                    if has_expect_continue
+                        && client_ver_11
+                        && (req_cl.is_some_and(|n| n > 0) || req_chunked)
+                    {
+                        if pipeline_batch_count > 0 && !scratch.write_buf.is_empty() {
+                            if write_with_timeout(client_stream, &scratch.write_buf)
+                                .await
+                                .is_err()
+                            {
+                                break None;
+                            }
+                            scratch.write_buf.clear();
+                            pipeline_batch_count = 0;
+                        }
+                        if write_with_timeout(client_stream, CONTINUE_100_RESP)
+                            .await
+                            .is_err()
+                        {
+                            break None;
+                        }
+                    }
+                    // Copy path/query into small stack/local slices before advancing read_buf.
+                    let mut pq_stack = [0u8; 512];
+                    let pq_overflow: Option<Vec<u8>>;
+                    let raw_pq = &scratch.read_buf[origin_path_span.start..origin_path_span.end];
+                    let pq_bytes: &[u8] = if raw_pq.len() <= pq_stack.len() {
+                        pq_stack[..raw_pq.len()].copy_from_slice(raw_pq);
+                        &pq_stack[..raw_pq.len()]
+                    } else {
+                        pq_overflow = Some(raw_pq.to_vec());
+                        pq_overflow.as_deref().unwrap_or(b"/")
+                    };
+                    let (m_path, m_query) = memchr::memchr(b'?', pq_bytes)
+                        .map_or((pq_bytes, &[][..]), |i| {
+                            (&pq_bytes[..i], &pq_bytes[i + 1..])
+                        });
+
+                    let raw_hdr_copy: Option<Vec<u8>> = if caps.needs_headers {
+                        if !collected_spans {
+                            let _ = parse_and_classify_request_into(
+                                &scratch.read_buf[..hdr_len],
+                                &mut scratch.header_spans,
+                                true,
+                            );
+                        }
+                        Some(scratch.read_buf[..hdr_len].to_vec())
+                    } else {
+                        None
+                    };
+                    let mut hdr_pairs: Vec<(&[u8], &[u8])> = Vec::new();
+                    if let Some(ref copy) = raw_hdr_copy {
+                        hdr_pairs.reserve(scratch.header_spans.len());
+                        for hs in &scratch.header_spans {
                             hdr_pairs.push((
                                 &copy[hs.name.start..hs.name.end],
                                 &copy[hs.val.start..hs.val.end],
                             ));
                         }
                     }
-                }
 
-                // Read body (CL or chunked) using hardened incremental decoder.
-                read_buf.advance(hdr_len);
-                local_body_buf.clear();
-                if caps.accepts_body {
-                    match read_local_request_body(
+                    scratch.read_buf.advance(hdr_len);
+                    if scratch.read_buf.is_empty() {
+                        scratch.read_buf.clear();
+                    }
+                    scratch.local_body_buf.clear();
+                    if caps.accepts_body {
+                        match read_local_request_body(
+                            client_stream,
+                            &mut scratch.read_buf,
+                            req_cl,
+                            req_chunked,
+                            caps.max_body_bytes,
+                            &mut scratch.local_body_buf,
+                        )
+                        .await
+                        {
+                            LocalBodyOutcome::Complete => {}
+                            LocalBodyOutcome::TooLarge => {
+                                if pipeline_batch_count > 0 && !scratch.write_buf.is_empty() {
+                                    let _ =
+                                        write_with_timeout(client_stream, &scratch.write_buf).await;
+                                    scratch.write_buf.clear();
+                                }
+                                let _ =
+                                    write_with_timeout(client_stream, PAYLOAD_TOO_LARGE_RESP).await;
+                                break None;
+                            }
+                            LocalBodyOutcome::BadRequest => {
+                                if pipeline_batch_count > 0 && !scratch.write_buf.is_empty() {
+                                    let _ =
+                                        write_with_timeout(client_stream, &scratch.write_buf).await;
+                                    scratch.write_buf.clear();
+                                }
+                                let _ = write_with_timeout(client_stream, BAD_REQUEST_RESP).await;
+                                break None;
+                            }
+                            LocalBodyOutcome::HeadersTooLarge => {
+                                if pipeline_batch_count > 0 && !scratch.write_buf.is_empty() {
+                                    let _ =
+                                        write_with_timeout(client_stream, &scratch.write_buf).await;
+                                    scratch.write_buf.clear();
+                                }
+                                let _ =
+                                    write_with_timeout(client_stream, HEADERS_TOO_LARGE_RESP).await;
+                                break None;
+                            }
+                            LocalBodyOutcome::Timeout => {
+                                if pipeline_batch_count > 0 && !scratch.write_buf.is_empty() {
+                                    let _ =
+                                        write_with_timeout(client_stream, &scratch.write_buf).await;
+                                    scratch.write_buf.clear();
+                                }
+                                break None;
+                            }
+                            LocalBodyOutcome::Eof => break None,
+                        }
+                        fast_body_bytes_in = req_cl.unwrap_or(scratch.local_body_buf.len() as u64);
+                    } else if !discard_request_body_after_early_reply(
                         client_stream,
-                        &mut read_buf,
+                        &mut scratch.read_buf,
+                        0,
                         req_cl,
                         req_chunked,
-                        caps.max_body_bytes,
-                        &mut local_body_buf,
                     )
                     .await
                     {
-                        LocalBodyOutcome::Complete => {}
-                        LocalBodyOutcome::TooLarge => {
-                            let _ = write_with_timeout(client_stream, PAYLOAD_TOO_LARGE_RESP).await;
-                            return None;
-                        }
-                        LocalBodyOutcome::BadRequest => {
-                            let _ = write_with_timeout(client_stream, BAD_REQUEST_RESP).await;
-                            return None;
-                        }
-                        LocalBodyOutcome::HeadersTooLarge => {
-                            let _ = write_with_timeout(client_stream, HEADERS_TOO_LARGE_RESP).await;
-                            return None;
-                        }
-                        LocalBodyOutcome::Timeout => {
-                            let _ = write_with_timeout(client_stream, REQUEST_TIMEOUT_RESP).await;
-                            return None;
-                        }
-                        LocalBodyOutcome::Eof => return None,
+                        break None;
                     }
-                } else if !discard_request_body_after_early_reply(
-                    client_stream,
-                    &mut read_buf,
-                    0,
-                    req_cl,
-                    req_chunked,
-                )
-                .await
-                {
-                    return None;
-                }
 
-                let mreq = ModuleRequest {
-                    method: method_bytes,
-                    path: m_path,
-                    query: m_query,
-                    headers: &hdr_pairs,
-                    body: &local_body_buf,
-                    protocol: IngressProtocol::Http1,
-                    is_tls,
+                    let mreq = ModuleRequest {
+                        method: method_bytes,
+                        path: m_path,
+                        query: m_query,
+                        headers: &hdr_pairs,
+                        body: &scratch.local_body_buf,
+                        protocol: IngressProtocol::Http1,
+                        is_tls,
+                    };
+                    let read_buf_empty = scratch.read_buf.is_empty();
+                    TL_H1_EXEC_SCRATCH.with(|cell| {
+                        let mut tl = cell.borrow_mut();
+                        tl.mod_resp.clear();
+                        module.handle(&mreq, &mut tl.mod_resp);
+                        finish_module_exec(
+                            client_stream,
+                            &mut tl,
+                            &mut scratch.write_buf,
+                            read_buf_empty,
+                            req_is_head,
+                            client_ver_11,
+                            close,
+                            alt_svc_port,
+                            &mut pipeline_batch_count,
+                            &mut pipeline_streak,
+                            &mut batch_unix_secs,
+                        )
+                    })
                 };
-                mod_resp.clear();
-                module.handle(&mreq, &mut mod_resp);
-                let close = !client_keep_alive;
-                let resp_status = mod_resp.status;
-                let resp_len = mod_resp.body.len() as u64;
-                if write_module_response(
-                    client_stream,
-                    &mut write_buf,
-                    &mod_resp,
-                    req_is_head,
-                    client_ver_11,
-                    close,
-                    alt_svc_port,
-                )
-                .await
-                .is_err()
-                {
-                    return None;
+
+                skip_header_spans = !caps.needs_headers;
+                let (resp_status, resp_len) = match out {
+                    ModuleExecOutcome::Done { status, resp_len } => (status, resp_len),
+                    ModuleExecOutcome::FlushPending {
+                        status,
+                        resp_len,
+                        need_tls_flush,
+                    } => {
+                        let res = tokio::time::timeout(CLIENT_WRITE_TIMEOUT, async {
+                            if !scratch.write_buf.is_empty() {
+                                client_stream.write_all(&scratch.write_buf).await?;
+                            }
+                            if need_tls_flush || client_stream.tls_wants_write() {
+                                client_stream.flush().await?;
+                            }
+                            Ok::<(), io::Error>(())
+                        })
+                        .await;
+                        scratch.write_buf.clear();
+                        if !matches!(res, Ok(Ok(()))) {
+                            break None;
+                        }
+                        (status, resp_len)
+                    }
+                    ModuleExecOutcome::FlushWriteBuf {
+                        status,
+                        resp_len,
+                        flood,
+                    } => {
+                        let res =
+                            write_with_timeout_checked(client_stream, &scratch.write_buf, flood)
+                                .await;
+                        scratch.write_buf.clear();
+                        if res.is_err() {
+                            break None;
+                        }
+                        (status, resp_len)
+                    }
+                    ModuleExecOutcome::WriteLargeBody {
+                        status,
+                        resp_len,
+                        body,
+                    } => {
+                        let res =
+                            write_pair_fast_with_timeout(client_stream, &scratch.write_buf, &body)
+                                .await;
+                        scratch.write_buf.clear();
+                        if res.is_err() {
+                            break None;
+                        }
+                        (status, resp_len)
+                    }
+                    ModuleExecOutcome::FatalErr => break None,
+                };
+                if scratch.local_body_buf.capacity() > MAX_RETAINED_BUF_CAP {
+                    scratch.local_body_buf = Vec::new();
                 }
-                if local_body_buf.capacity() > MAX_RETAINED_BUF_CAP {
-                    local_body_buf = Vec::new();
+                if needs_telemetry {
+                    emit_direct_telemetry(
+                        pipeline,
+                        site_id,
+                        client_addr,
+                        method_bytes,
+                        resp_status,
+                        RequestOutcomeKind::Normal,
+                        fast_body_bytes_in,
+                        resp_len,
+                        start,
+                    );
                 }
-                emit_direct_telemetry(
-                    pipeline,
-                    site_id,
-                    client_addr,
-                    method_bytes,
-                    resp_status,
-                    RequestOutcomeKind::Normal,
-                    req_cl.unwrap_or(local_body_buf.len() as u64),
-                    resp_len,
-                    start,
-                );
                 if close {
-                    return None;
+                    break None;
                 }
                 continue;
             }
         };
+
+        // Ensure host and IP strings are formatted lazily for Upstream / WAF paths.
+        if !collected_spans {
+            let _ = parse_and_classify_request_into(
+                &scratch.read_buf[..hdr_len],
+                &mut scratch.header_spans,
+                true,
+            );
+            skip_header_spans = false;
+        }
+        let eff_local_addr = if local_addr.ip().is_unspecified() {
+            client_stream.local_addr().unwrap_or(local_addr)
+        } else {
+            local_addr
+        };
+        let host_bytes: &[u8] = if let Some(hb) = host_bytes_opt {
+            hb
+        } else if let Some(hs) = host_span {
+            let raw_host = &scratch.read_buf[hs.start..hs.end];
+            match normalize_host_bytes(raw_host, &mut host_stack) {
+                HostNorm::Inline(len) => &host_stack[..len],
+                HostNorm::Owned(s) => host_overflow.insert(s).as_bytes(),
+                HostNorm::Empty => b"",
+            }
+        } else if is_tls && let Some(sni) = tls_sni {
+            match normalize_host_bytes(sni.as_bytes(), &mut host_stack) {
+                HostNorm::Inline(len) => &host_stack[..len],
+                HostNorm::Owned(s) => host_overflow.insert(s).as_bytes(),
+                HostNorm::Empty => b"",
+            }
+        } else {
+            b""
+        };
+        let host_str = std::str::from_utf8(host_bytes).unwrap_or("");
+        let c_len = *ip_len.get_or_insert_with(|| {
+            let mut cursor = Cursor::new(&mut ip_buf[..]);
+            let _ = write!(cursor, "{}", client_addr.ip());
+            usize::try_from(cursor.position()).unwrap_or(0)
+        });
+        let client_ip_bytes = &ip_buf[..c_len];
+        let client_ip_str = std::str::from_utf8(client_ip_bytes).unwrap_or("");
+        let l_len = *local_ip_len.get_or_insert_with(|| {
+            let mut cursor = Cursor::new(&mut local_ip_buf[..]);
+            let _ = write!(cursor, "{}", eff_local_addr.ip());
+            usize::try_from(cursor.position()).unwrap_or(0)
+        });
+        let local_ip_str = std::str::from_utf8(&local_ip_buf[..l_len]).unwrap_or("");
+        let spans_overflow = scratch.header_spans.len() > MAX_STACK_HEADERS;
 
         let mut coalesce_cl = if req_chunked {
             None
@@ -1083,7 +2142,7 @@ async fn run_direct_h1_loop(
                 b"HTTP/1.1"
             };
             if req_chunked || spans_overflow || req_cl.is_some_and(|n| n > in_mem_limit as u64) {
-                return Some(read_buf);
+                break Some(std::mem::take(&mut scratch.read_buf));
             }
             if req_cl.unwrap_or(0) <= MAX_COALESCE_BODY_BYTES as u64 {
                 retain_large_buf = false;
@@ -1091,8 +2150,8 @@ async fn run_direct_h1_loop(
             let waf_outcome = run_direct_inbound_waf(
                 waf_handle.as_ref(),
                 client_stream,
-                &mut read_buf,
-                &mut write_buf,
+                &mut scratch.read_buf,
+                &mut scratch.write_buf,
                 hdr_len,
                 client_ip_str,
                 client_addr,
@@ -1101,7 +2160,7 @@ async fn run_direct_h1_loop(
                 origin_path_span,
                 method_bytes,
                 http_ver_bytes,
-                &header_spans[..span_count],
+                &scratch.header_spans,
                 req_cl,
                 client_keep_alive,
                 pipeline,
@@ -1110,6 +2169,8 @@ async fn run_direct_h1_loop(
                 &mut retain_large_buf,
             )
             .await;
+            scratch.write_buf.clear();
+            pipeline_batch_count = 0;
             match waf_outcome {
                 DirectWafOutcome::Allow { buffered_body_len } => {
                     if let Some(body_len) = buffered_body_len {
@@ -1117,9 +2178,13 @@ async fn run_direct_h1_loop(
                         is_replayable = true;
                     }
                 }
-                DirectWafOutcome::BlockedKeepAlive => continue,
-                DirectWafOutcome::Close => return None,
-                DirectWafOutcome::FallbackToHyper => return Some(read_buf),
+                DirectWafOutcome::BlockedKeepAlive => {
+                    continue;
+                }
+                DirectWafOutcome::Close => break None,
+                DirectWafOutcome::FallbackToHyper => {
+                    break Some(std::mem::take(&mut scratch.read_buf));
+                }
             }
         } else if req_cl.unwrap_or(0) <= MAX_COALESCE_BODY_BYTES as u64 {
             retain_large_buf = false;
@@ -1127,9 +2192,10 @@ async fn run_direct_h1_loop(
 
         let needs_ketama = pool_arc.lb_policy() == nozdormu_proto::LbPolicy::KetamaHash;
         let lb_key = if needs_ketama {
-            let path_s =
-                std::str::from_utf8(&read_buf[origin_path_span.start..origin_path_span.end])
-                    .unwrap_or("/");
+            let path_s = std::str::from_utf8(
+                &scratch.read_buf[origin_path_span.start..origin_path_span.end],
+            )
+            .unwrap_or("/");
             format!("{host_str}{path_s}")
         } else {
             String::new()
@@ -1139,29 +2205,29 @@ async fn run_direct_h1_loop(
         // writing to upstream so the request ships in ONE single `writev` syscall and is replayable.
         if let Some(body_len) = coalesce_cl {
             let needed = hdr_len + body_len;
-            if read_buf.len() < needed {
-                let extra = needed - read_buf.len();
-                read_buf.reserve(extra);
-                while read_buf.len() < needed {
-                    match client_stream.try_read_into(&mut read_buf) {
-                        Ok(0) => return None,
+            if scratch.read_buf.len() < needed {
+                let extra = needed - scratch.read_buf.len();
+                scratch.read_buf.reserve(extra);
+                while scratch.read_buf.len() < needed {
+                    match client_stream.try_read_into(&mut scratch.read_buf) {
+                        Ok(0) => break 'conn None,
                         Ok(_) => {}
                         Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(_) => return None,
+                        Err(_) => break 'conn None,
                     }
                 }
-                while read_buf.len() < needed {
-                    let rem = needed - read_buf.len();
-                    if read_buf.capacity() - read_buf.len() < rem {
-                        read_buf.reserve(rem);
+                while scratch.read_buf.len() < needed {
+                    let rem = needed - scratch.read_buf.len();
+                    if scratch.read_buf.capacity() - scratch.read_buf.len() < rem {
+                        scratch.read_buf.reserve(rem);
                     }
                     match tokio::time::timeout(
                         FALLBACK_IDLE_IO_TIMEOUT,
-                        client_stream.read_buf(&mut read_buf),
+                        client_stream.read_into(&mut scratch.read_buf),
                     )
                     .await
                     {
-                        Ok(Ok(0) | Err(_)) | Err(_) => return None,
+                        Ok(Ok(0) | Err(_)) | Err(_) => break 'conn None,
                         Ok(Ok(_)) => {}
                     }
                 }
@@ -1175,11 +2241,13 @@ async fn run_direct_h1_loop(
             .await
         {
             Ok(Some(l)) => Some(l),
-            Ok(None) => return Some(read_buf),
+            Ok(None) => break Some(std::mem::take(&mut scratch.read_buf)),
             Err(err) => {
                 let status = map_upstream_error(&err);
                 let msg = err.to_string();
-                let _ = write_plain_error(client_stream, &mut write_buf, status, &msg, true).await;
+                let _ =
+                    write_plain_error(client_stream, &mut scratch.write_buf, status, &msg, true)
+                        .await;
                 emit_direct_telemetry(
                     pipeline,
                     site_id,
@@ -1191,7 +2259,7 @@ async fn run_direct_h1_loop(
                     msg.len() as u64,
                     start,
                 );
-                return None;
+                break None;
             }
         };
 
@@ -1222,7 +2290,7 @@ async fn run_direct_h1_loop(
                 if spans_overflow {
                     serialize_outbound_request_head(
                         up_write_buf,
-                        &read_buf[..hdr_len],
+                        &scratch.read_buf[..hdr_len],
                         host_bytes,
                         client_ip_bytes,
                         is_tls,
@@ -1232,11 +2300,11 @@ async fn run_direct_h1_loop(
                 } else {
                     serialize_outbound_from_spans(
                         up_write_buf,
-                        &read_buf[..hdr_len],
+                        &scratch.read_buf[..hdr_len],
                         method_span,
                         origin_path_span,
                         uri_auth_span,
-                        &header_spans[..span_count],
+                        &scratch.header_spans,
                         has_dynamic_connection_hops,
                         host_bytes,
                         client_ip_bytes,
@@ -1248,7 +2316,7 @@ async fn run_direct_h1_loop(
             }
 
             let write_res: Result<(), ForwardError> = if let Some(body_len) = coalesce_cl {
-                let body_slice = &read_buf[hdr_len..hdr_len + body_len];
+                let body_slice = &scratch.read_buf[hdr_len..hdr_len + body_len];
                 write_vectored_pair(up_stream, up_write_buf, body_slice)
                     .await
                     .map_err(|e| ForwardError::UpstreamBeforeResponse(UpstreamError::Connect(e)))
@@ -1259,7 +2327,7 @@ async fn run_direct_h1_loop(
                 req_body_consumed = true;
                 forward_chunked_request_body(
                     client_stream,
-                    &mut read_buf,
+                    &mut scratch.read_buf,
                     hdr_len,
                     up_stream,
                     up_write_buf,
@@ -1272,7 +2340,7 @@ async fn run_direct_h1_loop(
                 req_body_consumed = true;
                 forward_large_fixed_request_body(
                     client_stream,
-                    &mut read_buf,
+                    &mut scratch.read_buf,
                     hdr_len,
                     cl,
                     up_stream,
@@ -1312,7 +2380,7 @@ async fn run_direct_h1_loop(
             // Read and relay upstream response head (and body).
             let relay_res = read_and_relay_response(
                 client_stream,
-                &mut write_buf,
+                &mut scratch.write_buf,
                 up_stream,
                 up_read_buf,
                 req_is_head,
@@ -1321,6 +2389,8 @@ async fn run_direct_h1_loop(
                 target_read_cap,
             )
             .await;
+            scratch.write_buf.clear();
+            pipeline_batch_count = 0;
             if streamed_body_bytes > 0 {
                 lease.add_body_bytes_sent(streamed_body_bytes);
             }
@@ -1365,10 +2435,13 @@ async fn run_direct_h1_loop(
         // Consume client request bytes for zero-body or coalesced fixed-length requests.
         if !req_body_consumed {
             let total_req = hdr_len + coalesce_cl.unwrap_or(0);
-            if read_buf.len() >= total_req {
-                read_buf.advance(total_req);
+            if scratch.read_buf.len() >= total_req {
+                scratch.read_buf.advance(total_req);
+                if scratch.read_buf.is_empty() {
+                    scratch.read_buf.clear();
+                }
             } else {
-                read_buf.clear();
+                scratch.read_buf.clear();
             }
         }
 
@@ -1397,7 +2470,7 @@ async fn run_direct_h1_loop(
                     start,
                 );
                 if outcome.close_client {
-                    return None;
+                    break None;
                 }
             }
             Err(ForwardError::UpstreamBeforeResponse(err)) => {
@@ -1407,9 +2480,14 @@ async fn run_direct_h1_loop(
                 let status = map_upstream_error(&err);
                 let msg = err.to_string();
                 let close_client = !client_keep_alive || req_body_consumed;
-                let _ =
-                    write_plain_error(client_stream, &mut write_buf, status, &msg, close_client)
-                        .await;
+                let _ = write_plain_error(
+                    client_stream,
+                    &mut scratch.write_buf,
+                    status,
+                    &msg,
+                    close_client,
+                )
+                .await;
                 emit_direct_telemetry(
                     pipeline,
                     site_id,
@@ -1422,26 +2500,31 @@ async fn run_direct_h1_loop(
                     start,
                 );
                 if close_client {
-                    return None;
+                    break None;
                 }
             }
             Err(ForwardError::UpstreamMidStream) => {
                 if let Some(lease) = lease_opt.take() {
                     lease.discard_on_error();
                 }
-                return None;
+                break None;
             }
             Err(ForwardError::ClientAbort) => {
                 if let Some(lease) = lease_opt.take() {
                     lease.discard_client_abort();
                 }
-                return None;
+                break None;
             }
         }
-    }
+    };
+
+    scratch.release();
+    fallback_prefix
 }
 
+#[allow(clippy::large_enum_variant)]
 enum ReadReqHeadOutcome {
+    ReadyFast(usize, ClassifiedRequest),
     Ready(usize),
     Eof,
     Drained,
@@ -1450,22 +2533,37 @@ enum ReadReqHeadOutcome {
     Timeout,
 }
 
+#[inline]
+fn is_draining(drain_rx: &mut watch::Receiver<bool>) -> bool {
+    match drain_rx.has_changed() {
+        Ok(false) => false,
+        Ok(true) => *drain_rx.borrow_and_update(),
+        Err(_) => true,
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn read_next_request_head(
     stream: &mut DirectH1Stream,
     buf: &mut BytesMut,
+    write_buf: &mut BytesMut,
     target_cap: usize,
+    skip_header_spans: bool,
+    keepalive_sleep: &mut Option<Pin<Box<tokio::time::Sleep>>>,
+    sleep_armed_until: &mut Option<tokio::time::Instant>,
+    timer_rearm_skip: &mut u8,
     drain_rx: &mut watch::Receiver<bool>,
     pipeline: &ProxyPipeline,
+    pipeline_batch_count: &mut usize,
+    pipeline_streak: &mut u32,
 ) -> ReadReqHeadOutcome {
-    let mut head_deadline: Option<tokio::time::Instant> = if buf.is_empty() {
-        None
-    } else {
-        Some(tokio::time::Instant::now() + HEADER_READ_DEADLINE)
-    };
-    let evict_notify = pipeline.idle_evict_notifier();
+    let mut head_deadline: Option<tokio::time::Instant> = None;
 
     loop {
         if !buf.is_empty() {
+            if skip_header_spans && let Some((len, parsed)) = try_parse_common_h1_fast(buf) {
+                return ReadReqHeadOutcome::ReadyFast(len, parsed);
+            }
             match find_crlf_header_end(buf) {
                 HeaderScanOutcome::Ready(len) => return ReadReqHeadOutcome::Ready(len),
                 HeaderScanOutcome::BadLine => return ReadReqHeadOutcome::BadRequest,
@@ -1479,57 +2577,134 @@ async fn read_next_request_head(
             }
         }
 
+        // Flush any queued pipelined responses before blocking on the socket read.
+        if *pipeline_batch_count > 0 && !write_buf.is_empty() {
+            if write_with_timeout_checked(
+                stream,
+                write_buf,
+                *pipeline_streak > MAX_PIPELINE_FLOOD_STREAK,
+            )
+            .await
+            .is_err()
+            {
+                return ReadReqHeadOutcome::Eof;
+            }
+            write_buf.clear();
+            *pipeline_batch_count = 0;
+        }
+
         let spare = buf.capacity() - buf.len();
-        if spare < 2048 {
+        if spare < 1024 {
             buf.reserve(target_cap.max(INITIAL_READ_BUF_CAP));
         }
 
         // Optimistic non-blocking read before registering Tokio timer/notify/watch entries.
         match stream.try_read_into(buf) {
             Ok(0) => return ReadReqHeadOutcome::Eof,
-            Ok(_) => {
-                if head_deadline.is_none() {
-                    head_deadline = Some(tokio::time::Instant::now() + HEADER_READ_DEADLINE);
-                }
-                continue;
-            }
+            Ok(_) => continue,
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(_) => return ReadReqHeadOutcome::Eof,
         }
 
         if buf.is_empty() {
+            *pipeline_streak = 0;
+            if is_draining(drain_rx) {
+                return ReadReqHeadOutcome::Drained;
+            }
+            // Phase 1: short active keep-alive window avoiding global Notify / watch wait lists
+            // and reusing a pooled Sleep timer across short-lived connections.
+            let sleep = keepalive_sleep.get_or_insert_with(|| {
+                let s = Box::pin(tokio::time::sleep(ACTIVE_KEEPALIVE_WINDOW));
+                *sleep_armed_until = Some(s.deadline());
+                s
+            });
+            if *timer_rearm_skip < 16 && sleep_armed_until.is_some() && *timer_rearm_skip > 0 {
+                *timer_rearm_skip = timer_rearm_skip.saturating_add(1);
+            } else {
+                *timer_rearm_skip = 1;
+                let now = tokio::time::Instant::now();
+                if sleep_armed_until.is_none_or(|prev| {
+                    prev <= now + ACTIVE_KEEPALIVE_REARM_SLACK
+                        || prev > now + ACTIVE_KEEPALIVE_WINDOW
+                }) || sleep.is_elapsed()
+                {
+                    let target = now + ACTIVE_KEEPALIVE_WINDOW;
+                    sleep.as_mut().reset(target);
+                    *sleep_armed_until = Some(target);
+                }
+            }
+            tokio::select! {
+                biased;
+                res = stream.wait_and_read_into(buf) => match res {
+                    Ok(0) | Err(_) => return ReadReqHeadOutcome::Eof,
+                    Ok(_) => continue,
+                },
+                () = sleep.as_mut() => {
+                    *sleep_armed_until = None;
+                    *timer_rearm_skip = 0;
+                }
+            }
+            if is_draining(drain_rx) {
+                return ReadReqHeadOutcome::Drained;
+            }
+            // Phase 2: quiet idle park with sharded eviction notifier.
             let max_conns = pipeline.max_client_conns();
-            let idle_timeout = if pipeline.active_connections() >= max_conns.saturating_mul(3) / 4 {
+            let base_idle = if pipeline.active_connections() >= max_conns.saturating_mul(3) / 4 {
                 PRESSURE_KEEPALIVE_TIMEOUT
             } else {
                 IDLE_KEEPALIVE_TIMEOUT
             };
+            let remaining = base_idle.saturating_sub(ACTIVE_KEEPALIVE_WINDOW);
+            if remaining.is_zero() {
+                return ReadReqHeadOutcome::Eof;
+            }
+            let target = tokio::time::Instant::now() + remaining;
+            sleep.as_mut().reset(target);
+            *sleep_armed_until = Some(target);
+            *timer_rearm_skip = 0;
+            let evict_notify = pipeline.current_idle_evict_notifier();
             tokio::select! {
                 biased;
-                res = tokio::time::timeout(idle_timeout, stream.read_buf(buf)) => match res {
-                    Ok(Ok(0) | Err(_)) | Err(_) => return ReadReqHeadOutcome::Eof,
-                    Ok(Ok(_)) => {
-                        head_deadline = Some(tokio::time::Instant::now() + HEADER_READ_DEADLINE);
-                    }
+                res = stream.wait_and_read_into(buf) => match res {
+                    Ok(0) | Err(_) => return ReadReqHeadOutcome::Eof,
+                    Ok(_) => {}
                 },
+                () = sleep.as_mut() => {
+                    *sleep_armed_until = None;
+                    return ReadReqHeadOutcome::Eof;
+                }
                 () = evict_notify.notified() => return ReadReqHeadOutcome::Eof,
                 changed = drain_rx.changed() => {
-                    if changed.is_err() || *drain_rx.borrow() {
+                    if changed.is_err() || *drain_rx.borrow_and_update() {
                         return ReadReqHeadOutcome::Drained;
                     }
                 }
             }
         } else {
-            let deadline =
-                head_deadline.unwrap_or_else(|| tokio::time::Instant::now() + HEADER_READ_DEADLINE);
+            let deadline = *head_deadline
+                .get_or_insert_with(|| tokio::time::Instant::now() + HEADER_READ_DEADLINE);
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 return ReadReqHeadOutcome::Timeout;
             }
-            match tokio::time::timeout(deadline - now, stream.read_buf(buf)).await {
-                Ok(Ok(0) | Err(_)) => return ReadReqHeadOutcome::Eof,
-                Err(_) => return ReadReqHeadOutcome::Timeout,
-                Ok(Ok(_)) => {}
+            let sleep = keepalive_sleep.get_or_insert_with(|| {
+                let s = Box::pin(tokio::time::sleep_until(deadline));
+                *sleep_armed_until = Some(deadline);
+                s
+            });
+            sleep.as_mut().reset(deadline);
+            *sleep_armed_until = Some(deadline);
+            *timer_rearm_skip = 0;
+            tokio::select! {
+                biased;
+                res = stream.wait_and_read_into(buf) => match res {
+                    Ok(0) | Err(_) => return ReadReqHeadOutcome::Eof,
+                    Ok(_) => {}
+                },
+                () = sleep.as_mut() => {
+                    *sleep_armed_until = None;
+                    return ReadReqHeadOutcome::Timeout;
+                }
             }
         }
     }
@@ -1591,82 +2766,293 @@ struct ClassifiedRequest {
     uri_auth_span: Option<Span>,
     version: u8,
     host_span: Option<Span>,
+    accept_encoding_span: Option<Span>,
+    range_span: Option<Span>,
     content_length: Option<u64>,
     is_chunked: bool,
     client_keep_alive: bool,
     has_expect_continue: bool,
     needs_hyper_fallback: bool,
     has_dynamic_connection_hops: bool,
-    header_spans: [HeaderSpan; MAX_SPAN_CACHE],
-    span_count: usize,
-    spans_overflow: bool,
 }
 
-fn parse_and_classify_request(head_bytes: &[u8]) -> Result<ClassifiedRequest, ClassifyError> {
+/// Single-pass fast HTTP/1.1 request scanner and classifier for common `GET`/`POST`
+/// requests carrying `1..=8` safe headers. Returns `None` on any incomplete, unusual, or
+/// invalid input so the strict `find_crlf_header_end` + `parse_and_classify_request_into`
+/// path handles it with full RFC 9112 fidelity.
+#[allow(clippy::too_many_lines)]
+fn try_parse_common_h1_fast(buf: &[u8]) -> Option<(usize, ClassifiedRequest)> {
+    let (method_end, after_method) = if buf.starts_with(b"GET /") {
+        (3usize, 4usize)
+    } else if buf.starts_with(b"POST /") {
+        (4usize, 5usize)
+    } else {
+        return None;
+    };
+    if buf.len() <= after_method + 13 {
+        return None;
+    }
+    if buf[after_method + 1] == b'/' || buf[after_method..].starts_with(WELL_KNOWN_PREFIX) {
+        return None;
+    }
+    let sp2_rel = memchr::memchr(b' ', &buf[after_method..])?;
+    let path_end = after_method + sp2_rel;
+    let path = &buf[after_method..path_end];
+    if path.iter().any(|&b| b <= 0x20 || b >= 0x7f || b == b'#') {
+        return None;
+    }
+    if !buf[path_end..].starts_with(b" HTTP/1.1\r\n") {
+        return None;
+    }
+    let mut pos = path_end + 11;
+    let mut host_span: Option<Span> = None;
+    let mut accept_encoding_span: Option<Span> = None;
+    let mut range_span: Option<Span> = None;
+    let mut content_length: Option<u64> = None;
+    let mut is_chunked = false;
+    let mut headers_seen = 0u8;
+
+    while pos + 1 < buf.len() {
+        if buf[pos] == b'\r' && buf[pos + 1] == b'\n' {
+            if headers_seen == 0 || host_span.is_none() || (is_chunked && content_length.is_some())
+            {
+                return None;
+            }
+            return Some((
+                pos + 2,
+                ClassifiedRequest {
+                    method_span: Span {
+                        start: 0,
+                        end: method_end,
+                    },
+                    origin_path_span: Span {
+                        start: after_method,
+                        end: path_end,
+                    },
+                    uri_auth_span: None,
+                    version: 1,
+                    host_span,
+                    accept_encoding_span,
+                    range_span,
+                    content_length,
+                    is_chunked,
+                    client_keep_alive: true,
+                    has_expect_continue: false,
+                    needs_hyper_fallback: false,
+                    has_dynamic_connection_hops: false,
+                },
+            ));
+        }
+        headers_seen += 1;
+        if headers_seen > 8 {
+            return None;
+        }
+        let line_rel = memchr::memchr(b'\r', &buf[pos..])?;
+        let line_end = pos + line_rel;
+        if line_end + 1 >= buf.len() || buf[line_end + 1] != b'\n' {
+            return None;
+        }
+        let line = &buf[pos..line_end];
+        if line.is_empty() || line[0] == b' ' || line[0] == b'\t' {
+            return None;
+        }
+        let colon = memchr::memchr(b':', line)?;
+        let name = &line[..colon];
+        if name.is_empty() || !name.iter().all(|&b| is_tchar(b)) {
+            return None;
+        }
+        let raw_val = &line[colon + 1..];
+        if raw_val
+            .iter()
+            .any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f)
+        {
+            return None;
+        }
+        let mut val_start = pos + colon + 1;
+        while val_start < line_end && (buf[val_start] == b' ' || buf[val_start] == b'\t') {
+            val_start += 1;
+        }
+        let mut val_end = line_end;
+        while val_end > val_start && (buf[val_end - 1] == b' ' || buf[val_end - 1] == b'\t') {
+            val_end -= 1;
+        }
+        let val = &buf[val_start..val_end];
+
+        match name.len() {
+            4 if name.eq_ignore_ascii_case(b"host") => {
+                if host_span.is_some() || !is_valid_host_header(val) {
+                    return None;
+                }
+                host_span = Some(Span {
+                    start: val_start,
+                    end: val_end,
+                });
+            }
+            5 if name.eq_ignore_ascii_case(b"range") => {
+                range_span = Some(Span {
+                    start: val_start,
+                    end: val_end,
+                });
+            }
+            6 if name.eq_ignore_ascii_case(b"accept") => {}
+            10 if name.eq_ignore_ascii_case(b"user-agent") => {}
+            10 if name.eq_ignore_ascii_case(b"connection") => {
+                if !val.eq_ignore_ascii_case(b"keep-alive") {
+                    return None;
+                }
+            }
+            12 if name.eq_ignore_ascii_case(b"content-type") => {}
+            14 if name.eq_ignore_ascii_case(b"content-length") => {
+                if content_length.is_some() || val.is_empty() || !val.iter().all(u8::is_ascii_digit)
+                {
+                    return None;
+                }
+                let mut acc: u64 = 0;
+                for &b in val {
+                    acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+                }
+                content_length = Some(acc);
+            }
+            15 if name.eq_ignore_ascii_case(b"accept-encoding") => {
+                accept_encoding_span = Some(Span {
+                    start: val_start,
+                    end: val_end,
+                });
+            }
+            17 if name.eq_ignore_ascii_case(b"transfer-encoding") => {
+                if is_chunked || !val.eq_ignore_ascii_case(b"chunked") {
+                    return None;
+                }
+                is_chunked = true;
+            }
+            _ => return None,
+        }
+        pos = line_end + 2;
+    }
+    None
+}
+
+/// Single-pass zero-`memset` strict RFC 9112 request head parser and classifier.
+#[allow(clippy::too_many_lines)]
+fn parse_and_classify_request_into(
+    head_bytes: &[u8],
+    spans: &mut Vec<HeaderSpan>,
+    collect_spans: bool,
+) -> Result<ClassifiedRequest, ClassifyError> {
+    if collect_spans {
+        spans.clear();
+    }
     if head_bytes.starts_with(b"PRI * HTTP/2.0\r\n\r\n") {
         return Err(ClassifyError::FallbackToHyper);
     }
-    // Pre-screen request-line version and header lines for strict RFC 9112 compliance before
-    // handing bytes to `httparse` (which permits some edge cases like spaces before `:`).
-    prevalidate_request_head(head_bytes)?;
 
-    let mut stack_headers = [httparse::EMPTY_HEADER; MAX_STACK_HEADERS];
-    let mut req = httparse::Request::new(&mut stack_headers);
-    match req.parse(head_bytes) {
-        Ok(httparse::Status::Complete(_)) => classify_parsed_req(head_bytes, req),
-        Err(httparse::Error::TooManyHeaders) => Err(ClassifyError::HeadersTooLarge),
-        Ok(httparse::Status::Partial) | Err(_) => Err(ClassifyError::BadRequest),
-    }
-}
-
-fn prevalidate_request_head(head_bytes: &[u8]) -> Result<(), ClassifyError> {
     let Some(req_line_end) = memchr::memchr(b'\r', head_bytes) else {
         return Err(ClassifyError::BadRequest);
     };
-    let req_line = &head_bytes[..req_line_end];
     if req_line_end + 1 >= head_bytes.len() || head_bytes[req_line_end + 1] != b'\n' {
         return Err(ClassifyError::BadRequest);
     }
+    let req_line = &head_bytes[..req_line_end];
 
-    // Request-line must have exactly two single SP delimiters: `METHOD SP target SP HTTP/x.y`.
-    let mut sp_positions = req_line
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &b)| (b == b' ').then_some(i));
-    let Some(sp1) = sp_positions.next() else {
+    let Some(sp1) = memchr::memchr(b' ', req_line) else {
         return Err(ClassifyError::BadRequest);
     };
-    let Some(sp2) = sp_positions.next() else {
+    let rest_after_sp1 = &req_line[sp1 + 1..];
+    let Some(sp2_rel) = memchr::memchr(b' ', rest_after_sp1) else {
         return Err(ClassifyError::BadRequest);
     };
-    if sp_positions.next().is_some() {
+    let sp2 = sp1 + 1 + sp2_rel;
+    if memchr::memchr(b' ', &req_line[sp2 + 1..]).is_some() {
         return Err(ClassifyError::BadRequest);
     }
+
     let method = &req_line[..sp1];
-    let target = &req_line[sp1 + 1..sp2];
+    let raw_path = &req_line[sp1 + 1..sp2];
     let ver = &req_line[sp2 + 1..];
 
     if method.is_empty() || method.len() > 32 || !method.iter().all(|&b| is_tchar(b)) {
         return Err(ClassifyError::BadRequest);
     }
-    if target.is_empty() || target.iter().any(|&b| b <= 0x20 || b >= 0x7f || b == b'#') {
+    if raw_path.is_empty()
+        || raw_path
+            .iter()
+            .any(|&b| b <= 0x20 || b >= 0x7f || b == b'#')
+    {
         return Err(ClassifyError::BadRequest);
     }
-    if ver.len() == 8
+    let version = if ver == b"HTTP/1.1" {
+        1u8
+    } else if ver == b"HTTP/1.0" {
+        0u8
+    } else if ver.len() == 8
         && ver.starts_with(b"HTTP/")
         && ver[5].is_ascii_digit()
         && ver[6] == b'.'
         && ver[7].is_ascii_digit()
     {
-        if ver != b"HTTP/1.0" && ver != b"HTTP/1.1" {
-            return Err(ClassifyError::VersionNotSupported);
-        }
+        return Err(ClassifyError::VersionNotSupported);
     } else {
         return Err(ClassifyError::BadRequest);
+    };
+
+    let base = head_bytes.as_ptr().addr();
+    let method_span = Span { start: 0, end: sp1 };
+
+    if method == b"CONNECT" {
+        return Ok(ClassifiedRequest {
+            method_span,
+            origin_path_span: span_of(base, raw_path),
+            uri_auth_span: None,
+            version,
+            host_span: None,
+            accept_encoding_span: None,
+            range_span: None,
+            content_length: None,
+            is_chunked: false,
+            client_keep_alive: false,
+            has_expect_continue: false,
+            needs_hyper_fallback: true,
+            has_dynamic_connection_hops: false,
+        });
     }
 
-    // Validate header line syntax: no obs-fold, strict tchar names, no whitespace before `:`.
+    let (origin_path, uri_authority) = split_origin_path_and_authority(raw_path);
+    let origin_path_span = span_of(base, origin_path);
+    let uri_auth_span = uri_authority.map(|a| span_of(base, a));
+    if (method == b"GET" || method == b"HEAD") && origin_path.starts_with(WELL_KNOWN_PREFIX) {
+        return Ok(ClassifiedRequest {
+            method_span,
+            origin_path_span,
+            uri_auth_span,
+            version,
+            host_span: None,
+            accept_encoding_span: None,
+            range_span: None,
+            content_length: None,
+            is_chunked: false,
+            client_keep_alive: false,
+            has_expect_continue: false,
+            needs_hyper_fallback: true,
+            has_dynamic_connection_hops: false,
+        });
+    }
+
+    let mut host_span: Option<Span> = None;
+    let mut accept_encoding_span: Option<Span> = None;
+    let mut range_span: Option<Span> = None;
+    let mut content_length: Option<u64> = None;
+    let mut has_te = false;
+    let mut is_chunked = false;
+    let mut conn_close = false;
+    let mut conn_keep_alive = false;
+    let mut has_upgrade = false;
+    let mut has_expect_continue = false;
+    let mut has_shield_hop = false;
+    let mut has_traceparent = false;
+    let mut has_dynamic_connection_hops = false;
+
     let mut pos = req_line_end + 2;
+    let mut header_count = 0usize;
     while pos + 1 < head_bytes.len() {
         if head_bytes[pos] == b'\r' && head_bytes[pos + 1] == b'\n' {
             break;
@@ -1674,10 +3060,10 @@ fn prevalidate_request_head(head_bytes: &[u8]) -> Result<(), ClassifyError> {
         let Some(rel_end) = memchr::memchr(b'\r', &head_bytes[pos..]) else {
             return Err(ClassifyError::BadRequest);
         };
-        let line = &head_bytes[pos..pos + rel_end];
         if pos + rel_end + 1 >= head_bytes.len() || head_bytes[pos + rel_end + 1] != b'\n' {
             return Err(ClassifyError::BadRequest);
         }
+        let line = &head_bytes[pos..pos + rel_end];
         if line.is_empty() || line[0] == b' ' || line[0] == b'\t' {
             return Err(ClassifyError::BadRequest);
         }
@@ -1685,16 +3071,185 @@ fn prevalidate_request_head(head_bytes: &[u8]) -> Result<(), ClassifyError> {
             return Err(ClassifyError::BadRequest);
         };
         let name = &line[..colon];
-        let val = &line[colon + 1..];
         if name.is_empty() || !name.iter().all(|&b| is_tchar(b)) {
             return Err(ClassifyError::BadRequest);
         }
-        if val.iter().any(|&b| b == 0 || b == b'\r' || b == b'\n') {
+        let raw_val = &line[colon + 1..];
+        if raw_val
+            .iter()
+            .any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f)
+        {
             return Err(ClassifyError::BadRequest);
         }
-        pos += rel_end + 2;
+        let mut val_start = pos + colon + 1;
+        let line_abs_end = pos + rel_end;
+        while val_start < line_abs_end
+            && (head_bytes[val_start] == b' ' || head_bytes[val_start] == b'\t')
+        {
+            val_start += 1;
+        }
+        let mut val_end = line_abs_end;
+        while val_end > val_start
+            && (head_bytes[val_end - 1] == b' ' || head_bytes[val_end - 1] == b'\t')
+        {
+            val_end -= 1;
+        }
+        let val = &head_bytes[val_start..val_end];
+
+        header_count += 1;
+        if header_count > MAX_STACK_HEADERS {
+            return Err(ClassifyError::HeadersTooLarge);
+        }
+        if collect_spans {
+            spans.push(HeaderSpan {
+                name: Span {
+                    start: pos,
+                    end: pos + colon,
+                },
+                val: Span {
+                    start: val_start,
+                    end: val_end,
+                },
+            });
+        }
+
+        match name.len() {
+            4 if name.eq_ignore_ascii_case(b"host") => {
+                if host_span.is_some() || !is_valid_host_header(val) {
+                    return Err(ClassifyError::BadRequest);
+                }
+                host_span = Some(Span {
+                    start: val_start,
+                    end: val_end,
+                });
+            }
+            5 if name.eq_ignore_ascii_case(b"range") => {
+                range_span = Some(Span {
+                    start: val_start,
+                    end: val_end,
+                });
+            }
+            6 if name.eq_ignore_ascii_case(b"expect") => {
+                if val.eq_ignore_ascii_case(b"100-continue") {
+                    has_expect_continue = true;
+                } else {
+                    return Err(ClassifyError::ExpectationFailed);
+                }
+            }
+            7 if name.eq_ignore_ascii_case(b"upgrade") => {
+                has_upgrade = true;
+            }
+            10 if name.eq_ignore_ascii_case(b"connection") => {
+                for tok in val.split(|&b| b == b',') {
+                    let t = trim_ascii(tok);
+                    if t.is_empty() {
+                        continue;
+                    }
+                    if t.eq_ignore_ascii_case(b"close") {
+                        conn_close = true;
+                    } else if t.eq_ignore_ascii_case(b"keep-alive") {
+                        conn_keep_alive = true;
+                    } else if t.eq_ignore_ascii_case(b"upgrade") {
+                        has_upgrade = true;
+                    } else if !t.eq_ignore_ascii_case(b"connection") {
+                        has_dynamic_connection_hops = true;
+                    }
+                }
+            }
+            11 if name.eq_ignore_ascii_case(b"traceparent") => {
+                has_traceparent = true;
+            }
+            14 if name.eq_ignore_ascii_case(b"content-length") => {
+                if content_length.is_some() {
+                    return Err(ClassifyError::BadRequest);
+                }
+                if val.is_empty() || !val.iter().all(u8::is_ascii_digit) {
+                    return Err(ClassifyError::BadRequest);
+                }
+                let s = std::str::from_utf8(val).map_err(|_| ClassifyError::BadRequest)?;
+                let parsed = s.parse::<u64>().map_err(|_| ClassifyError::BadRequest)?;
+                content_length = Some(parsed);
+            }
+            15 if name.eq_ignore_ascii_case(b"accept-encoding") => {
+                accept_encoding_span = Some(Span {
+                    start: val_start,
+                    end: val_end,
+                });
+            }
+            17 if name.eq_ignore_ascii_case(b"transfer-encoding") => {
+                if version == 0 || has_te {
+                    return Err(ClassifyError::BadRequest);
+                }
+                has_te = true;
+                let mut saw_coding = false;
+                for tok in val.split(|&b| b == b',') {
+                    let t = trim_ascii(tok);
+                    if t.is_empty() {
+                        return Err(ClassifyError::BadRequest);
+                    }
+                    if t.eq_ignore_ascii_case(b"chunked") {
+                        if saw_coding || is_chunked {
+                            return Err(ClassifyError::BadRequest);
+                        }
+                        is_chunked = true;
+                        saw_coding = true;
+                    } else if t.len() > 7
+                        && t[..7].eq_ignore_ascii_case(b"chunked")
+                        && matches!(t[7], b';' | b' ' | b'\t')
+                    {
+                        return Err(ClassifyError::BadRequest);
+                    } else {
+                        return Err(ClassifyError::NotImplemented);
+                    }
+                }
+                if !is_chunked {
+                    return Err(ClassifyError::BadRequest);
+                }
+            }
+            21 if name.eq_ignore_ascii_case(SHIELD_HOP_HEADER_LOWER) => {
+                has_shield_hop = true;
+            }
+            n if n >= MESH_HEADER_PREFIX_LOWER.len()
+                && name[..MESH_HEADER_PREFIX_LOWER.len()]
+                    .eq_ignore_ascii_case(MESH_HEADER_PREFIX_LOWER) =>
+            {
+                has_shield_hop = true;
+            }
+            _ => {}
+        }
+
+        pos = line_abs_end + 2;
     }
-    Ok(())
+
+    if has_te && content_length.is_some() {
+        return Err(ClassifyError::BadRequest);
+    }
+    if has_te && !is_chunked {
+        return Err(ClassifyError::BadRequest);
+    }
+    if version == 1 && host_span.is_none() && uri_auth_span.is_none() {
+        return Err(ClassifyError::BadRequest);
+    }
+
+    let effective_host = uri_auth_span.or(host_span);
+    let client_keep_alive = !conn_close && (version == 1 || conn_keep_alive);
+    let needs_hyper_fallback = has_upgrade || has_shield_hop || has_traceparent;
+
+    Ok(ClassifiedRequest {
+        method_span,
+        origin_path_span,
+        uri_auth_span,
+        version,
+        host_span: effective_host,
+        accept_encoding_span,
+        range_span,
+        content_length,
+        is_chunked,
+        client_keep_alive,
+        has_expect_continue,
+        needs_hyper_fallback,
+        has_dynamic_connection_hops,
+    })
 }
 
 const fn is_tchar(b: u8) -> bool {
@@ -1754,203 +3309,6 @@ fn is_valid_host_header(val: &[u8]) -> bool {
         }
     }
     true
-}
-
-#[allow(clippy::too_many_lines)]
-fn classify_parsed_req(
-    head_bytes: &[u8],
-    req: httparse::Request<'_, '_>,
-) -> Result<ClassifiedRequest, ClassifyError> {
-    let base = head_bytes.as_ptr().addr();
-    let method = req.method.ok_or(ClassifyError::BadRequest)?.as_bytes();
-    let raw_path = req.path.ok_or(ClassifyError::BadRequest)?.as_bytes();
-    let version = req.version.ok_or(ClassifyError::BadRequest)?;
-    let method_span = span_of(base, method);
-
-    if method == b"CONNECT" {
-        return Ok(ClassifiedRequest {
-            method_span,
-            origin_path_span: span_of(base, raw_path),
-            uri_auth_span: None,
-            version,
-            host_span: None,
-            content_length: None,
-            is_chunked: false,
-            client_keep_alive: false,
-            has_expect_continue: false,
-            needs_hyper_fallback: true,
-            has_dynamic_connection_hops: false,
-            header_spans: [HeaderSpan::default(); MAX_SPAN_CACHE],
-            span_count: 0,
-            spans_overflow: false,
-        });
-    }
-
-    let (origin_path, uri_authority) = split_origin_path_and_authority(raw_path);
-    let origin_path_span = span_of(base, origin_path);
-    let uri_auth_span = uri_authority.map(|a| span_of(base, a));
-    if (method == b"GET" || method == b"HEAD") && origin_path.starts_with(WELL_KNOWN_PREFIX) {
-        return Ok(ClassifiedRequest {
-            method_span,
-            origin_path_span,
-            uri_auth_span,
-            version,
-            host_span: None,
-            content_length: None,
-            is_chunked: false,
-            client_keep_alive: false,
-            has_expect_continue: false,
-            needs_hyper_fallback: true,
-            has_dynamic_connection_hops: false,
-            header_spans: [HeaderSpan::default(); MAX_SPAN_CACHE],
-            span_count: 0,
-            spans_overflow: false,
-        });
-    }
-
-    let mut host_span: Option<Span> = None;
-    let mut content_length: Option<u64> = None;
-    let mut has_te = false;
-    let mut is_chunked = false;
-    let mut conn_close = false;
-    let mut conn_keep_alive = false;
-    let mut has_upgrade = false;
-    let mut has_expect_continue = false;
-    let mut has_shield_hop = false;
-    let mut has_traceparent = false;
-    let mut has_dynamic_connection_hops = false;
-    let mut header_spans = [HeaderSpan::default(); MAX_SPAN_CACHE];
-    let mut span_count = 0usize;
-    let spans_overflow = req.headers.len() > MAX_SPAN_CACHE;
-
-    for h in req.headers {
-        let name = h.name.as_bytes();
-        let val = h.value;
-        if !spans_overflow {
-            header_spans[span_count] = HeaderSpan {
-                name: span_of(base, name),
-                val: span_of(base, val),
-            };
-            span_count += 1;
-        }
-        match name.len() {
-            4 if name.eq_ignore_ascii_case(b"host") => {
-                if host_span.is_some() || !is_valid_host_header(val) {
-                    return Err(ClassifyError::BadRequest);
-                }
-                host_span = Some(span_of(base, val));
-            }
-            6 if name.eq_ignore_ascii_case(b"expect") => {
-                let trimmed = trim_ascii(val);
-                if trimmed.eq_ignore_ascii_case(b"100-continue") {
-                    has_expect_continue = true;
-                } else {
-                    return Err(ClassifyError::ExpectationFailed);
-                }
-            }
-            7 if name.eq_ignore_ascii_case(b"upgrade") => {
-                has_upgrade = true;
-            }
-            10 if name.eq_ignore_ascii_case(b"connection") => {
-                for tok in val.split(|&b| b == b',') {
-                    let t = trim_ascii(tok);
-                    if t.is_empty() {
-                        continue;
-                    }
-                    if t.eq_ignore_ascii_case(b"close") {
-                        conn_close = true;
-                    } else if t.eq_ignore_ascii_case(b"keep-alive") {
-                        conn_keep_alive = true;
-                    } else if t.eq_ignore_ascii_case(b"upgrade") {
-                        has_upgrade = true;
-                    } else if !t.eq_ignore_ascii_case(b"connection") {
-                        has_dynamic_connection_hops = true;
-                    }
-                }
-            }
-            11 if name.eq_ignore_ascii_case(b"traceparent") => {
-                has_traceparent = true;
-            }
-            14 if name.eq_ignore_ascii_case(b"content-length") => {
-                if content_length.is_some() {
-                    return Err(ClassifyError::BadRequest);
-                }
-                let trimmed = trim_ascii(val);
-                if trimmed.is_empty() || !trimmed.iter().all(u8::is_ascii_digit) {
-                    return Err(ClassifyError::BadRequest);
-                }
-                let s = std::str::from_utf8(trimmed).map_err(|_| ClassifyError::BadRequest)?;
-                let parsed = s.parse::<u64>().map_err(|_| ClassifyError::BadRequest)?;
-                content_length = Some(parsed);
-            }
-            17 if name.eq_ignore_ascii_case(b"transfer-encoding") => {
-                if version == 0 || has_te {
-                    return Err(ClassifyError::BadRequest);
-                }
-                has_te = true;
-                let mut saw_coding = false;
-                for tok in val.split(|&b| b == b',') {
-                    let t = trim_ascii(tok);
-                    if t.is_empty() {
-                        return Err(ClassifyError::BadRequest);
-                    }
-                    if t.eq_ignore_ascii_case(b"chunked") {
-                        if saw_coding || is_chunked {
-                            return Err(ClassifyError::BadRequest);
-                        }
-                        is_chunked = true;
-                        saw_coding = true;
-                    } else {
-                        return Err(ClassifyError::NotImplemented);
-                    }
-                }
-                if !is_chunked {
-                    return Err(ClassifyError::BadRequest);
-                }
-            }
-            21 if name.eq_ignore_ascii_case(SHIELD_HOP_HEADER_LOWER) => {
-                has_shield_hop = true;
-            }
-            n if n >= MESH_HEADER_PREFIX_LOWER.len()
-                && name[..MESH_HEADER_PREFIX_LOWER.len()]
-                    .eq_ignore_ascii_case(MESH_HEADER_PREFIX_LOWER) =>
-            {
-                has_shield_hop = true;
-            }
-            _ => {}
-        }
-    }
-
-    if has_te && content_length.is_some() {
-        return Err(ClassifyError::BadRequest);
-    }
-    if has_te && !is_chunked {
-        return Err(ClassifyError::BadRequest);
-    }
-    if version == 1 && host_span.is_none() && uri_auth_span.is_none() {
-        return Err(ClassifyError::BadRequest);
-    }
-
-    let effective_host = uri_auth_span.or(host_span);
-    let client_keep_alive = !conn_close && (version == 1 || conn_keep_alive);
-    let needs_hyper_fallback = has_upgrade || has_shield_hop || has_traceparent;
-
-    Ok(ClassifiedRequest {
-        method_span,
-        origin_path_span,
-        uri_auth_span,
-        version,
-        host_span: effective_host,
-        content_length,
-        is_chunked,
-        client_keep_alive,
-        has_expect_continue,
-        needs_hyper_fallback,
-        has_dynamic_connection_hops,
-        header_spans,
-        span_count,
-        spans_overflow,
-    })
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -2271,7 +3629,7 @@ async fn forward_large_fixed_request_body(
             if client_read_buf.capacity() < want {
                 client_read_buf.reserve(want - client_read_buf.capacity());
             }
-            match client_stream.read_buf(client_read_buf).await {
+            match client_stream.read_into(client_read_buf).await {
                 Ok(0) | Err(_) => return Err(ForwardError::ClientAbort),
                 Ok(_) => {}
             }
@@ -2334,7 +3692,7 @@ async fn forward_chunked_request_body(
         if client_read_buf.capacity() - client_read_buf.len() < 4096 {
             client_read_buf.reserve(STREAM_READ_BUF_CAP);
         }
-        match client_stream.read_buf(client_read_buf).await {
+        match client_stream.read_into(client_read_buf).await {
             Ok(0) | Err(_) => return Err(ForwardError::ClientAbort),
             Ok(_) => {}
         }
@@ -2893,6 +4251,9 @@ async fn discard_request_body_after_early_reply(
     is_chunked: bool,
 ) -> bool {
     read_buf.advance(hdr_len);
+    if read_buf.is_empty() {
+        read_buf.clear();
+    }
     if is_chunked {
         return false;
     }
@@ -2903,6 +4264,9 @@ async fn discard_request_body_after_early_reply(
         if !read_buf.is_empty() {
             let take = usize::try_from(rem.min(read_buf.len() as u64)).unwrap_or(read_buf.len());
             read_buf.advance(take);
+            if read_buf.is_empty() {
+                read_buf.clear();
+            }
             rem -= take as u64;
             continue;
         }
@@ -2940,7 +4304,9 @@ async fn write_waf_interruption(
         } else {
             buf.extend_from_slice(b"\r\n\r\n");
         }
-        return stream.write_all(buf).await;
+        let res = stream.write_all(buf).await;
+        buf.clear();
+        return res;
     }
 
     let status = StatusCode::from_u16(intr.status)
@@ -2967,7 +4333,9 @@ async fn write_waf_interruption(
     buf.extend_from_slice(body_prefix);
     buf.extend_from_slice(&id_buf[..id_len]);
     buf.extend_from_slice(body_suffix);
-    stream.write_all(buf).await
+    let res = stream.write_all(buf).await;
+    buf.clear();
+    res
 }
 
 fn write_decimal_u64_stack(mut v: u64, dst: &mut [u8; 16]) -> usize {
@@ -3503,7 +4871,17 @@ async fn read_until_len(stream: &mut DirectH1Stream, buf: &mut BytesMut, needed:
     true
 }
 
+#[inline]
 async fn write_with_timeout(stream: &mut DirectH1Stream, data: &[u8]) -> io::Result<()> {
+    write_with_timeout_checked(stream, data, false).await
+}
+
+#[inline]
+async fn write_with_timeout_checked(
+    stream: &mut DirectH1Stream,
+    data: &[u8],
+    abort_on_would_block: bool,
+) -> io::Result<()> {
     let mut off = 0usize;
     while off < data.len() {
         match stream.try_write_slice(&data[off..]) {
@@ -3514,19 +4892,190 @@ async fn write_with_timeout(stream: &mut DirectH1Stream, data: &[u8]) -> io::Res
                 ));
             }
             Ok(n) => off += n,
-            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if abort_on_would_block {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "pipeline flood backpressure limit reached",
+                    ));
+                }
+                break;
+            }
             Err(e) => return Err(e),
         }
     }
     if off >= data.len() {
-        return Ok(());
+        if !stream.tls_wants_write() {
+            return Ok(());
+        }
+        match stream.try_flush_tls() {
+            Ok(()) => return Ok(()),
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if abort_on_would_block {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "pipeline flood backpressure limit reached",
+                    ));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        return match tokio::time::timeout(CLIENT_WRITE_TIMEOUT, stream.flush()).await {
+            Ok(res) => res,
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "client write flush timed out",
+            )),
+        };
     }
-    match tokio::time::timeout(CLIENT_WRITE_TIMEOUT, stream.write_all(&data[off..])).await {
+    match tokio::time::timeout(CLIENT_WRITE_TIMEOUT, async {
+        stream.write_all(&data[off..]).await?;
+        if stream.tls_wants_write() {
+            stream.flush().await?;
+        }
+        Ok(())
+    })
+    .await
+    {
         Ok(res) => res,
         Err(_) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
             "client write timed out",
         )),
+    }
+}
+
+enum ChunkFastOutcome {
+    ZeroCopySlice {
+        rel_start: usize,
+        rel_end: usize,
+        consumed: usize,
+    },
+    Buffered {
+        consumed: usize,
+    },
+    NeedMore,
+    TooLarge,
+    BadRequest,
+}
+
+/// Strictly validates and decodes a complete chunked request body already buffered in memory.
+/// Single-chunk payloads without trailers return [`ChunkFastOutcome::ZeroCopySlice`] with zero
+/// copies and zero syscalls; incomplete payloads or trailers defer to `read_local_request_body`.
+#[allow(clippy::too_many_lines)]
+fn try_decode_chunked_in_buf(
+    buf: &[u8],
+    max_body_bytes: usize,
+    out: &mut Vec<u8>,
+) -> ChunkFastOutcome {
+    let mut pos = 0usize;
+    let mut first_slice: Option<(usize, usize)> = None;
+    let mut used_out = false;
+    let mut chunk_count = 0usize;
+
+    loop {
+        let Some(rel_cr) = memchr::memchr(b'\r', &buf[pos..]) else {
+            return if memchr::memchr(b'\n', &buf[pos..]).is_some() {
+                ChunkFastOutcome::BadRequest
+            } else {
+                ChunkFastOutcome::NeedMore
+            };
+        };
+        let line_end = pos + rel_cr;
+        if memchr::memchr(b'\n', &buf[pos..line_end]).is_some() {
+            return ChunkFastOutcome::BadRequest;
+        }
+        if line_end + 1 >= buf.len() {
+            return ChunkFastOutcome::NeedMore;
+        }
+        if buf[line_end + 1] != b'\n' {
+            return ChunkFastOutcome::BadRequest;
+        }
+        let line = &buf[pos..line_end];
+        let semi = memchr::memchr(b';', line).unwrap_or(line.len());
+        if line.len().saturating_sub(semi) > MAX_CHUNK_EXT_BYTES {
+            return ChunkFastOutcome::BadRequest;
+        }
+        let size_slice = if semi < line.len() {
+            trim_trailing_ows(&line[..semi])
+        } else {
+            line
+        };
+        if size_slice.is_empty() || !size_slice.iter().all(u8::is_ascii_hexdigit) {
+            return ChunkFastOutcome::BadRequest;
+        }
+        let Some(chunk_len) = parse_hex_usize(size_slice) else {
+            return ChunkFastOutcome::BadRequest;
+        };
+        pos = line_end + 2;
+
+        if chunk_len == 0 {
+            if pos + 1 >= buf.len() {
+                return ChunkFastOutcome::NeedMore;
+            }
+            if buf[pos] == b'\r' && buf[pos + 1] == b'\n' {
+                let consumed = pos + 2;
+                if used_out {
+                    return ChunkFastOutcome::Buffered { consumed };
+                }
+                if let Some((rel_start, rel_end)) = first_slice {
+                    return ChunkFastOutcome::ZeroCopySlice {
+                        rel_start,
+                        rel_end,
+                        consumed,
+                    };
+                }
+                return ChunkFastOutcome::ZeroCopySlice {
+                    rel_start: 0,
+                    rel_end: 0,
+                    consumed,
+                };
+            }
+            // Trailers present: defer to async hardened trailer parser.
+            return ChunkFastOutcome::NeedMore;
+        }
+
+        chunk_count += 1;
+        let Some(data_end) = pos.checked_add(chunk_len).and_then(|v| v.checked_add(2)) else {
+            return ChunkFastOutcome::TooLarge;
+        };
+        if data_end > buf.len() {
+            return ChunkFastOutcome::NeedMore;
+        }
+        if buf[pos + chunk_len] != b'\r' || buf[pos + chunk_len + 1] != b'\n' {
+            return ChunkFastOutcome::BadRequest;
+        }
+        if used_out {
+            let Some(total) = out.len().checked_add(chunk_len) else {
+                return ChunkFastOutcome::TooLarge;
+            };
+            if chunk_count > 4096 && total < chunk_count.saturating_mul(8) {
+                return ChunkFastOutcome::BadRequest;
+            }
+            if total > max_body_bytes {
+                return ChunkFastOutcome::TooLarge;
+            }
+            out.extend_from_slice(&buf[pos..pos + chunk_len]);
+        } else if let Some((s, e)) = first_slice.take() {
+            let prev_len = e - s;
+            let Some(total) = prev_len.checked_add(chunk_len) else {
+                return ChunkFastOutcome::TooLarge;
+            };
+            if total > max_body_bytes {
+                return ChunkFastOutcome::TooLarge;
+            }
+            out.clear();
+            out.reserve(total);
+            out.extend_from_slice(&buf[s..e]);
+            out.extend_from_slice(&buf[pos..pos + chunk_len]);
+            used_out = true;
+        } else {
+            if chunk_len > max_body_bytes {
+                return ChunkFastOutcome::TooLarge;
+            }
+            first_slice = Some((pos, pos + chunk_len));
+        }
+        pos = data_end;
     }
 }
 
@@ -3761,7 +5310,7 @@ async fn read_buf_with_deadlines(
     if buf.capacity() - buf.len() < 4096 {
         buf.reserve(INITIAL_READ_BUF_CAP);
     }
-    match tokio::time::timeout(wait, stream.read_buf(buf)).await {
+    match tokio::time::timeout(wait, stream.read_into(buf)).await {
         Ok(Ok(0) | Err(_)) => ReadStep::Eof,
         Err(_) => ReadStep::Timeout,
         Ok(Ok(_)) => ReadStep::Ok,
@@ -3793,25 +5342,49 @@ fn trim_trailing_ows(mut s: &[u8]) -> &[u8] {
     s
 }
 
-async fn write_static_response(
-    stream: &mut DirectH1Stream,
+fn append_static_response_head(
     hdr_buf: &mut BytesMut,
     sresp: &nozdormu_edge_static::StaticResponse,
     ver_11: bool,
     close: bool,
     alt_svc_port: Option<u16>,
-) -> io::Result<()> {
-    hdr_buf.clear();
-    hdr_buf.extend_from_slice(if ver_11 { b"HTTP/1.1 " } else { b"HTTP/1.0 " });
-    push_decimal_u64(hdr_buf, u64::from(sresp.status.as_u16()));
-    hdr_buf.extend_from_slice(b" ");
-    hdr_buf.extend_from_slice(sresp.status.canonical_reason().unwrap_or("OK").as_bytes());
-    hdr_buf.extend_from_slice(b"\r\ncontent-type: ");
+    batch_unix_secs: &mut Option<u64>,
+) {
+    if ver_11
+        && sresp.status == StatusCode::OK
+        && sresp.content_range.is_none()
+        && sresp.allow.is_none()
+        && let Some(ref pfx) = sresp.h1_head_prefix
+    {
+        hdr_buf.reserve(pfx.len() + 64);
+        hdr_buf.extend_from_slice(pfx);
+        write_cached_http_date_header_with_now(hdr_buf, batch_unix_secs);
+        if let Some(port) = alt_svc_port {
+            hdr_buf.extend_from_slice(b"alt-svc: h3=\":");
+            push_decimal_u64(hdr_buf, u64::from(port));
+            hdr_buf.extend_from_slice(b"\"; ma=86400\r\n");
+        }
+        if close {
+            hdr_buf.extend_from_slice(b"connection: close\r\n\r\n");
+        } else {
+            hdr_buf.extend_from_slice(b"\r\n");
+        }
+        return;
+    }
+    if ver_11 && sresp.status == StatusCode::OK {
+        hdr_buf.extend_from_slice(b"HTTP/1.1 200 OK\r\ncontent-type: ");
+    } else {
+        hdr_buf.extend_from_slice(if ver_11 { b"HTTP/1.1 " } else { b"HTTP/1.0 " });
+        push_decimal_u64(hdr_buf, u64::from(sresp.status.as_u16()));
+        hdr_buf.extend_from_slice(b" ");
+        hdr_buf.extend_from_slice(sresp.status.canonical_reason().unwrap_or("OK").as_bytes());
+        hdr_buf.extend_from_slice(b"\r\ncontent-type: ");
+    }
     hdr_buf.extend_from_slice(sresp.content_type.as_bytes());
     hdr_buf.extend_from_slice(b"\r\ncontent-length: ");
     push_decimal_u64(hdr_buf, sresp.content_length as u64);
     hdr_buf.extend_from_slice(b"\r\n");
-    write_cached_http_date_header(hdr_buf);
+    write_cached_http_date_header_with_now(hdr_buf, batch_unix_secs);
     if matches!(sresp.status, StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
         hdr_buf.extend_from_slice(b"accept-ranges: bytes\r\n");
     }
@@ -3845,41 +5418,94 @@ async fn write_static_response(
     } else {
         hdr_buf.extend_from_slice(b"\r\n");
     }
+}
+
+async fn write_static_response(
+    stream: &mut DirectH1Stream,
+    hdr_buf: &mut BytesMut,
+    sresp: &nozdormu_edge_static::StaticResponse,
+    ver_11: bool,
+    close: bool,
+    alt_svc_port: Option<u16>,
+    batch_unix_secs: &mut Option<u64>,
+) -> io::Result<()> {
+    hdr_buf.clear();
+    append_static_response_head(hdr_buf, sresp, ver_11, close, alt_svc_port, batch_unix_secs);
 
     if sresp.body.is_empty() {
         return write_with_timeout(stream, hdr_buf).await;
     }
-    if sresp.body.len() <= COALESCE_RESPONSE_MAX_BYTES {
+    let inline_max = if stream.is_tls() {
+        INLINE_SINGLE_WRITE_MAX_BYTES_TLS
+    } else {
+        INLINE_SINGLE_WRITE_MAX_BYTES
+    };
+    if sresp.body.len() <= inline_max {
         hdr_buf.extend_from_slice(&sresp.body);
         return write_with_timeout(stream, hdr_buf).await;
     }
     write_pair_fast_with_timeout(stream, hdr_buf, &sresp.body).await
 }
 
-async fn write_module_response(
-    stream: &mut DirectH1Stream,
+fn append_module_response_head(
     hdr_buf: &mut BytesMut,
     mresp: &ModuleResponse,
-    is_head: bool,
     ver_11: bool,
     close: bool,
     alt_svc_port: Option<u16>,
-) -> io::Result<()> {
-    hdr_buf.clear();
-    hdr_buf.extend_from_slice(if ver_11 { b"HTTP/1.1 " } else { b"HTTP/1.0 " });
-    push_decimal_u64(hdr_buf, u64::from(mresp.status.as_u16()));
-    hdr_buf.extend_from_slice(b" ");
-    hdr_buf.extend_from_slice(mresp.status.canonical_reason().unwrap_or("OK").as_bytes());
-    hdr_buf.extend_from_slice(b"\r\n");
+    batch_unix_secs: &mut Option<u64>,
+) {
+    if ver_11
+        && !close
+        && alt_svc_port.is_none()
+        && mresp.status == StatusCode::OK
+        && mresp.headers.is_empty()
+        && let Some(ref ct) = mresp.content_type
+    {
+        match ct.as_bytes() {
+            b"text/plain" => {
+                hdr_buf.reserve(128);
+                hdr_buf.extend_from_slice(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: ",
+                );
+                push_decimal_u64(hdr_buf, mresp.body_len() as u64);
+                hdr_buf.extend_from_slice(b"\r\n");
+                write_cached_http_date_header_with_now(hdr_buf, batch_unix_secs);
+                hdr_buf.extend_from_slice(b"\r\n");
+                return;
+            }
+            b"application/json" => {
+                hdr_buf.reserve(144);
+                hdr_buf.extend_from_slice(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: ",
+                );
+                push_decimal_u64(hdr_buf, mresp.body_len() as u64);
+                hdr_buf.extend_from_slice(b"\r\n");
+                write_cached_http_date_header_with_now(hdr_buf, batch_unix_secs);
+                hdr_buf.extend_from_slice(b"\r\n");
+                return;
+            }
+            _ => {}
+        }
+    }
+    if ver_11 && mresp.status == StatusCode::OK {
+        hdr_buf.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
+    } else {
+        hdr_buf.extend_from_slice(if ver_11 { b"HTTP/1.1 " } else { b"HTTP/1.0 " });
+        push_decimal_u64(hdr_buf, u64::from(mresp.status.as_u16()));
+        hdr_buf.extend_from_slice(b" ");
+        hdr_buf.extend_from_slice(mresp.status.canonical_reason().unwrap_or("OK").as_bytes());
+        hdr_buf.extend_from_slice(b"\r\n");
+    }
     if let Some(ref ct) = mresp.content_type {
         hdr_buf.extend_from_slice(b"content-type: ");
         hdr_buf.extend_from_slice(ct.as_bytes());
         hdr_buf.extend_from_slice(b"\r\n");
     }
     hdr_buf.extend_from_slice(b"content-length: ");
-    push_decimal_u64(hdr_buf, mresp.body.len() as u64);
+    push_decimal_u64(hdr_buf, mresp.body_len() as u64);
     hdr_buf.extend_from_slice(b"\r\n");
-    write_cached_http_date_header(hdr_buf);
+    write_cached_http_date_header_with_now(hdr_buf, batch_unix_secs);
     let mut has_alt_svc = false;
     for (name, val) in &mresp.headers {
         if name == http::header::ALT_SVC {
@@ -3902,15 +5528,6 @@ async fn write_module_response(
     } else {
         hdr_buf.extend_from_slice(b"\r\n");
     }
-    let body: &[u8] = if is_head { b"" } else { &mresp.body };
-    if body.is_empty() {
-        return write_with_timeout(stream, hdr_buf).await;
-    }
-    if body.len() <= COALESCE_RESPONSE_MAX_BYTES {
-        hdr_buf.extend_from_slice(body);
-        return write_with_timeout(stream, hdr_buf).await;
-    }
-    write_pair_fast_with_timeout(stream, hdr_buf, body).await
 }
 
 async fn write_pair_fast_with_timeout(
@@ -3919,20 +5536,24 @@ async fn write_pair_fast_with_timeout(
     b: &[u8],
 ) -> io::Result<()> {
     let mut off_a = 0usize;
+    let mut off_b = 0usize;
     while off_a < a.len() {
-        match stream.try_write_slice(&a[off_a..]) {
+        match stream.try_write_pair(&a[off_a..], &b[off_b..]) {
             Ok(0) => {
                 return Err(io::Error::new(
                     io::ErrorKind::WriteZero,
                     "failed to write whole buffer",
                 ));
             }
-            Ok(n) => off_a += n,
+            Ok(n) => {
+                let take_a = n.min(a.len() - off_a);
+                off_a += take_a;
+                off_b += n - take_a;
+            }
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
             Err(e) => return Err(e),
         }
     }
-    let mut off_b = 0usize;
     if off_a >= a.len() {
         while off_b < b.len() {
             match stream.try_write_slice(&b[off_b..]) {
@@ -3948,13 +5569,22 @@ async fn write_pair_fast_with_timeout(
             }
         }
         if off_b >= b.len() {
-            return Ok(());
+            match stream.try_flush_tls() {
+                Ok(()) => return Ok(()),
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+            }
         }
     }
-    match tokio::time::timeout(
-        CLIENT_WRITE_TIMEOUT,
-        write_vectored_pair(stream, &a[off_a..], &b[off_b..]),
-    )
+    match tokio::time::timeout(CLIENT_WRITE_TIMEOUT, async {
+        if off_a < a.len() || off_b < b.len() {
+            write_vectored_pair(stream, &a[off_a..], &b[off_b..]).await?;
+        }
+        if stream.tls_wants_write() {
+            stream.flush().await?;
+        }
+        Ok(())
+    })
     .await
     {
         Ok(res) => res,
@@ -3985,7 +5615,9 @@ async fn write_plain_error(
         buf.extend_from_slice(b"\r\n\r\n");
     }
     buf.extend_from_slice(msg.as_bytes());
-    write_with_timeout(stream, buf).await
+    let res = write_with_timeout(stream, buf).await;
+    buf.clear();
+    res
 }
 
 async fn write_vectored_pair<S: AsyncWrite + Unpin>(
@@ -4470,41 +6102,67 @@ fn emit_direct_telemetry(
     );
 }
 
+const DEC_DIGITS_LUT: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+#[inline]
 fn push_decimal_u64(buf: &mut BytesMut, mut v: u64) {
-    if v == 0 {
-        buf.extend_from_slice(b"0");
-        return;
-    }
     let mut tmp = [0u8; 20];
     let mut i = tmp.len();
-    while v > 0 {
+    while v >= 100 {
+        let rem = usize::try_from(v % 100).unwrap_or(0) * 2;
+        v /= 100;
+        i -= 2;
+        tmp[i] = DEC_DIGITS_LUT[rem];
+        tmp[i + 1] = DEC_DIGITS_LUT[rem + 1];
+    }
+    if v >= 10 {
+        let rem = usize::try_from(v).unwrap_or(0) * 2;
+        i -= 2;
+        tmp[i] = DEC_DIGITS_LUT[rem];
+        tmp[i + 1] = DEC_DIGITS_LUT[rem + 1];
+    } else {
         i -= 1;
-        tmp[i] = b'0' + u8::try_from(v % 10).unwrap_or(0);
-        v /= 10;
+        tmp[i] = b'0' + u8::try_from(v).unwrap_or(0);
     }
     buf.extend_from_slice(&tmp[i..]);
 }
 
-/// Writes a 1-second thread-local cached RFC 7231 `date: ...` header without allocating.
-fn write_cached_http_date_header(out: &mut BytesMut) {
+/// Writes a 1-second thread-local cached RFC 7231 `date: ...` header without allocating,
+/// reusing `cached_secs` within a synchronous pipelined request batch.
+fn write_cached_http_date_header_with_now(out: &mut BytesMut, cached_secs: &mut Option<u64>) {
     thread_local! {
-        static TL_DATE: RefCell<(u64, [u8; 37])> = const { RefCell::new((0, [0u8; 37])) };
+        static TL_DATE: std::cell::Cell<(u64, [u8; 37])> =
+            const { std::cell::Cell::new((0, [0u8; 37])) };
     }
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    let secs = *cached_secs.get_or_insert_with(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    });
     TL_DATE.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        if guard.0 != secs {
-            guard.0 = secs;
-            format_http_date_header(secs, &mut guard.1);
+        let mut val = cell.get();
+        if val.0 != secs {
+            val.0 = secs;
+            format_http_date_header(secs, &mut val.1);
+            cell.set(val);
         }
-        out.extend_from_slice(&guard.1);
+        out.extend_from_slice(&val.1);
     });
 }
 
-fn format_http_date_header(unix_secs: u64, dst: &mut [u8; 37]) {
+/// Writes a 1-second thread-local cached RFC 7231 `date: ...` header without allocating.
+fn write_cached_http_date_header(out: &mut BytesMut) {
+    let mut secs = None;
+    write_cached_http_date_header_with_now(out, &mut secs);
+}
+
+pub(crate) fn format_http_date_header(unix_secs: u64, dst: &mut [u8; 37]) {
     const DAYS: [&[u8; 3]; 7] = [b"Thu", b"Fri", b"Sat", b"Sun", b"Mon", b"Tue", b"Wed"];
     const MONTHS: [&[u8; 3]; 12] = [
         b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov",
@@ -4566,7 +6224,8 @@ fn write_4d(dst: &mut [u8], v: u64) {
 /// head parsing/filtering invariants without panics or out-of-bounds slicing.
 #[doc(hidden)]
 pub fn fuzz_direct_ingress_h1_parsers(req_bytes: &[u8], resp_bytes: &[u8]) {
-    if let Ok(c) = parse_and_classify_request(req_bytes) {
+    let mut spans = Vec::new();
+    if let Ok(c) = parse_and_classify_request_into(req_bytes, &mut spans, true) {
         let check_span = |s: Span| {
             assert!(s.start <= s.end && s.end <= req_bytes.len());
         };
@@ -4578,7 +6237,7 @@ pub fn fuzz_direct_ingress_h1_parsers(req_bytes: &[u8], resp_bytes: &[u8]) {
         if let Some(s) = c.host_span {
             check_span(s);
         }
-        for hs in &c.header_spans[..c.span_count] {
+        for hs in &spans {
             check_span(hs.name);
             check_span(hs.val);
         }

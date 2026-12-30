@@ -16,7 +16,7 @@ use rustc_hash::FxHashMap;
 
 use crate::access_log::{AccessLogEntry, AccessLogWriter, unix_now_ms};
 
-const METRIC_SHARDS: usize = 16;
+const METRIC_SHARDS: usize = 128;
 
 static NEXT_METRIC_SHARD: AtomicUsize = AtomicUsize::new(0);
 static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
@@ -28,7 +28,7 @@ fn current_metric_shard() -> usize {
     SHARD_IDX.with(|&idx| idx)
 }
 
-#[repr(align(64))]
+#[repr(align(128))]
 #[derive(Debug, Default)]
 struct GlobalMetricShard {
     requests_total: AtomicU64,
@@ -48,7 +48,7 @@ struct GlobalMetricShard {
     upstream_errors_total: AtomicU64,
 }
 
-#[repr(align(64))]
+#[repr(align(128))]
 #[derive(Debug, Default)]
 struct SiteMetricShard {
     requests_total: AtomicU64,

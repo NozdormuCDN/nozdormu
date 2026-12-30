@@ -16,8 +16,11 @@ mod body_spool;
 mod cache_fsm;
 mod compression;
 mod direct_ingress_h1;
+mod direct_ingress_h2;
 mod filters;
 mod gateway_router;
+mod h2_fast_engine;
+mod h2_hpack;
 mod headers;
 mod hooks;
 mod module;
@@ -33,6 +36,7 @@ pub use body_spool::{
     DEFAULT_WAF_IN_MEMORY_LIMIT_BYTES, DEFAULT_WAF_SPOOL_DIR, WafOverflowMode, WafSpoolConfig,
     WafSpoolGovernor,
 };
+pub use direct_ingress_h1::clear_thread_local_h1_scratch;
 #[doc(hidden)]
 pub use direct_ingress_h1::fuzz_direct_ingress_h1_parsers;
 
@@ -43,6 +47,8 @@ pub use filters::{
 pub use gateway_router::{
     CompiledRoute, FastRouteMatch, FullRouteMatch, GatewayRouter, PathMatchRank, RoutePrecedenceKey,
 };
+pub use h2_hpack::hpack_huffman_decode_into;
+pub use headers::fast_content_length_header_value;
 pub use hooks::{
     BoxFuture, HookDecision, Http01FallbackClient, NoopProxyHooks, PipelineContext, ProxyHooks,
     ProxyTelemetry, RequestOutcomeKind, RequestTelemetryEvent,
@@ -59,13 +65,16 @@ pub use nozdormu_edge_static::{
 pub use nozdormu_edge_upstream::{
     H2WindowTuning, IngressTransportTuning, TcpTransportTuning, apply_tcp_tuning,
 };
-pub use pipeline::{ConnContext, IngressProtocol, ProxyPipeline, SHIELD_HOP_HEADER};
+pub use pipeline::{
+    ConnContext, IngressProtocol, LocalFastOutcome, LocalFastResponse, ProxyPipeline,
+    SHIELD_HOP_HEADER, cached_http_date_header_value,
+};
 pub use server::{
-    ServerDrainConfig, serve_accepted_tls_stream, serve_accepted_tls_stream_with_tuning,
-    serve_accepted_tls_tcp_stream_with_tuning, serve_http_listener,
-    serve_http_listener_with_tuning, serve_http_stream, serve_http_stream_with_tuning,
-    serve_https_listener, serve_https_listener_with_tuning, serve_https_stream,
-    serve_https_stream_with_tuning,
+    ServerDrainConfig, serve_accepted_http_tcp_stream_with_tuning, serve_accepted_tls_stream,
+    serve_accepted_tls_stream_with_tuning, serve_accepted_tls_tcp_stream_with_tuning,
+    serve_http_listener, serve_http_listener_with_tuning, serve_http_stream,
+    serve_http_stream_with_tuning, serve_https_listener, serve_https_listener_with_tuning,
+    serve_https_stream, serve_https_stream_with_tuning,
 };
 pub use site_table::SiteTable;
 pub use trace::{TRACEPARENT, parse_traceparent, propagate_traceparent};

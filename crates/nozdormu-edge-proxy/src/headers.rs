@@ -73,15 +73,24 @@ pub(crate) fn format_ip_header_value(ip: IpAddr) -> Option<HeaderValue> {
     HeaderValue::from_bytes(&ip_buf[..ip_len]).ok()
 }
 
+/// Extracts the normalized host from `uri` authority or `Host` header without heap allocation.
+#[must_use]
+pub(crate) fn extract_request_host_parts<'a>(
+    uri: &'a Uri,
+    headers: &'a HeaderMap,
+) -> Option<HostBorrow<'a>> {
+    if let Some(authority) = uri.authority() {
+        return normalize_host_borrow(authority.host());
+    }
+    let host_hdr = headers.get(HOST)?.to_str().ok()?;
+    strip_port_and_normalize_borrow(host_hdr)
+}
+
 /// Extracts the normalized host (lowercased, without port or trailing dot) from the request URI
 /// authority or `Host` header without heap allocation on common hostnames.
 #[must_use]
 pub(crate) fn extract_request_host_fast<B>(req: &Request<B>) -> Option<HostBorrow<'_>> {
-    if let Some(authority) = req.uri().authority() {
-        return normalize_host_borrow(authority.host());
-    }
-    let host_hdr = req.headers().get(HOST)?.to_str().ok()?;
-    strip_port_and_normalize_borrow(host_hdr)
+    extract_request_host_parts(req.uri(), req.headers())
 }
 
 /// Extracts the normalized host (lowercased, without port or trailing dot) from the request URI
@@ -366,4 +375,25 @@ pub(crate) fn normalize_outbound_uri(uri: &Uri, headers: &mut HeaderMap) -> Uri 
     path_and_query
         .parse::<Uri>()
         .unwrap_or_else(|_| Uri::from_static("/"))
+}
+
+static SMALL_CONTENT_LENGTH_STRS: [&str; 100] = [
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
+    "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32",
+    "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47", "48",
+    "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63", "64",
+    "65", "66", "67", "68", "69", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79", "80",
+    "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95", "96",
+    "97", "98", "99",
+];
+
+/// Returns a [`HeaderValue`] for `Content-Length`, avoiding heap allocation for `0..100`.
+#[inline]
+#[must_use]
+pub fn fast_content_length_header_value(len: usize) -> HeaderValue {
+    if let Some(&s) = SMALL_CONTENT_LENGTH_STRS.get(len) {
+        HeaderValue::from_static(s)
+    } else {
+        HeaderValue::from(len)
+    }
 }

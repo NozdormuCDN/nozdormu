@@ -1705,6 +1705,7 @@ async fn pqc_strict_acme_transport_rejects_classical_only_and_accepts_pqc_server
 
     // 1. pqc_strict = false connects and issues against classical-only server via fallback.
     let len_cfg = AcmeManagerConfig {
+        leaf_roots: vec![classical_ca.ca_cert_der.clone()],
         transport_options: TransportOptions {
             trust_anchors: TrustAnchors::Only(vec![classical_ca.ca_cert_der.clone()]),
             ..TransportOptions::default()
@@ -1734,6 +1735,7 @@ async fn pqc_strict_acme_transport_rejects_classical_only_and_accepts_pqc_server
 
     // 2. pqc_strict = true rejects classical-only ACME server.
     let strict_classical_cfg = AcmeManagerConfig {
+        leaf_roots: vec![classical_ca.ca_cert_der.clone()],
         transport_options: TransportOptions {
             trust_anchors: TrustAnchors::Only(vec![classical_ca.ca_cert_der.clone()]),
             ..TransportOptions::default()
@@ -1756,7 +1758,10 @@ async fn pqc_strict_acme_transport_rejects_classical_only_and_accepts_pqc_server
     assert!(
         matches!(
             err,
-            AcmeError::Core(_) | AcmeError::Http(_) | AcmeError::Issue(_)
+            AcmeError::Core(_)
+                | AcmeError::Http(_)
+                | AcmeError::Issue(_)
+                | AcmeError::Lifecycle(zilliax::Error::Issuer(_))
         ),
         "expected TLS handshake/transport error for classical-only ACME server, got {err:?}"
     );
@@ -1769,6 +1774,7 @@ async fn pqc_strict_acme_transport_rejects_classical_only_and_accepts_pqc_server
     )
     .await;
     let strict_pqc_cfg = AcmeManagerConfig {
+        leaf_roots: vec![pqc_ca.ca_cert_der.clone()],
         transport_options: TransportOptions {
             trust_anchors: TrustAnchors::Only(vec![pqc_ca.ca_cert_der.clone()]),
             ..TransportOptions::default()

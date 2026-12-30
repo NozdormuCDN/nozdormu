@@ -1,5 +1,6 @@
 //! QUIC/HTTP/3 endpoint binding, stream adaptation into [`ProxyPipeline`], and graceful drain.
 
+use std::cell::RefCell;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -8,13 +9,21 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf as _, Bytes};
+use futures_util::StreamExt as _;
+use futures_util::stream::FuturesUnordered;
 use h3::error::Code;
 use h3::server::RequestResolver;
 use http::Request;
-use http::header::{CONNECTION, CONTENT_LENGTH, HeaderMap, HeaderName, TRANSFER_ENCODING, UPGRADE};
+use http::header::{
+    ACCEPT_RANGES, ALLOW, ALT_SVC, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
+    CONTENT_TYPE, HeaderMap, HeaderName, TRANSFER_ENCODING, UPGRADE, VARY,
+};
 use http_body_util::BodyExt as _;
 use hyper::body::{Body, Frame};
-use nozdormu_edge_proxy::{ConnContext, IngressProtocol, ProxyPipeline, ServerDrainConfig};
+use nozdormu_edge_proxy::{
+    ConnContext, IngressProtocol, LocalFastOutcome, LocalFastResponse, ModuleResponse,
+    ProxyPipeline, ServerDrainConfig, fast_content_length_header_value,
+};
 use nozdormu_edge_tls::TlsIngressState;
 use nozdormu_edge_upstream::{BoxBody, UpstreamError, empty_body};
 use parking_lot::Mutex;
@@ -279,6 +288,23 @@ async fn wait_for_active_requests(
     }
 }
 
+#[inline]
+fn is_shutdown_pending(rx: &mut watch::Receiver<bool>) -> bool {
+    match rx.has_changed() {
+        Ok(false) => false,
+        Ok(true) => *rx.borrow_and_update(),
+        Err(_) => true,
+    }
+}
+
+async fn wait_for_shutdown(mut rx: watch::Receiver<bool>) {
+    loop {
+        if rx.changed().await.is_err() || *rx.borrow_and_update() {
+            break;
+        }
+    }
+}
+
 async fn serve_quic_connection(
     incoming: quinn::Incoming,
     local_addr: SocketAddr,
@@ -320,40 +346,55 @@ async fn serve_quic_connection(
         }
     };
 
-    let mut goaway_sent = *shutdown.borrow();
+    let mut goaway_sent = *shutdown.borrow_and_update();
     if goaway_sent && let Err(err) = h3_conn.shutdown(0).await {
         tracing::debug!(error = %err, %client_addr, "HTTP/3 initial GOAWAY failed");
         return;
     }
+    let mut shutdown_probe = shutdown.clone();
+    let shutdown_fut = wait_for_shutdown(shutdown);
+    tokio::pin!(shutdown_fut);
+
+    // Hold a single RequestGuard per active QUIC connection while streams run instead of
+    // touching global atomic counters + spawning a Tokio task per HTTP/3 request stream.
+    let mut in_flight = FuturesUnordered::new();
+    let mut conn_req_guard: Option<RequestGuard> = None;
 
     loop {
+        if !goaway_sent && is_shutdown_pending(&mut shutdown_probe) {
+            goaway_sent = true;
+            if let Err(err) = h3_conn.shutdown(0).await {
+                tracing::debug!(error = %err, %client_addr, "HTTP/3 GOAWAY failed");
+                break;
+            }
+        }
         tokio::select! {
             biased;
-            changed = shutdown.changed(), if !goaway_sent => {
-                if changed.is_err() || *shutdown.borrow() {
-                    goaway_sent = true;
-                    if let Err(err) = h3_conn.shutdown(0).await {
-                        tracing::debug!(error = %err, %client_addr, "HTTP/3 GOAWAY failed");
-                        break;
-                    }
+            Some(()) = in_flight.next(), if !in_flight.is_empty() => {
+                if in_flight.is_empty() {
+                    conn_req_guard = None;
                 }
             }
             accepted = h3_conn.accept() => {
                 match accepted {
                     Ok(Some(resolver)) => {
-                        let pipeline = Arc::clone(&pipeline);
-                        let conn_ctx = conn_ctx.clone();
+                        if conn_req_guard.is_none() {
+                            active_requests.fetch_add(1, Ordering::AcqRel);
+                            conn_req_guard = Some(RequestGuard::new(
+                                Arc::clone(&active_requests),
+                                Arc::clone(&drain_notify),
+                            ));
+                        }
                         // Snapshot Quinn's current path for this request only. Existing
                         // streams retain the context they entered the pipeline with.
                         #[cfg(all(unix, feature = "experimental-generation"))]
-                        let conn_ctx = ConnContext { client_addr: peer.remote_address(), ..conn_ctx };
-                        let active_requests = Arc::clone(&active_requests);
-                        let drain_notify = Arc::clone(&drain_notify);
-                        active_requests.fetch_add(1, Ordering::AcqRel);
-                        tokio::spawn(async move {
-                            let _req_guard = RequestGuard::new(active_requests, drain_notify);
-                            Box::pin(handle_h3_request(resolver, pipeline, conn_ctx)).await;
-                        });
+                        let req_ctx = ConnContext { client_addr: peer.remote_address(), ..conn_ctx.clone() };
+                        #[cfg(not(all(unix, feature = "experimental-generation")))]
+                        let req_ctx = &conn_ctx;
+                        #[cfg(all(unix, feature = "experimental-generation"))]
+                        in_flight.push(handle_h3_request_owned(resolver, &pipeline, req_ctx));
+                        #[cfg(not(all(unix, feature = "experimental-generation")))]
+                        in_flight.push(handle_h3_request(resolver, &pipeline, req_ctx));
                     }
                     Ok(None) => break,
                     Err(err) => {
@@ -362,14 +403,71 @@ async fn serve_quic_connection(
                     }
                 }
             }
+            () = &mut shutdown_fut, if !goaway_sent => {
+                goaway_sent = true;
+                if let Err(err) = h3_conn.shutdown(0).await {
+                    tracing::debug!(error = %err, %client_addr, "HTTP/3 GOAWAY failed");
+                    break;
+                }
+            }
         }
     }
+
+    while in_flight.next().await.is_some() {}
+    drop(conn_req_guard);
 }
 
+#[cfg(all(unix, feature = "experimental-generation"))]
+async fn handle_h3_request_owned(
+    resolver: RequestResolver<h3_quinn::Connection, Bytes>,
+    pipeline: &ProxyPipeline,
+    conn_ctx: ConnContext,
+) {
+    handle_h3_request(resolver, pipeline, &conn_ctx).await;
+}
+
+fn build_h3_local_fast_head(fast: &LocalFastResponse) -> http::Response<()> {
+    let mut head = http::Response::new(());
+    *head.status_mut() = fast.status;
+    let headers = head.headers_mut();
+    if let Some(ref ct) = fast.content_type {
+        headers.insert(CONTENT_TYPE, ct.clone());
+    }
+    if !fast.omit_content_length {
+        headers.insert(
+            CONTENT_LENGTH,
+            fast_content_length_header_value(fast.content_length),
+        );
+    }
+    if fast.accept_ranges {
+        headers.insert(ACCEPT_RANGES, http::HeaderValue::from_static("bytes"));
+    }
+    if let Some(enc) = fast.content_encoding {
+        headers.insert(CONTENT_ENCODING, http::HeaderValue::from_static(enc));
+    }
+    if fast.vary_accept_encoding {
+        headers.insert(VARY, http::HeaderValue::from_static("Accept-Encoding"));
+    }
+    if let Some(ref cr) = fast.content_range {
+        headers.insert(CONTENT_RANGE, cr.clone());
+    }
+    if let Some(allow) = fast.allow {
+        headers.insert(ALLOW, http::HeaderValue::from_static(allow));
+    }
+    for (name, val) in &fast.extra_headers {
+        headers.append(name.clone(), val.clone());
+    }
+    if let Some(ref alt) = fast.alt_svc {
+        headers.insert(ALT_SVC, alt.clone());
+    }
+    head
+}
+
+#[allow(clippy::too_many_lines)]
 async fn handle_h3_request(
     resolver: RequestResolver<h3_quinn::Connection, Bytes>,
-    pipeline: Arc<ProxyPipeline>,
-    conn_ctx: ConnContext,
+    pipeline: &ProxyPipeline,
+    conn_ctx: &ConnContext,
 ) {
     let (req_head, req_stream) = match resolver.resolve_request().await {
         Ok(pair) => pair,
@@ -389,8 +487,8 @@ async fn handle_h3_request(
 
     // For requests with no declared non-zero Content-Length (virtually all GET/HEAD requests),
     // poll the QUIC receive stream once non-blockingly. When FIN arrived with HEADERS, passing
-    // `empty_body()` avoids both boxing `H3RecvBody` and triggering `STOP_SENDING(0)` when an
-    // early/static handler drops the request body without polling it to EOF.
+    // straight into `try_handle_local_fast` avoids boxing `H3RecvBody`, `BoxBody`, and triggering
+    // `STOP_SENDING(0)` when an early/static handler drops the request body without polling it.
     let has_nonzero_cl = parts
         .headers
         .get(CONTENT_LENGTH)
@@ -402,14 +500,97 @@ async fn handle_h3_request(
     let body: BoxBody = if has_nonzero_cl {
         BoxBody::boxed(H3RecvBody::new(recv_stream, None, None))
     } else {
-        let mut cx = Context::from_waker(Waker::noop());
-        match recv_stream.poll_recv_data(&mut cx) {
+        let first_poll = {
+            let mut cx = Context::from_waker(Waker::noop());
+            recv_stream.poll_recv_data(&mut cx)
+        };
+        match first_poll {
             Poll::Ready(Ok(Some(mut buf))) => {
                 let n = buf.remaining();
                 let first = (n > 0).then(|| buf.copy_to_bytes(n));
                 BoxBody::boxed(H3RecvBody::new(recv_stream, first, None))
             }
-            Poll::Ready(Ok(None) | Err(_)) => empty_body(),
+            Poll::Ready(Ok(None) | Err(_)) => {
+                let fast_outcome = {
+                    thread_local! {
+                        static TL_H3_MOD_RESP: RefCell<ModuleResponse> =
+                            RefCell::new(ModuleResponse::new());
+                    }
+                    TL_H3_MOD_RESP.with(|cell| {
+                        if let Ok(mut mod_resp) = cell.try_borrow_mut() {
+                            pipeline.try_handle_local_fast(
+                                &parts.method,
+                                &parts.uri,
+                                &parts.headers,
+                                true,
+                                conn_ctx,
+                                &mut mod_resp,
+                            )
+                        } else {
+                            let mut mod_resp = ModuleResponse::new();
+                            pipeline.try_handle_local_fast(
+                                &parts.method,
+                                &parts.uri,
+                                &parts.headers,
+                                true,
+                                conn_ctx,
+                                &mut mod_resp,
+                            )
+                        }
+                    })
+                };
+                match fast_outcome {
+                    LocalFastOutcome::Handled(fast) => {
+                        let head = build_h3_local_fast_head(&fast);
+                        if send_stream.send_response(head).await.is_err() {
+                            return;
+                        }
+                        if !fast.body.is_empty() && send_stream.send_data(fast.body).await.is_err()
+                        {
+                            return;
+                        }
+                        let _ = send_stream.finish().await;
+                        return;
+                    }
+                    LocalFastOutcome::Misdirected => {
+                        let mut head = http::Response::new(());
+                        *head.status_mut() = http::StatusCode::MISDIRECTED_REQUEST;
+                        head.headers_mut().insert(
+                            CONTENT_TYPE,
+                            http::HeaderValue::from_static("text/plain; charset=utf-8"),
+                        );
+                        head.headers_mut()
+                            .insert(CONTENT_LENGTH, http::HeaderValue::from_static("19"));
+                        if send_stream.send_response(head).await.is_ok() {
+                            let _ = send_stream
+                                .send_data(Bytes::from_static(b"misdirected request"))
+                                .await;
+                            let _ = send_stream.finish().await;
+                        }
+                        return;
+                    }
+                    LocalFastOutcome::NotFound => {
+                        let mut head = http::Response::new(());
+                        *head.status_mut() = http::StatusCode::NOT_FOUND;
+                        head.headers_mut().insert(
+                            CONTENT_TYPE,
+                            http::HeaderValue::from_static("text/plain; charset=utf-8"),
+                        );
+                        head.headers_mut()
+                            .insert(CONTENT_LENGTH, http::HeaderValue::from_static("17"));
+                        if send_stream.send_response(head).await.is_ok() {
+                            let _ = send_stream
+                                .send_data(Bytes::from_static(b"no matching route"))
+                                .await;
+                            let _ = send_stream.finish().await;
+                        }
+                        return;
+                    }
+                    LocalFastOutcome::DataPlaneNotReady | LocalFastOutcome::NeedsFullPipeline => {
+                        empty_body()
+                    }
+                }
+            }
             Poll::Pending => {
                 let stash = Arc::new(Mutex::new(None));
                 unconsumed_stash = Some(Arc::clone(&stash));
@@ -419,7 +600,7 @@ async fn handle_h3_request(
     };
     let req = Request::from_parts(parts, body);
 
-    let resp = pipeline.handle(req, &conn_ctx).await;
+    let resp = Box::pin(pipeline.handle(req, conn_ctx)).await;
     let (mut resp_parts, mut resp_body) = resp.into_parts();
     strip_h3_forbidden_headers(&mut resp_parts.headers);
 

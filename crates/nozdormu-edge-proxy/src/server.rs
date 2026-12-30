@@ -22,6 +22,8 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use crate::direct_ingress_h1::{serve_direct_h1_connection, serve_direct_h1_tls_connection};
+use crate::direct_ingress_h2::serve_direct_h2_tls_connection;
+use crate::h2_fast_engine::serve_zero_alloc_h2_tls_connection;
 use crate::headers::format_ip_header_value;
 use crate::pipeline::{ConnContext, IngressProtocol, ProxyPipeline};
 
@@ -237,6 +239,89 @@ pub async fn serve_http_listener_with_tuning(
     let mut auto_builder = auto::Builder::new(TokioExecutor::new());
     configure_auto_builder(&mut auto_builder, &tuning);
     let (drain_tx, drain_rx) = watch::channel(false);
+    let mut accept_seq: u32 = 0;
+
+    let mut dispatch_one = |stream: tokio::net::TcpStream, client_addr: SocketAddr| {
+        if accept_seq.trailing_zeros() >= 10
+            && pipeline.active_connections() >= pipeline.max_client_conns()
+        {
+            pipeline.evict_idle_connections();
+        }
+        accept_seq = accept_seq.wrapping_add(1);
+        let conn_drain_rx = drain_tx.subscribe();
+        if pipeline.is_direct_h1_eligible() {
+            let _ = stream.set_nodelay(true);
+            if tuning.tcp.congestion.is_some() {
+                apply_tcp_tuning(&stream, &tuning.tcp);
+            }
+            let conn_guard = ConnGuard::new(Arc::clone(&pipeline));
+            tokio::spawn(async move {
+                serve_direct_h1_connection(
+                    stream,
+                    client_addr,
+                    local_addr,
+                    conn_drain_rx,
+                    conn_guard,
+                )
+                .await;
+            });
+            return;
+        }
+        apply_tcp_tuning(&stream, &tuning.tcp);
+        let conn_local = if need_per_conn_local {
+            stream.local_addr().unwrap_or(local_addr)
+        } else {
+            local_addr
+        };
+        let conn_guard = ConnGuard::new(Arc::clone(&pipeline));
+        let client_xff = format_ip_header_value(client_addr.ip());
+        let pipeline_svc = Arc::clone(&pipeline);
+        let svc = service_fn(move |req: Request<Incoming>| {
+            let pipeline = Arc::clone(&pipeline_svc);
+            let client_xff = client_xff.clone();
+            async move {
+                let protocol = if req.version() == http::Version::HTTP_2 {
+                    IngressProtocol::Http2
+                } else {
+                    IngressProtocol::Http1
+                };
+                let conn_ctx = ConnContext {
+                    client_addr,
+                    local_addr: conn_local,
+                    is_tls: false,
+                    tls_sni: None,
+                    protocol,
+                };
+                let (parts, body) = req.into_parts();
+                let boxed = Request::from_parts(parts, BoxBody::incoming(body));
+                Ok::<_, Infallible>(
+                    Box::pin(pipeline.handle_with_xff(boxed, &conn_ctx, client_xff.as_ref())).await,
+                )
+            }
+        });
+        let builder = auto_builder.clone();
+        let mut conn_drain_rx = conn_drain_rx;
+        tokio::spawn(async move {
+            let _guard = conn_guard;
+            let conn = builder.serve_connection_with_upgrades(TokioIo::new(stream), svc);
+            let mut conn = std::pin::pin!(conn);
+            tokio::select! {
+                res = &mut conn => {
+                    if let Err(err) = res {
+                        tracing::debug!(error = %err, %client_addr, "HTTP connection ended");
+                    }
+                }
+                changed = conn_drain_rx.changed() => {
+                    if changed.is_ok() && *conn_drain_rx.borrow() {
+                        conn.as_mut().graceful_shutdown();
+                        if let Err(err) = conn.await {
+                            tracing::debug!(error = %err, %client_addr, "HTTP connection ended during drain");
+                        }
+                    }
+                }
+            }
+        });
+    };
 
     loop {
         if *shutdown.borrow() {
@@ -246,81 +331,18 @@ pub async fn serve_http_listener_with_tuning(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, client_addr)) => {
-                        if pipeline.active_connections() >= pipeline.max_client_conns() {
-                            pipeline.evict_idle_connections();
-                        }
-                        apply_tcp_tuning(&stream, &tuning.tcp);
-                        let conn_local = if need_per_conn_local {
-                            stream.local_addr().unwrap_or(local_addr)
-                        } else {
-                            local_addr
-                        };
-                        let conn_guard = ConnGuard::new(Arc::clone(&pipeline));
-                        let conn_drain_rx = drain_tx.subscribe();
-                        if pipeline.is_direct_h1_eligible() {
-                            let pipeline_direct = Arc::clone(&pipeline);
-                            tokio::spawn(serve_direct_h1_connection(
-                                stream,
-                                client_addr,
-                                conn_local,
-                                pipeline_direct,
-                                conn_drain_rx,
-                                conn_guard,
-                            ));
-                            continue;
-                        }
-                        let client_xff = format_ip_header_value(client_addr.ip());
-                        let pipeline_svc = Arc::clone(&pipeline);
-                        let svc = service_fn(move |req: Request<Incoming>| {
-                            let pipeline = Arc::clone(&pipeline_svc);
-                            let client_xff = client_xff.clone();
-                            async move {
-                                let protocol = if req.version() == http::Version::HTTP_2 {
-                                    IngressProtocol::Http2
-                                } else {
-                                    IngressProtocol::Http1
-                                };
-                                let conn_ctx = ConnContext {
-                                    client_addr,
-                                    local_addr: conn_local,
-                                    is_tls: false,
-                                    tls_sni: None,
-                                    protocol,
-                                };
-                                let (parts, body) = req.into_parts();
-                                let boxed = Request::from_parts(parts, BoxBody::incoming(body));
-                                Ok::<_, Infallible>(
-                                    Box::pin(pipeline.handle_with_xff(
-                                        boxed,
-                                        &conn_ctx,
-                                        client_xff.as_ref(),
-                                    ))
-                                    .await,
-                                )
-                            }
-                        });
-                        let builder = auto_builder.clone();
-                        let mut conn_drain_rx = conn_drain_rx;
-                        tokio::spawn(async move {
-                            let _guard = conn_guard;
-                            let conn = builder.serve_connection_with_upgrades(TokioIo::new(stream), svc);
-                            let mut conn = std::pin::pin!(conn);
-                            tokio::select! {
-                                res = &mut conn => {
-                                    if let Err(err) = res {
-                                        tracing::debug!(error = %err, %client_addr, "HTTP connection ended");
-                                    }
+                        dispatch_one(stream, client_addr);
+                        let mut burst = 0usize;
+                        while burst < 63 {
+                            let mut cx = Context::from_waker(std::task::Waker::noop());
+                            match listener.poll_accept(&mut cx) {
+                                Poll::Ready(Ok((s, p))) => {
+                                    burst += 1;
+                                    dispatch_one(s, p);
                                 }
-                                changed = conn_drain_rx.changed() => {
-                                    if changed.is_ok() && *conn_drain_rx.borrow() {
-                                        conn.as_mut().graceful_shutdown();
-                                        if let Err(err) = conn.await {
-                                            tracing::debug!(error = %err, %client_addr, "HTTP connection ended during drain");
-                                        }
-                                    }
-                                }
+                                _ => break,
                             }
-                        });
+                        }
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "HTTP accept error");
@@ -339,6 +361,43 @@ pub async fn serve_http_listener_with_tuning(
     drop(listener);
     drop(drain_rx);
     drain_watch(drain_tx, drain.drain_timeout).await;
+}
+
+/// Serves an already-accepted plain TCP `tokio::net::TcpStream` using the direct zero-`HeaderMap`
+/// HTTP/1.1 path when eligible, falling back losslessly to Hyper `auto::Builder`.
+pub async fn serve_accepted_http_tcp_stream_with_tuning(
+    stream: tokio::net::TcpStream,
+    client_addr: SocketAddr,
+    local_addr: SocketAddr,
+    pipeline: Arc<ProxyPipeline>,
+    conn_drain_rx: watch::Receiver<bool>,
+    tuning: &IngressTransportTuning,
+) {
+    if pipeline.is_direct_h1_eligible() {
+        let _ = stream.set_nodelay(true);
+        if tuning.tcp.congestion.is_some() {
+            apply_tcp_tuning(&stream, &tuning.tcp);
+        }
+        let conn_guard = ConnGuard::new(pipeline);
+        serve_direct_h1_connection(stream, client_addr, local_addr, conn_drain_rx, conn_guard)
+            .await;
+        return;
+    }
+    apply_tcp_tuning(&stream, &tuning.tcp);
+    let conn_local = if local_addr.ip().is_unspecified() {
+        stream.local_addr().unwrap_or(local_addr)
+    } else {
+        local_addr
+    };
+    serve_http_stream_with_tuning(
+        stream,
+        client_addr,
+        conn_local,
+        pipeline,
+        conn_drain_rx,
+        tuning,
+    )
+    .await;
 }
 
 /// Serves a single pre-accepted plain HTTP/1.1/HTTP/2 stream using default
@@ -508,16 +567,42 @@ pub async fn serve_accepted_tls_tcp_stream_with_tuning(
 ) {
     let (_, session) = tls_stream.get_ref();
     let is_h2 = session.alpn_protocol() == Some(b"h2");
+    let tls_sni = session.server_name().map(str::to_owned);
     if !is_h2 && pipeline.is_direct_h1_eligible() && !pipeline.has_automatic_https() {
-        let conn_guard = ConnGuard::new(Arc::clone(&pipeline));
-        let tls_sni = session.server_name().map(str::to_owned);
+        let conn_guard = ConnGuard::new(pipeline);
         Box::pin(serve_direct_h1_tls_connection(
             tls_stream,
             client_addr,
             local_addr,
             tls_sni,
-            pipeline,
             shutdown,
+            conn_guard,
+        ))
+        .await;
+        return;
+    }
+    if is_h2 && pipeline.hooks().is_none() {
+        let conn_guard = ConnGuard::new(pipeline);
+        if conn_guard.pipeline().is_direct_h2_fast_eligible() {
+            Box::pin(serve_zero_alloc_h2_tls_connection(
+                tls_stream,
+                client_addr,
+                local_addr,
+                tls_sni,
+                shutdown,
+                tuning,
+                conn_guard,
+            ))
+            .await;
+            return;
+        }
+        Box::pin(serve_direct_h2_tls_connection(
+            tls_stream,
+            client_addr,
+            local_addr,
+            tls_sni,
+            shutdown,
+            tuning,
             conn_guard,
         ))
         .await;
@@ -683,8 +768,9 @@ pub async fn serve_https_listener_with_tuning(
                         let h2 = h2.clone();
                         let mut conn_drain_rx = drain_tx.subscribe();
 
+                        let conn_tuning = tuning.clone();
                         tokio::spawn(async move {
-                            let conn_guard = ConnGuard::new(Arc::clone(&pipeline));
+                            let conn_guard = ConnGuard::new(pipeline);
                             let tls_stream = match tokio::time::timeout(
                                 TLS_HANDSHAKE_TIMEOUT,
                                 tls_state.accept_tls(tcp_stream),
@@ -705,26 +791,52 @@ pub async fn serve_https_listener_with_tuning(
                             let tls_sni = session.server_name().map(str::to_owned);
                             let is_h2 = session.alpn_protocol() == Some(b"h2");
                             if !is_h2
-                                && pipeline.is_direct_h1_eligible()
-                                && !pipeline.has_automatic_https()
+                                && conn_guard.pipeline().is_direct_h1_eligible()
+                                && !conn_guard.pipeline().has_automatic_https()
                             {
                                 Box::pin(serve_direct_h1_tls_connection(
                                     tls_stream,
                                     client_addr,
                                     conn_local,
                                     tls_sni,
-                                    pipeline,
                                     conn_drain_rx,
                                     conn_guard,
                                 ))
                                 .await;
                                 return;
                             }
+                            if is_h2 && conn_guard.pipeline().hooks().is_none() {
+                                if conn_guard.pipeline().is_direct_h2_fast_eligible() {
+                                    Box::pin(serve_zero_alloc_h2_tls_connection(
+                                        tls_stream,
+                                        client_addr,
+                                        conn_local,
+                                        tls_sni,
+                                        conn_drain_rx,
+                                        &conn_tuning,
+                                        conn_guard,
+                                    ))
+                                    .await;
+                                    return;
+                                }
+                                Box::pin(serve_direct_h2_tls_connection(
+                                    tls_stream,
+                                    client_addr,
+                                    conn_local,
+                                    tls_sni,
+                                    conn_drain_rx,
+                                    &conn_tuning,
+                                    conn_guard,
+                                ))
+                                .await;
+                                return;
+                            }
+                            let pipeline_svc = Arc::clone(conn_guard.pipeline());
                             let _guard = conn_guard;
                             let client_xff = format_ip_header_value(client_addr.ip());
 
                             let svc = service_fn(move |req: Request<Incoming>| {
-                                let pipeline = Arc::clone(&pipeline);
+                                let pipeline = Arc::clone(&pipeline_svc);
                                 let tls_sni = tls_sni.clone();
                                 let client_xff = client_xff.clone();
                                 async move {
@@ -821,14 +933,20 @@ pub async fn serve_https_listener_with_tuning(
     drain_watch(drain_tx, drain.drain_timeout).await;
 }
 
-struct ConnGuard {
+pub(crate) struct ConnGuard {
     pipeline: Arc<ProxyPipeline>,
 }
 
 impl ConnGuard {
-    fn new(pipeline: Arc<ProxyPipeline>) -> Self {
+    #[inline]
+    pub(crate) fn new(pipeline: Arc<ProxyPipeline>) -> Self {
         pipeline.connection_opened();
         Self { pipeline }
+    }
+
+    #[inline]
+    pub(crate) const fn pipeline(&self) -> &Arc<ProxyPipeline> {
+        &self.pipeline
     }
 }
 
