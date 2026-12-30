@@ -239,6 +239,7 @@ pub async fn serve_http_listener_with_tuning(
     let mut auto_builder = auto::Builder::new(TokioExecutor::new());
     configure_auto_builder(&mut auto_builder, &tuning);
     let (drain_tx, drain_rx) = watch::channel(false);
+    let listener_nodelay = nozdormu_edge_upstream::enable_listener_nodelay(&listener);
     let mut accept_seq: u32 = 0;
 
     let mut dispatch_one = |stream: tokio::net::TcpStream, client_addr: SocketAddr| {
@@ -250,7 +251,9 @@ pub async fn serve_http_listener_with_tuning(
         accept_seq = accept_seq.wrapping_add(1);
         let conn_drain_rx = drain_tx.subscribe();
         if pipeline.is_direct_h1_eligible() {
-            let _ = stream.set_nodelay(true);
+            if !listener_nodelay {
+                let _ = stream.set_nodelay(true);
+            }
             if tuning.tcp.congestion.is_some() {
                 apply_tcp_tuning(&stream, &tuning.tcp);
             }
@@ -745,6 +748,174 @@ pub async fn serve_https_listener_with_tuning(
     configure_h2_builder(&mut h2, &tuning);
     let (drain_tx, drain_rx) = watch::channel(false);
 
+    let tuning = Arc::new(tuning);
+    let listener_nodelay = nozdormu_edge_upstream::enable_listener_nodelay(&listener);
+    let skip_per_conn_tcp =
+        listener_nodelay && tuning.tcp.notsent_lowat_bytes == 0 && tuning.tcp.congestion.is_none();
+    let mut accept_seq: u32 = 0;
+    let mut dispatch_one = |tcp_stream: tokio::net::TcpStream, client_addr: SocketAddr| {
+        if accept_seq.trailing_zeros() >= 10
+            && pipeline.active_connections() >= pipeline.max_client_conns()
+        {
+            pipeline.evict_idle_connections();
+        }
+        accept_seq = accept_seq.wrapping_add(1);
+        if !skip_per_conn_tcp {
+            apply_tcp_tuning(&tcp_stream, &tuning.tcp);
+        }
+        let conn_local = if need_per_conn_local {
+            tcp_stream.local_addr().unwrap_or(local_addr)
+        } else {
+            local_addr
+        };
+        let tls_state = Arc::clone(&tls_state);
+        let pipeline = Arc::clone(&pipeline);
+        let h1 = h1.clone();
+        let h2 = h2.clone();
+        let mut conn_drain_rx = drain_tx.subscribe();
+        let conn_tuning = Arc::clone(&tuning);
+
+        tokio::spawn(async move {
+            let conn_guard = ConnGuard::new(pipeline);
+            let tls_stream = match tokio::time::timeout(
+                TLS_HANDSHAKE_TIMEOUT,
+                tls_state.accept_tls_stream(tcp_stream, Some(conn_local.ip())),
+            )
+            .await
+            {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(err)) => {
+                    tracing::debug!(error = %err, %client_addr, "TLS accept error");
+                    return;
+                }
+                Err(_) => {
+                    tracing::debug!(%client_addr, "TLS handshake timed out");
+                    return;
+                }
+            };
+            let (_, session) = tls_stream.get_ref();
+            let tls_sni = session.server_name().map(str::to_owned);
+            let is_h2 = session.alpn_protocol() == Some(b"h2");
+            if !is_h2
+                && conn_guard.pipeline().is_direct_h1_eligible()
+                && !conn_guard.pipeline().has_automatic_https()
+            {
+                Box::pin(serve_direct_h1_tls_connection(
+                    tls_stream,
+                    client_addr,
+                    conn_local,
+                    tls_sni,
+                    conn_drain_rx,
+                    conn_guard,
+                ))
+                .await;
+                return;
+            }
+            if is_h2 && conn_guard.pipeline().hooks().is_none() {
+                if conn_guard.pipeline().is_direct_h2_fast_eligible() {
+                    Box::pin(serve_zero_alloc_h2_tls_connection(
+                        tls_stream,
+                        client_addr,
+                        conn_local,
+                        tls_sni,
+                        conn_drain_rx,
+                        &conn_tuning,
+                        conn_guard,
+                    ))
+                    .await;
+                    return;
+                }
+                Box::pin(serve_direct_h2_tls_connection(
+                    tls_stream,
+                    client_addr,
+                    conn_local,
+                    tls_sni,
+                    conn_drain_rx,
+                    &conn_tuning,
+                    conn_guard,
+                ))
+                .await;
+                return;
+            }
+            let pipeline_svc = Arc::clone(conn_guard.pipeline());
+            let _guard = conn_guard;
+            let client_xff = format_ip_header_value(client_addr.ip());
+
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let pipeline = Arc::clone(&pipeline_svc);
+                let tls_sni = tls_sni.clone();
+                let client_xff = client_xff.clone();
+                async move {
+                    let protocol = if is_h2 || req.version() == http::Version::HTTP_2 {
+                        IngressProtocol::Http2
+                    } else {
+                        IngressProtocol::Http1
+                    };
+                    let conn_ctx = ConnContext {
+                        client_addr,
+                        local_addr: conn_local,
+                        is_tls: true,
+                        tls_sni,
+                        protocol,
+                    };
+                    let (parts, body) = req.into_parts();
+                    let boxed = Request::from_parts(parts, BoxBody::incoming(body));
+                    Ok::<_, Infallible>(
+                        Box::pin(pipeline.handle_with_xff(boxed, &conn_ctx, client_xff.as_ref()))
+                            .await,
+                    )
+                }
+            });
+
+            if is_h2 {
+                let (tracked, reclaim) = ReclaimableTlsIo::new(tls_stream);
+                {
+                    let mut conn = std::pin::pin!(h2.serve_connection(TokioIo::new(tracked), svc));
+                    tokio::select! {
+                        res = &mut conn => {
+                            if let Err(err) = res {
+                                tracing::debug!(error = %err, %client_addr, "HTTPS h2 connection ended");
+                            }
+                        }
+                        changed = conn_drain_rx.changed() => {
+                            if changed.is_ok() && *conn_drain_rx.borrow() {
+                                conn.as_mut().graceful_shutdown();
+                                if let Err(err) = conn.await {
+                                    tracing::debug!(error = %err, %client_addr, "HTTPS h2 connection ended during drain");
+                                }
+                            }
+                        }
+                    }
+                }
+                finish_reclaimed_tls_shutdown(reclaim).await;
+            } else {
+                let (tracked, reclaim) = ReclaimableTlsIo::new(tls_stream);
+                {
+                    let mut conn = std::pin::pin!(
+                        h1.serve_connection(TokioIo::new(tracked), svc)
+                            .with_upgrades()
+                    );
+                    tokio::select! {
+                        res = &mut conn => {
+                            if let Err(err) = res {
+                                tracing::debug!(error = %err, %client_addr, "HTTPS h1 connection ended");
+                            }
+                        }
+                        changed = conn_drain_rx.changed() => {
+                            if changed.is_ok() && *conn_drain_rx.borrow() {
+                                conn.as_mut().graceful_shutdown();
+                                if let Err(err) = conn.await {
+                                    tracing::debug!(error = %err, %client_addr, "HTTPS h1 connection ended during drain");
+                                }
+                            }
+                        }
+                    }
+                }
+                finish_reclaimed_tls_shutdown(reclaim).await;
+            }
+        });
+    };
+
     loop {
         if *shutdown.borrow() {
             break;
@@ -753,166 +924,18 @@ pub async fn serve_https_listener_with_tuning(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((tcp_stream, client_addr)) => {
-                        if pipeline.active_connections() >= pipeline.max_client_conns() {
-                            pipeline.evict_idle_connections();
+                        dispatch_one(tcp_stream, client_addr);
+                        let mut burst = 0usize;
+                        while burst < 63 {
+                            let mut cx = Context::from_waker(std::task::Waker::noop());
+                            match listener.poll_accept(&mut cx) {
+                                Poll::Ready(Ok((s, p))) => {
+                                    burst += 1;
+                                    dispatch_one(s, p);
+                                }
+                                _ => break,
+                            }
                         }
-                        apply_tcp_tuning(&tcp_stream, &tuning.tcp);
-                        let conn_local = if need_per_conn_local {
-                            tcp_stream.local_addr().unwrap_or(local_addr)
-                        } else {
-                            local_addr
-                        };
-                        let tls_state = Arc::clone(&tls_state);
-                        let pipeline = Arc::clone(&pipeline);
-                        let h1 = h1.clone();
-                        let h2 = h2.clone();
-                        let mut conn_drain_rx = drain_tx.subscribe();
-
-                        let conn_tuning = tuning.clone();
-                        tokio::spawn(async move {
-                            let conn_guard = ConnGuard::new(pipeline);
-                            let tls_stream = match tokio::time::timeout(
-                                TLS_HANDSHAKE_TIMEOUT,
-                                tls_state.accept_tls(tcp_stream),
-                            )
-                            .await
-                            {
-                                Ok(Ok(stream)) => stream,
-                                Ok(Err(err)) => {
-                                    tracing::debug!(error = %err, %client_addr, "TLS accept error");
-                                    return;
-                                }
-                                Err(_) => {
-                                    tracing::debug!(%client_addr, "TLS handshake timed out");
-                                    return;
-                                }
-                            };
-                            let (_, session) = tls_stream.get_ref();
-                            let tls_sni = session.server_name().map(str::to_owned);
-                            let is_h2 = session.alpn_protocol() == Some(b"h2");
-                            if !is_h2
-                                && conn_guard.pipeline().is_direct_h1_eligible()
-                                && !conn_guard.pipeline().has_automatic_https()
-                            {
-                                Box::pin(serve_direct_h1_tls_connection(
-                                    tls_stream,
-                                    client_addr,
-                                    conn_local,
-                                    tls_sni,
-                                    conn_drain_rx,
-                                    conn_guard,
-                                ))
-                                .await;
-                                return;
-                            }
-                            if is_h2 && conn_guard.pipeline().hooks().is_none() {
-                                if conn_guard.pipeline().is_direct_h2_fast_eligible() {
-                                    Box::pin(serve_zero_alloc_h2_tls_connection(
-                                        tls_stream,
-                                        client_addr,
-                                        conn_local,
-                                        tls_sni,
-                                        conn_drain_rx,
-                                        &conn_tuning,
-                                        conn_guard,
-                                    ))
-                                    .await;
-                                    return;
-                                }
-                                Box::pin(serve_direct_h2_tls_connection(
-                                    tls_stream,
-                                    client_addr,
-                                    conn_local,
-                                    tls_sni,
-                                    conn_drain_rx,
-                                    &conn_tuning,
-                                    conn_guard,
-                                ))
-                                .await;
-                                return;
-                            }
-                            let pipeline_svc = Arc::clone(conn_guard.pipeline());
-                            let _guard = conn_guard;
-                            let client_xff = format_ip_header_value(client_addr.ip());
-
-                            let svc = service_fn(move |req: Request<Incoming>| {
-                                let pipeline = Arc::clone(&pipeline_svc);
-                                let tls_sni = tls_sni.clone();
-                                let client_xff = client_xff.clone();
-                                async move {
-                                    let protocol = if is_h2 || req.version() == http::Version::HTTP_2 {
-                                        IngressProtocol::Http2
-                                    } else {
-                                        IngressProtocol::Http1
-                                    };
-                                    let conn_ctx = ConnContext {
-                                        client_addr,
-                                        local_addr: conn_local,
-                                        is_tls: true,
-                                        tls_sni,
-                                        protocol,
-                                    };
-                                    let (parts, body) = req.into_parts();
-                                    let boxed = Request::from_parts(parts, BoxBody::incoming(body));
-                                    Ok::<_, Infallible>(
-                                        Box::pin(pipeline.handle_with_xff(
-                                            boxed,
-                                            &conn_ctx,
-                                            client_xff.as_ref(),
-                                        ))
-                                        .await,
-                                    )
-                                }
-                            });
-
-                            if is_h2 {
-                                let (tracked, reclaim) = ReclaimableTlsIo::new(tls_stream);
-                                {
-                                    let mut conn =
-                                        std::pin::pin!(h2.serve_connection(TokioIo::new(tracked), svc));
-                                    tokio::select! {
-                                        res = &mut conn => {
-                                            if let Err(err) = res {
-                                                tracing::debug!(error = %err, %client_addr, "HTTPS h2 connection ended");
-                                            }
-                                        }
-                                        changed = conn_drain_rx.changed() => {
-                                            if changed.is_ok() && *conn_drain_rx.borrow() {
-                                                conn.as_mut().graceful_shutdown();
-                                                if let Err(err) = conn.await {
-                                                    tracing::debug!(error = %err, %client_addr, "HTTPS h2 connection ended during drain");
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                finish_reclaimed_tls_shutdown(reclaim).await;
-                            } else {
-                                let (tracked, reclaim) = ReclaimableTlsIo::new(tls_stream);
-                                {
-                                    let mut conn = std::pin::pin!(
-                                        h1.serve_connection(TokioIo::new(tracked), svc)
-                                            .with_upgrades()
-                                    );
-                                    tokio::select! {
-                                        res = &mut conn => {
-                                            if let Err(err) = res {
-                                                tracing::debug!(error = %err, %client_addr, "HTTPS h1 connection ended");
-                                            }
-                                        }
-                                        changed = conn_drain_rx.changed() => {
-                                            if changed.is_ok() && *conn_drain_rx.borrow() {
-                                                conn.as_mut().graceful_shutdown();
-                                                if let Err(err) = conn.await {
-                                                    tracing::debug!(error = %err, %client_addr, "HTTPS h1 connection ended during drain");
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                finish_reclaimed_tls_shutdown(reclaim).await;
-                            }
-                        });
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "HTTPS accept error");

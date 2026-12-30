@@ -2,6 +2,7 @@
 //! `Static` and `Module` deployments (bypassing `h2` crate slab/flow-control/`HeaderMap`
 //! overhead on steady-state responses while preserving full RFC 9113 + HPACK compliance).
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::{self, IoSlice, Write as _};
 use std::net::SocketAddr;
@@ -35,8 +36,28 @@ const H2_SERVER_CONN_WINDOW: u32 = 16 * 1024 * 1024;
 const H2_MAX_WINDOW_SIZE: i64 = 0x7fff_ffff;
 const H2_READ_BUF_CAP: usize = 2 * 1024;
 const H2_WRITE_BUF_CAP: usize = 32 * 1024;
-const H2_FLUSH_AT: usize = 64 * 1024;
+const H2_FLUSH_AT: usize = 96 * 1024;
 const H2_LARGE_DATA_REF_MIN_BYTES: usize = H2_MAX_FRAME_SIZE_DEFAULT;
+const H2_TLS_MAX_PLAINTEXT: usize = 16 * 1024;
+
+thread_local! {
+    static TL_H2_TLS_STAGE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn advance_h2_slices(slices: &[&[u8]], idx: &mut usize, off: &mut usize, mut n: usize) {
+    while *idx < slices.len() && n > 0 {
+        let rem = slices[*idx].len() - *off;
+        if n >= rem {
+            n -= rem;
+            *idx += 1;
+            *off = 0;
+        } else {
+            *off += n;
+            n = 0;
+        }
+    }
+}
 const H2_MAX_DRAIN_RECORDS: usize = 8;
 const H2_RECENT_CLOSED_CAP: usize = 64;
 const H2_INDEXED_MEMO_MAX_BYTES: usize = 64;
@@ -196,7 +217,7 @@ struct H2FastConn {
     memo_way_cursor: [u8; H2_INDEXED_MEMO_SETS],
     approx_now: Instant,
     write_buf: BytesMut,
-    large_data_refs: SmallVec<[(usize, Bytes); 8]>,
+    large_data_refs: SmallVec<[(usize, Bytes); 16]>,
     large_data_total: usize,
     expecting_cont: Option<PendingCont>,
     last_client_stream_id: u32,
@@ -676,9 +697,12 @@ impl H2FastConn {
         let enc_ep = self.hpack_enc.table_epoch();
         let now = self.approx_now;
         let base = memo_set_base(block);
+        let mut inline_dispatched = false;
         let mut hpack_hit: Option<([u8; 5], u8, Bytes)> = None;
         let mut hit: Option<(bool, Option<StaticResponse>)> = None;
         let mut refresh_hpack_slot: Option<(usize, StaticResponse)> = None;
+        let max_fs = self.peer_max_frame_size.max(H2_MAX_FRAME_SIZE_DEFAULT);
+        let avail = self.conn_send_window.min(self.peer_initial_window_size);
         for slot_idx in base..base + H2_INDEXED_MEMO_WAYS {
             if let Some(m) = memo_tbl[slot_idx].as_mut()
                 && usize::from(m.raw_len) == block.len()
@@ -698,8 +722,31 @@ impl H2FastConn {
                             && now.saturating_duration_since(sh.cached_at) < ttl
                         {
                             if !m.is_head && sh.hpack_len > 0 && sh.enc_epoch == enc_ep {
-                                hpack_hit =
-                                    Some((sh.hpack_bytes, sh.hpack_len, sh.resp.body.clone()));
+                                let body_bytes = sh.resp.body.as_ref();
+                                let hlen = usize::from(sh.hpack_len);
+                                if body_bytes.len() < H2_LARGE_DATA_REF_MIN_BYTES
+                                    && avail >= to_i64(body_bytes.len())
+                                {
+                                    write_frame_header(
+                                        &mut self.write_buf,
+                                        hlen,
+                                        FRAME_HEADERS,
+                                        FLAG_END_HEADERS,
+                                        sid,
+                                    );
+                                    self.write_buf.extend_from_slice(&sh.hpack_bytes[..hlen]);
+                                    write_data_slice_contiguous(
+                                        &mut self.write_buf,
+                                        sid,
+                                        body_bytes,
+                                        max_fs,
+                                    );
+                                    self.conn_send_window -= to_i64(body_bytes.len());
+                                    inline_dispatched = true;
+                                } else {
+                                    hpack_hit =
+                                        Some((sh.hpack_bytes, sh.hpack_len, sh.resp.body.clone()));
+                                }
                             } else {
                                 hit = Some((m.is_head, Some(sh.resp.clone())));
                             }
@@ -747,6 +794,10 @@ impl H2FastConn {
                 }
                 break;
             }
+        }
+        if inline_dispatched {
+            self.mark_closed(sid);
+            return true;
         }
         if let Some((hbytes, hlen, body)) = hpack_hit {
             write_frame_header(
@@ -1374,6 +1425,7 @@ impl H2FastConn {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn send_module_response(&mut self, sid: u32, is_head: bool) {
         let body_len = self.mod_resp.body_len();
         if !is_head
@@ -1387,14 +1439,51 @@ impl H2FastConn {
             && self.peer_initial_window_size >= to_i64(body_len)
         {
             if body_len == 0 {
-                write_frame_header(
-                    &mut self.write_buf,
+                let sb = (sid & 0x7fff_ffff).to_be_bytes();
+                let pkt = [
+                    0,
+                    0,
                     2,
                     FRAME_HEADERS,
                     FLAG_END_STREAM | FLAG_END_HEADERS,
-                    sid,
-                );
-                self.write_buf.extend_from_slice(&[0x88, ct_idx_byte]);
+                    sb[0],
+                    sb[1],
+                    sb[2],
+                    sb[3],
+                    0x88,
+                    ct_idx_byte,
+                ];
+                self.write_buf.extend_from_slice(&pkt);
+            } else if body_len <= 16 {
+                let sb = (sid & 0x7fff_ffff).to_be_bytes();
+                let mut pkt = [0u8; 36];
+                pkt[..11].copy_from_slice(&[
+                    0,
+                    0,
+                    2,
+                    FRAME_HEADERS,
+                    FLAG_END_HEADERS,
+                    sb[0],
+                    sb[1],
+                    sb[2],
+                    sb[3],
+                    0x88,
+                    ct_idx_byte,
+                ]);
+                pkt[11..20].copy_from_slice(&[
+                    0,
+                    0,
+                    u8::try_from(body_len).unwrap_or(0),
+                    FRAME_DATA,
+                    FLAG_END_STREAM,
+                    sb[0],
+                    sb[1],
+                    sb[2],
+                    sb[3],
+                ]);
+                pkt[20..20 + body_len].copy_from_slice(self.mod_resp.body_bytes());
+                self.write_buf.extend_from_slice(&pkt[..20 + body_len]);
+                self.conn_send_window -= to_i64(body_len);
             } else {
                 write_frame_header(&mut self.write_buf, 2, FRAME_HEADERS, FLAG_END_HEADERS, sid);
                 self.write_buf.extend_from_slice(&[0x88, ct_idx_byte]);
@@ -1523,7 +1612,16 @@ impl H2FastConn {
             );
             self.write_buf
                 .extend_from_slice(&idx_bytes[..usize::from(n)]);
-            self.write_data_or_queue(sid, sresp.body.clone());
+            let body_bytes = sresp.body.as_ref();
+            let max_fs = self.peer_max_frame_size.max(H2_MAX_FRAME_SIZE_DEFAULT);
+            let avail = self.conn_send_window.min(self.peer_initial_window_size);
+            if body_bytes.len() < H2_LARGE_DATA_REF_MIN_BYTES && avail >= to_i64(body_bytes.len()) {
+                write_data_slice_contiguous(&mut self.write_buf, sid, body_bytes, max_fs);
+                self.conn_send_window -= to_i64(body_bytes.len());
+                self.mark_closed(sid);
+            } else {
+                self.write_data_or_queue(sid, sresp.body.clone());
+            }
             return;
         }
         let mut h = std::mem::take(&mut self.hpack_scratch);
@@ -1561,7 +1659,16 @@ impl H2FastConn {
         if send_empty {
             self.mark_closed(sid);
         } else {
-            self.write_data_or_queue(sid, sresp.body.clone());
+            let body_bytes = sresp.body.as_ref();
+            let max_fs = self.peer_max_frame_size.max(H2_MAX_FRAME_SIZE_DEFAULT);
+            let avail = self.conn_send_window.min(self.peer_initial_window_size);
+            if body_bytes.len() < H2_LARGE_DATA_REF_MIN_BYTES && avail >= to_i64(body_bytes.len()) {
+                write_data_slice_contiguous(&mut self.write_buf, sid, body_bytes, max_fs);
+                self.conn_send_window -= to_i64(body_bytes.len());
+                self.mark_closed(sid);
+            } else {
+                self.write_data_or_queue(sid, sresp.body.clone());
+            }
         }
     }
 
@@ -1721,6 +1828,21 @@ fn to_i64(n: usize) -> i64 {
 }
 
 #[inline]
+fn write_data_slice_contiguous(dst: &mut BytesMut, sid: u32, data: &[u8], max_fs: usize) {
+    let mut off = 0usize;
+    let frames = data.len().div_ceil(max_fs);
+    dst.reserve(data.len() + frames * H2_FRAME_HEADER_LEN);
+    while off < data.len() {
+        let chunk = (data.len() - off).min(max_fs);
+        let is_last = off + chunk >= data.len();
+        let flags = if is_last { FLAG_END_STREAM } else { 0 };
+        write_frame_header(dst, chunk, FRAME_DATA, flags, sid);
+        dst.extend_from_slice(&data[off..off + chunk]);
+        off += chunk;
+    }
+}
+
+#[inline]
 fn write_frame_header(dst: &mut BytesMut, len: usize, ftype: u8, flags: u8, sid: u32) {
     let lb = u32::try_from(len).unwrap_or(0).to_be_bytes();
     let sb = (sid & 0x7fff_ffff).to_be_bytes();
@@ -1866,6 +1988,9 @@ async fn flush_write_buf(
                 }
                 Ok(n) => {
                     off += n;
+                    if off >= buf.len() {
+                        break;
+                    }
                     while session.wants_write() {
                         match session.write_tls(&mut TryTcpIo(io)) {
                             Ok(0) => {
@@ -1888,6 +2013,22 @@ async fn flush_write_buf(
                 Err(e) => {
                     hit_err = Some(e);
                     break;
+                }
+            }
+        }
+        if hit_err.is_none() {
+            while session.wants_write() {
+                match session.write_tls(&mut TryTcpIo(io)) {
+                    Ok(0) => {
+                        hit_err = Some(io::Error::new(io::ErrorKind::WriteZero, "h2 write zero"));
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => {
+                        hit_err = Some(e);
+                        break;
+                    }
                 }
             }
         }
@@ -1934,7 +2075,7 @@ async fn flush_vectored_slices(
     write_buf: &[u8],
     refs: &[(usize, Bytes)],
 ) -> io::Result<()> {
-    let mut slices: SmallVec<[&[u8]; 18]> = SmallVec::with_capacity(refs.len() * 2 + 1);
+    let mut slices: SmallVec<[&[u8]; 34]> = SmallVec::with_capacity(refs.len() * 2 + 1);
     let mut prev = 0usize;
     for (hdr_end, bytes) in refs {
         if *hdr_end > prev {
@@ -1952,61 +2093,147 @@ async fn flush_vectored_slices(
     let mut off = 0usize;
     {
         let (io, session) = tls.get_mut();
-        while idx < slices.len() {
-            let mut ios: SmallVec<[IoSlice<'_>; 18]> = SmallVec::with_capacity(slices.len() - idx);
-            ios.push(IoSlice::new(&slices[idx][off..]));
-            for s in &slices[idx + 1..] {
-                ios.push(IoSlice::new(s));
+        let sync_res: io::Result<()> = TL_H2_TLS_STAGE.with(|cell| {
+            let mut stage = cell.borrow_mut();
+            let cap = stage.capacity();
+            if cap < H2_TLS_MAX_PLAINTEXT {
+                stage.reserve(H2_TLS_MAX_PLAINTEXT - cap);
             }
-            match session.writer().write_vectored(&ios) {
-                Ok(0) => {
-                    while session.wants_write() {
-                        match session.write_tls(&mut TryTcpIo(io)) {
-                            Ok(0) => {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::WriteZero,
-                                    "h2 write zero",
-                                ));
-                            }
-                            Ok(_) => {}
-                            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    break;
+            while idx < slices.len() {
+                let rem_cur = &slices[idx][off..];
+                if rem_cur.is_empty() {
+                    idx += 1;
+                    off = 0;
+                    continue;
                 }
-                Ok(mut n) => {
-                    while idx < slices.len() && n > 0 {
-                        let rem = slices[idx].len() - off;
-                        if n >= rem {
-                            n -= rem;
-                            idx += 1;
-                            off = 0;
-                        } else {
+                // Zero-copy fast path for full 16 KiB TLS-record-aligned multiples; trailing
+                // bytes (< 16 KiB) fall through to `stage` so they coalesce with the next H2
+                // frame header instead of emitting a tiny TLS record.
+                let full = rem_cur.len() & !(H2_TLS_MAX_PLAINTEXT - 1);
+                if full >= H2_TLS_MAX_PLAINTEXT {
+                    match session.writer().write(&rem_cur[..full]) {
+                        Ok(0) => {
+                            while session.wants_write() {
+                                match session.write_tls(&mut TryTcpIo(io)) {
+                                    Ok(0) => {
+                                        return Err(io::Error::new(
+                                            io::ErrorKind::WriteZero,
+                                            "h2 write zero",
+                                        ));
+                                    }
+                                    Ok(_) => {}
+                                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                            break;
+                        }
+                        Ok(n) => {
                             off += n;
-                            n = 0;
-                        }
-                    }
-                    while session.wants_write() {
-                        match session.write_tls(&mut TryTcpIo(io)) {
-                            Ok(0) => {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::WriteZero,
-                                    "h2 write zero",
-                                ));
+                            if off >= slices[idx].len() {
+                                idx += 1;
+                                off = 0;
                             }
-                            Ok(_) => {}
-                            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                            Err(e) => return Err(e),
+                            if n < full {
+                                while session.wants_write() {
+                                    match session.write_tls(&mut TryTcpIo(io)) {
+                                        Ok(0) => {
+                                            return Err(io::Error::new(
+                                                io::ErrorKind::WriteZero,
+                                                "h2 write zero",
+                                            ));
+                                        }
+                                        Ok(_) => {}
+                                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                            break;
+                                        }
+                                        Err(e) => return Err(e),
+                                    }
+                                }
+                            }
+                            continue;
                         }
+                        Err(e) => return Err(e),
                     }
                 }
+                // Pack adjacent H2 frame headers and partial body slices into a single full
+                // 16 KiB TLS plaintext record (zero Vec<&[u8]> alloc, zero 9-byte TLS records).
+                stage.clear();
+                let mut pidx = idx;
+                let mut poff = off;
+                while pidx < slices.len() && stage.len() < H2_TLS_MAX_PLAINTEXT {
+                    let s = &slices[pidx][poff..];
+                    if s.is_empty() {
+                        pidx += 1;
+                        poff = 0;
+                        continue;
+                    }
+                    let take = s.len().min(H2_TLS_MAX_PLAINTEXT - stage.len());
+                    stage.extend_from_slice(&s[..take]);
+                    poff += take;
+                    if poff >= slices[pidx].len() {
+                        pidx += 1;
+                        poff = 0;
+                    }
+                }
+                match session.writer().write(&stage) {
+                    Ok(0) => {
+                        while session.wants_write() {
+                            match session.write_tls(&mut TryTcpIo(io)) {
+                                Ok(0) => {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::WriteZero,
+                                        "h2 write zero",
+                                    ));
+                                }
+                                Ok(_) => {}
+                                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        break;
+                    }
+                    Ok(n) => {
+                        if n == stage.len() {
+                            idx = pidx;
+                            off = poff;
+                        } else {
+                            advance_h2_slices(&slices, &mut idx, &mut off, n);
+                            while session.wants_write() {
+                                match session.write_tls(&mut TryTcpIo(io)) {
+                                    Ok(0) => {
+                                        return Err(io::Error::new(
+                                            io::ErrorKind::WriteZero,
+                                            "h2 write zero",
+                                        ));
+                                    }
+                                    Ok(_) => {}
+                                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            stage.clear();
+            Ok(())
+        });
+        sync_res?;
+        while session.wants_write() {
+            match session.write_tls(&mut TryTcpIo(io)) {
+                Ok(0) => {
+                    return Err(io::Error::new(io::ErrorKind::WriteZero, "h2 write zero"));
+                }
+                Ok(_) => {}
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) => return Err(e),
             }
         }
     }
     while idx < slices.len() {
-        let mut ios: SmallVec<[IoSlice<'_>; 18]> = SmallVec::with_capacity(slices.len() - idx);
+        let mut ios: SmallVec<[IoSlice<'_>; 34]> = SmallVec::with_capacity(slices.len() - idx);
         ios.push(IoSlice::new(&slices[idx][off..]));
         for s in &slices[idx + 1..] {
             ios.push(IoSlice::new(s));

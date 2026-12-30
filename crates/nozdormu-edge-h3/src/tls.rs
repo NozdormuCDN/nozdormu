@@ -104,12 +104,31 @@ pub fn build_quic_server_config_with_router(
         options,
         alpn_protocols,
     )
-    .map(|(cfg, _)| cfg)
+    .map(|(cfg, _, _)| cfg)
+}
+
+#[inline]
+pub(crate) fn compute_loopback_udp_payload(lo_mtu: usize) -> (u16, u16) {
+    let v4 = u16::try_from(lo_mtu.saturating_sub(28).clamp(1200, 64_512)).unwrap_or(1200);
+    let v6 = u16::try_from(lo_mtu.saturating_sub(48).clamp(1200, 64_512)).unwrap_or(1200);
+    (v4, v6)
+}
+
+fn read_loopback_mtu() -> usize {
+    #[cfg(target_os = "linux")]
+    if let Ok(text) = std::fs::read_to_string("/sys/class/net/lo/mtu")
+        && let Ok(mtu) = text.trim().parse::<usize>()
+        && mtu >= 1280
+    {
+        return mtu;
+    }
+    65_536
 }
 
 fn build_quic_transport_config(
     options: H3TransportOptions,
     initial_mtu: Option<u16>,
+    upper_bound_mtu: u16,
 ) -> quinn::TransportConfig {
     let max_window = options
         .max_window_bytes
@@ -123,10 +142,14 @@ fn build_quic_transport_config(
     if let Some(mtu) = initial_mtu {
         transport.initial_mtu(mtu);
     }
-    let mut mtud = quinn::MtuDiscoveryConfig::default();
-    mtud.upper_bound(64_512);
-    mtud.minimum_change(64);
-    transport.mtu_discovery_config(Some(mtud));
+    if initial_mtu == Some(upper_bound_mtu) {
+        transport.mtu_discovery_config(None);
+    } else {
+        let mut mtud = quinn::MtuDiscoveryConfig::default();
+        mtud.upper_bound(upper_bound_mtu);
+        mtud.minimum_change(64);
+        transport.mtu_discovery_config(Some(mtud));
+    }
     if let Ok(idle) = quinn::IdleTimeout::try_from(std::time::Duration::from_secs(30)) {
         transport.max_idle_timeout(Some(idle));
     }
@@ -149,15 +172,20 @@ fn build_quic_transport_config(
                 cubic.initial_window(max_window.min(4 * 1024 * 1024));
                 Arc::new(cubic)
             }
-            _ => build_controller_factory(options),
+            crate::congestion::H3CongestionAlgo::NewReno => {
+                let mut reno = quinn::congestion::NewRenoConfig::default();
+                reno.initial_window(max_window.min(4 * 1024 * 1024));
+                Arc::new(reno)
+            }
+            crate::congestion::H3CongestionAlgo::Bbr => build_controller_factory(options),
         };
     transport.congestion_controller_factory(cc_factory);
     transport
 }
 
-/// Builds both the standard WAN `quinn::ServerConfig` (`initial_mtu = 1200`) and a loopback
-/// `quinn_proto::ServerConfig` (`initial_mtu = 64_512`, `min_mtu = 1200`) sharing the exact same
-/// TLS/crypto state.
+/// Builds the standard WAN `quinn::ServerConfig` (`initial_mtu = 1200`) plus loopback IPv4/IPv6
+/// `quinn_proto::ServerConfig`s sized directly from `/sys/class/net/lo/mtu` (avoiding black-hole
+/// fallback to `1200` on `lo_mtu = 1500` hosts while keeping `64_512` on `lo_mtu = 65536`).
 ///
 /// # Errors
 ///
@@ -168,7 +196,14 @@ pub(crate) fn build_quic_server_config_pair_with_router(
     pqc_strict: bool,
     options: H3TransportOptions,
     alpn_protocols: &[String],
-) -> Result<(quinn::ServerConfig, Arc<quinn_proto::ServerConfig>), H3Error> {
+) -> Result<
+    (
+        quinn::ServerConfig,
+        Arc<quinn_proto::ServerConfig>,
+        Arc<quinn_proto::ServerConfig>,
+    ),
+    H3Error,
+> {
     let resolver = Arc::new(H3CertResolver {
         sni_router,
         local_ip,
@@ -194,13 +229,26 @@ pub(crate) fn build_quic_server_config_pair_with_router(
     let strict_crypto: Arc<dyn quinn_proto::crypto::ServerConfig> =
         Arc::new(StrictRfc9001QuicServerConfig(Arc::new(quic_crypto)));
 
+    let (lo_v4_mtu, lo_v6_mtu) = compute_loopback_udp_payload(read_loopback_mtu());
+
     let mut wan_cfg = quinn::ServerConfig::with_crypto(Arc::clone(&strict_crypto));
-    wan_cfg.transport_config(Arc::new(build_quic_transport_config(options, None)));
+    wan_cfg.transport_config(Arc::new(build_quic_transport_config(options, None, 64_512)));
 
-    let mut lo_cfg = quinn_proto::ServerConfig::with_crypto(strict_crypto);
-    lo_cfg.transport_config(Arc::new(build_quic_transport_config(options, Some(64_512))));
+    let mut lo_v4_cfg = quinn_proto::ServerConfig::with_crypto(Arc::clone(&strict_crypto));
+    lo_v4_cfg.transport_config(Arc::new(build_quic_transport_config(
+        options,
+        Some(lo_v4_mtu),
+        lo_v4_mtu,
+    )));
 
-    Ok((wan_cfg, Arc::new(lo_cfg)))
+    let mut lo_v6_cfg = quinn_proto::ServerConfig::with_crypto(strict_crypto);
+    lo_v6_cfg.transport_config(Arc::new(build_quic_transport_config(
+        options,
+        Some(lo_v6_mtu),
+        lo_v6_mtu,
+    )));
+
+    Ok((wan_cfg, Arc::new(lo_v4_cfg), Arc::new(lo_v6_cfg)))
 }
 
 /// Thin wrapper enforcing RFC 9001 §8.2: QUIC v1 `ClientHello` messages MUST carry the finalized
@@ -497,5 +545,15 @@ mod tests {
             client_hello_missing_v1_transport_params(&no_exts),
             Some(true)
         );
+    }
+
+    #[test]
+    fn loopback_udp_payload_respects_interface_mtu() {
+        assert_eq!(super::compute_loopback_udp_payload(1500), (1472, 1452));
+        assert_eq!(
+            super::compute_loopback_udp_payload(65_536),
+            (64_512, 64_512)
+        );
+        assert_eq!(super::compute_loopback_udp_payload(1200), (1200, 1200));
     }
 }

@@ -78,7 +78,7 @@ const SETTING_QPACK_BLOCKED_STREAMS: u64 = 0x07;
 const MAX_RECV_BATCHES_PER_TURN: usize = 64;
 const MAX_GSO_TRANSMITS_PER_CONN: usize = 32;
 const MAX_SAFE_GSO_PAYLOAD_BYTES: usize = 62 * 1024;
-const MAX_TX_BUF_CAP: usize = 128 * 1024;
+const MAX_TX_BUF_CAP: usize = 96 * 1024;
 const MAX_QPACK_MEMO_HDR_BYTES: usize = 96;
 const QPACK_MEMO_SLOTS: usize = 64;
 const QPACK_MEMO_WAYS: usize = 4;
@@ -105,7 +105,8 @@ pub struct BoundH3FastEndpoint {
     io: UdpSocket,
     udp_state: UdpSocketState,
     endpoint: Endpoint,
-    loopback_server_config: Arc<quinn_proto::ServerConfig>,
+    loopback_v4_server_config: Arc<quinn_proto::ServerConfig>,
+    loopback_v6_server_config: Arc<quinn_proto::ServerConfig>,
     local_addr: SocketAddr,
     max_gso_segments: usize,
     gro_segments: usize,
@@ -155,13 +156,14 @@ pub fn bind_h3_optimal_with_router(
 ) -> Result<H3OptimalEndpoint, H3Error> {
     if cfg!(not(feature = "experimental-generation")) && fast_eligible {
         let local_addr = socket.local_addr()?;
-        let (server_config, loopback_server_config) = build_quic_server_config_pair_with_router(
-            router,
-            Some(local_addr.ip()),
-            pqc_strict,
-            options,
-            alpn_protocols,
-        )?;
+        let (server_config, loopback_v4_server_config, loopback_v6_server_config) =
+            build_quic_server_config_pair_with_router(
+                router,
+                Some(local_addr.ip()),
+                pqc_strict,
+                options,
+                alpn_protocols,
+            )?;
         let udp_state = UdpSocketState::new((&socket).into())?;
         let allow_mtud = !udp_state.may_fragment();
         let max_gso_segments = udp_state.max_gso_segments().max(1);
@@ -179,7 +181,8 @@ pub fn bind_h3_optimal_with_router(
             io,
             udp_state,
             endpoint,
-            loopback_server_config,
+            loopback_v4_server_config,
+            loopback_v6_server_config,
             local_addr,
             max_gso_segments,
             gro_segments,
@@ -513,11 +516,50 @@ impl Drop for FastConnGuard {
 }
 
 #[derive(Clone)]
-struct MemoStaticHit {
-    resp: StaticResponse,
-    wire_frame: Option<Bytes>,
-    cached_at: Instant,
-    epoch: u64,
+enum MemoStaticHit {
+    Wire {
+        frame: Bytes,
+        cached_at: Instant,
+        epoch: u64,
+    },
+    Resp {
+        resp: StaticResponse,
+        cached_at: Instant,
+        epoch: u64,
+    },
+}
+
+impl MemoStaticHit {
+    #[inline]
+    fn from_response(resp: StaticResponse, is_head: bool, cached_at: Instant, epoch: u64) -> Self {
+        if let Some(frame) = build_static_h3_wire_frame(&resp, is_head) {
+            Self::Wire {
+                frame,
+                cached_at,
+                epoch,
+            }
+        } else {
+            Self::Resp {
+                resp,
+                cached_at,
+                epoch,
+            }
+        }
+    }
+
+    #[inline]
+    const fn cached_at(&self) -> Instant {
+        match self {
+            Self::Wire { cached_at, .. } | Self::Resp { cached_at, .. } => *cached_at,
+        }
+    }
+
+    #[inline]
+    const fn epoch(&self) -> u64 {
+        match self {
+            Self::Wire { epoch, .. } | Self::Resp { epoch, .. } => *epoch,
+        }
+    }
 }
 
 fn build_static_h3_wire_frame(sresp: &StaticResponse, is_head: bool) -> Option<Bytes> {
@@ -1222,7 +1264,7 @@ impl FastH3Conn {
         // Ultra-fast 1-shot path for GET/HEAD requests arriving completely in a single packet!
         if fin
             && extra_chunks.is_empty()
-            && !self.bidi_states.contains_key(&sid)
+            && (self.bidi_states.is_empty() || !self.bidi_states.contains_key(&sid))
             && let Some(ref single) = first_chunk
             && let Some((hdr_block, body_slice)) = try_parse_single_h3_request(single.as_ref())
         {
@@ -1391,13 +1433,16 @@ impl FastH3Conn {
                         let cur_ep = srv.fast_epoch();
                         if !ttl.is_zero()
                             && let Some(ref sh) = m.static_hit
-                            && sh.epoch == cur_ep
-                            && now.saturating_duration_since(sh.cached_at) < ttl
+                            && sh.epoch() == cur_ep
+                            && now.saturating_duration_since(sh.cached_at()) < ttl
                         {
-                            if let Some(ref wf) = sh.wire_frame {
-                                wire_hit = Some(wf.clone());
-                            } else {
-                                memo_hit = Some((m.is_head, Some(sh.resp.clone())));
+                            match sh {
+                                MemoStaticHit::Wire { frame, .. } => {
+                                    wire_hit = Some(frame.clone());
+                                }
+                                MemoStaticHit::Resp { resp, .. } => {
+                                    memo_hit = Some((m.is_head, Some(resp.clone())));
+                                }
                             }
                         } else if let Ok(path_str) = std::str::from_utf8(m.path.as_slice()) {
                             let ae = m
@@ -1409,18 +1454,21 @@ impl FastH3Conn {
                                 && fresh.status == http::StatusCode::OK
                                 && fresh.content_range.is_none()
                             {
-                                let wire_frame = build_static_h3_wire_frame(&fresh, m.is_head);
-                                if let Some(ref wf) = wire_frame {
-                                    wire_hit = Some(wf.clone());
-                                } else {
-                                    memo_hit = Some((m.is_head, Some(fresh.clone())));
+                                let hit = MemoStaticHit::from_response(
+                                    fresh,
+                                    m.is_head,
+                                    now,
+                                    srv.fast_epoch(),
+                                );
+                                match &hit {
+                                    MemoStaticHit::Wire { frame, .. } => {
+                                        wire_hit = Some(frame.clone());
+                                    }
+                                    MemoStaticHit::Resp { resp, .. } => {
+                                        memo_hit = Some((m.is_head, Some(resp.clone())));
+                                    }
                                 }
-                                m.static_hit = Some(MemoStaticHit {
-                                    resp: fresh,
-                                    wire_frame,
-                                    cached_at: now,
-                                    epoch: srv.fast_epoch(),
-                                });
+                                m.static_hit = Some(hit);
                             } else {
                                 m.static_hit = None;
                                 memo_hit = Some((m.is_head, Some(fresh)));
@@ -1594,12 +1642,12 @@ impl FastH3Conn {
                         && sr.status == http::StatusCode::OK
                         && sr.content_range.is_none() =>
                 {
-                    Some(MemoStaticHit {
-                        wire_frame: build_static_h3_wire_frame(sr, is_head),
-                        resp: sr.clone(),
-                        cached_at: now,
-                        epoch: srv.fast_epoch(),
-                    })
+                    Some(MemoStaticHit::from_response(
+                        sr.clone(),
+                        is_head,
+                        now,
+                        srv.fast_epoch(),
+                    ))
                 }
                 _ => None,
             };
@@ -2323,9 +2371,9 @@ async fn serve_h3_fast_endpoint(
         .saturating_mul(ep.gro_segments)
         .clamp(16 * 1024, 64 * 1024);
     let mut recv_buf: Option<Box<[u8]>> = None;
-    let mut rx_arena = BytesMut::new();
-    let mut tx_buf = Vec::new();
-    let mut resp_buf = Vec::new();
+    let mut rx_arena = BytesMut::with_capacity(64 * 1024);
+    let mut tx_buf = Vec::with_capacity(MAX_TX_BUF_CAP);
+    let mut resp_buf = Vec::with_capacity(2048);
     let mut conns: FxHashMap<ConnectionHandle, FastH3Conn> = FxHashMap::default();
     let mut extra_sockets: FxHashMap<ConnectionHandle, (UdpSocket, UdpSocketState)> =
         FxHashMap::default();
@@ -2404,9 +2452,16 @@ async fn serve_h3_fast_endpoint(
                             let tr = ep.endpoint.refuse(incoming, &mut resp_buf);
                             let _ = try_send_udp(&ep.io, &ep.udp_state, &tr, &resp_buf[..tr.size]);
                         } else {
-                            let is_lo = incoming.remote_address().ip().to_canonical().is_loopback();
-                            let override_cfg =
-                                is_lo.then(|| Arc::clone(&ep.loopback_server_config));
+                            let canon = incoming.remote_address().ip().to_canonical();
+                            let override_cfg = if canon.is_loopback() {
+                                Some(Arc::clone(if canon.is_ipv4() {
+                                    &ep.loopback_v4_server_config
+                                } else {
+                                    &ep.loopback_v6_server_config
+                                }))
+                            } else {
+                                None
+                            };
                             match ep
                                 .endpoint
                                 .accept(incoming, hnow, &mut resp_buf, override_cfg)
@@ -2478,7 +2533,7 @@ async fn serve_h3_fast_endpoint(
                         }
                         let stride = meta.stride.max(1);
                         if rx_arena.capacity() - rx_arena.len() < meta.len {
-                            rx_arena.reserve((meta.len * 4).max(256 * 1024));
+                            rx_arena.reserve((meta.len * 2).max(64 * 1024));
                         }
                         rx_arena.extend_from_slice(&buf[..meta.len]);
                         let mut data = rx_arena.split();
@@ -2567,13 +2622,16 @@ async fn serve_h3_fast_endpoint(
                                             &resp_buf[..tr.size],
                                         );
                                     } else {
-                                        let is_lo = incoming
-                                            .remote_address()
-                                            .ip()
-                                            .to_canonical()
-                                            .is_loopback();
-                                        let override_cfg =
-                                            is_lo.then(|| Arc::clone(&ep.loopback_server_config));
+                                        let canon = incoming.remote_address().ip().to_canonical();
+                                        let override_cfg = if canon.is_loopback() {
+                                            Some(Arc::clone(if canon.is_ipv4() {
+                                                &ep.loopback_v4_server_config
+                                            } else {
+                                                &ep.loopback_v6_server_config
+                                            }))
+                                        } else {
+                                            None
+                                        };
                                         match ep.endpoint.accept(
                                             incoming,
                                             now,
@@ -2710,8 +2768,12 @@ async fn serve_h3_fast_endpoint(
         // 2. Drive dirty connections (application events, endpoint events, full-GSO transmits).
         let mut to_remove = SmallVec::<[ConnectionHandle; 8]>::new();
         let mut requeue = SmallVec::<[ConnectionHandle; 8]>::new();
-        let max_gso = ep.udp_state.max_gso_segments().max(1);
-        let drive_now = Instant::now();
+        let max_gso = ep.max_gso_segments;
+        let drive_now = if dirty.is_empty() {
+            now
+        } else {
+            Instant::now()
+        };
         while let Some(ch) = dirty.pop_front() {
             let Some(c) = conns.get_mut(&ch) else {
                 continue;
@@ -2941,8 +3003,16 @@ async fn serve_h3_fast_endpoint(
                         let tr = ep.endpoint.refuse(incoming, &mut resp_buf);
                         let _ = try_send_udp(&ep.io, &ep.udp_state, &tr, &resp_buf[..tr.size]);
                     } else {
-                        let is_lo = incoming.remote_address().ip().to_canonical().is_loopback();
-                        let override_cfg = is_lo.then(|| Arc::clone(&ep.loopback_server_config));
+                        let canon = incoming.remote_address().ip().to_canonical();
+                        let override_cfg = if canon.is_loopback() {
+                            Some(Arc::clone(if canon.is_ipv4() {
+                                &ep.loopback_v4_server_config
+                            } else {
+                                &ep.loopback_v6_server_config
+                            }))
+                        } else {
+                            None
+                        };
                         match ep
                             .endpoint
                             .accept(incoming, hnow, &mut resp_buf, override_cfg)

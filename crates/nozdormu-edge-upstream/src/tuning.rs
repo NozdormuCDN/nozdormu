@@ -113,6 +113,23 @@ pub struct IngressTransportTuning {
     pub h2: H2WindowTuning,
 }
 
+/// Enables `TCP_NODELAY` on a listening socket so accepted sockets inherit it on Linux,
+/// returning `true` when per-accept `setsockopt(TCP_NODELAY)` can be safely skipped.
+#[must_use]
+pub fn enable_listener_nodelay(listener: &tokio::net::TcpListener) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        socket2::SockRef::from(listener)
+            .set_tcp_nodelay(true)
+            .is_ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = listener;
+        false
+    }
+}
+
 /// Applies `TCP_NODELAY`, optional `TCP_NOTSENT_LOWAT`, and Linux-gated optional `TCP_CONGESTION`
 /// to `stream` without ever failing `accept()` or `connect()`.
 pub fn apply_tcp_tuning(stream: &TcpStream, tuning: &TcpTransportTuning) {

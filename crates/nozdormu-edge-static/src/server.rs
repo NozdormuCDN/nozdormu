@@ -272,6 +272,19 @@ impl std::fmt::Debug for StaticFileServer {
     }
 }
 
+const MAX_TL_PRIVATE_COPY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TL_PRIVATE_ENTRY_BYTES: usize = 256 * 1024;
+
+struct TlPrivateStaticCache {
+    server_id: u64,
+    epoch: u64,
+    map: FastStaticMap,
+}
+
+thread_local! {
+    static TL_STATIC_FAST: RefCell<Option<TlPrivateStaticCache>> = const { RefCell::new(None) };
+}
+
 impl StaticFileServer {
     /// Creates a new [`StaticFileServer`].
     ///
@@ -393,28 +406,42 @@ impl StaticFileServer {
         self.serve_with_encodings(method, raw_path, accepted, range_header)
     }
 
-    fn try_serve_fast(
+    /// Zero-refcount fast path for `GET` `200 OK` cache hits (no `Range` header), borrowing
+    /// the thread-local cached `h1_head_prefix` slice and `&Bytes` body without cloning either
+    /// `Bytes` (callers may clone `body` strictly on rare partial-write `WouldBlock` paths).
+    pub fn try_with_fast_ok<R>(
+        &self,
+        raw_path: &str,
+        accept_encoding: Option<&str>,
+        f: impl FnOnce(&[u8], &Bytes) -> R,
+    ) -> Option<R> {
+        let ttl = self.revalidate_ttl();
+        if ttl.is_zero() || !is_fast_cache_clean_path(raw_path) {
+            return None;
+        }
+        let accepted = if self.config.precompressed {
+            accept_encoding.map_or_else(AcceptedEncodings::default, fast_parse_accept_encoding)
+        } else {
+            AcceptedEncodings::default()
+        };
+        let enc_bits = accepted_bits(accepted);
+        let epoch = self.fast_index_epoch.load(Ordering::Acquire);
+        let now = Instant::now();
+        self.with_tl_fast_entry(raw_path, enc_bits, epoch, now, ttl, |entry| {
+            f(entry.h1_head_prefix.as_ref(), &entry.bytes)
+        })
+    }
+
+    fn with_tl_fast_entry<R>(
         &self,
         raw_path: &str,
         enc_bits: usize,
-        is_head: bool,
+        epoch: u64,
+        now: Instant,
         ttl: Duration,
-    ) -> Option<StaticResponse> {
-        const MAX_TL_PRIVATE_COPY_BYTES: usize = 4 * 1024 * 1024;
-        const MAX_TL_PRIVATE_ENTRY_BYTES: usize = 256 * 1024;
-        struct TlPrivateStaticCache {
-            server_id: u64,
-            epoch: u64,
-            map: FastStaticMap,
-        }
-        thread_local! {
-            static TL_STATIC_FAST: RefCell<Option<TlPrivateStaticCache>> =
-                const { RefCell::new(None) };
-        }
-        let epoch = self.fast_index_epoch.load(Ordering::Acquire);
-        let now = Instant::now();
-        let vary = self.config.precompressed;
-        let hit = TL_STATIC_FAST.with(|cell| {
+        f: impl FnOnce(&FastStaticEntry) -> R,
+    ) -> Option<R> {
+        TL_STATIC_FAST.with(|cell| {
             let borrow = cell.borrow();
             let cache = borrow.as_ref()?;
             if cache.server_id != self.server_id || cache.epoch != epoch {
@@ -424,7 +451,22 @@ impl StaticFileServer {
             if now.saturating_duration_since(entry.cached_at) >= ttl {
                 return None;
             }
-            Some(StaticResponse {
+            Some(f(entry))
+        })
+    }
+
+    fn try_serve_fast(
+        &self,
+        raw_path: &str,
+        enc_bits: usize,
+        is_head: bool,
+        ttl: Duration,
+    ) -> Option<StaticResponse> {
+        let epoch = self.fast_index_epoch.load(Ordering::Acquire);
+        let now = Instant::now();
+        let vary = self.config.precompressed;
+        let hit = self.with_tl_fast_entry(raw_path, enc_bits, epoch, now, ttl, |entry| {
+            StaticResponse {
                 status: StatusCode::OK,
                 content_type: entry.content_type,
                 content_encoding: entry.content_encoding,
@@ -438,7 +480,7 @@ impl StaticFileServer {
                 } else {
                     entry.bytes.clone()
                 },
-            })
+            }
         });
         if hit.is_some() {
             return hit;

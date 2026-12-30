@@ -49,8 +49,8 @@ use crate::pipeline::{ConnContext, IngressProtocol, ProxyPipeline, should_sample
 use crate::server::{ReclaimableTlsIo, finish_reclaimed_tls_shutdown};
 
 const COALESCE_RESPONSE_MAX_BYTES: usize = 16 * 1024;
+const TLS_MAX_PLAINTEXT_RECORD: usize = 16 * 1024;
 const INLINE_SINGLE_WRITE_MAX_BYTES: usize = 256;
-const INLINE_SINGLE_WRITE_MAX_BYTES_TLS: usize = 16 * 1024;
 const MAX_PIPELINED_BATCH: usize = 16;
 const MAX_PIPELINED_BATCH_BYTES: usize = 32 * 1024;
 const MAX_PIPELINE_FLOOD_STREAK: u32 = 64;
@@ -607,15 +607,24 @@ impl DirectH1Stream {
 
     #[inline]
     fn try_write_pair(&mut self, a: &[u8], b: &[u8]) -> io::Result<usize> {
-        let slices = [IoSlice::new(a), IoSlice::new(b)];
         match self {
-            Self::Plain(s) => s.try_write_vectored(&slices),
+            Self::Plain(s) => {
+                let slices = [IoSlice::new(a), IoSlice::new(b)];
+                s.try_write_vectored(&slices)
+            }
             Self::Tls(s) => {
                 if a.is_empty() && b.is_empty() {
                     return Ok(0);
                 }
                 let (io, session) = s.get_mut();
-                let mut written = session.writer().write_vectored(&slices)?;
+                let mut written = if a.is_empty() {
+                    0
+                } else {
+                    session.writer().write(a)?
+                };
+                if written == a.len() && !b.is_empty() {
+                    written += session.writer().write(b)?;
+                }
                 let mut hit_would_block = false;
                 while session.wants_write() {
                     match session.write_tls(&mut TryTcpIo(io)) {
@@ -630,7 +639,14 @@ impl DirectH1Stream {
                 }
                 if written == 0 {
                     if !hit_would_block {
-                        written = session.writer().write_vectored(&slices)?;
+                        written = if a.is_empty() {
+                            0
+                        } else {
+                            session.writer().write(a)?
+                        };
+                        if written == a.len() && !b.is_empty() {
+                            written += session.writer().write(b)?;
+                        }
                         while session.wants_write() {
                             match session.write_tls(&mut TryTcpIo(io)) {
                                 Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
@@ -860,7 +876,7 @@ pub(crate) async fn serve_direct_h1_tls_connection(
     drain_rx: watch::Receiver<bool>,
     conn_guard: crate::server::ConnGuard,
 ) {
-    client_stream.get_mut().1.set_buffer_limit(Some(64 * 1024));
+    client_stream.get_mut().1.set_buffer_limit(Some(96 * 1024));
     serve_direct_h1_stream(
         DirectH1Stream::Tls(Box::new(client_stream)),
         client_addr,
@@ -993,12 +1009,16 @@ async fn run_direct_h1_loop(
         }
         // Wait for at least one complete HTTP/1.x request head in `read_buf`, activating
         // single-pass parsing for both pipelined and non-pipelined common requests.
+        let known_host = scratch.cached_routes[0]
+            .as_ref()
+            .map_or(&[][..], |r| r.raw_host.as_slice());
         let head_res = read_next_request_head(
             client_stream,
             &mut scratch.read_buf,
             &mut scratch.write_buf,
             target_read_cap,
             skip_header_spans,
+            known_host,
             &mut scratch.keepalive_sleep,
             &mut scratch.sleep_armed_until,
             &mut timer_rearm_skip,
@@ -1140,11 +1160,17 @@ async fn run_direct_h1_loop(
         let host_span = parsed.host_span;
         let accept_enc_span = parsed.accept_encoding_span;
         let range_span = parsed.range_span;
-        let method_slice_tmp = &scratch.read_buf[method_span.start..method_span.end];
+        let method_len = method_span.end - method_span.start;
         let mut method_stack = [0u8; 24];
-        let method_len = method_slice_tmp.len().min(method_stack.len());
-        method_stack[..method_len].copy_from_slice(&method_slice_tmp[..method_len]);
-        let method_bytes = &method_stack[..method_len];
+        let method_bytes: &[u8] =
+            if matches!(parsed.query_split, QuerySplit::None | QuerySplit::At(_)) {
+                if method_len == 3 { b"GET" } else { b"POST" }
+            } else {
+                let method_slice_tmp = &scratch.read_buf[method_span.start..method_span.end];
+                let copy_len = method_slice_tmp.len().min(method_stack.len());
+                method_stack[..copy_len].copy_from_slice(&method_slice_tmp[..copy_len]);
+                &method_stack[..copy_len]
+            };
         let req_is_head = method_bytes == b"HEAD";
         let client_keep_alive = parsed.client_keep_alive;
         let client_ver_11 = parsed.version == 1;
@@ -1170,9 +1196,17 @@ async fn run_direct_h1_loop(
         let cur_sites_epoch = pipeline.sites_epoch();
         let cur_pools_epoch = upstreams_mgr.epoch();
         let cur_waf_epoch = pipeline.waf_epoch();
+        let req_query_sep: Option<usize> = {
+            let raw_pq = &scratch.read_buf[origin_path_span.start..origin_path_span.end];
+            match parsed.query_split {
+                QuerySplit::At(i) => Some(i),
+                QuerySplit::None => None,
+                QuerySplit::Unknown => memchr::memchr(b'?', raw_pq),
+            }
+        };
         let req_path_bytes = {
             let raw_pq = &scratch.read_buf[origin_path_span.start..origin_path_span.end];
-            memchr::memchr(b'?', raw_pq).map_or(raw_pq, |i| &raw_pq[..i])
+            req_query_sep.map_or(raw_pq, |i| &raw_pq[..i])
         };
         let mut hit_idx: Option<usize> = None;
         for (idx, slot) in scratch.cached_routes.iter().enumerate() {
@@ -1583,6 +1617,304 @@ async fn run_direct_h1_loop(
                     break None;
                 }
                 let req_path_str = std::str::from_utf8(req_path_bytes).unwrap_or("/");
+                if method_bytes == b"GET"
+                    && range_hdr.is_none()
+                    && !has_expect_continue
+                    && req_cl.is_none()
+                    && !req_chunked
+                    && client_keep_alive
+                    && client_ver_11
+                    && !needs_telemetry
+                    && pipeline_batch_count == 0
+                    && scratch.read_buf.len() <= hdr_len
+                {
+                    enum FastStaticWriteOutcome {
+                        Complete,
+                        FlushOnly,
+                        Partial {
+                            off_a: usize,
+                            off_b: usize,
+                            body_rem: Option<bytes::Bytes>,
+                        },
+                        Fatal,
+                    }
+                    let fast_res = static_server.try_with_fast_ok(
+                        req_path_str,
+                        accept_enc,
+                        |head_prefix, body_bytes| {
+                            let body = body_bytes.as_ref();
+                            let is_tls = client_stream.is_tls();
+                            if is_tls {
+                                return TL_H1_EXEC_SCRATCH.with(|cell| {
+                                    let mut tl = cell.borrow_mut();
+                                    let tx = &mut tl.tx_buf;
+                                    tx.clear();
+                                    let head_est = head_prefix.len() + 64;
+                                    tx.reserve(head_est.max(TLS_MAX_PLAINTEXT_RECORD));
+                                    tx.extend_from_slice(head_prefix);
+                                    write_cached_http_date_header_with_now(
+                                        tx,
+                                        &mut batch_unix_secs,
+                                    );
+                                    if let Some(port) = alt_svc_port {
+                                        tx.extend_from_slice(b"alt-svc: h3=\":");
+                                        push_decimal_u64(tx, u64::from(port));
+                                        tx.extend_from_slice(b"\"; ma=86400\r\n");
+                                    }
+                                    tx.extend_from_slice(b"\r\n");
+                                    if body.is_empty() {
+                                        return match try_write_all_nonblocking(client_stream, tx) {
+                                            Ok((w, true)) if w >= tx.len() => {
+                                                FastStaticWriteOutcome::Complete
+                                            }
+                                            Ok((w, false)) if w >= tx.len() => {
+                                                FastStaticWriteOutcome::FlushOnly
+                                            }
+                                            Ok((w, _)) => {
+                                                scratch.write_buf.clear();
+                                                scratch.write_buf.extend_from_slice(&tx[w..]);
+                                                FastStaticWriteOutcome::Partial {
+                                                    off_a: 0,
+                                                    off_b: 0,
+                                                    body_rem: None,
+                                                }
+                                            }
+                                            Err(_) => FastStaticWriteOutcome::Fatal,
+                                        };
+                                    }
+                                    // Coalesce response headers with the body up to a full 16 KiB
+                                    // TLS record so rustls emits a single AEAD record instead of a
+                                    // separate tiny header record (eliminating ~50% of records on
+                                    // small/medium static assets).
+                                    let take = TLS_MAX_PLAINTEXT_RECORD
+                                        .saturating_sub(tx.len())
+                                        .min(body.len());
+                                    if take > 0 {
+                                        tx.extend_from_slice(&body[..take]);
+                                    }
+                                    if take >= body.len() {
+                                        return match try_write_all_nonblocking(client_stream, tx) {
+                                            Ok((w, true)) if w >= tx.len() => {
+                                                FastStaticWriteOutcome::Complete
+                                            }
+                                            Ok((w, false)) if w >= tx.len() => {
+                                                FastStaticWriteOutcome::FlushOnly
+                                            }
+                                            Ok((w, _)) => {
+                                                scratch.write_buf.clear();
+                                                scratch.write_buf.extend_from_slice(&tx[w..]);
+                                                FastStaticWriteOutcome::Partial {
+                                                    off_a: 0,
+                                                    off_b: 0,
+                                                    body_rem: None,
+                                                }
+                                            }
+                                            Err(_) => FastStaticWriteOutcome::Fatal,
+                                        };
+                                    }
+                                    let mut off_a = 0usize;
+                                    let mut off_b = take;
+                                    let a = tx.as_ref();
+                                    while off_a < a.len() {
+                                        match client_stream
+                                            .try_write_pair(&a[off_a..], &body[off_b..])
+                                        {
+                                            Ok(0) => return FastStaticWriteOutcome::Fatal,
+                                            Ok(n) => {
+                                                let take_a = n.min(a.len() - off_a);
+                                                off_a += take_a;
+                                                off_b += n - take_a;
+                                            }
+                                            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                                scratch.write_buf.clear();
+                                                scratch.write_buf.extend_from_slice(&a[off_a..]);
+                                                return FastStaticWriteOutcome::Partial {
+                                                    off_a: 0,
+                                                    off_b,
+                                                    body_rem: Some(body_bytes.clone()),
+                                                };
+                                            }
+                                            Err(_) => return FastStaticWriteOutcome::Fatal,
+                                        }
+                                    }
+                                    while off_b < body.len() {
+                                        match client_stream.try_write_slice(&body[off_b..]) {
+                                            Ok(0) => return FastStaticWriteOutcome::Fatal,
+                                            Ok(n) => off_b += n,
+                                            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                                scratch.write_buf.clear();
+                                                return FastStaticWriteOutcome::Partial {
+                                                    off_a: 0,
+                                                    off_b,
+                                                    body_rem: Some(body_bytes.clone()),
+                                                };
+                                            }
+                                            Err(_) => return FastStaticWriteOutcome::Fatal,
+                                        }
+                                    }
+                                    if !client_stream.tls_wants_write() {
+                                        return FastStaticWriteOutcome::Complete;
+                                    }
+                                    match client_stream.try_flush_tls() {
+                                        Ok(()) => FastStaticWriteOutcome::Complete,
+                                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                            FastStaticWriteOutcome::FlushOnly
+                                        }
+                                        Err(_) => FastStaticWriteOutcome::Fatal,
+                                    }
+                                });
+                            }
+                            scratch.write_buf.clear();
+                            scratch.write_buf.reserve(head_prefix.len() + 64);
+                            scratch.write_buf.extend_from_slice(head_prefix);
+                            write_cached_http_date_header_with_now(
+                                &mut scratch.write_buf,
+                                &mut batch_unix_secs,
+                            );
+                            if let Some(port) = alt_svc_port {
+                                scratch.write_buf.extend_from_slice(b"alt-svc: h3=\":");
+                                push_decimal_u64(&mut scratch.write_buf, u64::from(port));
+                                scratch.write_buf.extend_from_slice(b"\"; ma=86400\r\n");
+                            }
+                            scratch.write_buf.extend_from_slice(b"\r\n");
+                            if body.is_empty() {
+                                return match try_write_all_nonblocking(
+                                    client_stream,
+                                    &scratch.write_buf,
+                                ) {
+                                    Ok((w, true)) if w >= scratch.write_buf.len() => {
+                                        FastStaticWriteOutcome::Complete
+                                    }
+                                    Ok((w, false)) if w >= scratch.write_buf.len() => {
+                                        FastStaticWriteOutcome::FlushOnly
+                                    }
+                                    Ok((w, _)) => FastStaticWriteOutcome::Partial {
+                                        off_a: w,
+                                        off_b: 0,
+                                        body_rem: None,
+                                    },
+                                    Err(_) => FastStaticWriteOutcome::Fatal,
+                                };
+                            }
+                            if body.len() <= INLINE_SINGLE_WRITE_MAX_BYTES {
+                                scratch.write_buf.extend_from_slice(body);
+                                return match try_write_all_nonblocking(
+                                    client_stream,
+                                    &scratch.write_buf,
+                                ) {
+                                    Ok((w, true)) if w >= scratch.write_buf.len() => {
+                                        FastStaticWriteOutcome::Complete
+                                    }
+                                    Ok((w, false)) if w >= scratch.write_buf.len() => {
+                                        FastStaticWriteOutcome::FlushOnly
+                                    }
+                                    Ok((w, _)) => FastStaticWriteOutcome::Partial {
+                                        off_a: w,
+                                        off_b: 0,
+                                        body_rem: None,
+                                    },
+                                    Err(_) => FastStaticWriteOutcome::Fatal,
+                                };
+                            }
+                            let mut off_a = 0usize;
+                            let mut off_b = 0usize;
+                            let a = scratch.write_buf.as_ref();
+                            while off_a < a.len() {
+                                match client_stream.try_write_pair(&a[off_a..], &body[off_b..]) {
+                                    Ok(0) => return FastStaticWriteOutcome::Fatal,
+                                    Ok(n) => {
+                                        let take_a = n.min(a.len() - off_a);
+                                        off_a += take_a;
+                                        off_b += n - take_a;
+                                    }
+                                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                        return FastStaticWriteOutcome::Partial {
+                                            off_a,
+                                            off_b,
+                                            body_rem: Some(body_bytes.clone()),
+                                        };
+                                    }
+                                    Err(_) => return FastStaticWriteOutcome::Fatal,
+                                }
+                            }
+                            while off_b < body.len() {
+                                match client_stream.try_write_slice(&body[off_b..]) {
+                                    Ok(0) => return FastStaticWriteOutcome::Fatal,
+                                    Ok(n) => off_b += n,
+                                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                        return FastStaticWriteOutcome::Partial {
+                                            off_a,
+                                            off_b,
+                                            body_rem: Some(body_bytes.clone()),
+                                        };
+                                    }
+                                    Err(_) => return FastStaticWriteOutcome::Fatal,
+                                }
+                            }
+                            if !client_stream.tls_wants_write() {
+                                return FastStaticWriteOutcome::Complete;
+                            }
+                            match client_stream.try_flush_tls() {
+                                Ok(()) => FastStaticWriteOutcome::Complete,
+                                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                    FastStaticWriteOutcome::FlushOnly
+                                }
+                                Err(_) => FastStaticWriteOutcome::Fatal,
+                            }
+                        },
+                    );
+                    if let Some(outcome) = fast_res {
+                        match outcome {
+                            FastStaticWriteOutcome::Complete => {
+                                scratch.write_buf.clear();
+                                scratch.read_buf.clear();
+                                continue 'conn;
+                            }
+                            FastStaticWriteOutcome::FlushOnly => {
+                                scratch.write_buf.clear();
+                                let res = tokio::time::timeout(
+                                    CLIENT_WRITE_TIMEOUT,
+                                    client_stream.flush(),
+                                )
+                                .await;
+                                if !matches!(res, Ok(Ok(()))) {
+                                    break None;
+                                }
+                                scratch.read_buf.clear();
+                                continue 'conn;
+                            }
+                            FastStaticWriteOutcome::Partial {
+                                off_a,
+                                off_b,
+                                body_rem,
+                            } => {
+                                let res = tokio::time::timeout(CLIENT_WRITE_TIMEOUT, async {
+                                    let a_rem = &scratch.write_buf[off_a..];
+                                    let b_rem =
+                                        body_rem.as_ref().map_or(&[][..], |b| &b.as_ref()[off_b..]);
+                                    if !a_rem.is_empty() || !b_rem.is_empty() {
+                                        write_vectored_pair(client_stream, a_rem, b_rem).await?;
+                                    }
+                                    if client_stream.tls_wants_write() {
+                                        client_stream.flush().await?;
+                                    }
+                                    Ok::<(), io::Error>(())
+                                })
+                                .await;
+                                scratch.write_buf.clear();
+                                if !matches!(res, Ok(Ok(()))) {
+                                    break None;
+                                }
+                                scratch.read_buf.clear();
+                                continue 'conn;
+                            }
+                            FastStaticWriteOutcome::Fatal => {
+                                scratch.write_buf.clear();
+                                break None;
+                            }
+                        }
+                    }
+                }
                 let sresp =
                     static_server.serve_raw(method_bytes, req_path_str, accept_enc, range_hdr);
                 let status = sresp.status;
@@ -1786,7 +2118,7 @@ async fn run_direct_h1_loop(
                     if let Some(Ok((body_slice, total_consumed, use_local_buf))) = fast_slice_res {
                         let raw_pq =
                             &scratch.read_buf[origin_path_span.start..origin_path_span.end];
-                        let (m_path, m_query) = memchr::memchr(b'?', raw_pq)
+                        let (m_path, m_query) = req_query_sep
                             .map_or((raw_pq, &[][..]), |i| (&raw_pq[..i], &raw_pq[i + 1..]));
                         let actual_body = if use_local_buf {
                             scratch.local_body_buf.as_slice()
@@ -2549,6 +2881,7 @@ async fn read_next_request_head(
     write_buf: &mut BytesMut,
     target_cap: usize,
     skip_header_spans: bool,
+    known_host: &[u8],
     keepalive_sleep: &mut Option<Pin<Box<tokio::time::Sleep>>>,
     sleep_armed_until: &mut Option<tokio::time::Instant>,
     timer_rearm_skip: &mut u8,
@@ -2561,7 +2894,9 @@ async fn read_next_request_head(
 
     loop {
         if !buf.is_empty() {
-            if skip_header_spans && let Some((len, parsed)) = try_parse_common_h1_fast(buf) {
+            if skip_header_spans
+                && let Some((len, parsed)) = try_parse_common_h1_fast(buf, known_host)
+            {
                 return ReadReqHeadOutcome::ReadyFast(len, parsed);
             }
             match find_crlf_header_end(buf) {
@@ -2759,10 +3094,18 @@ enum ClassifyError {
     FallbackToHyper,
 }
 
+#[derive(Clone, Copy)]
+enum QuerySplit {
+    Unknown,
+    None,
+    At(usize),
+}
+
 #[allow(clippy::struct_excessive_bools)]
 struct ClassifiedRequest {
     method_span: Span,
     origin_path_span: Span,
+    query_split: QuerySplit,
     uri_auth_span: Option<Span>,
     version: u8,
     host_span: Option<Span>,
@@ -2776,12 +3119,32 @@ struct ClassifiedRequest {
     has_dynamic_connection_hops: bool,
 }
 
+const PATH_BYTE_BAD: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = i <= 0x20 || i >= 0x7f || i == b'#' as usize;
+        i += 1;
+    }
+    t
+};
+
+const VAL_BYTE_BAD: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = (i < 0x20 && i != b'\t' as usize) || i == 0x7f;
+        i += 1;
+    }
+    t
+};
+
 /// Single-pass fast HTTP/1.1 request scanner and classifier for common `GET`/`POST`
 /// requests carrying `1..=8` safe headers. Returns `None` on any incomplete, unusual, or
 /// invalid input so the strict `find_crlf_header_end` + `parse_and_classify_request_into`
 /// path handles it with full RFC 9112 fidelity.
 #[allow(clippy::too_many_lines)]
-fn try_parse_common_h1_fast(buf: &[u8]) -> Option<(usize, ClassifiedRequest)> {
+fn try_parse_common_h1_fast(buf: &[u8], known_host: &[u8]) -> Option<(usize, ClassifiedRequest)> {
     let (method_end, after_method) = if buf.starts_with(b"GET /") {
         (3usize, 4usize)
     } else if buf.starts_with(b"POST /") {
@@ -2795,13 +3158,22 @@ fn try_parse_common_h1_fast(buf: &[u8]) -> Option<(usize, ClassifiedRequest)> {
     if buf[after_method + 1] == b'/' || buf[after_method..].starts_with(WELL_KNOWN_PREFIX) {
         return None;
     }
-    let sp2_rel = memchr::memchr(b' ', &buf[after_method..])?;
-    let path_end = after_method + sp2_rel;
-    let path = &buf[after_method..path_end];
-    if path.iter().any(|&b| b <= 0x20 || b >= 0x7f || b == b'#') {
-        return None;
+    let mut path_end = after_method;
+    let mut query_split = QuerySplit::None;
+    while path_end < buf.len() {
+        let b = buf[path_end];
+        if b == b' ' {
+            break;
+        }
+        if b == b'?' && matches!(query_split, QuerySplit::None) {
+            query_split = QuerySplit::At(path_end - after_method);
+        }
+        if PATH_BYTE_BAD[b as usize] {
+            return None;
+        }
+        path_end += 1;
     }
-    if !buf[path_end..].starts_with(b" HTTP/1.1\r\n") {
+    if path_end >= buf.len() || !buf[path_end..].starts_with(b" HTTP/1.1\r\n") {
         return None;
     }
     let mut pos = path_end + 11;
@@ -2829,6 +3201,7 @@ fn try_parse_common_h1_fast(buf: &[u8]) -> Option<(usize, ClassifiedRequest)> {
                         start: after_method,
                         end: path_end,
                     },
+                    query_split,
                     uri_auth_span: None,
                     version: 1,
                     host_span,
@@ -2847,28 +3220,44 @@ fn try_parse_common_h1_fast(buf: &[u8]) -> Option<(usize, ClassifiedRequest)> {
         if headers_seen > 8 {
             return None;
         }
-        let line_rel = memchr::memchr(b'\r', &buf[pos..])?;
-        let line_end = pos + line_rel;
+        if buf[pos] == b' ' || buf[pos] == b'\t' {
+            return None;
+        }
+        // Single-pass scan for header name colon and CRLF end while validating value bytes.
+        let mut scan = pos;
+        let mut colon_abs: Option<usize> = None;
+        while scan < buf.len() {
+            let b = buf[scan];
+            if b == b':' {
+                colon_abs = Some(scan);
+                scan += 1;
+                break;
+            }
+            if b == b'\r' {
+                return None;
+            }
+            scan += 1;
+        }
+        let colon_pos = colon_abs?;
+        if colon_pos == pos {
+            return None;
+        }
+        let mut line_end = scan;
+        while line_end < buf.len() {
+            let b = buf[line_end];
+            if b == b'\r' {
+                break;
+            }
+            if VAL_BYTE_BAD[b as usize] {
+                return None;
+            }
+            line_end += 1;
+        }
         if line_end + 1 >= buf.len() || buf[line_end + 1] != b'\n' {
             return None;
         }
-        let line = &buf[pos..line_end];
-        if line.is_empty() || line[0] == b' ' || line[0] == b'\t' {
-            return None;
-        }
-        let colon = memchr::memchr(b':', line)?;
-        let name = &line[..colon];
-        if name.is_empty() || !name.iter().all(|&b| is_tchar(b)) {
-            return None;
-        }
-        let raw_val = &line[colon + 1..];
-        if raw_val
-            .iter()
-            .any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f)
-        {
-            return None;
-        }
-        let mut val_start = pos + colon + 1;
+        let name = &buf[pos..colon_pos];
+        let mut val_start = colon_pos + 1;
         while val_start < line_end && (buf[val_start] == b' ' || buf[val_start] == b'\t') {
             val_start += 1;
         }
@@ -2880,7 +3269,9 @@ fn try_parse_common_h1_fast(buf: &[u8]) -> Option<(usize, ClassifiedRequest)> {
 
         match name.len() {
             4 if name.eq_ignore_ascii_case(b"host") => {
-                if host_span.is_some() || !is_valid_host_header(val) {
+                if host_span.is_some()
+                    || ((known_host.is_empty() || val != known_host) && !is_valid_host_header(val))
+                {
                     return None;
                 }
                 host_span = Some(Span {
@@ -3002,6 +3393,7 @@ fn parse_and_classify_request_into(
         return Ok(ClassifiedRequest {
             method_span,
             origin_path_span: span_of(base, raw_path),
+            query_split: QuerySplit::Unknown,
             uri_auth_span: None,
             version,
             host_span: None,
@@ -3023,6 +3415,7 @@ fn parse_and_classify_request_into(
         return Ok(ClassifiedRequest {
             method_span,
             origin_path_span,
+            query_split: QuerySplit::Unknown,
             uri_auth_span,
             version,
             host_span: None,
@@ -3238,6 +3631,7 @@ fn parse_and_classify_request_into(
     Ok(ClassifiedRequest {
         method_span,
         origin_path_span,
+        query_split: QuerySplit::Unknown,
         uri_auth_span,
         version,
         host_span: effective_host,
@@ -5435,12 +5829,19 @@ async fn write_static_response(
     if sresp.body.is_empty() {
         return write_with_timeout(stream, hdr_buf).await;
     }
-    let inline_max = if stream.is_tls() {
-        INLINE_SINGLE_WRITE_MAX_BYTES_TLS
-    } else {
-        INLINE_SINGLE_WRITE_MAX_BYTES
-    };
-    if sresp.body.len() <= inline_max {
+    if stream.is_tls() {
+        let take = TLS_MAX_PLAINTEXT_RECORD
+            .saturating_sub(hdr_buf.len())
+            .min(sresp.body.len());
+        if take > 0 {
+            hdr_buf.extend_from_slice(&sresp.body[..take]);
+        }
+        if take >= sresp.body.len() {
+            return write_with_timeout(stream, hdr_buf).await;
+        }
+        return write_pair_fast_with_timeout(stream, hdr_buf, &sresp.body[take..]).await;
+    }
+    if sresp.body.len() <= INLINE_SINGLE_WRITE_MAX_BYTES {
         hdr_buf.extend_from_slice(&sresp.body);
         return write_with_timeout(stream, hdr_buf).await;
     }
