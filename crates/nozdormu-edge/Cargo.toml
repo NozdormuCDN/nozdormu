@@ -66,16 +66,9 @@ tempfile.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-rustls.workspace = true
-
-# Control-plane crates in dev-dependencies ONLY for Stage 4/5 cluster E2E tests
 aws-lc-rs.workspace = true
 lers = { workspace = true, features = ["core", "crypto", "http", "solver", "storage", "ml-dsa"] }
 secrecy.workspace = true
-nozdormu-ctrl-acme.workspace = true
-nozdormu-ctrl-api.workspace = true
-nozdormu-ctrl-hub.workspace = true
-nozdormu-ctrl-pki.workspace = true
-nozdormu-ctrl-store.workspace = true
 nozdormu-dns-geo.workspace = true
 nozdormu-dns-gslb.workspace = true
 nozdormu-dns-wire.workspace = true

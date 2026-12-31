@@ -37,9 +37,6 @@ tracing.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-nozdormu-ctrl-hub.workspace = true
-nozdormu-ctrl-store.workspace = true
-nozdormu-ctrl-pki.workspace = true
 zilliax = { workspace = true, features = ["credentials"] }
 nozdormu-test-pki.workspace = true
 time.workspace = true

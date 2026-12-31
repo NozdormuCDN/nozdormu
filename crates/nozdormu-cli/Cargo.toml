@@ -25,12 +25,7 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-nozdormu-ctrl-acme.workspace = true
-nozdormu-ctrl-api.workspace = true
-nozdormu-ctrl-hub.workspace = true
-nozdormu-ctrl-pki.workspace = true
-nozdormu-ctrl-store.workspace = true
-nozdormu-test-pki.workspace = true
+axum.workspace = true
 tempfile.workspace = true
 
 [lints]

@@ -50,15 +50,6 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-th
 tokio-rustls.workspace = true
 x509-parser.workspace = true
 zeroize.workspace = true
-
-# Control-plane & LERS crates in dev-dependencies ONLY for M9 cluster/ACME E2E tests and bench_dns
-lers = { workspace = true, features = ["core", "crypto", "dns", "solver", "ml-dsa"] }
-nozdormu-cli.workspace = true
-nozdormu-ctrl-acme.workspace = true
-nozdormu-ctrl-api.workspace = true
-nozdormu-ctrl-hub.workspace = true
-nozdormu-ctrl-pki.workspace = true
-nozdormu-ctrl-store.workspace = true
 url.workspace = true
 
 [lints]

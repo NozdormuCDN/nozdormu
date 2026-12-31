@@ -8,8 +8,8 @@ use std::time::Duration;
 use http::{Method, StatusCode};
 use nozdormu_edge_agent::{
     AccessLogConfig, AccessLogEntry, AccessLogWriter, AdminServerConfig, AgentConfig, AgentError,
-    AgentStatus, ClusterStateApplier, EdgeAgent, EdgeTelemetrySink, MetricsRegistry,
-    SnapshotCipher, spawn_admin_server,
+    AgentStatus, ClusterStateApplier, EdgeTelemetrySink, MetricsRegistry, SnapshotCipher,
+    spawn_admin_server,
 };
 use nozdormu_edge_cache::{CacheConfig, CacheEngine, CacheStatus};
 use nozdormu_edge_proxy::{
@@ -21,9 +21,9 @@ use nozdormu_edge_upstream::UpstreamPoolManager;
 use nozdormu_proto::{
     CachePolicyConfig, CertId, CertSource, CompressionConfig, EdgeCertificateBundle,
     EdgeClusterSnapshot, EdgeConfigDeltaOp, EdgeRevisionEvent, EdgeSiteConfig,
-    EdgeUpstreamPoolConfig, EnrollRequest, HealthCheckConfig, IpAclConfig, LbPolicy, NodeId,
-    PurgeKind, PurgeMode, PurgeRequest, Revision, SecretText, SiteId, SiteWafBinding, TenantId,
-    UpstreamEndpoint, UpstreamPoolId,
+    EdgeUpstreamPoolConfig, HealthCheckConfig, IpAclConfig, LbPolicy, NodeId, PurgeKind, PurgeMode,
+    PurgeRequest, Revision, SecretText, SiteId, SiteWafBinding, TenantId, UpstreamEndpoint,
+    UpstreamPoolId,
 };
 
 use rustls::ServerConfig;
@@ -32,7 +32,6 @@ use rustls::pki_types::PrivateKeyDer;
 use rustls::pki_types::pem::PemObject as _;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
 
 #[test]
@@ -442,268 +441,6 @@ async fn metrics_prometheus_endpoint_and_applier_roundtrip() {
 
     admin.shutdown().await;
     tls_state.shutdown();
-}
-
-#[tokio::test]
-async fn cluster_pqc_enroll_watch_snapshot_v2_and_cert_rotation_e2e() {
-    use nozdormu_ctrl_hub::{HubServer, HubServerConfig, WatchHub, WatchHubConfig};
-    use nozdormu_ctrl_pki::{ClusterCa, ClusterCaConfig};
-    use nozdormu_ctrl_store::{CtrlStore, EnvelopeCipher, RedbCtrlStore};
-    use nozdormu_proto::{NodeCsr, NodeRole};
-    use zilliax::{Credentials, Enrollment, Identity, Profile};
-    let node_id = NodeId::new("edge-pqc-1");
-    let dir = TempDir::new().unwrap();
-    let store: Arc<dyn CtrlStore> = Arc::new(
-        RedbCtrlStore::open(dir.path().join("ctrl.redb"))
-            .await
-            .unwrap(),
-    );
-    let cipher = Arc::new(EnvelopeCipher::new(1, [0x3B; 32]).unwrap());
-    let ca = Arc::new(
-        ClusterCa::load_or_init(
-            Arc::clone(&store),
-            Arc::clone(&cipher),
-            ClusterCaConfig::default(),
-        )
-        .await
-        .unwrap(),
-    );
-    let hub = WatchHub::new(
-        Arc::clone(&store),
-        cipher,
-        Arc::clone(&ca),
-        WatchHubConfig::default(),
-    );
-    let tls = ca
-        .service(
-            nozdormu_ctrl_pki::Service::WatchHub,
-            ["localhost", "127.0.0.1"],
-        )
-        .await
-        .unwrap();
-    let server = HubServer::new(
-        hub.clone(),
-        HubServerConfig {
-            enroll_addr: "127.0.0.1:0".parse().unwrap(),
-            mtls_addr: "127.0.0.1:0".parse().unwrap(),
-            http01_addr: None,
-            tls_identity: tls,
-            mtls_tls_identity: None,
-            provider: None,
-        },
-    )
-    .serve()
-    .await
-    .unwrap();
-    let token = ca
-        .issue_join_token(Some(node_id.clone()), NodeRole::Edge, 300)
-        .await
-        .unwrap();
-    let mut cfg = AgentConfig::new(
-        node_id.clone(),
-        dir.path().join("edge"),
-        format!("https://{}", server.enroll_addr()),
-        format!("https://{}", server.mtls_addr()),
-    );
-    cfg.join_token = Some(token.raw_token.expose_secret().to_owned());
-    cfg.ctrl_ca_pem = Some(ca.ca_cert_pem().to_owned());
-    let identity_dir = cfg.state_dir.join("identity");
-    let mut identity = Identity::new(Profile::Client)
-        .with_uri(node_id.identity_uri())
-        .unwrap();
-    identity.algorithm = ca.node_algorithm();
-    let pending = Enrollment::prepare(&identity_dir, &identity).unwrap();
-    let issued = ca
-        .enroll_node(EnrollRequest {
-            join_token: token.raw_token,
-            request: NodeCsr {
-                node_id: node_id.clone(),
-                role: NodeRole::Edge,
-                operation: pending.operation().to_owned(),
-                csr_pem: pending.csr().to_owned(),
-            },
-        })
-        .await
-        .unwrap();
-    assert!(
-        !serde_json::to_string(&issued)
-            .unwrap()
-            .contains("PRIVATE KEY")
-    );
-    drop(pending);
-    cfg.node_client().ensure().await.unwrap();
-    let initial = Credentials::current(&identity_dir).unwrap().unwrap();
-    assert_eq!(initial.bundle.chain.pem(), issued.node_cert_pem);
-    assert_eq!(initial.identity, identity);
-    cfg.join_token = None;
-    let mesh = cfg.node_client().mesh_identity().await.unwrap();
-    assert_ne!(mesh.bundle.key_pem(), initial.bundle.key_pem());
-    assert_eq!(mesh.identity.profile, Profile::Peer);
-    let peer_leaf = mesh.bundle.chain.der().unwrap();
-    assert_eq!(
-        zilliax::principal_uri(&peer_leaf[0], Profile::Peer).unwrap(),
-        node_id.identity_uri()
-    );
-    assert!(zilliax::principal_uri(&peer_leaf[0], Profile::Client).is_err());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        assert_eq!(
-            std::fs::metadata(identity_dir.join("current/key.pem"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
-    }
-    let mut previous = cfg
-        .node_client()
-        .watch::<nozdormu_proto::CtrlToEdgeFrame>(Revision::ZERO, &[])
-        .await
-        .unwrap();
-    previous.receive().await.unwrap();
-    let mut broken = cfg.clone();
-    broken.watch_url = format!("https://{}", server.enroll_addr());
-    assert!(
-        previous
-            .rotate(&broken.node_client(), Revision::ZERO, &[])
-            .await
-            .is_err()
-    );
-    let after_failure = Credentials::current(&identity_dir).unwrap().unwrap();
-    assert_eq!(after_failure.bundle.chain.pem(), initial.bundle.chain.pem());
-    assert!(hub.is_node_connected(&node_id).await);
-    drop(previous);
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while hub.is_node_connected(&node_id).await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    hub.renew_node_cert(&node_id).await.unwrap();
-    assert!(
-        store
-            .get_node(&node_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .renewal_requested
-    );
-    let tls_state = Arc::new(TlsIngressState::new(Arc::new(SniCertRouter::new())).unwrap());
-    let upstreams = Arc::new(UpstreamPoolManager::new());
-    let waf_pool = WafStore::unsupported();
-    let cache = Arc::new(CacheEngine::open(CacheConfig::default()).unwrap());
-    let pipeline = Arc::new(
-        ProxyPipeline::new(Arc::clone(&upstreams), tls_state.challenges().clone())
-            .with_cache(Arc::clone(&cache))
-            .with_waf_store(waf_pool.clone()),
-    );
-    let metrics = Arc::new(MetricsRegistry::new());
-    let (_audit_tx, audit_rx) = mpsc::channel(16);
-
-    let handle = EdgeAgent::start(
-        cfg.clone(),
-        Arc::clone(&tls_state),
-        upstreams,
-        pipeline,
-        waf_pool,
-        cache,
-        metrics,
-        audit_rx,
-    )
-    .await
-    .unwrap();
-
-    tokio::time::timeout(Duration::from_secs(6), async {
-        loop {
-            let current = Credentials::current(&identity_dir).unwrap().unwrap();
-            if current.bundle.key_pem() != initial.bundle.key_pem()
-                && handle.is_connected()
-                && cfg.snapshot_enc_path().is_file()
-            {
-                let status = store.get_node(&node_id).await.unwrap().unwrap();
-                assert_eq!(current.identity, identity);
-                assert!(!status.renewal_requested);
-                assert_eq!(
-                    status.certificate_fingerprint,
-                    Some(current.bundle.chain.info().unwrap().fingerprint)
-                );
-                assert!(Enrollment::resume(&identity_dir).unwrap().is_none());
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
-    let rev = handle.applied_rev();
-    let next_peer = cfg.node_client().renew_mesh().await.unwrap();
-    assert_ne!(next_peer.bundle.key_pem(), mesh.bundle.key_pem());
-    handle.shutdown().await;
-    let dir = cfg.state_dir.join("mesh");
-    let renewal = Enrollment::prepare(&dir, &mesh.identity).unwrap();
-    let agent = Credentials::current(&identity_dir).unwrap().unwrap();
-    let signed = ca
-        .issue_mesh_peer(
-            &node_id,
-            &agent.bundle.chain.info().unwrap().fingerprint,
-            NodeCsr {
-                node_id: node_id.clone(),
-                role: NodeRole::Edge,
-                operation: renewal.operation().to_owned(),
-                csr_pem: renewal.csr().to_owned(),
-            },
-        )
-        .await
-        .unwrap();
-    renewal
-        .stage(
-            zilliax::Chain::from_pem(signed.node_cert_pem.clone()).unwrap(),
-            &signed.cluster_ca_pem,
-        )
-        .unwrap();
-    drop(renewal);
-    server.shutdown().await;
-    assert_eq!(
-        cfg.node_client()
-            .mesh_identity()
-            .await
-            .unwrap()
-            .bundle
-            .chain
-            .pem(),
-        signed.node_cert_pem
-    );
-    assert!(Enrollment::resume(&dir).unwrap().is_none());
-    assert_eq!(
-        cfg.node_client()
-            .mesh_identity()
-            .await
-            .unwrap()
-            .bundle
-            .chain
-            .pem(),
-        signed.node_cert_pem
-    );
-    tls_state.shutdown();
-    let key_raw = std::fs::read(cfg.resolved_snapshot_key_path()).unwrap();
-    assert_eq!(key_raw.len(), 4744);
-    assert_eq!(&key_raw[..8], b"NOZKEMK1");
-    let enc_raw = std::fs::read(cfg.snapshot_enc_path()).unwrap();
-    assert_eq!(&enc_raw[..8], b"NOZSNAP2");
-
-    let reloaded_cipher = SnapshotCipher::load_or_generate_for_snapshot(
-        &cfg.resolved_snapshot_key_path(),
-        &cfg.snapshot_enc_path(),
-    )
-    .unwrap();
-    let restored_snap = reloaded_cipher
-        .load_snapshot(&cfg.snapshot_enc_path())
-        .unwrap()
-        .unwrap();
-    assert_eq!(restored_snap.revision, rev);
 }
 
 #[tokio::test]

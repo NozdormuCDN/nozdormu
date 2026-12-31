@@ -17,12 +17,6 @@ members = [
     "crates/nozdormu-dns-agent",
     "crates/nozdormu-dns-k8s",
     "crates/nozdormu-dns",
-    "crates/nozdormu-ctrl-store",
-    "crates/nozdormu-ctrl-pki",
-    "crates/nozdormu-ctrl-hub",
-    "crates/nozdormu-ctrl-acme",
-    "crates/nozdormu-ctrl-api",
-    "crates/nozdormu-ctrl",
     "crates/nozdormu-cli",
     "crates/nozdormu-edge-tls",
     "crates/nozdormu-edge-rules",
@@ -64,12 +58,6 @@ nozdormu-dns-server = { path = "crates/nozdormu-dns-server" }
 nozdormu-dns-agent = { path = "crates/nozdormu-dns-agent" }
 nozdormu-dns-k8s = { path = "crates/nozdormu-dns-k8s" }
 nozdormu-dns = { path = "crates/nozdormu-dns" }
-nozdormu-ctrl-store = { path = "crates/nozdormu-ctrl-store" }
-nozdormu-ctrl-pki = { path = "crates/nozdormu-ctrl-pki" }
-nozdormu-ctrl-hub = { path = "crates/nozdormu-ctrl-hub" }
-nozdormu-ctrl-acme = { path = "crates/nozdormu-ctrl-acme" }
-nozdormu-ctrl-api = { path = "crates/nozdormu-ctrl-api" }
-nozdormu-ctrl = { path = "crates/nozdormu-ctrl" }
 nozdormu-cli = { path = "crates/nozdormu-cli" }
 nozdormu-edge-tls = { path = "crates/nozdormu-edge-tls" }
 nozdormu-edge-rules = { path = "crates/nozdormu-edge-rules" }
@@ -114,8 +102,6 @@ zeroize = { version = "1.9", features = ["derive"] }
 
 # Storage
 redb = "4.4"
-tokio-postgres = "0.7"
-tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["aws-lc-rs"] }
 
 # Networking, HTTP, concurrency & async runtime
 arc-swap = "1.9"
@@ -125,7 +111,6 @@ futures-util = { version = "0.3.34", default-features = false, features = ["allo
 h2 = "0.4.21"
 h3 = "0.0.9"
 h3-quinn = "0.0.12"
-hickory-resolver = { version = "0.26.4", default-features = false, features = ["tokio", "system-config"] }
 http = "1.4"
 http-body-util = "0.1.5"
 httparse = "1.10"
