@@ -1663,7 +1663,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-cli"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "clap",
  "mimalloc",
@@ -1691,7 +1691,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-ctrl"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "clap",
  "lers-acme",
@@ -1721,7 +1721,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-ctrl-acme"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -1760,7 +1760,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-ctrl-api"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -1794,7 +1794,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-ctrl-hub"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -1827,7 +1827,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-ctrl-pki"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "aws-lc-rs",
  "nozdormu-ctrl-store",
@@ -1851,7 +1851,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-ctrl-store"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "aws-lc-rs",
  "futures-util",
@@ -1877,7 +1877,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-dns"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -1927,7 +1927,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-dns-agent"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
@@ -1961,7 +1961,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-dns-dnssec"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "aws-lc-rs",
  "nozdormu-dns-wire",
@@ -1973,7 +1973,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-dns-geo"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "arc-swap",
  "parking_lot",
@@ -1983,7 +1983,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-dns-gslb"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "arc-swap",
  "nozdormu-dns-dnssec",
@@ -2000,7 +2000,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-dns-k8s"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "nozdormu-dns-gslb",
  "nozdormu-k8s-client",
@@ -2014,7 +2014,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-dns-server"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
@@ -2052,7 +2052,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-dns-wire"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "bytes",
  "smallvec",
@@ -2061,7 +2061,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-edge"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -2129,7 +2129,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-edge-acme"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "arc-swap",
  "nozdormu-edge-tls",
@@ -2141,7 +2141,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-edge-agent"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
@@ -2181,7 +2181,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-edge-cache"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
@@ -2200,7 +2200,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-edge-h3"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "bytes",
  "futures-util",
@@ -2234,7 +2234,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-edge-proxy"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
@@ -2273,7 +2273,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-edge-rules"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
@@ -2290,7 +2290,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-edge-static"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -2305,7 +2305,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-edge-tls"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "arc-swap",
  "nozdormu-gateway-ir",
@@ -2324,7 +2324,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-edge-upstream"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
@@ -2357,7 +2357,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-gateway-file"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "aws-lc-rs",
  "nozdormu-gateway-ir",
@@ -2376,7 +2376,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-gateway-ir"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "nozdormu-proto",
  "rustls",
@@ -2388,7 +2388,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-gateway-k8s"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -2412,7 +2412,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-gateway-l4"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -2436,7 +2436,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-k8s-client"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -2463,7 +2463,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-k8s-ctrl"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "bytes",
  "clap",
@@ -2493,7 +2493,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-mesh-te"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
@@ -2525,7 +2525,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-node"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -2549,7 +2549,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-proto"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "bytes",
  "postcard",
@@ -2562,7 +2562,7 @@ dependencies = [
 
 [[package]]
 name = "nozdormu-test-pki"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "nozdormu-proto",
  "rustls-pki-types",
@@ -4286,7 +4286,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "clap",
  "serde",

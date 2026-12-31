@@ -36,9 +36,10 @@ const H2_SERVER_CONN_WINDOW: u32 = 16 * 1024 * 1024;
 const H2_MAX_WINDOW_SIZE: i64 = 0x7fff_ffff;
 const H2_READ_BUF_CAP: usize = 2 * 1024;
 const H2_WRITE_BUF_CAP: usize = 32 * 1024;
-const H2_FLUSH_AT: usize = 96 * 1024;
-const H2_LARGE_DATA_REF_MIN_BYTES: usize = H2_MAX_FRAME_SIZE_DEFAULT;
+const H2_FLUSH_AT: usize = 64 * 1024;
+const H2_LARGE_DATA_REF_MIN_BYTES: usize = 256;
 const H2_TLS_MAX_PLAINTEXT: usize = 16 * 1024;
+const H2_TLS_STAGE_CAP: usize = 64 * 1024;
 
 thread_local! {
     static TL_H2_TLS_STAGE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -217,7 +218,7 @@ struct H2FastConn {
     memo_way_cursor: [u8; H2_INDEXED_MEMO_SETS],
     approx_now: Instant,
     write_buf: BytesMut,
-    large_data_refs: SmallVec<[(usize, Bytes); 16]>,
+    large_data_refs: SmallVec<[(usize, Bytes, usize, usize); 8]>,
     large_data_total: usize,
     expecting_cont: Option<PendingCont>,
     last_client_stream_id: u32,
@@ -1721,18 +1722,15 @@ impl H2FastConn {
             write_frame_header(&mut self.write_buf, chunk, FRAME_DATA, flags, sid);
             if chunk >= H2_LARGE_DATA_REF_MIN_BYTES {
                 let hdr_end = self.write_buf.len();
-                let piece = if off == 0 && is_last {
+                if is_last {
                     self.conn_send_window -= to_i64(chunk);
-                    self.large_data_refs.push((hdr_end, data));
+                    self.large_data_refs.push((hdr_end, data, off, chunk));
                     self.large_data_total += chunk;
                     self.mark_closed(sid);
                     return;
-                } else if off == 0 && chunk == data.len() {
-                    data.clone()
-                } else {
-                    data.slice(off..off + chunk)
-                };
-                self.large_data_refs.push((hdr_end, piece));
+                }
+                self.large_data_refs
+                    .push((hdr_end, data.clone(), off, chunk));
                 self.large_data_total += chunk;
             } else {
                 self.write_buf.extend_from_slice(&data[off..off + chunk]);
@@ -1792,12 +1790,8 @@ impl H2FastConn {
                 write_frame_header(&mut self.write_buf, chunk, FRAME_DATA, flags, sid);
                 if chunk >= H2_LARGE_DATA_REF_MIN_BYTES {
                     let hdr_end = self.write_buf.len();
-                    let piece = if ps.offset == 0 && chunk == ps.data.len() {
-                        ps.data.clone()
-                    } else {
-                        ps.data.slice(ps.offset..ps.offset + chunk)
-                    };
-                    self.large_data_refs.push((hdr_end, piece));
+                    self.large_data_refs
+                        .push((hdr_end, ps.data.clone(), ps.offset, chunk));
                     self.large_data_total += chunk;
                 } else {
                     self.write_buf
@@ -2073,16 +2067,16 @@ async fn flush_conn_writes(
 async fn flush_vectored_slices(
     tls: &mut nozdormu_edge_tls::TlsStream<TcpStream>,
     write_buf: &[u8],
-    refs: &[(usize, Bytes)],
+    refs: &[(usize, Bytes, usize, usize)],
 ) -> io::Result<()> {
     let mut slices: SmallVec<[&[u8]; 34]> = SmallVec::with_capacity(refs.len() * 2 + 1);
     let mut prev = 0usize;
-    for (hdr_end, bytes) in refs {
+    for (hdr_end, bytes, start, len) in refs {
         if *hdr_end > prev {
             slices.push(&write_buf[prev..*hdr_end]);
         }
-        if !bytes.is_empty() {
-            slices.push(bytes.as_ref());
+        if *len > 0 {
+            slices.push(&bytes.as_ref()[*start..*start + *len]);
         }
         prev = *hdr_end;
     }
@@ -2096,8 +2090,8 @@ async fn flush_vectored_slices(
         let sync_res: io::Result<()> = TL_H2_TLS_STAGE.with(|cell| {
             let mut stage = cell.borrow_mut();
             let cap = stage.capacity();
-            if cap < H2_TLS_MAX_PLAINTEXT {
-                stage.reserve(H2_TLS_MAX_PLAINTEXT - cap);
+            if cap < H2_TLS_STAGE_CAP {
+                stage.reserve(H2_TLS_STAGE_CAP - cap);
             }
             while idx < slices.len() {
                 let rem_cur = &slices[idx][off..];
@@ -2156,19 +2150,20 @@ async fn flush_vectored_slices(
                         Err(e) => return Err(e),
                     }
                 }
-                // Pack adjacent H2 frame headers and partial body slices into a single full
-                // 16 KiB TLS plaintext record (zero Vec<&[u8]> alloc, zero 9-byte TLS records).
+                // Pack adjacent H2 frame headers and body slices into a single contiguous
+                // up-to-64 KiB buffer (1 rustls write call, immediate write_tls drain, zero
+                // 9-byte TLS records).
                 stage.clear();
                 let mut pidx = idx;
                 let mut poff = off;
-                while pidx < slices.len() && stage.len() < H2_TLS_MAX_PLAINTEXT {
+                while pidx < slices.len() && stage.len() < H2_TLS_STAGE_CAP {
                     let s = &slices[pidx][poff..];
                     if s.is_empty() {
                         pidx += 1;
                         poff = 0;
                         continue;
                     }
-                    let take = s.len().min(H2_TLS_MAX_PLAINTEXT - stage.len());
+                    let take = s.len().min(H2_TLS_STAGE_CAP - stage.len());
                     stage.extend_from_slice(&s[..take]);
                     poff += take;
                     if poff >= slices[pidx].len() {
