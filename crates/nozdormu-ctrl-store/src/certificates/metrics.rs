@@ -1,26 +1,9 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde::{Deserialize, Serialize};
+pub use nozdormu_proto::ctrl_api::CertificateActivity;
 
 use super::CertificateLifecycle;
-
-#[doc = "Committed issuance and rollout counters for a single binding."]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CertificateActivity {
-    #[doc = "Accepted ACME orders with a saved issuer URL."]
-    pub orders: u64,
-    #[doc = "Successful claims of scheduled work."]
-    pub claims: u64,
-    #[doc = "Total milliseconds from scheduled availability to claim."]
-    pub queue_delay_ms: u64,
-    #[doc = "Claims resuming a pending operation or following a failure."]
-    pub retries: u64,
-    #[doc = "Deployments with a fresh observation from the last outstanding recipient."]
-    pub deliveries: u64,
-    #[doc = "Total milliseconds from publication to the final observation."]
-    pub delivery_lag_ms: u64,
-}
 
 impl CertificateLifecycle {
     pub(super) fn measure(&mut self, old: Option<&Self>, now: u64) {

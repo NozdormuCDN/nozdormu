@@ -10,14 +10,17 @@ publish.workspace = true
 [features]
 default = []
 tls = ["dep:rustls"]
+ctrl-api = ["dep:serde_json", "dep:zilliax"]
 
 [dependencies]
 bytes.workspace = true
 postcard.workspace = true
 rustls = { workspace = true, optional = true }
 serde.workspace = true
+serde_json = { workspace = true, optional = true }
 thiserror.workspace = true
 zeroize.workspace = true
+zilliax = { workspace = true, features = ["hosted"], optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true

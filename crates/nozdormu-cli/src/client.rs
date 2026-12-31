@@ -6,9 +6,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nozdormu_ctrl_api::ApiErrorBody;
-use nozdormu_ctrl_api::dto::{
-    CertMutationResponse, CertSummaryDto, CertificateAction, CertificateStatus,
+use nozdormu_proto::ctrl_api::{
+    ApiErrorBody, CertMutationResponse, CertSummaryDto, CertificateAction, CertificateStatus,
     CreateJoinTokenRequest, CreateJoinTokenResponse, DeleteRevisionResponse,
     DnsRecordUpsertRequest, DnsZoneUpsertRequest, EnableDnssecRequest, EnableDnssecResponse,
     GeoOverrideUpsertRequest, GslbPoolUpsertRequest, HealthResponse, IssueCertRequest,

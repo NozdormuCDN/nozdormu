@@ -10,8 +10,7 @@ publish.workspace = true
 [dependencies]
 clap.workspace = true
 mimalloc.workspace = true
-nozdormu-ctrl-api.workspace = true
-nozdormu-proto = { workspace = true, features = ["tls"] }
+nozdormu-proto = { workspace = true, features = ["tls", "ctrl-api"] }
 reqwest.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
@@ -27,6 +26,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 nozdormu-ctrl-acme.workspace = true
+nozdormu-ctrl-api.workspace = true
 nozdormu-ctrl-hub.workspace = true
 nozdormu-ctrl-pki.workspace = true
 nozdormu-ctrl-store.workspace = true

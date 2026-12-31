@@ -2574,6 +2574,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "zeroize",
+ "zilliax",
 ]
 
 [[package]]

@@ -2,6 +2,8 @@
 //! Shared domain models, edge-plane projections, enrollment DTOs, and `postcard` H2 framing
 //! contracts for NozdormuCDN (`nozdormu-ctrl` and `nozdormu-edge`).
 
+#[cfg(feature = "ctrl-api")]
+pub mod ctrl_api;
 pub mod dns;
 pub mod domain;
 pub mod edge;

@@ -19,7 +19,7 @@ http.workspace = true
 lers = { workspace = true, features = ["core", "crypto", "dns", "http", "solver", "storage", "ml-dsa"] }
 nozdormu-ctrl-hub.workspace = true
 nozdormu-ctrl-store.workspace = true
-nozdormu-proto = { workspace = true, features = ["tls"] }
+nozdormu-proto = { workspace = true, features = ["tls", "ctrl-api"] }
 reqwest.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true

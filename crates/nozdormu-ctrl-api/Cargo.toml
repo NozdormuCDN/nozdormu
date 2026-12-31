@@ -20,7 +20,7 @@ nozdormu-ctrl-acme.workspace = true
 nozdormu-ctrl-hub.workspace = true
 nozdormu-ctrl-pki.workspace = true
 nozdormu-ctrl-store.workspace = true
-nozdormu-proto = { workspace = true, features = ["tls"] }
+nozdormu-proto = { workspace = true, features = ["tls", "ctrl-api"] }
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true

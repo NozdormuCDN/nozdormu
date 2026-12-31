@@ -42,7 +42,9 @@ async fn list_certs(
     let auth = AuthContext::authenticate(&headers, state.hub.store().as_ref()).await?;
     let filter = auth.resolve_read_tenant_filter(query.tenant_id.as_ref())?;
     let certs = state.hub.store().list_certificates(filter.as_ref()).await?;
-    Ok(Json(certs.iter().map(CertSummaryDto::from).collect()))
+    Ok(Json(
+        certs.iter().map(crate::dto::cert_summary_dto).collect(),
+    ))
 }
 
 async fn issue_cert(
@@ -132,7 +134,7 @@ async fn issue_cert(
 
     Ok(Json(CertMutationResponse {
         revision: issued.revision,
-        certificate: CertSummaryDto::from(&issued.certificate),
+        certificate: crate::dto::cert_summary_dto(&issued.certificate),
     }))
 }
 
@@ -163,7 +165,7 @@ async fn upload_cert(
 
     Ok(Json(CertMutationResponse {
         revision: uploaded.revision,
-        certificate: CertSummaryDto::from(&uploaded.certificate),
+        certificate: crate::dto::cert_summary_dto(&uploaded.certificate),
     }))
 }
 
@@ -257,16 +259,16 @@ async fn status(
     let id = CertId::new(id);
     if let Some(record) = store.get_certificate_lifecycle(&id).await? {
         auth.require_read_entity_tenant(Some(&record.tenant()))?;
-        return Ok(Json(record.into()));
+        return Ok(Json(crate::dto::certificate_status_from_lifecycle(record)));
     }
     let cert = store
         .get_certificate(&id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("certificate {id} not found")))?;
     auth.require_read_entity_tenant(Some(&cert.tenant_id))?;
-    Ok(Json(CertificateStatus::External(CertSummaryDto::from(
-        &cert,
-    ))))
+    Ok(Json(CertificateStatus::External(
+        crate::dto::cert_summary_dto(&cert),
+    )))
 }
 
 async fn operate(
@@ -293,13 +295,12 @@ async fn operate(
     }
     .ok_or_else(|| ApiError::NotFound(format!("certificate {id} not found")))?;
     auth.require_existing_write_tenant(Some(&tenant))?;
-    Ok(Json(
+    Ok(Json(crate::dto::certificate_status_from_lifecycle(
         state
             .acme
             .operate(&tenant, &id, action, &state.directory()?)
-            .await?
-            .into(),
-    ))
+            .await?,
+    )))
 }
 
 async fn trust<const ORIGINS: bool>(

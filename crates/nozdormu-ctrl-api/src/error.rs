@@ -7,7 +7,7 @@ use nozdormu_ctrl_acme::AcmeError;
 use nozdormu_ctrl_hub::HubError;
 use nozdormu_ctrl_pki::PkiError;
 use nozdormu_ctrl_store::StoreError;
-use serde::{Deserialize, Serialize};
+pub use nozdormu_proto::ctrl_api::ApiErrorBody;
 use thiserror::Error;
 
 /// Error returned by [`CtrlApiServer`](crate::CtrlApiServer) setup and request handlers.
@@ -56,15 +56,6 @@ pub enum ApiError {
     /// I/O error binding or serving TCP listeners.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
-}
-
-/// JSON body returned for error responses.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApiErrorBody {
-    /// Machine-readable error code.
-    pub code: String,
-    /// Human-readable error message.
-    pub error: String,
 }
 
 impl IntoResponse for ApiError {

@@ -10,7 +10,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use nozdormu_ctrl_api::dto::{
+use nozdormu_proto::ctrl_api::{
     CertificateAction, DnsRecordUpsertRequest, DnsZoneUpsertRequest, GeoOverrideUpsertRequest,
     GslbPoolUpsertRequest, IssueCertRequest, UploadCertRequest,
 };

@@ -7,8 +7,8 @@ use lers::{
     storage::{CertMetadata, RenewalState},
 };
 use nozdormu_ctrl_store::{CertificateLifecycle, SecretAad, StoreError};
+pub use nozdormu_proto::ctrl_api::{CertificateAction, SiteHttps};
 use nozdormu_proto::{CertId, CertSource, SiteConfig, TenantId};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use time::OffsetDateTime;
 use url::Url;
@@ -17,53 +17,6 @@ use zilliax::{
     hosted::{Intent, Managed},
     normalize_name, private_by_default,
 };
-
-#[doc = "Per-site automatic HTTPS preference."]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SiteHttps {
-    #[doc = "Use tenant trust even for a publicly routable DNS name."]
-    Private,
-    #[doc = "Select trust by hostname when enabled."]
-    #[serde(untagged)]
-    Enabled(bool),
-}
-
-#[doc = "A tenant-authorized operation on one certificate binding."]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
-pub enum CertificateAction {
-    #[doc = "Enqueue at most one renewal for the given caller request."]
-    Renew {
-        #[doc = "Stable retry identity."]
-        request_id: String,
-    },
-    #[doc = "Exclude a version immediately and request issuer revocation."]
-    Revoke {
-        #[doc = "SHA-256 of the leaf DER."]
-        fingerprint: String,
-    },
-    #[doc = "Republish an eligible prior version."]
-    Rollback,
-    #[doc = "Supply a missing new-order receipt for the suspended operation."]
-    Resolve {
-        #[doc = "Original operation identifier."]
-        operation: String,
-        #[doc = "Issuer order URL."]
-        order_url: String,
-    },
-    #[doc = "Accept custody of an ACME identity with verified provenance."]
-    Adopt {
-        #[doc = "Expected SHA-256 of the existing leaf DER."]
-        fingerprint: String,
-        #[doc = "Proof type for subsequent orders."]
-        #[serde(default)]
-        challenge: Challenge,
-        #[doc = "Previously registered account algorithm."]
-        #[serde(default)]
-        account_key_algorithm: Option<String>,
-    },
-}
 
 impl<T: HttpTransport + Clone + 'static> AcmeManager<T> {
     #[doc = "Compile accepted site hosts without initiating an order."]

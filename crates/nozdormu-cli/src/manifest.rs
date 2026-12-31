@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use nozdormu_ctrl_api::dto::{
+use nozdormu_proto::ctrl_api::{
     DnsRecordUpsertRequest, DnsZoneUpsertRequest, GeoOverrideUpsertRequest, GslbPoolUpsertRequest,
     SiteUpsertRequest, UploadCertRequest, UpsertTenantRequest, UpstreamPoolUpsertRequest,
     WafProfileUpsertRequest,
