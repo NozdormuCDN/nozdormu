@@ -18,6 +18,7 @@ hyper-util.workspace = true
 mimalloc.workspace = true
 nozdormu-gateway-ir.workspace = true
 nozdormu-gateway-k8s.workspace = true
+nozdormu-hearth-guard.workspace = true
 nozdormu-k8s-client.workspace = true
 nozdormu-node.workspace = true
 nozdormu-proto = { workspace = true, features = ["tls"] }

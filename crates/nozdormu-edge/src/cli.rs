@@ -79,6 +79,10 @@ struct Cli {
 /// Parses command-line arguments and runs `nozdormu-edge` with the supplied [`EdgeExtensions`].
 #[must_use]
 pub fn run_cli_with_extensions(extensions: EdgeExtensions) -> ExitCode {
+    if let Err(err) = nozdormu_hearth_guard::enforce_startup() {
+        let _ = writeln!(io::stderr(), "nozdormu-edge error: {err}");
+        return ExitCode::FAILURE;
+    }
     let cli = Cli::parse();
     match run_cli(&cli, extensions) {
         Ok(()) => ExitCode::SUCCESS,

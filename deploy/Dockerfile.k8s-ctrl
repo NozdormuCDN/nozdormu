@@ -1,6 +1,7 @@
-FROM debian:13-slim
-COPY ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+# Static musl nozdormu-k8s-ctrl image on shell-free hearthstone/runtime (musl-3.25-r1).
+ARG BASE_IMAGE=ghcr.io/nozdormucdn/hearthstone/runtime@sha256:5a47d818d949cf5919bde4526c32db48facf428b15be098b74ab0b9a629c4c63
+FROM ${BASE_IMAGE}
 COPY --chmod=0755 nozdormu-k8s-ctrl /usr/local/bin/nozdormu-k8s-ctrl
-USER 65532
-EXPOSE 9444
+USER 65532:65532
+EXPOSE 9444/tcp
 ENTRYPOINT ["/usr/local/bin/nozdormu-k8s-ctrl"]

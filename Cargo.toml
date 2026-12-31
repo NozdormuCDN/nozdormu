@@ -5,6 +5,7 @@ members = [
     "crates/xtask",
     "crates/nozdormu-test-pki",
     "crates/nozdormu-proto",
+    "crates/nozdormu-hearth-guard",
     "crates/nozdormu-node",
     "crates/nozdormu-k8s-client",
     "crates/nozdormu-gateway-ir",
@@ -52,6 +53,7 @@ publish = false
 nozdormu-test-pki = { path = "crates/nozdormu-test-pki" }
 nozdormu-node = { path = "crates/nozdormu-node", default-features = false }
 nozdormu-proto = { path = "crates/nozdormu-proto" }
+nozdormu-hearth-guard = { path = "crates/nozdormu-hearth-guard" }
 nozdormu-k8s-client = { path = "crates/nozdormu-k8s-client" }
 nozdormu-gateway-ir = { path = "crates/nozdormu-gateway-ir" }
 nozdormu-dns-wire = { path = "crates/nozdormu-dns-wire" }

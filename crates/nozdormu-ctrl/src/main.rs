@@ -127,6 +127,11 @@ struct BootstrapJsonOut<'a> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    if let Err(err) = nozdormu_hearth_guard::enforce_startup() {
+        let mut out = std::io::stderr().lock();
+        let _ = writeln!(out, "error: {err}");
+        return ExitCode::FAILURE;
+    }
     init_tracing();
     let cli = Cli::parse();
 

@@ -27,6 +27,7 @@ nozdormu-gateway-file.workspace = true
 nozdormu-gateway-ir.workspace = true
 nozdormu-gateway-k8s.workspace = true
 nozdormu-gateway-l4.workspace = true
+nozdormu-hearth-guard.workspace = true
 nozdormu-k8s-client.workspace = true
 nozdormu-mesh-te.workspace = true
 nozdormu-node = { workspace = true, features = ["client"] }

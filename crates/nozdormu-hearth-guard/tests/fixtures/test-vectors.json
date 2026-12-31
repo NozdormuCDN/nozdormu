@@ -1,0 +1,157 @@
+{
+  "domainPrefix": "hearthstone-attest-v1:release\n",
+  "evalNow": 1767225600,
+  "protocol": "hearthstone-attest/v1",
+  "trustedKeys": {
+    "test-root-v1": {
+      "rawBase64": "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w=",
+      "rawHex": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+      "sha256": "34750f98bd59fcfc946da45aaabe933be154a4b5094e1c4abf42866505f3c97e"
+    },
+    "test-root-v2": {
+      "rawBase64": "gTl3Dqh9F19Wo1Rmw0x+zMuNipG07jeiXfYPW4/Js5Q=",
+      "rawHex": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+      "sha256": "6a3803d5f059902a1c6dafbc9ba4729212f7caac08634cc3ae76b27529f03827"
+    }
+  },
+  "vectors": {
+    "archMismatch": {
+      "checkAsArch": "arm64",
+      "document": {
+        "claims": {
+          "abi": "musl",
+          "arch": "amd64",
+          "commit": "42cfe86b7c0cb25a3691ae760411ed3f403c342b",
+          "mode": "container",
+          "not_after": 1798675200,
+          "not_before": 1767139200,
+          "product": "hearthstone-runtime",
+          "series": "musl-3.25-r1",
+          "version": "0.1.0"
+        },
+        "key_id": "test-root-v1",
+        "schema": 1,
+        "sig": "fhZOcJtbkJ78uFefH9RgZvMrbBzsVZ5qzsrGjGEexbA0pLVmLzCld8yZC1vCRQKK9CEBfpnEyTLs5tA0B+CQDA=="
+      },
+      "expectedError": "HS_ATTEST_ARCH_MISMATCH"
+    },
+    "expired": {
+      "document": {
+        "claims": {
+          "abi": "musl",
+          "arch": "amd64",
+          "commit": "42cfe86b7c0cb25a3691ae760411ed3f403c342b",
+          "mode": "container",
+          "not_after": 1764115200,
+          "not_before": 1732579200,
+          "product": "hearthstone-runtime",
+          "series": "musl-3.25-r1",
+          "version": "0.1.0"
+        },
+        "key_id": "test-root-v1",
+        "schema": 1,
+        "sig": "C6U9+7TZBqrwlc0ok2bAd373P2Wy9VnkQCMXLiyHpN2HetHclwWg/gA+F4Aoqo11ioIkiRXsrwbL6a3ipXZVCw=="
+      },
+      "expectedError": "HS_ATTEST_EXPIRED"
+    },
+    "tamperedClaims": {
+      "document": {
+        "claims": {
+          "abi": "musl",
+          "arch": "amd64",
+          "commit": "42cfe86b7c0cb25a3691ae760411ed3f403c342b",
+          "mode": "container",
+          "not_after": 1798675200,
+          "not_before": 1767139200,
+          "product": "hearthstone-runtime",
+          "series": "musl-3.25-r999",
+          "version": "0.1.0"
+        },
+        "key_id": "test-root-v1",
+        "schema": 1,
+        "sig": "fhZOcJtbkJ78uFefH9RgZvMrbBzsVZ5qzsrGjGEexbA0pLVmLzCld8yZC1vCRQKK9CEBfpnEyTLs5tA0B+CQDA=="
+      },
+      "expectedError": "HS_ATTEST_BAD_SIG"
+    },
+    "unknownKey": {
+      "document": {
+        "claims": {
+          "abi": "musl",
+          "arch": "amd64",
+          "commit": "42cfe86b7c0cb25a3691ae760411ed3f403c342b",
+          "mode": "container",
+          "not_after": 1798675200,
+          "not_before": 1767139200,
+          "product": "hearthstone-runtime",
+          "series": "musl-3.25-r1",
+          "version": "0.1.0"
+        },
+        "key_id": "untrusted-key-v9",
+        "schema": 1,
+        "sig": "DCuvuxTTZ0JUgrAKB0t7hwW6JNo5vqcERNDqOLS+vSbHa5Aw2FNJLulrl3yV4WNhEIpCWqjWkqUdk7YQjnT9DQ=="
+      },
+      "expectedError": "HS_ATTEST_UNKNOWN_KEY"
+    },
+    "validAmd64": {
+      "canonicalSigningMessageHex": "68656172746873746f6e652d6174746573742d76313a72656c656173650a7b22616269223a226d75736c222c2261726368223a22616d643634222c22636f6d6d6974223a2234326366653836623763306362323561333639316165373630343131656433663430336333343262222c226d6f6465223a22636f6e7461696e6572222c226e6f745f6166746572223a313739383637353230302c226e6f745f6265666f7265223a313736373133393230302c2270726f64756374223a2268656172746873746f6e652d72756e74696d65222c22736572696573223a226d75736c2d332e32352d7231222c2276657273696f6e223a22302e312e30227d",
+      "document": {
+        "claims": {
+          "abi": "musl",
+          "arch": "amd64",
+          "commit": "42cfe86b7c0cb25a3691ae760411ed3f403c342b",
+          "mode": "container",
+          "not_after": 1798675200,
+          "not_before": 1767139200,
+          "product": "hearthstone-runtime",
+          "series": "musl-3.25-r1",
+          "version": "0.1.0"
+        },
+        "key_id": "test-root-v1",
+        "schema": 1,
+        "sig": "fhZOcJtbkJ78uFefH9RgZvMrbBzsVZ5qzsrGjGEexbA0pLVmLzCld8yZC1vCRQKK9CEBfpnEyTLs5tA0B+CQDA=="
+      },
+      "expectedResult": "ok"
+    },
+    "validArm64": {
+      "canonicalSigningMessageHex": "68656172746873746f6e652d6174746573742d76313a72656c656173650a7b22616269223a226d75736c222c2261726368223a2261726d3634222c22636f6d6d6974223a2234326366653836623763306362323561333639316165373630343131656433663430336333343262222c226d6f6465223a22636f6e7461696e6572222c226e6f745f6166746572223a313739383637353230302c226e6f745f6265666f7265223a313736373133393230302c2270726f64756374223a2268656172746873746f6e652d72756e74696d65222c22736572696573223a226d75736c2d332e32352d7231222c2276657273696f6e223a22302e312e30227d",
+      "document": {
+        "claims": {
+          "abi": "musl",
+          "arch": "arm64",
+          "commit": "42cfe86b7c0cb25a3691ae760411ed3f403c342b",
+          "mode": "container",
+          "not_after": 1798675200,
+          "not_before": 1767139200,
+          "product": "hearthstone-runtime",
+          "series": "musl-3.25-r1",
+          "version": "0.1.0"
+        },
+        "key_id": "test-root-v1",
+        "schema": 1,
+        "sig": "RnpXBknDRPH7TkPcu5onUmOsqf6RaE0GRetg7iC3WqXdJkHeTstSZC1StY3eIV7UzPIOkjhJhsXuOHKFQx4LCA=="
+      },
+      "expectedResult": "ok"
+    },
+    "validRotatedKeyV2": {
+      "canonicalSigningMessageHex": "68656172746873746f6e652d6174746573742d76313a72656c656173650a7b22616269223a226d75736c222c2261726368223a22616d643634222c22636f6d6d6974223a2234326366653836623763306362323561333639316165373630343131656433663430336333343262222c226d6f6465223a22636f6e7461696e6572222c226e6f745f6166746572223a313739383637353230302c226e6f745f6265666f7265223a313736373133393230302c2270726f64756374223a2268656172746873746f6e652d72756e74696d65222c22736572696573223a226d75736c2d332e32352d7232222c2276657273696f6e223a22302e312e30227d",
+      "document": {
+        "claims": {
+          "abi": "musl",
+          "arch": "amd64",
+          "commit": "42cfe86b7c0cb25a3691ae760411ed3f403c342b",
+          "mode": "container",
+          "not_after": 1798675200,
+          "not_before": 1767139200,
+          "product": "hearthstone-runtime",
+          "series": "musl-3.25-r2",
+          "version": "0.1.0"
+        },
+        "key_id": "test-root-v2",
+        "schema": 1,
+        "sig": "N/NuBqXbzKx6pXlJvLikmgayjEM4QcEepdLUyx+rfUrRV+S712wdqTwcWljVg1raKY5dJ34Aifa4OzhFN87cDw=="
+      },
+      "expectedResult": "ok"
+    }
+  },
+  "warning": "TEST-ONLY deterministic keys; NEVER trust these keys in production binaries."
+}

@@ -66,6 +66,10 @@ struct Deployment {
 }
 
 fn main() -> ExitCode {
+    if let Err(err) = nozdormu_hearth_guard::enforce_startup() {
+        let _ = writeln!(io::stderr(), "nozdormu-k8s-ctrl error: {err}");
+        return ExitCode::FAILURE;
+    }
     let cli = Cli::parse();
     let _ = tracing_subscriber::fmt().with_target(false).try_init();
     let rt = match tokio::runtime::Builder::new_multi_thread()

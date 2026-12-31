@@ -47,6 +47,10 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
+    if let Err(err) = nozdormu_hearth_guard::enforce_startup() {
+        let _ = writeln!(io::stderr(), "nozdormu-dns error: {err}");
+        return ExitCode::FAILURE;
+    }
     let cli = Cli::parse();
     match run_cli(&cli) {
         Ok(()) => ExitCode::SUCCESS,

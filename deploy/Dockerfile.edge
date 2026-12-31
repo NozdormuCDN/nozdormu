@@ -1,6 +1,7 @@
-FROM debian:13-slim
-COPY ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY nozdormu-edge /usr/local/bin/nozdormu-edge
-RUN chmod 0755 /usr/local/bin/nozdormu-edge
-EXPOSE 80 443 9100
+# Static musl nozdormu-edge image on shell-free hearthstone/runtime (musl-3.25-r1).
+ARG BASE_IMAGE=ghcr.io/nozdormucdn/hearthstone/runtime@sha256:5a47d818d949cf5919bde4526c32db48facf428b15be098b74ab0b9a629c4c63
+FROM ${BASE_IMAGE}
+COPY --chmod=0755 nozdormu-edge /usr/local/bin/nozdormu-edge
+USER 65532:65532
+EXPOSE 80/tcp 443/tcp 443/udp 9100/tcp
 ENTRYPOINT ["/usr/local/bin/nozdormu-edge"]

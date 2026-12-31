@@ -17,6 +17,7 @@ nozdormu-dns-gslb.workspace = true
 nozdormu-dns-k8s.workspace = true
 nozdormu-dns-server.workspace = true
 nozdormu-dns-wire.workspace = true
+nozdormu-hearth-guard.workspace = true
 nozdormu-k8s-client.workspace = true
 nozdormu-proto = { workspace = true, features = ["tls"] }
 rustls.workspace = true
